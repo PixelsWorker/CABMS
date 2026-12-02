@@ -24,4 +24,3 @@ export function computeDisplayVersions(revisions: Array<Record<string, unknown>>
     }
   }
 }
-

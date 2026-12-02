@@ -136,4 +136,3 @@ for (const pause of ['accepted', 'claimed'] as const) {
     }
   });
 }
-

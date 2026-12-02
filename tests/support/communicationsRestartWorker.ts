@@ -33,4 +33,3 @@ export default {
     return new Response('done');
   },
 };
-

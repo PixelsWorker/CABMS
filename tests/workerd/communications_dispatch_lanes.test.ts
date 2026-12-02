@@ -81,4 +81,3 @@ test('blocked queue and row errors leave expiry and completed claim recovery ind
     await harness.close();
   }
 });
-

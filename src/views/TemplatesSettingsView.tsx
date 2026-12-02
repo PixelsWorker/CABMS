@@ -134,8 +134,13 @@ export function renderSimulatedDocumentPreview(
   const resolvedValues: Record<string, string> = {};
 
   for (const key of placeholders) {
-    const mappedSource = fieldMappings[key] || key;
-    const value = sampleData[key] ?? sampleData[mappedSource] ?? DEFAULT_PREVIEW_SAMPLE_DATA[mappedSource];
+    const hasExplicitMapping = Object.hasOwn(fieldMappings, key);
+    const mappedSource = hasExplicitMapping ? fieldMappings[key] : key;
+    const value = mappedSource
+      ? (Object.hasOwn(sampleData, key) ? sampleData[key] : undefined) ??
+        (Object.hasOwn(sampleData, mappedSource) ? sampleData[mappedSource] : undefined) ??
+        (Object.hasOwn(DEFAULT_PREVIEW_SAMPLE_DATA, mappedSource) ? DEFAULT_PREVIEW_SAMPLE_DATA[mappedSource] : undefined)
+      : undefined;
     if (value !== undefined && value !== '') {
       resolvedValues[key] = value;
     } else {
@@ -297,6 +302,11 @@ export const TemplatesSettingsView: React.FC = () => {
   const [dirtyTemplateMeta, setDirtyTemplateMeta] = useState<Record<string, boolean>>({});
   const [editorPublishedForms, setEditorPublishedForms] = useState<Array<{id:string;title:string;code:string;published_revision_id:string}>>([]);
   const [editorDocumentTypes, setEditorDocumentTypes] = useState<Array<{id:string;title:string;code:string}>>([]);
+  const [confirmedTemplateStatuses, setConfirmedTemplateStatuses] = useState<Partial<Record<string, 'ACTIVE' | 'ARCHIVED'>>>({});
+  const [templateStatusPending, setTemplateStatusPending] = useState(false);
+  const templateStatusRequest = React.useRef<symbol | null>(null);
+  const draftSaveRequest = React.useRef<symbol | null>(null);
+  const draftEditVersion = React.useRef(0);
   const [isSavingDraft, setIsSavingDraft] = useState(false);
   const [templateSaveFeedback, setTemplateSaveFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [templateUploadNotice, setTemplateUploadNotice] = useState('');
@@ -366,6 +376,11 @@ export const TemplatesSettingsView: React.FC = () => {
     latestTemplateOutputsRef.current = {};
     latestTemplateSampleFilesRef.current = {};
     latestTemplateMappingStatusesRef.current = {};
+    templateStatusRequest.current = null;
+    draftSaveRequest.current = null;
+    setIsSavingDraft(false);
+    setTemplateStatusPending(false);
+    setConfirmedTemplateStatuses({});
     setServerTemplateDetails({});
     setStandaloneTemplates(null);
     setTemplateOutputs({});
@@ -465,12 +480,10 @@ export const TemplatesSettingsView: React.FC = () => {
     : templates;
 
   const effectiveTemplates = baseTemplates.map(tpl => {
-    const detail = serverTemplateDetails[tpl.id];
-    if (!detail) return tpl;
-    const mapped = mapTemplateDetail(detail);
-    if (!mapped) return tpl;
+    const mapped = mapTemplateDetail(serverTemplateDetails[tpl.id]) || tpl;
     return {
       ...mapped,
+      status: confirmedTemplateStatuses[tpl.id] ?? mapped.status,
       sampleFileName: templateSampleFiles[tpl.id] || mapped.sampleFileName,
       mappingStatus: templateMappingStatuses[tpl.id] || mapped.mappingStatus,
     };
@@ -546,6 +559,38 @@ export const TemplatesSettingsView: React.FC = () => {
     return null;
   };
 
+  const handleTemplateStatus = async (templateId: string, action: 'archive' | 'restore') => {
+    if (!session?.workspaceId || !session.profile) {
+      if (action === 'archive') archiveTemplate(templateId);
+      else restoreTemplate(templateId);
+      return;
+    }
+    if (templateStatusRequest.current) return;
+    const operation = Symbol();
+    templateStatusRequest.current = operation;
+    setTemplateStatusPending(true);
+    const status = action === 'archive' ? 'ARCHIVED' : 'ACTIVE';
+    try {
+      const result = await apiPatchTemplate(session.workspaceId, templateId, await session.token(), { action });
+      if (templateStatusRequest.current !== operation) return;
+      if (!result.ok || !result.data?.success) {
+        showDemoNotification(result.problem?.detail || 'Template status could not be updated.', 'error');
+        return;
+      }
+      setConfirmedTemplateStatuses(prev => ({ ...prev, [templateId]: status }));
+      showDemoNotification(action === 'archive' ? 'Template archived.' : 'Template restored to active catalog.', 'success');
+    } catch {
+      if (templateStatusRequest.current === operation) {
+        showDemoNotification('Template status update could not be confirmed.', 'error');
+      }
+    } finally {
+      if (templateStatusRequest.current === operation) {
+        templateStatusRequest.current = null;
+        setTemplateStatusPending(false);
+      }
+    }
+  };
+
   const handleStartDraft = async () => {
     if (!currentTemplate) return;
     const nextContent = templateDraftContent(editingContent, currentTemplate.content, hasEditedTemplate);
@@ -562,13 +607,24 @@ export const TemplatesSettingsView: React.FC = () => {
       return;
     }
 
+    if (draftSaveRequest.current) return;
+    const operation = Symbol();
+    const editVersion = draftEditVersion.current;
+    const templateId = currentTemplate.id;
+    const mappingsAtSave = latestTemplateMappingsRef.current[templateId];
+    const outputAtSave = latestTemplateOutputsRef.current[templateId];
+    const sampleAtSave = latestTemplateSampleFilesRef.current[templateId];
+    const statusAtSave = latestTemplateMappingStatusesRef.current[templateId];
+    draftSaveRequest.current = operation;
     setIsSavingDraft(true);
     setTemplateSaveFeedback(null);
     try {
       const token = await session.token();
+      if (draftSaveRequest.current !== operation) return;
       let detail = serverTemplateDetails[currentTemplate.id];
       if (!detail) {
         const fetched = await apiGetTemplate(session.workspaceId, currentTemplate.id, token);
+        if (draftSaveRequest.current !== operation) return;
         if (!fetched.ok || !fetched.data) {
           const msg = fetched.problem?.detail || 'Unable to load latest template revision before saving.';
           setTemplateSaveFeedback({ type: 'error', message: msg });
@@ -582,7 +638,7 @@ export const TemplatesSettingsView: React.FC = () => {
       const revisions = Array.isArray(detail.revisions) ? detail.revisions : [];
       const draftRev = revisions.find((r: any) => r.status === 'DRAFT');
       const activeRev = getActiveServerRevision(detail);
-      const activeMappings = latestTemplateMappingsRef.current[currentTemplate.id] || templateMappings[currentTemplate.id] || {};
+      const activeMappings = mappingsAtSave || templateMappings[currentTemplate.id] || {};
       const placeholders = extractTemplatePlaceholders(nextContent);
       const dynamicFieldsToSave: Record<string, string> = {};
       for (const [k, v] of Object.entries(activeMappings)) {
@@ -595,7 +651,7 @@ export const TemplatesSettingsView: React.FC = () => {
           dynamicFieldsToSave[ph] = ph;
         }
       }
-      const currentOutput = latestTemplateOutputsRef.current[currentTemplate.id] || templateOutputs[currentTemplate.id];
+      const currentOutput = outputAtSave || templateOutputs[currentTemplate.id];
       const outputPayload = {
         category: currentOutput?.category || inferOutputCategory(detail.template_type || currentTemplate.type),
         brand_id: session.workspaceId,
@@ -605,13 +661,13 @@ export const TemplatesSettingsView: React.FC = () => {
         dynamic_fields: dynamicFieldsToSave,
       };
       const sampleFileName = (
-        latestTemplateSampleFilesRef.current[currentTemplate.id]
+        sampleAtSave
         ?? templateSampleFiles[currentTemplate.id]
         ?? detail.sample_file_name
         ?? currentTemplate.sampleFileName
         ?? ''
       ).trim() || undefined;
-      const mappingStatus = latestTemplateMappingStatusesRef.current[currentTemplate.id]
+      const mappingStatus = statusAtSave
         || templateMappingStatuses[currentTemplate.id]
         || computeAutoMappingStatus(nextContent, dynamicFieldsToSave, currentTemplate.mappingStatus);
 
@@ -626,6 +682,7 @@ export const TemplatesSettingsView: React.FC = () => {
       };
 
       const res = await apiPatchTemplate(session.workspaceId, currentTemplate.id, token, patchBody);
+      if (draftSaveRequest.current !== operation) return;
       if (!res.ok || !res.data?.updated_at) {
         const msg = res.problem?.detail || 'Draft could not be saved. Reload before saving.';
         setTemplateSaveFeedback({ type: 'error', message: msg });
@@ -633,31 +690,51 @@ export const TemplatesSettingsView: React.FC = () => {
         return;
       }
 
-      const freshDetail = res.data.template || await refreshServerTemplate(currentTemplate.id, true);
-      setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: false }));
-      if (freshDetail) {
-        hydrateFromServerDetail(currentTemplate.id, freshDetail, true);
-        const mapped = mapTemplateDetail(freshDetail);
-        if (mapped && standaloneTemplates !== null) {
-          setStandaloneTemplates(prev => prev ? prev.map(item => (item.id === currentTemplate.id ? mapped : item)) : prev);
-        }
-      } else {
-        setHasEditedTemplate(false);
+      let freshDetail = res.data.template;
+      if (!freshDetail) {
+        const refreshed = await apiGetTemplate(session.workspaceId, templateId, token).catch(() => null);
+        if (draftSaveRequest.current !== operation) return;
+        freshDetail = refreshed?.ok ? refreshed.data : null;
+      }
+      if (!freshDetail) {
+        setServerTemplateDetails(prev => {
+          const next = { ...prev };
+          delete next[templateId];
+          return next;
+        });
+        const msg = 'Draft saved. Template details could not be refreshed.';
+        setTemplateSaveFeedback({ type: 'success', message: msg });
+        showDemoNotification(msg, 'info');
+        return;
+      }
+
+      const hasNewerEdits = draftEditVersion.current !== editVersion;
+      if (!hasNewerEdits) {
+        setDirtyTemplateMeta(prev => ({ ...prev, [templateId]: false }));
+      }
+      hydrateFromServerDetail(templateId, freshDetail, !hasNewerEdits);
+      const mapped = mapTemplateDetail(freshDetail);
+      if (mapped) {
+        setStandaloneTemplates(prev => prev?.map(item => item.id === templateId ? mapped : item) ?? null);
       }
       const msg = 'Draft template revision, output configuration, and field mappings saved.';
       setTemplateSaveFeedback({ type: 'success', message: msg });
       showDemoNotification(msg, 'success');
     } catch (err: any) {
+      if (draftSaveRequest.current !== operation) return;
       const msg = err?.message || 'Could not save template draft.';
       setTemplateSaveFeedback({ type: 'error', message: msg });
       showDemoNotification(msg, 'error');
     } finally {
-      setIsSavingDraft(false);
+      if (draftSaveRequest.current === operation) {
+        draftSaveRequest.current = null;
+        setIsSavingDraft(false);
+      }
     }
   };
 
   const handleSubmitCurrentTemplateReview = async () => {
-    if (!currentTemplate) return;
+    if (!currentTemplate || draftSaveRequest.current) return;
     if (!session?.workspaceId || !session?.profile) {
       submitTemplateForReview(currentTemplate.id);
       return;
@@ -675,15 +752,17 @@ export const TemplatesSettingsView: React.FC = () => {
         showDemoNotification(res.problem?.detail || 'Failed to submit template revision for review', 'error');
         return;
       }
-      await refreshServerTemplate(currentTemplate.id, true);
-      showDemoNotification('Template revision submitted for Admin compliance review.', 'info');
+      const refreshed = await refreshServerTemplate(currentTemplate.id).catch(() => null);
+      showDemoNotification(refreshed
+        ? 'Template revision submitted for Admin compliance review.'
+        : 'Template revision submitted. Template details could not be refreshed.', 'info');
     } catch (err: any) {
       showDemoNotification(`Network error submitting revision for review: ${err?.message || 'Unknown error'}`, 'error');
     }
   };
 
   const handlePublishCurrentTemplate = async () => {
-    if (!currentTemplate) return;
+    if (!currentTemplate || draftSaveRequest.current) return;
     if (!session?.workspaceId || !session?.profile) {
       publishTemplateVersion(currentTemplate.id);
       return;
@@ -701,8 +780,10 @@ export const TemplatesSettingsView: React.FC = () => {
         showDemoNotification(res.problem?.detail || 'Template approval failed on server', 'error');
         return;
       }
-      await refreshServerTemplate(currentTemplate.id, true);
-      showDemoNotification('Template version published. Full revision and review audit history retained.', 'success');
+      const refreshed = await refreshServerTemplate(currentTemplate.id).catch(() => null);
+      showDemoNotification(refreshed
+        ? 'Template version published. Full revision and review audit history retained.'
+        : 'Template version published. Template details could not be refreshed.', 'success');
     } catch (err: any) {
       showDemoNotification(`Network error publishing template: ${err?.message || 'Unknown error'}`, 'error');
     }
@@ -813,6 +894,7 @@ export const TemplatesSettingsView: React.FC = () => {
           ...prev,
           [currentTemplate.id]: nextStatus,
         }));
+        draftEditVersion.current += 1;
         setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
         setHasEditedTemplate(true);
         setEditingContent(text);
@@ -826,6 +908,7 @@ export const TemplatesSettingsView: React.FC = () => {
     } else if (currentTemplate) {
       latestTemplateSampleFilesRef.current = { ...latestTemplateSampleFilesRef.current, [currentTemplate.id]: file.name };
       setTemplateSampleFiles(prev => ({ ...prev, [currentTemplate.id]: file.name }));
+      draftEditVersion.current += 1;
       setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
     }
     setTemplateUploadNotice(
@@ -1364,7 +1447,8 @@ export const TemplatesSettingsView: React.FC = () => {
               {currentTemplate.status === 'ARCHIVED' ? (
                 <button
                   type="button"
-                  onClick={() => restoreTemplate(currentTemplate.id)}
+                  disabled={templateStatusPending}
+                  onClick={() => void handleTemplateStatus(currentTemplate.id, 'restore')}
                   className="px-3 py-1.5 text-emerald-400 border border-emerald-800/60 rounded-lg text-xs font-semibold hover:bg-emerald-950 transition cursor-pointer"
                 >
                   Restore
@@ -1372,7 +1456,8 @@ export const TemplatesSettingsView: React.FC = () => {
               ) : (
                 <button
                   type="button"
-                  onClick={() => archiveTemplate(currentTemplate.id)}
+                  disabled={templateStatusPending}
+                  onClick={() => void handleTemplateStatus(currentTemplate.id, 'archive')}
                   className="px-3 py-1.5 text-slate-400 border border-slate-700 rounded-lg text-xs font-semibold hover:text-amber-400 transition cursor-pointer"
                 >
                   Archive
@@ -1445,6 +1530,7 @@ export const TemplatesSettingsView: React.FC = () => {
                         const nextOutput = { ...base, category };
                         latestTemplateOutputsRef.current = { ...latestTemplateOutputsRef.current, [currentTemplate.id]: nextOutput };
                         setTemplateOutputs(prev => ({ ...prev, [currentTemplate.id]: nextOutput }));
+                        draftEditVersion.current += 1;
                         setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
                       }}
                       className="w-full cabms-input rounded px-2 py-1 text-[11px]"
@@ -1465,6 +1551,7 @@ export const TemplatesSettingsView: React.FC = () => {
                         const nextOutput = { ...base, layout: { ...base.layout, paper } };
                         latestTemplateOutputsRef.current = { ...latestTemplateOutputsRef.current, [currentTemplate.id]: nextOutput };
                         setTemplateOutputs(prev => ({ ...prev, [currentTemplate.id]: nextOutput }));
+                        draftEditVersion.current += 1;
                         setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
                       }}
                       className="w-full cabms-input rounded px-2 py-1 text-[11px]"
@@ -1482,6 +1569,7 @@ export const TemplatesSettingsView: React.FC = () => {
                         const nextStatus = e.target.value as TemplateSetting['mappingStatus'];
                         latestTemplateMappingStatusesRef.current = { ...latestTemplateMappingStatusesRef.current, [currentTemplate.id]: nextStatus };
                         setTemplateMappingStatuses(prev => ({ ...prev, [currentTemplate.id]: nextStatus }));
+                        draftEditVersion.current += 1;
                         setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
                       }}
                       className="w-full cabms-input rounded px-2 py-1 text-[11px]"
@@ -1505,6 +1593,7 @@ export const TemplatesSettingsView: React.FC = () => {
                           const nextOutput = { ...base, document_type_id: docId };
                           latestTemplateOutputsRef.current = { ...latestTemplateOutputsRef.current, [currentTemplate.id]: nextOutput };
                           setTemplateOutputs(prev => ({ ...prev, [currentTemplate.id]: nextOutput }));
+                          draftEditVersion.current += 1;
                           setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
                         }}
                         className="w-full cabms-input rounded px-2 py-1 text-[11px]"
@@ -1526,6 +1615,7 @@ export const TemplatesSettingsView: React.FC = () => {
                           const nextOutput = { ...base, linked_form_revision_id: formRevId };
                           latestTemplateOutputsRef.current = { ...latestTemplateOutputsRef.current, [currentTemplate.id]: nextOutput };
                           setTemplateOutputs(prev => ({ ...prev, [currentTemplate.id]: nextOutput }));
+                          draftEditVersion.current += 1;
                           setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
                         }}
                         className="w-full cabms-input rounded px-2 py-1 text-[11px]"
@@ -1563,9 +1653,10 @@ export const TemplatesSettingsView: React.FC = () => {
                                 ...prev,
                                 [currentTemplate.id]: nextStatus,
                               }));
+                              draftEditVersion.current += 1;
                               setDirtyTemplateMeta(prev => ({ ...prev, [currentTemplate.id]: true }));
                             }}
-                            className="cabms-input rounded px-1.5 py-0.5 text-[11px] max-w-[140px]"
+                            className="cabms-input rounded px-1.5 py-0.5 text-[11px] max-w-35"
                           >
                             <option value="">Unmapped</option>
                             {TEMPLATE_MAPPING_SOURCES.map(src => (
@@ -1593,7 +1684,7 @@ export const TemplatesSettingsView: React.FC = () => {
             <textarea
               rows={5}
               value={hasEditedTemplate ? editingContent : currentTemplate.content}
-              onChange={e => { setHasEditedTemplate(true); setEditingContent(e.target.value); }}
+              onChange={e => { draftEditVersion.current += 1; setHasEditedTemplate(true); setEditingContent(e.target.value); }}
               className="w-full p-3 cabms-card-subtle text-(--cabms-text-primary) text-xs focus:outline-none focus:border-amber-500 font-sans leading-relaxed rounded-lg"
             />
             <p className="text-[11px] text-slate-500 italic">
@@ -1629,6 +1720,7 @@ export const TemplatesSettingsView: React.FC = () => {
               {currentTemplate.activeStatus === 'DRAFT' && (
                 <button
                   type="button"
+                  disabled={isSavingDraft}
                   onClick={() => { void handleSubmitCurrentTemplateReview(); }}
                   className="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded-lg transition shadow cursor-pointer flex items-center space-x-1"
                 >
@@ -1642,7 +1734,7 @@ export const TemplatesSettingsView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => { void handlePublishCurrentTemplate(); }}
-                disabled={persona === 'office_staff' || currentTemplate.activeStatus !== 'REVIEW'}
+                disabled={isSavingDraft || persona === 'office_staff' || currentTemplate.activeStatus !== 'REVIEW'}
                 className={`px-4 py-2 rounded-lg font-bold text-xs transition flex items-center space-x-1.5 ${
                   persona === 'office_staff' || currentTemplate.activeStatus !== 'REVIEW'
                     ? 'bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700'

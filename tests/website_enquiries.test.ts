@@ -9,7 +9,7 @@ import { createLocalD1Database, type LocalD1Database } from '../backend/db/d1.ts
 import { G01_MIGRATION_MANIFEST, planLocalMigrations } from '../backend/db/migrate.ts';
 import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { createWorker } from '../backend/index.ts';
-import type { EmailEnv } from '../backend/services/emailService.ts';
+import { retryEmailDelivery, type EmailEnv } from '../backend/services/emailService.ts';
 import { handleComplianceJobs } from '../backend/workers/routes/complianceJobs.ts';
 import { handleCustomers } from '../backend/workers/routes/customers.ts';
 import {
@@ -24,6 +24,7 @@ import { EnquiriesView } from '../src/views/EnquiriesView.tsx';
 import { setApiBase, resetApiBase } from '../src/services/g01Client.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
+import { waitForReact } from './support/waitForReact.ts';
 
 async function setupEnquiriesDb(): Promise<LocalD1Database> {
   const db = createLocalD1Database() as LocalD1Database;
@@ -176,13 +177,13 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
   );
   assert.equal(createdRes.status, 201);
   const createdBody = (await createdRes.json()) as {
-    enquiry: { id: string; workspace_id: string; acknowledgement_status: string; acknowledgement_message_id: string };
+    enquiry: { id: string; acknowledgement_status: string };
     deduplicated: boolean;
   };
   assert.equal(createdBody.deduplicated, false);
-  assert.equal(createdBody.enquiry.workspace_id, 'solarcell');
+  assert.deepEqual(Object.keys(createdBody.enquiry).sort(), ['acknowledgement_status', 'created_at', 'id', 'status']);
   assert.equal(createdBody.enquiry.acknowledgement_status, 'SENT');
-  assert.equal(createdBody.enquiry.acknowledgement_message_id, 'msg_live_123');
+  assert.equal(await db.prepare('SELECT acknowledgement_message_id FROM website_enquiries WHERE id=?').bind(createdBody.enquiry.id).first('acknowledgement_message_id'), 'msg_live_123');
   assert.equal(dispatched.length, 1);
 
   // 5. Idempotent replay with same key + same payload -> 200 deduplicated minimal receipt (no PII), no second email
@@ -272,7 +273,36 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
   );
   assert.equal(conflictRes.status, 409);
 
-  // 7. Failing email hook does not fail intake; records FAILED status
+  const changedPhone = await handlePublicEnquiryIntake(
+    new Request('http://localhost/api/v1/public/enquiries', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Enquiry-Intake-Token': 'secret-intake-token',
+        'Idempotency-Key': 'web-sub-001',
+      },
+      body: JSON.stringify({ ...validPayload, phone: '0401111199' }),
+    }), env, 'req_6_phone',
+  );
+  assert.equal(changedPhone.status, 409);
+
+  const concurrentPayload = { ...validPayload, email: 'concurrent@example.invalid' };
+  let acknowledgements = 0;
+  const submitConcurrent = () => handlePublicEnquiryIntake(
+    new Request('http://localhost/api/v1/public/enquiries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Enquiry-Intake-Token': 'secret-intake-token' },
+      body: JSON.stringify(concurrentPayload),
+    }), env, 'req_concurrent',
+    async () => { acknowledgements += 1; return { status: 'SANDBOX_SIMULATED' }; },
+  );
+  const concurrent = await Promise.all([submitConcurrent(), submitConcurrent()]);
+  assert.deepEqual(concurrent.map(response => response.status).sort(), [200, 201]);
+  const receipts = await Promise.all(concurrent.map(response => response.json() as Promise<{enquiry: {id: string}}>));
+  assert.equal(receipts[0].enquiry.id, receipts[1].enquiry.id);
+  assert.equal(acknowledgements, 1);
+
+  // 7. An exception cannot establish non-delivery and must not leak its contents.
   const failEmailRes = await handlePublicEnquiryIntake(
     new Request('http://localhost/api/v1/public/enquiries', {
       method: 'POST',
@@ -291,15 +321,17 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
     env,
     'req_7',
     async () => {
-      throw new Error('SMTP relay timeout');
+      throw new Error('SMTP relay timeout with qtok_syntheticsecret');
     }
   );
   assert.equal(failEmailRes.status, 201);
   const failEmailBody = (await failEmailRes.json()) as {
-    enquiry: { acknowledgement_status: string; acknowledgement_error: string };
+    enquiry: { id: string; acknowledgement_status: string };
   };
-  assert.equal(failEmailBody.enquiry.acknowledgement_status, 'FAILED');
-  assert.match(failEmailBody.enquiry.acknowledgement_error, /SMTP relay timeout/);
+  assert.equal(failEmailBody.enquiry.acknowledgement_status, 'PENDING');
+  const failureDetail = await db.prepare('SELECT acknowledgement_error FROM website_enquiries WHERE id=?').bind(failEmailBody.enquiry.id).first<string>('acknowledgement_error');
+  assert.match(failureDetail ?? '', /UNCERTAIN/i);
+  assert.doesNotMatch(failureDetail ?? '', /qtok_syntheticsecret/);
 
   // 8. UNCERTAIN email hook outcome must never coerce to SENT or SANDBOX_SIMULATED
   const uncertainEmailRes = await handlePublicEnquiryIntake(
@@ -330,8 +362,6 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
     enquiry: {
       id: string;
       acknowledgement_status: string;
-      acknowledgement_message_id: string | null;
-      acknowledgement_error: string | null;
     };
     acknowledgement_outcome?: string;
   };
@@ -339,8 +369,11 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
   assert.equal(uncertainBody.enquiry.acknowledgement_status, 'PENDING');
   assert.notEqual(uncertainBody.enquiry.acknowledgement_status, 'SENT');
   assert.notEqual(uncertainBody.enquiry.acknowledgement_status, 'SANDBOX_SIMULATED');
-  assert.equal(uncertainBody.enquiry.acknowledgement_message_id, 'msg_uncertain_504');
-  assert.match(uncertainBody.enquiry.acknowledgement_error ?? '', /UNCERTAIN/i);
+  assert.deepEqual(Object.keys(uncertainBody.enquiry).sort(), ['acknowledgement_status', 'created_at', 'id', 'status']);
+  const uncertainStored = await db.prepare('SELECT acknowledgement_message_id, acknowledgement_error FROM website_enquiries WHERE id=?')
+    .bind(uncertainBody.enquiry.id).first<{ acknowledgement_message_id: string; acknowledgement_error: string }>();
+  assert.equal(uncertainStored?.acknowledgement_message_id, 'msg_uncertain_504');
+  assert.match(uncertainStored?.acknowledgement_error ?? '', /UNCERTAIN/i);
 
   const uncertainAudit = await db
     .prepare(
@@ -383,20 +416,175 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
     enquiry: {
       id: string;
       acknowledgement_status: string;
-      acknowledgement_message_id: string | null;
-      acknowledgement_error: string | null;
     };
     acknowledgement_outcome?: string;
   };
   assert.equal(workerBody.acknowledgement_outcome, 'UNCERTAIN');
   assert.equal(workerBody.enquiry.acknowledgement_status, 'PENDING');
-  assert.ok(workerBody.enquiry.acknowledgement_message_id);
-  assert.match(workerBody.enquiry.acknowledgement_error ?? '', /UNCERTAIN/i);
+  assert.deepEqual(Object.keys(workerBody.enquiry).sort(), ['acknowledgement_status', 'created_at', 'id', 'status']);
+  const workerStored = await db.prepare('SELECT acknowledgement_message_id, acknowledgement_error FROM website_enquiries WHERE id=?')
+    .bind(workerBody.enquiry.id).first<{ acknowledgement_message_id: string; acknowledgement_error: string }>();
+  assert.ok(workerStored?.acknowledgement_message_id);
+  assert.match(workerStored.acknowledgement_error, /UNCERTAIN/i);
   const deliveryRow = await db
     .prepare('SELECT status FROM email_deliveries WHERE workspace_id = ? AND id = ?')
-    .bind('smart_home', workerBody.enquiry.acknowledgement_message_id)
+    .bind('smart_home', workerStored.acknowledgement_message_id)
     .first<{ status: string }>();
   assert.equal(deliveryRow?.status, 'UNCERTAIN');
+
+  // Provider accepted but delivery bookkeeping failed: the Worker must not report a confirmed failure.
+  let providerCalls=0; const prepare=db.prepare.bind(db); let inject=true;
+  db.prepare=(sql:string)=>{
+    const statement=prepare(sql);
+    if(inject && sql.includes('UPDATE email_deliveries')) {
+      inject=false; const bind=statement.bind.bind(statement);
+      statement.bind=(...args:unknown[])=>{const bound=bind(...args);bound.run=async()=>{throw new Error('synthetic bookkeeping error with qtok_secret')};return bound;};
+    }
+    return statement;
+  };
+  const acceptedEnv:EmailEnv={...workerEnv,EMAIL_FETCH_OVERRIDE:async()=>{providerCalls++;return Response.json({id:'synthetic-accepted'})}};
+  const acceptedRes=await worker.fetch(new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace_id:'smart_home',customer_name:'Bookkeeping Fixture',email:'bookkeeping@example.invalid',phone:'0400123456',service_requested:'Fixture service'})}),acceptedEnv);
+  assert.equal(acceptedRes.status,201);const acceptedBody=await acceptedRes.json() as {enquiry:{id:string;acknowledgement_status:string};acknowledgement_outcome:string};
+  assert.equal(providerCalls,1);assert.equal(acceptedBody.acknowledgement_outcome,'UNCERTAIN');assert.equal(acceptedBody.enquiry.acknowledgement_status,'PENDING');
+  const storedError=await db.prepare('SELECT acknowledgement_error FROM website_enquiries WHERE id=?').bind(acceptedBody.enquiry.id).first<string>('acknowledgement_error');
+  assert.doesNotMatch(storedError || '',/qtok_secret/);
+});
+
+test('intake remembers alternate keys across dismissal and scopes raw keys by channel', async t => {
+  const db = await setupEnquiriesDb();
+  t.after(() => db.getSqliteHandle().close());
+  const fixture = await createFirebaseFixture();
+  const actor = G01_TEST_AUTH.officeStaff;
+  const token = await fixture.token(actor.uid, actor.email);
+  const auth = createAuthenticationService(fixture.transport);
+  const env: EnquiriesEnv = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
+  const payload = { workspace_id: 'solarcell', customer_name: 'Replay Fixture', email: 'replay@example.invalid',
+    phone: '0410000123', service_requested: 'Synthetic fixture' };
+  const body = (key: string, data = payload) => ({
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Idempotency-Key': key },
+    body: JSON.stringify(data),
+  });
+  const post = (key: string, data = payload) => handlePublicEnquiryIntake(
+    new Request('http://localhost/api/v1/public/enquiries', body(key, data)), env, 'req_public');
+  const first = await post('shared-key');
+  assert.equal(first.status, 201);
+  const { enquiry: original } = await first.json();
+  const manual = await handleEnquiries(new Request('http://localhost/api/v1/workspaces/solarcell/website-enquiries',
+    body('shared-key', { ...payload, email: 'manual@example.invalid' })),
+    env, 'solarcell', undefined, undefined, 'req_manual', auth);
+  assert.equal(manual.status, 201);
+  assert.notEqual((await manual.json()).enquiry.id, original.id);
+  assert.equal((await post('alternate-key')).status, 200);
+  const dismissal = await handleEnquiries(new Request('http://localhost/dismiss', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+  }), env, 'solarcell', original.id, 'dismiss', 'req_dismiss', auth);
+  assert.equal(dismissal.status, 200);
+  const replay = await post('alternate-key');
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).enquiry.id, original.id);
+  assert.equal((await post('alternate-key', { ...payload, phone: '0410000333' })).status, 409);
+});
+
+test('an interrupted enquiry claim stays uncertain without invoking the provider again', async t => {
+  const db = await setupEnquiriesDb();
+  t.after(() => db.getSqliteHandle().close());
+  const env: EnquiriesEnv = { DB: db, ENVIRONMENT: 'test' };
+  let calls = 0;
+  let start!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const blocked = new Promise<void>(resolve => { finish = resolve; });
+  const post = () => handlePublicEnquiryIntake(new Request('http://localhost/api/v1/public/enquiries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'held-ack' },
+    body: JSON.stringify({
+      workspace_id: 'solarcell', customer_name: 'Held fixture', email: 'held@example.invalid',
+      phone: '0410000222', service_requested: 'Synthetic fixture',
+    }),
+  }), env, 'req_held', async () => {
+    calls++;
+    start();
+    await blocked;
+    return { status: 'UNCERTAIN' };
+  });
+  const first = post();
+  try {
+    await Promise.race([started, first.then(() => assert.fail('Enquiry completed before the provider was reached'))]);
+    const claimed = await db.prepare(`SELECT a.enquiry_id, a.delivery_id, a.claim_id
+       FROM website_enquiry_acknowledgement_operations a JOIN email_deliveries d
+       ON d.workspace_id=a.workspace_id AND d.id=a.delivery_id
+       WHERE a.state='CLAIMED' AND d.category='ENQUIRY_REPLY'`)
+      .first<{ enquiry_id: string; delivery_id: string; claim_id: string }>();
+    assert.ok(claimed);
+    await db.prepare("UPDATE website_enquiry_acknowledgement_operations SET claimed_at='2020-01-01T00:00:00Z' WHERE enquiry_id=?")
+      .bind(claimed.enquiry_id).run();
+    const repeated = await post();
+    assert.equal(repeated.status, 200);
+    assert.equal((await repeated.json()).enquiry.id, claimed.enquiry_id);
+    assert.equal(await db.prepare("SELECT state FROM website_enquiry_acknowledgement_operations WHERE enquiry_id=?")
+      .bind(claimed.enquiry_id).first('state'), 'UNCERTAIN');
+    assert.equal(calls, 1);
+    // A same-workspace receipt for another category cannot establish the enquiry outcome.
+    await db.prepare("UPDATE email_deliveries SET category='GENERAL', status='SENT' WHERE id=?").bind(claimed.delivery_id).run();
+    assert.equal((await post()).status, 200);
+    assert.equal(await db.prepare("SELECT state FROM website_enquiry_acknowledgement_operations WHERE enquiry_id=?")
+      .bind(claimed.enquiry_id).first('state'), 'UNCERTAIN');
+    await db.prepare("UPDATE email_deliveries SET category='ENQUIRY_REPLY', status='FAILED' WHERE id=?").bind(claimed.delivery_id).run();
+    const retry = await retryEmailDelivery(db, env, 'solarcell', claimed.delivery_id, 'fixture', 'retry');
+    assert.equal(retry.ok, false);
+    assert.equal(await db.prepare("SELECT attempt_count FROM email_deliveries WHERE id=?").bind(claimed.delivery_id).first('attempt_count'), 1);
+  } finally {
+    finish();
+    await first;
+  }
+});
+
+test('enquiry writes roll back when their transition audit cannot be stored', async t => {
+  const db = await setupEnquiriesDb();
+  t.after(() => db.getSqliteHandle().close());
+  const fixture = await createFirebaseFixture();
+  const actor = G01_TEST_AUTH.officeStaff;
+  const token = await fixture.token(actor.uid, actor.email);
+  const env: EnquiriesEnv = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
+  const auth = createAuthenticationService(fixture.transport);
+  const intake = () => handlePublicEnquiryIntake(new Request('http://localhost/api/v1/public/enquiries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'atomic-audit-fixture' },
+    body: JSON.stringify({
+      workspace_id: 'solarcell', customer_name: 'Atomic fixture lead', email: 'atomic@example.invalid',
+      phone: '0410000111', service_requested: 'Synthetic service',
+    }),
+  }), env, 'req_atomic_intake');
+  const rejectAudit = (event: string) => db.exec(`CREATE TRIGGER reject_audit BEFORE INSERT ON website_enquiry_audit_events
+    WHEN NEW.event_type = '${event}' BEGIN SELECT RAISE(ABORT, 'fixture audit unavailable'); END;`);
+  const removeAuditFault = () => db.exec('DROP TRIGGER reject_audit');
+  await rejectAudit('INTAKE_CREATED');
+  await assert.rejects(intake, /fixture audit unavailable/);
+  assert.equal(await db.prepare("SELECT id FROM website_enquiries WHERE email='atomic@example.invalid'").first(), null);
+  await removeAuditFault();
+  const created = await intake();
+  assert.equal(created.status, 201);
+  const { enquiry } = await created.json() as { enquiry: { id: string } };
+  const id = enquiry.id;
+  const jobType = await seedActivePublishedJobType(db);
+  const action = (name: 'convert' | 'dismiss') => handleEnquiries(new Request(`http://localhost/api/v1/workspaces/solarcell/website-enquiries/${id}/${name}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    ...(name === 'convert' ? { body: JSON.stringify({ customer_mode: 'new', job_type_id: jobType }) } : {}),
+  }), env, 'solarcell', id, name, `req_atomic_${name}`, auth);
+  const status = () => db.prepare('SELECT status FROM website_enquiries WHERE id = ?').bind(id).first('status');
+  for (const [name, event] of [['convert', 'ENQUIRY_CONVERTED'], ['dismiss', 'ENQUIRY_DISMISSED']] as const) {
+    await rejectAudit(event);
+    await assert.rejects(() => action(name), /fixture audit unavailable/);
+    assert.equal(await status(), 'PENDING_REVIEW');
+    assert.equal(await db.prepare('SELECT id FROM compliance_jobs WHERE job_type_id = ?').bind(jobType).first(), null);
+    assert.equal(await db.prepare("SELECT id FROM customers WHERE email='atomic@example.invalid'").first(), null);
+    await removeAuditFault();
+  }
+  assert.equal((await action('dismiss')).status, 200);
+  assert.equal(await status(), 'DISMISSED');
+  assert.ok(await db.prepare("SELECT id FROM website_enquiry_audit_events WHERE enquiry_id = ? AND event_type = 'ENQUIRY_DISMISSED'").bind(id).first());
 });
 
 test('authenticated enquiries: RBAC, workspace isolation, atomic conversion, and dismiss', async t => {
@@ -592,6 +780,18 @@ test('authenticated enquiries: RBAC, workspace isolation, atomic conversion, and
   assert.equal(listBody.counts.total, 2);
 });
 
+test('public intake credentials bind each website to its workspace and fail closed without configuration', async t => {
+  const db=await setupEnquiriesDb();t.after(()=>db.getSqliteHandle().close());
+  const env:EnquiriesEnv={DB:db,ENVIRONMENT:'production',ENQUIRY_INTAKE_TOKEN_SOLARCELL:'fixture-solar',ENQUIRY_INTAKE_TOKEN_CCTV:'fixture-cctv'};
+  const payload={workspace_id:'solarcell',customer_name:'Synthetic intake',email:'fixture-intake@example.invalid',phone:'0400123456',service_requested:'Fixture service'};
+  const request=(body:Record<string,unknown>,token:string)=>new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','X-Enquiry-Intake-Token':token},body:JSON.stringify(body)});
+  assert.equal((await handlePublicEnquiryIntake(request(payload,'fixture-cctv'),env,'cross-workspace')).status,403);
+  assert.equal((await handlePublicEnquiryIntake(request({...payload,source_website:'goldcoastcctv.com.au'},'fixture-solar'),env,'cross-source')).status,403);
+  assert.equal((await handlePublicEnquiryIntake(request(payload,'fixture-solar'),env,'valid')).status,201);
+  assert.notEqual((await handlePublicEnquiryIntake(request({...payload,email:'other@example.invalid'},''),{DB:db,ENVIRONMENT:'production'},'missing-config')).status,201);
+  assert.notEqual((await handlePublicEnquiryIntake(request({...payload,email:'other@example.invalid'},'same'),{DB:db,ENVIRONMENT:'production',ENQUIRY_INTAKE_TOKEN_SOLARCELL:'same',ENQUIRY_INTAKE_TOKEN_CCTV:'same'},'ambiguous')).status,201);
+});
+
 test('EnquiriesView UI: enforces technician RBAC and supports create & convert', async t => {
   const db = await setupEnquiriesDb();
   t.after(() => db.getSqliteHandle().close());
@@ -604,6 +804,8 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   const techToken = await fixture.token(G01_TEST_AUTH.technician.uid, G01_TEST_AUTH.technician.email);
 
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' });
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
   const keys = ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'IS_REACT_ACT_ENVIRONMENT'];
   const saved = new Map(keys.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   for (const k of keys) {
@@ -613,7 +815,8 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
       value: k === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[k],
     });
   }
-  t.after(() => {
+  t.after(async () => {
+    await act(async () => root.unmount());
     mock.restoreAll();
     resetApiBase();
     dom.window.close();
@@ -626,6 +829,7 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
 
   setApiBase('http://localhost');
   const requestedUrls: string[] = [];
+  let customerLookupGate: Promise<void> | undefined;
   mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
@@ -640,13 +844,11 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     }
     const custMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customers(?:\/([^/]+))?$/.exec(url.pathname);
     if (custMatch) {
+      await customerLookupGate;
       return handleCustomers(req, env, custMatch[1], custMatch[2], undefined, `req_${crypto.randomUUID().slice(0, 6)}`, authService);
     }
     return new Response('Not Found', { status: 404 });
   });
-
-  const container = dom.window.document.getElementById('root')!;
-  const root = createRoot(container);
 
   // Technician sees Access Denied
   const techSession: Session = {
@@ -672,7 +874,6 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
         React.createElement(CabmsProvider, null, React.createElement(EnquiriesView))
       )
     );
-    await new Promise(r => setTimeout(r, 20));
   });
   assert.match(container.textContent!, /Access Denied|Restricted/i);
 
@@ -700,9 +901,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
         React.createElement(CabmsProvider, null, React.createElement(EnquiriesView))
       )
     );
-    await new Promise(r => setTimeout(r, 30));
   });
 
+  await waitForReact(() => assert.match(container.textContent!, /No pending enquiries/));
   const inputs = container.querySelectorAll('input');
   const setVal = (node: HTMLInputElement, value: string) => {
     const propKey = Object.keys(node).find(k => k.startsWith('__reactProps$'))!;
@@ -718,10 +919,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
 
   await act(async () => {
     container.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
-    await new Promise(r => setTimeout(r, 40));
   });
 
-  assert.match(container.textContent!, /Jordan Lee/);
+  await waitForReact(() => assert.match(container.textContent!, /Jordan Lee/));
   assert.match(container.textContent!, /SANDBOX_SIMULATED/);
 
   // 1a. When only unmapped published job types exist (no ready job types), modal warns and disables Confirm Conversion
@@ -729,8 +929,11 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   await act(async () => {
     const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
     btn.click();
-    await new Promise(r => setTimeout(r, 40));
   });
+  const confirmButton = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Confirm Conversion'))!;
+  assert.match(container.textContent!, /Loading active published job types/);
+  assert.equal(confirmButton().disabled, true);
+  await waitForReact(() => assert.match(container.textContent!, /Published job types exist in this workspace, but none have complete mandatory form mappings yet/i));
   assert.ok(
     requestedUrls.includes('GET /api/v1/workspaces/solarcell/compliance-jobs?view=creation-options'),
     'EnquiriesView loads real creation-options endpoint'
@@ -745,15 +948,13 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   await act(async () => {
     const cancelBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Cancel'))!;
     cancelBtn.click();
-    await new Promise(r => setTimeout(r, 20));
   });
   await db.exec("UPDATE job_types SET status = 'ARCHIVED' WHERE workspace_id = 'solarcell'");
   await act(async () => {
     const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
     btn.click();
-    await new Promise(r => setTimeout(r, 40));
   });
-  assert.match(container.textContent!, /No active published job types are available in this workspace/i);
+  await waitForReact(() => assert.match(container.textContent!, /No active published job types are available in this workspace/i));
   const disabledConfirmBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Confirm Conversion'))!;
   assert.equal(disabledConfirmBtn.disabled, true);
 
@@ -761,7 +962,6 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   await act(async () => {
     const cancelBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Cancel'))!;
     cancelBtn.click();
-    await new Promise(r => setTimeout(r, 20));
   });
 
   const persistedJtId = await seedActivePublishedJobType(db, {
@@ -770,11 +970,21 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     name: 'Persisted Solar Inspection',
   });
 
-  await act(async () => {
-    const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
-    btn.click();
-    await new Promise(r => setTimeout(r, 40));
-  });
+  let releaseCustomerLookup!: () => void;
+  const previousCustomerLookups = requestedUrls.filter(url => url.endsWith('/customers')).length;
+  customerLookupGate = new Promise(resolve => { releaseCustomerLookup = resolve; });
+  try {
+    await act(async () => {
+      const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
+      btn.click();
+    });
+    await waitForReact(() => {
+      assert.equal(requestedUrls.filter(url => url.endsWith('/customers')).length, previousCustomerLookups + 1);
+      assert.equal(confirmButton().disabled, false, 'new-customer conversion must not wait for the optional directory lookup');
+    });
+  } finally {
+    await act(async () => { releaseCustomerLookup(); });
+  }
 
   const jobTypeSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Job type"]')!;
   assert.ok(jobTypeSelect);
@@ -789,10 +999,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     const confirmBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Confirm Conversion'))!;
     assert.equal(confirmBtn.disabled, false);
     confirmBtn.click();
-    await new Promise(r => setTimeout(r, 50));
   });
 
-  assert.match(container.textContent!, /CONVERTED_TO_JOB/);
+  await waitForReact(() => assert.match(container.textContent!, /CONVERTED_TO_JOB/));
   const uiJob = await db
     .prepare("SELECT id, job_type_id, status FROM compliance_jobs WHERE workspace_id = 'solarcell' AND job_type_id = ?")
     .bind(persistedJtId)
@@ -914,4 +1123,35 @@ test('P1 #1 regression: enquiry conversion persists real customer & compliance j
     .bind(convData.job_id)
     .first<{ cnt: number }>();
   assert.equal(reqCount?.cnt, 1);
+});
+
+test('public enquiry intake rejects oversized request bodies with 413', async t => {
+  const db = await setupEnquiriesDb();
+  t.after(() => db.getSqliteHandle().close());
+  const env: EnquiriesEnv = {
+    DB: db,
+    ENVIRONMENT: 'test',
+    ENQUIRY_INTAKE_TOKEN: 'secret-intake-token',
+  };
+  const oversized = JSON.stringify({
+    workspace_id: 'solarcell',
+    customer_name: 'Oversized',
+    email: 'oversized@example.invalid',
+    phone: '0411222333',
+    service_requested: 'Solar',
+    notes: 'x'.repeat(70 * 1024),
+  });
+  const res = await handlePublicEnquiryIntake(
+    new Request('http://localhost/api/v1/public/enquiries', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Enquiry-Intake-Token': 'secret-intake-token',
+      },
+      body: oversized,
+    }),
+    env,
+    'req_oversized'
+  );
+  assert.equal(res.status, 413);
 });

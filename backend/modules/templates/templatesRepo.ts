@@ -786,12 +786,14 @@ export function renderSimulatedTemplatePreview(
   const unmappedPlaceholders: string[] = [];
 
   for (const key of placeholders) {
-    const mappedSource = typeof dynamicFields[key] === 'string' ? dynamicFields[key] as string : undefined;
+    const mappedSource = Object.hasOwn(dynamicFields, key) && typeof dynamicFields[key] === 'string'
+      ? (dynamicFields[key] as string)
+      : undefined;
     const resolved =
-      sampleData[key] ??
-      (mappedSource ? sampleData[mappedSource] : undefined) ??
-      (mappedSource ? DEFAULT_SIMULATED_SAMPLE_DATA[mappedSource] : undefined) ??
-      DEFAULT_SIMULATED_SAMPLE_DATA[key];
+      (Object.hasOwn(sampleData, key) ? sampleData[key] : undefined) ??
+      (mappedSource && Object.hasOwn(sampleData, mappedSource) ? sampleData[mappedSource] : undefined) ??
+      (mappedSource && Object.hasOwn(DEFAULT_SIMULATED_SAMPLE_DATA, mappedSource) ? DEFAULT_SIMULATED_SAMPLE_DATA[mappedSource] : undefined) ??
+      (Object.hasOwn(DEFAULT_SIMULATED_SAMPLE_DATA, key) ? DEFAULT_SIMULATED_SAMPLE_DATA[key] : undefined);
     if (resolved !== undefined) {
       mappedFields[key] = resolved;
     } else {
@@ -955,6 +957,7 @@ export async function previewTemplate(
   const targetRev = options?.revisionId
     ? tpl.revisions.find((r: any) => r.id === options.revisionId)
     : tpl.revisions.find((r: any) => r.id === tpl.current_revision_id) || tpl.revisions[0];
+  if (options?.revisionId && !targetRev) return null;
 
   const content = typeof options?.content === 'string' ? options.content : (targetRev?.content ?? tpl.current_content ?? '');
   const revDynamicFields = (targetRev as any)?.output?.dynamic_fields || {};

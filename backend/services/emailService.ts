@@ -190,6 +190,7 @@ export function isValidEmailAddress(email: string): boolean {
 export function redactEmailText(input: string): string {
   return input
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, `Bearer ${REDACTED}`)
+    .replace(/qtok_[a-z0-9]+/gi, REDACTED)
     .replace(/(password|secret|token|api_key|apikey|smtp_pass)\s*[:=]\s*\S+/gi, `$1=${REDACTED}`)
     .slice(0, 500);
 }
@@ -543,7 +544,7 @@ async function dispatchViaHttpsRelay(
       return { status: 'SENT', providerMessageId: msgId, errorCode: null, errorMessage: null };
     }
 
-    if (response.status === 504 || response.status === 408) {
+    if (response.status >= 500 || response.status === 408) {
       return {
         status: 'UNCERTAIN',
         providerMessageId: null,
@@ -562,10 +563,10 @@ async function dispatchViaHttpsRelay(
     const msg = err instanceof Error ? err.message : String(err);
     const isTimeout = msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('abort');
     return {
-      status: isTimeout ? 'UNCERTAIN' : 'FAILED',
+      status: 'UNCERTAIN',
       providerMessageId: null,
       errorCode: isTimeout ? 'RELAY_TIMEOUT' : 'RELAY_NETWORK_ERROR',
-      errorMessage: redactEmailText(msg),
+      errorMessage: 'HTTPS relay request failed; delivery outcome is uncertain.',
     };
   }
 }
@@ -587,13 +588,22 @@ export async function dispatchViaSmtpTcp(
   payload: {
     fromName: string;
     fromEmail: string;
+    replyTo?: string | null;
     toEmail: string;
     subject: string;
     bodyText: string;
+    bodyHtml?: string | null;
   },
   smtpOverride?: ResolvedSmtpConfig,
   connectOverride?: SmtpConnectFn
 ): Promise<TransportDispatchOutcome> {
+  const replyTo = payload.replyTo?.trim() || null;
+  if ([payload.fromName,payload.fromEmail,payload.toEmail,payload.subject,...(replyTo ? [replyTo] : [])].some(value => /[\u0000-\u001f\u007f]/.test(value)) ||
+      !isValidEmailAddress(payload.fromEmail) || !isValidEmailAddress(payload.toEmail) ||
+      (replyTo !== null && (!isValidEmailAddress(replyTo) || /[<>]/.test(replyTo))) ||
+      /[<>]/.test(payload.fromEmail + payload.toEmail)) {
+    return {status:'FAILED',providerMessageId:null,errorCode:'SMTP_INVALID_HEADER',errorMessage:'SMTP header or envelope value is invalid.'};
+  }
   const host = (smtpOverride?.host ?? env?.SMTP_HOST ?? '').trim();
   const port = smtpOverride?.port ?? (Number.parseInt(env?.SMTP_PORT || '587', 10) || 587);
   const user = (smtpOverride?.user ?? env?.SMTP_USER ?? '').trim();
@@ -645,8 +655,15 @@ export async function dispatchViaSmtpTcp(
 
   const readLine = async (): Promise<string> => {
     let acc = '';
+    const deadline = Date.now() + 10000;
     while (true) {
-      const { value, done } = await reader.read();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('SMTP socket read timeout');
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const { value, done } = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('SMTP socket read timeout')), remaining); }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
       if (done) break;
       acc += decoder.decode(value, { stream: true });
       const lines = acc.split(/\r?\n/);
@@ -726,16 +743,40 @@ export async function dispatchViaSmtpTcp(
       return { status: 'FAILED', providerMessageId: null, errorCode: 'SMTP_DATA_ERROR', errorMessage: redactEmailText(dataInit) };
     }
     const messageId = `<${crypto.randomUUID()}@cabms.workers.local>`;
-    const rawMsg = [
+    const headers = [
       `From: "${payload.fromName.replace(/"/g, '')}" <${payload.fromEmail}>`,
       `To: <${payload.toEmail}>`,
+      ...(replyTo ? [`Reply-To: <${replyTo}>`] : []),
       `Subject: ${payload.subject}`,
       `Message-ID: ${messageId}`,
-      `Content-Type: text/plain; charset=utf-8`,
-      '',
-      payload.bodyText.replace(/^\./gm, '..'),
-      '.',
-    ].join('\r\n');
+      `MIME-Version: 1.0`,
+    ];
+    let bodySection: string[];
+    if (payload.bodyHtml && payload.bodyHtml.trim()) {
+      const boundary = `cabms_${crypto.randomUUID().replace(/-/g, '')}`;
+      bodySection = [
+        `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        '',
+        `--${boundary}`,
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        payload.bodyText.replace(/^\./gm, '..'),
+        `--${boundary}`,
+        'Content-Type: text/html; charset=utf-8',
+        '',
+        payload.bodyHtml.replace(/^\./gm, '..'),
+        `--${boundary}--`,
+        '.',
+      ];
+    } else {
+      bodySection = [
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        payload.bodyText.replace(/^\./gm, '..'),
+        '.',
+      ];
+    }
+    const rawMsg = [...headers, ...bodySection].join('\r\n');
     const dataDone = await sendCmd(rawMsg);
     await sendCmd('QUIT').catch(() => undefined);
 
@@ -854,9 +895,11 @@ async function executeTransportDispatch(
       {
         fromName: payload.fromName,
         fromEmail: payload.fromEmail,
+        replyTo: payload.replyTo,
         toEmail: payload.toEmail,
         subject: payload.subject,
         bodyText: payload.bodyText,
+        bodyHtml: payload.bodyHtml,
       },
       resolvedTransport.smtpConfig
     );
@@ -868,11 +911,12 @@ async function executeTransportDispatch(
  * Dispatches an email through the configured transport (or SANDBOX_SYNTHETIC fallback),
  * persists the delivery record, and logs a redacted audit event.
  */
-export async function sendEmail(
+export async function prepareEmailDelivery(
   db: D1Database,
   env: EmailEnv | undefined,
-  input: SendEmailInput
-): Promise<EmailDeliveryResult> {
+  input: SendEmailInput,
+  afterClaim = false
+) {
   const toEmail = input.toEmail.trim();
   if (!isValidEmailAddress(toEmail)) {
     throw new Error('Invalid recipient email address');
@@ -894,7 +938,7 @@ export async function sendEmail(
   const now = new Date().toISOString();
   const deliveryId = `em_${crypto.randomUUID()}`;
 
-  await db
+  const insert = db
     .prepare(
       `INSERT INTO email_deliveries (
         id, workspace_id, category, job_id, recipient_email, recipient_name,
@@ -902,7 +946,7 @@ export async function sendEmail(
         transport_mode, status, provider_message_id, error_code, error_message,
         attempt_count, last_attempt_at, sent_at, created_by_user_id, request_id,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', NULL, NULL, NULL, 1, ?, NULL, ?, ?, ?, ?)`
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', NULL, NULL, NULL, 1, ?, NULL, ?, ?, ?, ?${afterClaim ? ' WHERE changes() = 1' : ''}`
     )
     .bind(
       deliveryId,
@@ -915,97 +959,111 @@ export async function sendEmail(
       sender.sender_email,
       sender.reply_to_email,
       input.subject.trim(),
-      input.bodyText,
-      input.bodyHtml ?? null,
+      input.category === 'QUOTE' ? input.bodyText.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]') : input.bodyText,
+      input.category === 'QUOTE' ? (input.bodyHtml?.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]') ?? null) : (input.bodyHtml ?? null),
       transport.mode,
       now,
       input.actorUserId ?? null,
       input.requestId,
       now,
       now
-    )
-    .run();
+    );
 
-  const outcome = await executeTransportDispatch(env, resolvedTransport, {
-    fromName: sender.sender_name,
-    fromEmail: sender.sender_email,
-    replyTo: sender.reply_to_email,
-    toEmail,
-    toName: input.toName?.trim() || null,
-    subject: input.subject.trim(),
-    bodyText: input.bodyText,
-    bodyHtml: input.bodyHtml ?? null,
-    requestId: input.requestId,
-    simulateOutcome: input.simulateOutcome,
-  });
+  async function dispatch(): Promise<EmailDeliveryResult> {
+    const transportOutcome = await executeTransportDispatch(env, resolvedTransport, {
+      fromName: sender.sender_name,
+      fromEmail: sender.sender_email,
+      replyTo: sender.reply_to_email,
+      toEmail,
+      toName: input.toName?.trim() || null,
+      subject: input.subject.trim(),
+      bodyText: input.bodyText,
+      bodyHtml: input.bodyHtml ?? null,
+      requestId: input.requestId,
+      simulateOutcome: input.simulateOutcome,
+    });
+    // A non-synthetic quotation transport failure does not itself prove that
+    // the provider rejected the message before accepting responsibility for it.
+    const outcome = (input.category === 'QUOTE' || input.category === 'ENQUIRY_REPLY') &&
+      !transport.is_synthetic && transportOutcome.status === 'FAILED'
+      ? { ...transportOutcome, status: 'UNCERTAIN' as const }
+      : transportOutcome;
 
-  const finishedAt = new Date().toISOString();
-  const sentAt = outcome.status === 'SENT' ? finishedAt : null;
+    const finishedAt = new Date().toISOString();
+    const sentAt = outcome.status === 'SENT' ? finishedAt : null;
 
-  await db
-    .prepare(
-      `UPDATE email_deliveries
-       SET status = ?, provider_message_id = ?, error_code = ?, error_message = ?,
-           sent_at = ?, updated_at = ?
-       WHERE id = ? AND workspace_id = ?`
-    )
-    .bind(
-      outcome.status,
-      outcome.providerMessageId,
-      outcome.errorCode,
-      outcome.errorMessage,
-      sentAt,
-      finishedAt,
+    await db
+      .prepare(
+        `UPDATE email_deliveries
+         SET status = ?, provider_message_id = ?, error_code = ?, error_message = ?,
+             sent_at = ?, updated_at = ?
+         WHERE id = ? AND workspace_id = ?`
+      )
+      .bind(
+        outcome.status,
+        outcome.providerMessageId,
+        outcome.errorCode,
+        outcome.errorMessage,
+        sentAt,
+        finishedAt,
+        deliveryId,
+        input.workspaceId
+      )
+      .run();
+
+    const eventType =
+      input.category === 'TEST_EMAIL'
+        ? outcome.status === 'SENT'
+          ? 'TEST_EMAIL_SENT'
+          : 'TEST_EMAIL_FAILED'
+        : outcome.status === 'SENT'
+        ? 'EMAIL_SENT'
+        : outcome.status === 'UNCERTAIN'
+        ? 'EMAIL_UNCERTAIN'
+        : 'EMAIL_FAILED';
+
+    const auditEventId = await writeAuditEvent(db, {
+      workspaceId: input.workspaceId,
       deliveryId,
-      input.workspaceId
-    )
-    .run();
+      eventType,
+      transportMode: transport.mode,
+      actorUserId: input.actorUserId ?? null,
+      requestId: input.requestId,
+      details: {
+        category: input.category,
+        recipient_email: toEmail,
+        sender_email: sender.sender_email,
+        status: outcome.status,
+        error_code: outcome.errorCode,
+        error_message: outcome.errorMessage,
+        is_synthetic: transport.is_synthetic,
+      },
+      now: finishedAt,
+    });
 
-  const eventType =
-    input.category === 'TEST_EMAIL'
-      ? outcome.status === 'SENT'
-        ? 'TEST_EMAIL_SENT'
-        : 'TEST_EMAIL_FAILED'
-      : outcome.status === 'SENT'
-      ? 'EMAIL_SENT'
-      : outcome.status === 'UNCERTAIN'
-      ? 'EMAIL_UNCERTAIN'
-      : 'EMAIL_FAILED';
+    const delivery = await db
+      .prepare(`SELECT * FROM email_deliveries WHERE id = ? AND workspace_id = ?`)
+      .bind(deliveryId, input.workspaceId)
+      .first<EmailDeliveryRecord>();
 
-  const auditEventId = await writeAuditEvent(db, {
-    workspaceId: input.workspaceId,
-    deliveryId,
-    eventType,
-    transportMode: transport.mode,
-    actorUserId: input.actorUserId ?? null,
-    requestId: input.requestId,
-    details: {
-      category: input.category,
-      recipient_email: toEmail,
-      sender_email: sender.sender_email,
-      status: outcome.status,
-      error_code: outcome.errorCode,
-      error_message: outcome.errorMessage,
+    if (!delivery) {
+      throw new Error('Failed to load persisted email delivery record');
+    }
+
+    return {
+      delivery,
+      transport_mode: transport.mode,
       is_synthetic: transport.is_synthetic,
-    },
-    now: finishedAt,
-  });
-
-  const delivery = await db
-    .prepare(`SELECT * FROM email_deliveries WHERE id = ? AND workspace_id = ?`)
-    .bind(deliveryId, input.workspaceId)
-    .first<EmailDeliveryRecord>();
-
-  if (!delivery) {
-    throw new Error('Failed to load persisted email delivery record');
+      audit_event_id: auditEventId,
+    };
   }
+  return { insert, deliveryId, dispatch };
+}
 
-  return {
-    delivery,
-    transport_mode: transport.mode,
-    is_synthetic: transport.is_synthetic,
-    audit_event_id: auditEventId,
-  };
+export async function sendEmail(db: D1Database, env: EmailEnv | undefined, input: SendEmailInput): Promise<EmailDeliveryResult> {
+  const delivery = await prepareEmailDelivery(db, env, input);
+  await delivery.insert.run();
+  return delivery.dispatch();
 }
 
 /**
@@ -1067,6 +1125,12 @@ export async function retryEmailDelivery(
 
   if (!existing) {
     return { ok: false, code: 'NOT_FOUND', message: 'Email delivery record not found in this workspace.' };
+  }
+  if (existing.category === 'QUOTE') {
+    return { ok: false, code: 'INVALID_STATE', message: 'Quotation deliveries must be managed through the quotation workflow.' };
+  }
+  if (existing.category === 'ENQUIRY_REPLY') {
+    return { ok: false, code: 'INVALID_STATE', message: 'Enquiry acknowledgements must be managed through the enquiry workflow.' };
   }
   if (existing.status !== 'FAILED') {
     return {
@@ -1382,7 +1446,11 @@ export async function listEmailDeliveries(
     .bind(...binds)
     .all<EmailDeliveryRecord>();
 
-  return res.results;
+  return res.results.map(delivery => delivery.category === 'QUOTE' ? {
+    ...delivery,
+    body_text: delivery.body_text.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]'),
+    body_html: delivery.body_html?.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]') ?? null,
+  } : delivery);
 }
 
 export async function listEmailAuditEvents(

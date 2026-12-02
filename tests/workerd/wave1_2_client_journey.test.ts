@@ -2,7 +2,7 @@
  * CABMS Wave 1 & 2 — Integrated Client Journey Walkthrough on Disposable Workerd + D1 + R2
  *
  * Exercises the complete end-to-end journey:
- * Website enquiry -> Customer -> Quotation -> Test email -> Job -> Schedule ->
+ * Website enquiry -> Customer -> Job -> Quotation -> Test email -> Schedule ->
  * Compliance forms -> Evidence -> Sign -> Complete -> Documents -> MYOB handoff -> Follow-up
  */
 import assert from 'node:assert/strict';
@@ -11,15 +11,17 @@ import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createFirebaseFixture } from '../support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
 import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import type { D1Database } from '../../backend/db/d1.ts';
+import type { Env } from '../../backend/types.ts';
+import { dispatchDueCommunications, type SyntheticCommunications } from '../../backend/modules/communications/operations.ts';
 
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
 
-test('integrated client journey: website enquiry -> customer -> quote -> test email -> job -> schedule -> compliance -> evidence -> sign -> complete -> documents -> MYOB -> follow-up', async () => {
+test('integrated client journey: website enquiry -> customer -> job -> quote -> test email -> schedule -> compliance -> evidence -> sign -> complete -> documents -> MYOB -> follow-up', async () => {
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'cabms-wave12-journey-')));
   const migrations = path.join(dir, 'migrations');
   mkdirSync(migrations);
@@ -29,6 +31,10 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
   const officeToken = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
   const adminToken = await fixture.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email);
   const techToken = await fixture.token(G01_TEST_AUTH.technician.uid, G01_TEST_AUTH.technician.email);
+  const superToken = await fixture.token(G01_TEST_AUTH.superAdmin.uid, G01_TEST_AUTH.superAdmin.email);
+  const clockStart = '2026-11-28T00:00:00.000Z';
+  const initialTime = Date.parse(clockStart);
+  const hour = 3_600_000;
 
   const configPath = path.join(dir, 'wrangler.json');
   writeFileSync(configPath, JSON.stringify({
@@ -44,6 +50,8 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
       TEST_PUBLIC_JWKS: JSON.stringify(fixture.jwks()),
       TEST_RUN_ID: randomUUID(),
       TEST_SETUP_SECRET: randomUUID(),
+      TEST_COMMUNICATION_TIME: clockStart,
+      EMAIL_SANDBOX_ONLY: 'true',
     },
   }));
 
@@ -53,7 +61,8 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
     await harness.listen();
     const worker = harness.getWorker('cabms-wave12-journey');
     await worker.applyD1Migrations('DB');
-    const db: D1Database = (await worker.getEnv()).DB;
+    const env = await worker.getEnv() as Env;
+    const db: D1Database = env.DB;
     await installG01TestAuthFixtures(db);
     await db.prepare("INSERT OR IGNORE INTO compliance_photo_limits(workspace_id, max_bytes, validated_at, validated_by) VALUES('solarcell', 5242880, '2026-11-28T00:00:00Z', ?)").bind(G01_TEST_AUTH.superAdmin.userId).run();
     const call = async (token: string | null, urlPath: string, method = 'GET', body?: unknown, headers?: Record<string, string>) => {
@@ -71,6 +80,43 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
       try { json = text ? JSON.parse(text) : null; } catch { throw new Error(`Non-JSON ${res.status} from ${method} ${urlPath}: ${text}`); }
       return { status: res.status, headers: res.headers, json };
     };
+    const comm = '/api/v1/workspaces/solarcell/communications';
+    const policies = (kind: string, template: string) => ({
+      kind, enabled: true, template_revision_id: template, expected_version: 0,
+    });
+    async function publishCover(workspace: string, token: string) {
+      const collection = `/api/v1/workspaces/${workspace}/templates`;
+      const created = await call(token, collection, 'POST', {
+        name: 'Synthetic communications cover', templateType: 'EMAIL_COVER',
+        content: 'Hello {{customer_name}}: {{job_title}}. Synthetic reference {{review_url}}',
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.json));
+      const revision = `${collection}/${created.json.id}/revisions/${created.json.revisionId}`;
+      assert.equal((await call(token, `${revision}/review`, 'POST', {})).status, 200);
+      assert.equal((await call(token, `${revision}/approve`, 'POST', {})).status, 200);
+      return created.json.revisionId as string;
+    }
+    let time = initialTime;
+    let consent: ReturnType<SyntheticCommunications['consent']> = 'GRANTED';
+    let outcome: ReturnType<SyntheticCommunications['outcome']> = 'SENT';
+    const driver: SyntheticCommunications = { now: () => time, consent: () => consent, outcome: () => outcome };
+    const operations = async () => {
+      const get = await call(officeToken, `${comm}/operations`);
+      assert.equal(get.status, 200, JSON.stringify(get.json));
+      return get.json.operations as Array<{operation_id: string; kind: string; display_state: string; due_at_ms: number;
+        visit_id: string | null; visit_version: number | null; attempts: unknown[]}>;
+    };
+    const defaultSnapshot = await call(officeToken, `${comm}/operations`);
+    assert.equal(defaultSnapshot.status, 200);
+    assert.deepEqual(defaultSnapshot.json.policies, []);
+    const cover = await publishCover('solarcell', adminToken);
+    const foreignCover = await publishCover('cctv', superToken);
+    assert.equal((await call(adminToken, `${comm}/policy`, 'POST', policies('REVIEW', foreignCover))).status, 409);
+    assert.equal((await call(officeToken, `${comm}/policy`, 'POST', policies('REVIEW', cover))).status, 403);
+    for (const kind of ['REVIEW', 'REMINDER', 'CERTIFICATE']) {
+      const saved = await call(adminToken, `${comm}/policy`, 'POST', policies(kind, cover));
+      assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    }
 
     // 1. Settings: verify & test sandbox provider config
     const provGet = await call(adminToken, '/api/v1/workspaces/solarcell/provider-settings');
@@ -117,47 +163,7 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
     const customerId = custRes.json.customer.id as string;
     assert.match(custRes.json.customer.myob_customer_id, /^MYOB-SBX-/);
 
-    // 5. Quotation & Terms: create -> send (freezes Terms + dispatches email) -> accept
-    const quoteRes = await call(officeToken, '/api/v1/workspaces/solarcell/quotations', 'POST', {
-      job_id: `JOB-PREVIEW-${randomUUID().slice(0, 6)}`,
-      customer_id: customerId,
-      customer_name: 'Jordan Preview',
-      customer_email: 'jordan.preview@example.invalid',
-      title: 'Solar Inverter Inspection Quote',
-      line_items: [{ id: 'L1', description: 'Inverter safety check', quantity: 1, unit_price: 250 }],
-    });
-    assert.equal(quoteRes.status, 201);
-    const quoteId = quoteRes.json.quotation.id as string;
-    assert.equal(quoteRes.json.quotation.total, 275);
-
-    const sendQuote = await call(officeToken, `/api/v1/workspaces/solarcell/quotations/${quoteId}/send`, 'POST', {
-      recipient_email: 'jordan.preview@example.invalid',
-    });
-    assert.equal(sendQuote.status, 200);
-    assert.equal(sendQuote.json.quotation.acceptance_status, 'SENT');
-    assert.ok(sendQuote.json.email_dispatch.deliveryId);
-    const quoteToken = sendQuote.json.acceptance_token as string;
-    assert.ok(quoteToken);
-
-    const dispatchedEmail = await db
-      .prepare('SELECT body_text FROM email_deliveries WHERE id = ?')
-      .bind(sendQuote.json.email_dispatch.deliveryId)
-      .first<{ body_text: string }>();
-    assert.ok(dispatchedEmail?.body_text.includes(`?quote_token=${encodeURIComponent(quoteToken)}`));
-    assert.ok(dispatchedEmail?.body_text.includes(`/api/v1/public/quotations/${encodeURIComponent(quoteToken)}`));
-
-    const publicQuoteGet = await call(null, `/api/v1/public/quotations/${encodeURIComponent(quoteToken)}`);
-    assert.equal(publicQuoteGet.status, 200);
-    assert.equal(publicQuoteGet.json.quotation.id, quoteId);
-
-    const acceptQuote = await call(null, `/api/v1/public/quotations/${encodeURIComponent(quoteToken)}/accept`, 'POST', {
-      confirmed: true,
-      accepted_by_name: 'Jordan Preview',
-    });
-    assert.equal(acceptQuote.status, 200);
-    assert.equal(acceptQuote.json.quotation.acceptance_status, 'ACCEPTED');
-
-    // 6. Setup Form + Job Type, convert enquiry, create Job -> Assign -> Schedule Visit -> Compliance -> Evidence -> Sign -> Complete
+    // 5. Prepare the approved form and job type, then convert the enquiry
     const formDef = await call(officeToken, '/api/v1/workspaces/solarcell/form-definitions', 'POST', {
       title: 'Preview Safety Check',
       code: 'PSC-01',
@@ -197,6 +203,112 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
     assert.equal(conv.status, 201);
     const jobId = conv.json.job_id as string;
     assert.ok(jobId);
+    assert.equal(conv.json.enquiry.id, enquiryId);
+    assert.equal(conv.json.enquiry.converted_job_id, jobId);
+
+    const formOptions = await call(officeToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?view=form-options`);
+    assert.equal(formOptions.status, 200);
+    const selectedRevision = formOptions.json.find((option: {id: string}) => option.id === revId);
+    assert.equal(selectedRevision?.display_version, 'Revision 1');
+    assert.equal(conv.json.enquiry.matched_customer_id, customerId);
+
+    // 6. Quotation & Terms: create -> send (freezes Terms + dispatches email) -> accept
+    const wrongCustomerQuote = await call(officeToken, '/api/v1/workspaces/solarcell/quotations', 'POST', {
+      job_id: jobId, customer_id: 'unrelated-customer', title: 'Invalid relationship',
+      line_items: [{ description: 'Inspection', quantity: 1, unit_price: 50 }],
+    });
+    assert.equal(wrongCustomerQuote.status, 422);
+
+    const quoteRes = await call(officeToken, '/api/v1/workspaces/solarcell/quotations', 'POST', {
+      job_id: jobId,
+      customer_id: customerId,
+      customer_name: 'Jordan Preview',
+      customer_email: 'jordan.preview@example.invalid',
+      title: 'Solar Inverter Inspection Quote',
+      line_items: [{ id: 'L1', description: 'Inverter safety check', quantity: 1, unit_price: 250 }],
+    });
+    assert.equal(quoteRes.status, 201);
+    assert.equal(quoteRes.json.quotation.job_id, jobId);
+    assert.equal(quoteRes.json.quotation.customer_id, customerId);
+    const quoteId = quoteRes.json.quotation.id as string;
+    assert.equal(quoteRes.json.quotation.total, 275);
+
+    const sendQuote = await call(officeToken, `/api/v1/workspaces/solarcell/quotations/${quoteId}/send`, 'POST', {
+      recipient_email: 'jordan.preview@example.invalid',
+      operation_id: `send-${randomUUID()}`,
+    });
+    assert.equal(sendQuote.status, 200);
+    assert.equal(sendQuote.json.quotation.acceptance_status, 'SENT');
+    assert.ok(sendQuote.json.email_dispatch.deliveryId);
+    const quoteToken = sendQuote.json.acceptance_token as string;
+    assert.ok(quoteToken);
+
+    // Exercise the actual Worker entrypoint and JWT authorization for recovery visibility.
+    const recoveryPath = `/api/v1/workspaces/solarcell/quotations/${quoteId}/dispatch-recovery`;
+    assert.equal((await call(officeToken, recoveryPath)).status, 403);
+    assert.equal((await call(techToken, recoveryPath)).status, 403);
+    const recovery = await call(adminToken, recoveryPath);
+    assert.equal(recovery.status, 200);
+    assert.deepEqual(recovery.json.operations, []);
+    assert.equal((await call(null, recoveryPath)).status, 401);
+    assert.equal((await call(adminToken, `/api/v1/workspaces/cctv/quotations/${quoteId}/dispatch-recovery`)).status, 403);
+    const reconcilePath = `/api/v1/workspaces/solarcell/quotations/${quoteId}/reconcile-dispatch`;
+    assert.equal((await call(techToken,reconcilePath,'POST',{operation_id:'unknown',outcome:'UNRESOLVED',evidence_reference:'fixture-case'})).status,403);
+    assert.equal((await call(adminToken,reconcilePath,'POST',{operation_id:'unknown',outcome:'UNRESOLVED',evidence_reference:'fixture-case'})).status,409);
+
+    const dispatchedEmail = await db
+      .prepare('SELECT body_text FROM email_deliveries WHERE id = ?')
+      .bind(sendQuote.json.email_dispatch.deliveryId)
+      .first<{ body_text: string }>();
+    assert.ok(dispatchedEmail);
+    assert.equal(dispatchedEmail.body_text.includes(quoteToken), false, 'Delivery history must not retain the raw acceptance token');
+
+    const publicQuoteGet = await call(null, `/api/v1/public/quotations/${encodeURIComponent(quoteToken)}`);
+    assert.equal(publicQuoteGet.status, 200);
+    assert.equal(publicQuoteGet.json.quotation.id, quoteId);
+
+    const resend = await call(officeToken, `/api/v1/workspaces/solarcell/quotations/${quoteId}/resend`, 'POST', {
+      recipient_email: 'jordan.preview@example.invalid',
+      operation_id: `resend-${randomUUID()}`,
+    });
+    assert.equal(resend.status, 200);
+    const resendToken = resend.json.acceptance_token as string;
+    assert.ok(resendToken && resendToken !== quoteToken, 'Resend produces a distinct link');
+    const originalLink = await call(null, `/api/v1/public/quotations/${encodeURIComponent(quoteToken)}`);
+    assert.equal(originalLink.status, 200);
+    assert.equal(originalLink.json.quotation.id, quoteId);
+
+    const acceptQuote = await call(null, `/api/v1/public/quotations/${encodeURIComponent(resendToken)}/accept`, 'POST', {
+      confirmed: true,
+      accepted_by_name: 'Jordan Preview',
+    });
+    assert.equal(acceptQuote.status, 200);
+    assert.equal(acceptQuote.json.quotation.acceptance_status, 'ACCEPTED');
+
+    // Synthetic historical uncertainty exercises actual JWT/RBAC and terminal lifecycle protection.
+    await db.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_name,request_id,details_json,created_at)
+      VALUES('fixture-historical-uncertain','solarcell',?,'EMAIL_DISPATCH_UNCERTAIN','Fixture','fixture-historical-request','{}','2026')`).bind(quoteId).run();
+    const investigation={historical_reference:'fixture-historical-request',outcome:'UNRESOLVED',evidence_reference:'fixture-case'};
+    assert.equal((await call(officeToken,reconcilePath,'POST',investigation)).status,403);
+    assert.equal((await call(adminToken,reconcilePath,'POST',investigation)).status,202);
+    assert.equal((await call(adminToken,reconcilePath,'POST',{...investigation,outcome:'FAILED'})).status,409);
+    const afterInvestigation=await call(adminToken,recoveryPath);
+    assert.ok(afterInvestigation.json.investigations.some((item:{historical_reference:string;outcome:string})=>item.historical_reference==='fixture-historical-request' && item.outcome==='UNRESOLVED'));
+    assert.equal((await db.prepare('SELECT acceptance_status FROM quotations WHERE id=?').bind(quoteId).first<{acceptance_status:string}>())?.acceptance_status,'ACCEPTED');
+    await db.batch([
+      db.prepare(`INSERT INTO quotation_dispatch_operations(workspace_id,quote_id,operation_id,action,payload_hash,actor_user_id,request_id,phase,created_at,updated_at)
+        VALUES('solarcell',?,'fixture-unstarted','SEND',?,?,'fixture-claim-request','CLAIMED','2026','2026')`).bind(quoteId,'a'.repeat(64),G01_TEST_AUTH.officeStaff.userId),
+      db.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_name,request_id,created_at)
+        VALUES(?,'solarcell',?,'EMAIL_DISPATCH_CLAIM','Fixture','fixture-claim-request','2026')`).bind(`qclaim:${quoteId}`,quoteId),
+    ]);
+    const cancelUnstarted={operation_id:'fixture-unstarted',outcome:'FAILED',evidence_reference:'fixture-review'};
+    const racing=await Promise.all([call(adminToken,reconcilePath,'POST',cancelUnstarted),call(adminToken,reconcilePath,'POST',cancelUnstarted)]);
+    assert.deepEqual(racing.map(item=>item.status).sort(),[200,409]);
+    assert.equal((await db.prepare('SELECT acceptance_status FROM quotations WHERE id=?').bind(quoteId).first<{acceptance_status:string}>())?.acceptance_status,'ACCEPTED');
+    await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+    assert.equal((await call(adminToken,recoveryPath)).status,403);
+    await db.prepare("UPDATE workspace_memberships SET role='owner_admin' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+    assert.equal((await call(adminToken,recoveryPath)).status,200);
 
     // Assign technician & grant signer permission
     assert.equal((await call(officeToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?operation=ASSIGN`, 'POST', {
@@ -214,8 +326,9 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
     const jobVersion = Number(jobDetail.json.job.version);
 
     // Schedule visit
+    const visitId = randomUUID();
     const visit = await call(officeToken, '/api/v1/workspaces/solarcell/visits', 'POST', {
-      visit_id: randomUUID(),
+      visit_id: visitId,
       version: 1,
       job_id: jobId,
       technician_id: G01_TEST_AUTH.technician.userId,
@@ -225,6 +338,36 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
       reason: '',
     }, { 'Idempotency-Key': randomUUID() });
     assert.equal(visit.status, 200);
+    const rescheduled = await call(officeToken, '/api/v1/workspaces/solarcell/visits', 'POST', {
+      visit_id: visitId, version: 2, job_id: jobId, technician_id: G01_TEST_AUTH.technician.userId,
+      starts_at: new Date(initialTime + 72 * hour).toISOString(), duration_minutes: 60, status: 'SCHEDULED', reason: '',
+    }, { 'Idempotency-Key': randomUUID() });
+    assert.equal(rescheduled.status, 200, JSON.stringify(rescheduled.json));
+    let visitOps = (await operations()).filter(o => o.visit_id === visitId);
+    assert.equal(visitOps.find(o => o.visit_version === 1)?.display_state, 'CANCELLED');
+    assert.equal(visitOps.find(o => o.visit_version === 2)?.display_state, 'SCHEDULED');
+    const lateVisit = randomUUID();
+    const late = await call(officeToken, '/api/v1/workspaces/solarcell/visits', 'POST', {
+      visit_id: lateVisit, version: 1, job_id: jobId, technician_id: G01_TEST_AUTH.technician.userId,
+      starts_at: new Date(initialTime + 2 * hour).toISOString(), duration_minutes: 60, status: 'SCHEDULED', reason: '',
+    }, { 'Idempotency-Key': randomUUID() });
+    assert.equal(late.status, 200);
+    assert.equal((await operations()).find(o => o.visit_id === lateVisit)?.display_state, 'HELD');
+    const failedVisit = randomUUID();
+    assert.equal((await call(officeToken, '/api/v1/workspaces/solarcell/visits', 'POST', {
+      visit_id: failedVisit, version: 1, job_id: jobId, technician_id: G01_TEST_AUTH.technician.userId,
+      starts_at: new Date(initialTime + 24 * hour).toISOString(), duration_minutes: 60, status: 'SCHEDULED', reason: '',
+    }, { 'Idempotency-Key': randomUUID() })).status, 200);
+    outcome = 'FAILED';
+    await dispatchDueCommunications(env, driver);
+    assert.equal((await operations()).find(o => o.visit_id === failedVisit)?.display_state, 'FAILED');
+    outcome = 'SENT';
+    time = initialTime + 72 * hour;
+    await dispatchDueCommunications(env, driver);
+    visitOps = (await operations()).filter(o => o.visit_id === visitId || o.visit_id === lateVisit);
+    assert.equal(visitOps.find(o => o.visit_version === 2)?.display_state, 'EXPIRED');
+    assert.equal(visitOps.find(o => o.visit_id === lateVisit)?.display_state, 'EXPIRED');
+    assert.ok(visitOps.every(o => o.attempts.length === 0));
 
     // Compliance answer + R2 evidence + sign + complete
     const ans = await call(techToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}`, 'PATCH', {
@@ -258,10 +401,44 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
     }, { 'Idempotency-Key': randomUUID() });
     assert.equal(sign.status, 200);
 
-    const complete = await call(officeToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/complete`, 'POST', {
-      expected_job_version: jobVersion,
-    }, { 'Idempotency-Key': randomUUID() });
+    const revisionsPath = `/api/v1/workspaces/solarcell/form-definitions/${formId}/revisions`;
+    const nextDraft = await call(officeToken, revisionsPath, 'POST', {});
+    assert.equal(nextDraft.status, 201);
+    const nextRevId = nextDraft.json.revision_id as string;
+    const revisedForm = await call(officeToken, `/api/v1/workspaces/solarcell/form-definitions/${formId}`);
+    const draftDetail = revisedForm.json.revisions.find((r: {id: string}) => r.id === nextRevId);
+    assert.equal(draftDetail.display_version, 'Draft revision');
+    assert.equal((await call(officeToken, `${revisionsPath}/${nextRevId}/review`, 'POST', {
+      expected_updated_at: draftDetail.updated_at,
+    })).status, 200);
+    assert.equal((await call(adminToken, `${revisionsPath}/${nextRevId}/approve`, 'POST', {})).status, 200);
+
+    const updatedOptions = await call(officeToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?view=form-options`);
+    assert.equal(updatedOptions.status, 200);
+    for (const [id, label] of [[revId, 'Revision 1'], [nextRevId, 'Revision 2']]) {
+      assert.equal(updatedOptions.json.find((option: {id: string}) => option.id === id)?.display_version, label);
+    }
+    const addRevision = await call(officeToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?operation=ADD`, 'POST', {
+      occurrence_key: 'additional-revision', revision_id: nextRevId, required: false, reason: 'Updated inspection checklist',
+    }, { 'Idempotency-Key': randomUUID(), 'If-Match': `"${jobVersion}"` });
+    assert.equal(addRevision.status, 200);
+    assert.equal(await db.prepare(`
+      SELECT q.revision_id FROM compliance_requirements q
+      JOIN compliance_signoffs s ON s.workspace_id=q.workspace_id AND s.job_id=q.job_id AND s.occurrence_key=q.occurrence_key
+      WHERE q.workspace_id='solarcell' AND q.job_id=? AND q.occurrence_key=? AND s.answer_version=1
+    `).bind(jobId, rawOccKey).first('revision_id'), revId);
+    assert.equal(await db.prepare(`
+      SELECT revision_id FROM compliance_requirements WHERE workspace_id='solarcell' AND job_id=? AND occurrence_key='additional-revision'
+    `).bind(jobId).first('revision_id'), nextRevId);
+
+    const versionAfterAdd = await db.prepare("SELECT version FROM compliance_jobs WHERE workspace_id='solarcell' AND id=?").bind(jobId).first('version');
+    const completionKey = randomUUID();
+    const completeJob = () => call(officeToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/complete`, 'POST', {
+      expected_job_version: versionAfterAdd,
+    }, { 'Idempotency-Key': completionKey });
+    const [complete, repeatComplete] = await Promise.all([completeJob(), completeJob()]);
     assert.equal(complete.status, 200);
+    assert.deepEqual(repeatComplete.json, complete.json);
     assert.equal(complete.json.status, 'COMPLETED');
 
     // 7. Documents: template preview (simulated rendering notice)
@@ -289,8 +466,272 @@ test('integrated client journey: website enquiry -> customer -> quote -> test em
       recipient_email: 'jordan.preview@example.invalid',
       recipient_name: 'Jordan Preview',
     });
-    assert.equal(reviewReq.status, 201);
-    assert.ok(reviewReq.json);
+    assert.equal(reviewReq.status, 409);
+    const reviews = (await operations()).filter(o => o.kind === 'REVIEW');
+    assert.equal(reviews.length, 1);
+    assert.equal(reviews[0].due_at_ms, initialTime + hour);
+    time = initialTime + hour - 1;
+    await dispatchDueCommunications(env, driver);
+    assert.deepEqual((await operations()).find(o => o.kind === 'REVIEW')?.attempts, []);
+    time++;
+    consent = 'SUPPRESSED';
+    await dispatchDueCommunications(env, driver);
+    assert.deepEqual((await operations()).find(o => o.kind === 'REVIEW')?.attempts, []);
+    consent = 'GRANTED';
+    await db.prepare(`INSERT INTO review_requests(id,workspace_id,job_id,recipient_email,status,attempt_count,created_at,updated_at)
+      VALUES('legacy-review-fixture','solarcell',?,'jordan.preview@example.invalid','UNCERTAIN',1,?,?)`)
+      .bind(jobId, clockStart, clockStart).run();
+    await dispatchDueCommunications(env, driver);
+    assert.deepEqual((await operations()).find(o => o.kind === 'REVIEW')?.attempts, []);
+    await db.prepare("DELETE FROM review_requests WHERE id='legacy-review-fixture'").run();
+    // A blocked page must not consume the expiry and dispatch lanes on every tick.
+    const blockedJobs = [];
+    for (let offset = 0; offset < 105; offset += 15) {
+      blockedJobs.push(...await Promise.all(Array.from({ length: 15 }, async () => {
+        const blocked = await call(officeToken, '/api/v1/workspaces/solarcell/compliance-jobs', 'POST', {
+          job_type_id: jtId, expected_policy_id: jobDetail.json.job.policy_id, title: 'Blocked review fixture',
+          customer_name: 'Synthetic fixture', site_address: 'Synthetic site',
+        }, { 'Idempotency-Key': randomUUID() });
+        assert.equal(blocked.status, 201, JSON.stringify(blocked.json));
+        return blocked.json.job_id as string;
+      })));
+    }
+    assert.equal(blockedJobs.length, 105);
+    await db.prepare(`INSERT INTO communication_operations
+      (workspace_id,operation_id,kind,job_id,completion_operation_id,recipient_email,template_revision_id,policy_version,
+       frozen_input_json,due_at_ms,created_at_ms,updated_at_ms)
+      SELECT o.workspace_id,'blocked-review-'||j.value,'REVIEW',j.value,o.completion_operation_id,'held@example.invalid',
+        o.template_revision_id,o.policy_version,o.frozen_input_json,o.due_at_ms-1,o.created_at_ms,o.updated_at_ms
+      FROM communication_operations o CROSS JOIN json_each(?) j WHERE o.job_id=? AND o.kind='REVIEW'`)
+      .bind(JSON.stringify(blockedJobs), jobId).run();
+
+    let blockedChecks = 0;
+    const queuedDriver: SyntheticCommunications = {
+      ...driver, consent: (_workspace, recipient) => {
+        if (recipient !== 'held@example.invalid') return 'GRANTED';
+        blockedChecks++;
+        return 'UNKNOWN';
+      },
+    };
+    await dispatchDueCommunications(env, queuedDriver);
+    assert.ok(blockedChecks <= 100, 'one tick must cap queued work');
+    await dispatchDueCommunications(env, { ...queuedDriver, outcome: () => { throw new Error('PRIVATE fixture detail'); } });
+    const beforeRecovery = await db.prepare("SELECT state FROM communication_operations WHERE job_id=? AND kind='REVIEW'")
+      .bind(jobId).first('state');
+    assert.equal(beforeRecovery, 'QUEUED');
+    assert.equal(await db.prepare(`SELECT json_extract(details_json,'$.reason') AS reason
+      FROM communication_audit_events WHERE operation_id=? AND json_extract(details_json,'$.reason')='PREPARATION_FAILED'`)
+      .bind(reviews[0].operation_id).first('reason'), 'PREPARATION_FAILED');
+    const interrupted = { ...queuedDriver, afterDelivery: async () => { throw new Error('PRIVATE fixture detail'); } };
+    await Promise.all([dispatchDueCommunications(env, interrupted), dispatchDueCommunications(env, interrupted)]);
+    await dispatchDueCommunications(env, queuedDriver);
+    await dispatchDueCommunications(env, queuedDriver);
+    assert.equal(await db.prepare("SELECT state FROM communication_operations WHERE job_id=? AND kind='REVIEW'")
+      .bind(jobId).first('state'), 'SYNTHETIC_ACCEPTED');
+    assert.equal(await db.prepare("SELECT COUNT(*) AS count FROM communication_attempts WHERE operation_id=?")
+      .bind(reviews[0].operation_id).first('count'), 1);
+    assert.equal(await db.prepare("SELECT COUNT(*) AS count FROM communication_audit_events WHERE details_json LIKE '%PRIVATE fixture%'")
+      .first('count'), 0);
+    await db.prepare("DELETE FROM communication_operations WHERE operation_id LIKE 'blocked-review-%'").run();
+
+
+    const acceptedReview = (await operations()).find(o => o.kind === 'REVIEW')!;
+    assert.equal(acceptedReview.display_state, 'SYNTHETIC_ACCEPTED');
+    assert.equal(acceptedReview.attempts.length, 1);
+    assert.equal((await call(officeToken, `${comm}/reviews/${jobId}/reconcile`, 'POST', { outcome: 'SENT' })).status, 409);
+
+    const catalog = '/api/v1/workspaces/solarcell/document-types';
+    const doc = await call(adminToken, catalog, 'POST', { code: 'FixtureCertificate', title: 'Fixture certificate' });
+    assert.equal(doc.status, 201);
+    for (const action of ['review', 'publish']) assert.equal((await call(adminToken, `${catalog}/${doc.json.id}/${action}`, 'POST', {})).status, 200);
+    const artifact = 'fixture-signed-artifact';
+    const key = 'communications-fixture/certificate';
+    const bytes = new TextEncoder().encode('Synthetic certificate fixture');
+    await env.PRIVATE_EVIDENCE!.put(key, new TextEncoder().encode('wrong bytes'));
+    await db.prepare(`INSERT INTO communication_certificate_artifacts
+      (workspace_id,job_id,artifact_id,occurrence_key,answer_version,document_type_id,private_object_key,sha256,approved_by,approved_at_ms)
+      VALUES('solarcell',?,?,?,1,?,?,?,?,?)`)
+      .bind(jobId, artifact, rawOccKey, doc.json.id, key, createHash('sha256').update(bytes).digest('hex'), G01_TEST_AUTH.ownerAdmin.userId, initialTime).run();
+    const certificate = { job_id: jobId, artifact_id: artifact };
+    assert.equal((await call(officeToken, `${comm}/certificates`, 'POST', certificate)).status, 409);
+    await env.PRIVATE_EVIDENCE!.put(key, bytes);
+    assert.equal((await call(techToken, `${comm}/certificates`, 'POST', certificate)).status, 403);
+    assert.equal((await call(officeToken, `${comm}/certificates`, 'POST', { ...certificate, job_id: 'another-job' })).status, 409);
+    if (process.env.CABMS_RUN_COMMUNICATIONS_CHROMIUM === '1') {
+      const browserTools = createRequire(path.join(tmpdir(), 'cabms-browser-tools', 'entry.js'));
+      const { chromium } = browserTools('playwright-core');
+      const browser = await chromium.launch({ headless: true, executablePath: process.env.CABMS_CHROME_PATH ??
+        'C:/Program Files/Google/Chrome/Application/chrome.exe' });
+      try {
+        const page = await browser.newPage();
+        const policyVersions: number[] = [];
+        let captureOperations: ((release: () => Promise<void>) => void) | undefined;
+        const holdNextOperations = () => new Promise<() => Promise<void>>(resolve => { captureOperations = resolve; });
+        await page.route('**/api/v1/**', async (route: any) => {
+          const request = route.request();
+          const url = new URL(request.url());
+          const headers = new Headers(request.headers());
+          headers.set('Authorization', `Bearer ${superToken}`);
+          if (url.pathname.endsWith('/communications/policy') && request.method() === 'POST') {
+            policyVersions.push(request.postDataJSON().expected_version);
+          }
+          const hold = url.pathname.endsWith('/solarcell/communications/operations') ? captureOperations : undefined;
+          if (hold) captureOperations = undefined;
+          const response = await worker.fetch(`http://localhost${url.pathname}${url.search}`, { method: request.method(),
+            headers, body: request.postData() ?? undefined });
+          const payload = { status: response.status, contentType: 'application/json', body: await response.text() };
+          if (hold) {
+            hold(async () => { await route.fulfill(payload).catch(() => undefined); });
+          } else await route.fulfill(payload);
+        });
+        await page.goto('http://127.0.0.1:3000/tests/support/wp03-browser.html?view=communications&switch=1');
+        await page.getByRole('row').filter({ hasText: 'SYNTHETIC ACCEPTED' }).waitFor();
+        const enabled = page.getByRole('checkbox', { name: 'Enable synthetic automation' });
+        const refresh = page.getByRole('button', { name: 'Refresh operations' });
+        const savePolicy = page.getByRole('button', { name: 'Save policy' });
+        const staleRead = holdNextOperations();
+        await refresh.click();
+        const releaseStale = await staleRead;
+        await enabled.uncheck();
+        await savePolicy.click();
+        await page.getByText('Policy saved.').waitFor();
+        await savePolicy.waitFor();
+        await releaseStale();
+        assert.equal(await enabled.isChecked(), false);
+
+        await enabled.check();
+        const freshRead = page.waitForResponse((response: any) => response.url().endsWith('/communications/operations'));
+        await refresh.click();
+        await freshRead;
+        await enabled.check({ trial: true });
+        assert.equal(await enabled.isChecked(), true, 'refresh must preserve unsaved input');
+        await savePolicy.click();
+        await page.getByText('Policy saved.').waitFor();
+        await savePolicy.waitFor();
+        assert.deepEqual(policyVersions, [1, 2]);
+
+        const previousWorkspace = holdNextOperations();
+        await refresh.click();
+        const releasePrevious = await previousWorkspace;
+        await page.getByRole('button', { name: 'Switch fixture workspace' }).click();
+        await page.getByRole('combobox', { name: 'Published template' }).getByRole('option', { name: /Synthetic communications cover/ }).waitFor({ state: 'attached' });
+        await releasePrevious();
+        assert.deepEqual(await page.getByRole('combobox', { name: 'Published template' }).locator('option').evaluateAll(
+          (options: HTMLOptionElement[]) => options.map(option => option.value)), ['', foreignCover]);
+        assert.equal(await enabled.isChecked(), false);
+        assert.equal(await page.getByRole('row').filter({ hasText: 'SYNTHETIC ACCEPTED' }).count(), 0);
+        await page.getByRole('button', { name: 'Switch fixture workspace' }).click();
+        await page.getByRole('row').filter({ hasText: 'SYNTHETIC ACCEPTED' }).waitFor();
+
+
+        await page.getByRole('button', { name: 'Appointment reminders', exact: true }).click();
+        await page.getByRole('row').filter({ hasText: 'EXPIRED' }).first().waitFor();
+        await page.getByRole('button', { name: 'Certificates', exact: true }).click();
+        await page.getByLabel('Approved signed artifact').selectOption({ label: 'Solar Inverter Inspection Job · Fixture certificate' });
+        await page.getByRole('button', { name: 'Request certificate delivery' }).click();
+        await page.getByText('Certificate operation recorded.').waitFor();
+        await page.reload();
+        await page.getByRole('button', { name: 'Certificates', exact: true }).click();
+        await page.getByRole('row').filter({ hasText: cover }).waitFor();
+        console.log('Chromium used the real CABMS communications view and Worker/D1 for history, reminder expiry and explicit certificate delivery.');
+      } finally {
+        await browser.close();
+      }
+    } else {
+      assert.equal((await call(officeToken, `${comm}/certificates`, 'POST', certificate)).status, 201);
+    }
+    assert.equal((await call(officeToken, `${comm}/certificates`, 'POST', certificate)).status, 409);
+    outcome = 'UNCERTAIN';
+    await dispatchDueCommunications(env, driver);
+    await dispatchDueCommunications(env, driver);
+    const certificateOp = (await operations()).find(o => o.kind === 'CERTIFICATE')!;
+    assert.equal(certificateOp.display_state, 'UNCERTAIN');
+    assert.equal(certificateOp.attempts.length, 1);
+    const deliveryId = await db.prepare('SELECT delivery_id FROM communication_attempts WHERE operation_id=?')
+      .bind(certificateOp.operation_id).first('delivery_id');
+    assert.equal((await call(officeToken, `${comm}/deliveries/${deliveryId}/retry`, 'POST', {})).status, 409);
+    // A controlled conclusive late receipt may settle the attempt. It cannot cause a new send.
+    await db.prepare("UPDATE email_deliveries SET status='SENT' WHERE workspace_id='solarcell' AND id=?")
+      .bind(deliveryId).run();
+    await dispatchDueCommunications(env, driver);
+    const recoveredCertificate = (await operations()).find(o => o.kind === 'CERTIFICATE')!;
+    assert.equal(recoveredCertificate.display_state, 'SYNTHETIC_ACCEPTED');
+    assert.equal(recoveredCertificate.attempts.length, 1);
+    for (const change of ['consent', 'approval', 'policy', 'read-error'] as const) {
+      const variant = `fixture-${change}`;
+      const variantKey = `communications-fixture/${change}`;
+      await env.PRIVATE_EVIDENCE!.put(variantKey, bytes);
+      await db.prepare(`INSERT INTO communication_certificate_artifacts
+        (workspace_id,job_id,artifact_id,occurrence_key,answer_version,document_type_id,private_object_key,sha256,approved_by,approved_at_ms)
+        SELECT workspace_id,job_id,?,occurrence_key,answer_version,document_type_id,?,sha256,approved_by,approved_at_ms
+        FROM communication_certificate_artifacts WHERE workspace_id='solarcell' AND job_id=? AND artifact_id=?`)
+        .bind(variant, variantKey, jobId, artifact).run();
+      const started = await call(officeToken, `${comm}/certificates`, 'POST', { job_id: jobId, artifact_id: variant });
+      assert.equal(started.status, 201, JSON.stringify(started.json));
+      const operation = started.json.operation_id as string;
+      const storage = env.PRIVATE_EVIDENCE!;
+      let reads = 0;
+      let transportInvocations = 0;
+      const scopedEnv: Env = { ...env, PRIVATE_EVIDENCE: {
+        get: async (objectKey: string) => {
+          if (objectKey === variantKey && ++reads === 2) {
+            if (change === 'consent') consent = 'SUPPRESSED';
+            if (change === 'approval') {
+              await db.prepare("UPDATE communication_certificate_artifacts SET approved_at_ms=0 WHERE workspace_id='solarcell' AND job_id=? AND artifact_id=?")
+                .bind(jobId, variant).run();
+            }
+            if (change === 'policy') {
+              assert.equal((await call(adminToken, `${comm}/policy`, 'POST', {
+                ...policies('CERTIFICATE', cover), enabled: false, expected_version: 1,
+              })).status, 200);
+            }
+            if (change === 'read-error') throw new Error('PRIVATE object read failure');
+          }
+          return storage.get(objectKey);
+        },
+      } as Env['PRIVATE_EVIDENCE'] };
+      await dispatchDueCommunications(scopedEnv, { ...driver, outcome: () => 'SENT',
+        afterDelivery: async () => { transportInvocations++; },
+      });
+      assert.equal(reads, 2);
+      assert.equal(transportInvocations, 0);
+      const check = async () => db.prepare(`SELECT o.state,d.error_code AS code FROM communication_operations o
+        JOIN communication_attempts a ON a.workspace_id=o.workspace_id AND a.operation_id=o.operation_id AND a.attempt=o.active_attempt
+        JOIN email_deliveries d ON d.workspace_id=a.workspace_id AND d.id=a.delivery_id WHERE o.operation_id=?`)
+        .bind(operation).first();
+      if (change === 'read-error') {
+        assert.deepEqual(await check(), { state: 'CLAIMED', code: null });
+        assert.equal(await db.prepare(`SELECT COUNT(*) AS count FROM communication_audit_events WHERE operation_id=?
+          AND json_extract(details_json,'$.reason')='ARTIFACT_READ_FAILED'`).bind(operation).first('count'), 1);
+        time += 300_000;
+        await dispatchDueCommunications(env, driver);
+        assert.deepEqual(await check(), { state: 'UNCERTAIN', code: null });
+      } else {
+        assert.deepEqual(await check(), { state: 'FAILED', code: 'ELIGIBILITY_CHANGED' });
+      }
+      consent = 'GRANTED';
+      if (change === 'policy') {
+        assert.equal((await call(adminToken, `${comm}/policy`, 'POST', { ...policies('CERTIFICATE', cover), expected_version: 2 })).status, 200);
+      }
+    }
+
+
+    const linkedJob = await db.prepare(`
+      SELECT j.id AS job_id, j.assignee_id, c.id AS customer_id, c.myob_customer_id
+      FROM website_enquiries e
+      JOIN compliance_jobs j ON j.workspace_id = e.workspace_id AND j.id = e.converted_job_id
+      JOIN customers c ON c.workspace_id = e.workspace_id AND c.id = e.matched_customer_id
+      JOIN quotations q ON q.workspace_id = j.workspace_id AND q.job_id = j.id AND q.customer_id = c.id
+      JOIN compliance_visit_events v ON v.workspace_id = j.workspace_id AND v.job_id = j.id
+      JOIN communication_operations r ON r.workspace_id = j.workspace_id AND r.job_id = j.id AND r.kind = 'REVIEW'
+      WHERE e.workspace_id = 'solarcell' AND e.id = ? AND q.id = ? AND v.visit_id = ? AND v.version = 1
+    `).bind(enquiryId, quoteId, visitId).first();
+    assert.deepEqual(linkedJob, {
+      job_id: jobId,
+      assignee_id: G01_TEST_AUTH.technician.userId,
+      customer_id: customerId,
+      myob_customer_id: custRes.json.customer.myob_customer_id,
+    });
   } finally {
     await harness.close();
     rmSync(dir, { recursive: true, force: true });

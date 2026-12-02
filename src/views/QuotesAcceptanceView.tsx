@@ -154,6 +154,9 @@ export const QuotesAcceptanceView: React.FC = () => {
   const [d1Error, setD1Error] = useState<string | null>(null);
   const [d1ActionNotice, setD1ActionNotice] = useState<string | null>(null);
   const [recipientEmail, setRecipientEmail] = useState('');
+  const [pendingSendPayload, setPendingSendPayload] = useState<Record<string, unknown> | null>(null);
+  const [dispatchRecovery, setDispatchRecovery] = useState<{operations:Array<{operation_id:string;action:string;phase:string}>;historical:Array<{request_id:string;event_type:string}>;follow_ups:Array<{stage:string;status:string}>;investigations:Array<{operation_id:string|null;historical_reference:string|null;outcome:string;evidence_reference:string;created_at:string}>}|null>(null);
+  const [investigationReference, setInvestigationReference] = useState('');
   const [actionReason, setActionReason] = useState('');
   const [tokensByQuoteId, setTokensByQuoteId] = useState<Record<string, string>>({});
   const [dispatchByQuoteId, setDispatchByQuoteId] = useState<Record<string, ApiEmailDispatch>>({});
@@ -348,6 +351,17 @@ export const QuotesAcceptanceView: React.FC = () => {
       );
       const activeQuote = list.find(q => q.acceptance_status !== 'SUPERSEDED') ?? list[0] ?? null;
       setD1Quote(activeQuote);
+      setPendingSendPayload(null);
+      if (activeQuote) {
+        const saved = window.sessionStorage.getItem(`cabms:quote-operation:${targetWorkspaceId}:${activeQuote.id}:/send`);
+        if (saved) {
+          try {
+            const pending = JSON.parse(saved) as { payload?: Record<string, unknown> };
+            if (pending.payload) setPendingSendPayload(pending.payload);
+            if (typeof pending.payload?.recipient_email === 'string') setRecipientEmail(pending.payload.recipient_email);
+          } catch { /* An older pending identifier requires reconciliation before retry. */ }
+        }
+      }
     } catch (err) {
       if (controller.signal.aborted || reqSeq !== quoteRequestSeqRef.current) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -365,8 +379,11 @@ export const QuotesAcceptanceView: React.FC = () => {
     quoteAbortRef.current?.abort();
     quoteRequestSeqRef.current += 1;
     setD1Quote(null);
+    setPendingSendPayload(null);
+    setDispatchRecovery(null);
     setD1Error(null);
     setD1ActionNotice(null);
+    setRecipientEmail('');
     setCopyNotice(null);
 
     if (
@@ -466,6 +483,30 @@ export const QuotesAcceptanceView: React.FC = () => {
     const targetWorkspaceId = d1Quote.workspace_id;
     const targetJobId = d1Quote.job_id;
     const targetQuoteId = d1Quote.id;
+    const isDispatch = pathSuffix === '/send' || pathSuffix === '/resend';
+    const operationKey = `cabms:quote-operation:${targetWorkspaceId}:${targetQuoteId}:${pathSuffix}`;
+    let requestPayload = payload;
+    if (isDispatch) {
+      const saved = window.sessionStorage.getItem(operationKey);
+      let pending: { id: string; payload: Record<string, unknown> };
+      if (saved) {
+        try {
+          pending = JSON.parse(saved) as typeof pending;
+          if (!pending.id || !pending.payload || JSON.stringify(pending.payload) !== JSON.stringify(payload ?? {})) {
+            setD1Error('A different quotation operation is pending. Restore its original recipient or reconcile it before starting another.');
+            return;
+          }
+        } catch {
+          setD1Error('A previous quotation operation needs reconciliation before another dispatch.');
+          return;
+        }
+      } else {
+        pending = { id: crypto.randomUUID(), payload: payload ?? {} };
+        window.sessionStorage.setItem(operationKey, JSON.stringify(pending));
+        if (pathSuffix === '/send') setPendingSendPayload(pending.payload);
+      }
+      requestPayload = { ...pending.payload, operation_id: pending.id };
+    }
 
     setD1Loading(true);
     setD1Error(null);
@@ -486,7 +527,7 @@ export const QuotesAcceptanceView: React.FC = () => {
             Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json',
           },
-          body: payload ? JSON.stringify(payload) : undefined,
+          body: requestPayload ? JSON.stringify(requestPayload) : undefined,
         }
       );
       const data = (await res.json().catch(() => ({}))) as {
@@ -495,6 +536,15 @@ export const QuotesAcceptanceView: React.FC = () => {
         email_dispatch?: ApiEmailDispatch | null;
         detail?: string;
       };
+      if (res.status === 422 && isDispatch) {
+        // Quotation validation rejects before a dispatch operation is claimed.
+        window.sessionStorage.removeItem(operationKey);
+        if (pathSuffix === '/send' && latestSelectionRef.current.workspaceId === targetWorkspaceId && latestSelectionRef.current.jobId === targetJobId) setPendingSendPayload(null);
+      }
+      if (res.ok && isDispatch && (!data.email_dispatch || ['SENT', 'SANDBOX_LOGGED', 'FAILED'].includes(data.email_dispatch.status))) {
+        window.sessionStorage.removeItem(operationKey);
+        if (pathSuffix === '/send' && latestSelectionRef.current.workspaceId === targetWorkspaceId && latestSelectionRef.current.jobId === targetJobId) setPendingSendPayload(null);
+      }
       if (
         latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
         latestSelectionRef.current.jobId !== targetJobId
@@ -524,7 +574,7 @@ export const QuotesAcceptanceView: React.FC = () => {
         );
       } else if (data.email_dispatch?.status === 'UNCERTAIN') {
         setD1Error(
-          `Email dispatch outcome is UNCERTAIN${data.email_dispatch.error ? `: ${data.email_dispatch.error}` : ''}. Verify delivery or retry dispatch below.`
+          `Email dispatch outcome is UNCERTAIN${data.email_dispatch.error ? `: ${data.email_dispatch.error}` : ''}. Reconcile the delivery before attempting another dispatch.`
         );
       } else if (successMessage) {
         setD1ActionNotice(successMessage);
@@ -544,6 +594,25 @@ export const QuotesAcceptanceView: React.FC = () => {
         setD1Loading(false);
       }
     }
+  };
+
+  const inspectDispatchRecovery = async (action?: {path:string;body:Record<string,unknown>}) => {
+    if (!session || !d1Quote || !activeWorkspaceId || !isActiveD1QuoteValid) return;
+    const workspace=d1Quote.workspace_id, quote=d1Quote.id;
+    const base=buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/quotations/${encodeURIComponent(quote)}`);
+    setD1Loading(true); setD1Error(null);
+    try {
+      const token=await session.token();
+      if (action) {
+        const result=await fetch(base+action.path,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(action.body)});
+        if (!result.ok) { const problem=await result.json().catch(()=>({})) as {detail?:string}; throw new Error(problem.detail || 'Unable to update the investigation'); }
+      }
+      const response=await fetch(base+'/dispatch-recovery',{headers:{Authorization:`Bearer ${token}`}});
+      if (!response.ok) throw new Error('Unable to load dispatch investigations');
+      const result=await response.json() as NonNullable<typeof dispatchRecovery>;
+      if(latestSelectionRef.current.workspaceId===workspace && latestSelectionRef.current.jobId===d1Quote.job_id) setDispatchRecovery(result);
+    } catch(error) { setD1Error(error instanceof Error ? error.message : 'Unable to load dispatch investigations'); }
+    finally { setD1Loading(false); }
   };
 
   const handleSimulateAcceptance = () => {
@@ -1407,6 +1476,29 @@ export const QuotesAcceptanceView: React.FC = () => {
                         {d1ActionNotice}
                       </div>
                     )}
+                    {(sessionRole === 'owner_admin' || sessionRole === 'super_admin') && (
+                      <div className="rounded border border-slate-700 p-2 space-y-2 text-xs" data-testid="dispatch-investigations">
+                        <button type="button" disabled={d1Loading} onClick={() => void inspectDispatchRecovery()} className="text-sky-300 underline disabled:opacity-50">Inspect dispatch investigations</button>
+                        {dispatchRecovery && <>
+                          <p className="text-slate-300">Unresolved outcomes stay locked until delivery evidence is conclusive.</p>
+                          <input value={investigationReference} onChange={e=>setInvestigationReference(e.target.value)} placeholder="Investigation reference" className="w-full cabms-input rounded px-2 py-1" />
+                          {dispatchRecovery.operations.map(op=><div key={op.operation_id} className="space-y-1">
+                            <div>{op.action === 'RESEND' ? 'Resend' : 'Send'} {op.operation_id}: {op.phase === 'CLAIMED' ? 'Not yet dispatched' : 'Delivery outcome unknown'}</div>
+                            <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{operation_id:op.operation_id,outcome:'UNRESOLVED',evidence_reference:investigationReference.trim()}})} className="text-sky-300 underline disabled:opacity-50">Record investigation</button>
+                            {op.phase==='CLAIMED' && <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{operation_id:op.operation_id,outcome:'FAILED',evidence_reference:investigationReference.trim()}})} className="ml-3 text-sky-300 underline disabled:opacity-50">Cancel unstarted dispatch</button>}
+                          </div>)}
+                          {dispatchRecovery.historical.map(item=><div key={`${item.request_id}-${item.event_type}`} className="space-y-1">
+                            <div>Historical dispatch {item.request_id}: {item.event_type}</div>
+                            <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{historical_reference:item.request_id,outcome:'UNRESOLVED',evidence_reference:investigationReference.trim()}})} className="text-sky-300 underline disabled:opacity-50">Record historical investigation</button>
+                          </div>)}
+                          {dispatchRecovery.follow_ups.map(fu=><div key={fu.stage} className="space-y-1"><div>{fu.stage === 'STAGE_1_COURTESY' ? 'Courtesy follow-up' : 'Expiry follow-up'}: {fu.status.toLowerCase()}, delivery outcome needs review</div>
+                            <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/follow-ups/reconcile',body:{stage:fu.stage,outcome:'UNRESOLVED',evidence_reference:investigationReference.trim()}})} className="text-sky-300 underline disabled:opacity-50">Record follow-up investigation</button>
+                            <button type="button" disabled={d1Loading} onClick={()=>void inspectDispatchRecovery({path:'/follow-ups/reconcile',body:{stage:fu.stage}})} className="ml-3 text-sky-300 underline disabled:opacity-50">Check follow-up delivery</button></div>)}
+                          <button type="button" disabled={d1Loading} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{}})} className="text-sky-300 underline disabled:opacity-50">Check for a recorded delivery outcome</button>
+                          {dispatchRecovery.investigations.map((item,index)=><div key={`${item.created_at}-${index}`} className="text-slate-400">{item.created_at}: {item.outcome} — {item.evidence_reference}</div>)}
+                        </>}
+                      </div>
+                    )}
                     {d1Quote.acceptance_status === 'DRAFT' && (
                       <div className="space-y-2">
                         <input
@@ -1443,7 +1535,7 @@ export const QuotesAcceptanceView: React.FC = () => {
                         />
                         <button
                           type="button"
-                          disabled={d1Loading || !isActiveD1QuoteValid || !recoveryRecipient}
+                          disabled={d1Loading || !isActiveD1QuoteValid || !recoveryRecipient || effectiveDispatchStatus === 'UNCERTAIN' || effectiveDispatchStatus === 'QUEUED'}
                           onClick={() =>
                             void runD1Action(
                               '/send',
@@ -1457,6 +1549,26 @@ export const QuotesAcceptanceView: React.FC = () => {
                           Retry / Resend Quote Email
                         </button>
                       </div>
+                    )}
+                    {d1Quote.acceptance_status === 'SENT' && !needsDispatchRecovery && (
+                      <div className="space-y-2">
+                        <input type="email" placeholder="Recipient email for resend" value={recipientEmail} onChange={e=>setRecipientEmail(e.target.value)} className="w-full cabms-input rounded px-2.5 py-1.5 text-xs" />
+                        <button type="button" disabled={d1Loading || !recipientEmail.trim()} onClick={()=>void runD1Action('/resend','POST',{recipient_email:recipientEmail.trim()},'Quotation email resent.')} className="w-full py-1.5 bg-sky-700 text-white font-bold text-xs rounded disabled:opacity-50">Resend quotation email</button>
+                      </div>
+                    )}
+                    {d1Quote.acceptance_status === 'SENT' && (sessionRole === 'owner_admin' || sessionRole === 'super_admin') && (
+                      <button type="button" disabled={d1Loading || !isActiveD1QuoteValid}
+                        onClick={() => void runD1Action('/recover-link', 'POST', {}, 'A new acceptance link is ready to copy.')}
+                        className="w-full py-1.5 bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs rounded transition cursor-pointer disabled:opacity-50">
+                        Recover Acceptance Link
+                      </button>
+                    )}
+                    {d1Quote.acceptance_status === 'SENT' && pendingSendPayload && (
+                      <button type="button" disabled={d1Loading || !isActiveD1QuoteValid}
+                        onClick={() => void runD1Action('/send', 'POST', pendingSendPayload, 'Previous quotation operation checked.')}
+                        className="w-full py-1.5 bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs rounded transition cursor-pointer disabled:opacity-50">
+                        Check Previous Send
+                      </button>
                     )}
                     {(d1Quote.acceptance_status === 'DRAFT' || d1Quote.acceptance_status === 'SENT') && (
                       <div className="space-y-2">

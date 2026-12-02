@@ -21,6 +21,7 @@ import {
   validationErrorResponse,
 } from '../problem.ts';
 import { StructuredLogger } from '../logger.ts';
+import { prepareEmailDelivery, type EmailDeliveryRecord } from '../../services/emailService.ts';
 
 const EMAIL_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 const IDEMPOTENCY_KEY_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -83,6 +84,7 @@ export interface WebsiteEnquiryRow {
   acknowledgement_status: 'PENDING' | 'SENT' | 'SANDBOX_SIMULATED' | 'FAILED' | 'SKIPPED';
   acknowledgement_message_id: string | null;
   acknowledgement_error: string | null;
+  acknowledgement_operation_state?: AcknowledgementState | null;
   spam_score: number;
   spam_reason: string | null;
   created_by_user_id: string | null;
@@ -132,12 +134,13 @@ export type EnquiryEmailHook = (
 
 export type EnquiriesEnv = Env & {
   ENQUIRY_INTAKE_TOKEN?: string;
+  ENQUIRY_INTAKE_TOKEN_SOLARCELL?: string;
+  ENQUIRY_INTAKE_TOKEN_SMART_HOME?: string;
+  ENQUIRY_INTAKE_TOKEN_CCTV?: string;
 };
 
-const defaultSandboxEmailHook: EnquiryEmailHook = async (payload) => ({
-  status: 'SANDBOX_SIMULATED',
-  messageId: `sim_ack_${payload.enquiryId}`,
-});
+type AcknowledgementState = EnquiryEmailDispatchResult['status'] | 'QUEUED' | 'CLAIMED';
+const ACKNOWLEDGEMENT_CLAIM_TIMEOUT_MS = 5 * 60_000;
 
 function staffBindings(workspaceId: string, auth: AuthContext): [string, string, string] {
   return [workspaceId, auth.userId, auth.providerSubjectId];
@@ -175,9 +178,7 @@ async function tableExists(db: D1Database, tableName: string): Promise<boolean> 
   return !!row;
 }
 
-async function recordAuditEvent(
-  db: D1Database,
-  params: {
+interface EnquiryAuditEvent {
     workspaceId: string;
     enquiryId: string;
     eventType:
@@ -191,13 +192,15 @@ async function recordAuditEvent(
     actorUserId: string | null;
     requestId: string;
     details?: Record<string, unknown>;
-  }
-): Promise<void> {
-  await db
+}
+
+function prepareAuditEvent(db: D1Database, params: EnquiryAuditEvent, afterTransition = false) {
+  // In a D1 batch this must immediately follow the mutation being audited.
+  return db
     .prepare(
       `INSERT INTO website_enquiry_audit_events
        (id, workspace_id, enquiry_id, event_type, actor_user_id, request_id, details_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+       SELECT ?, ?, ?, ?, ?, ?, ?${afterTransition ? ' WHERE changes() = 1' : ''}`
     )
     .bind(
       `eaud_${crypto.randomUUID()}`,
@@ -207,8 +210,11 @@ async function recordAuditEvent(
       params.actorUserId,
       params.requestId,
       JSON.stringify(params.details ?? {})
-    )
-    .run();
+    );
+}
+
+async function recordAuditEvent(db: D1Database, params: EnquiryAuditEvent): Promise<void> {
+  await prepareAuditEvent(db, params).run();
 }
 
 async function requireOfficeStaff(
@@ -391,33 +397,13 @@ async function findMatchingCustomerId(
   }
 }
 
-async function dispatchAcknowledgementEmail(
+async function settleAcknowledgement(
   db: D1Database,
-  env: Env,
   enquiry: WebsiteEnquiryRow,
+  claim: string,
   requestId: string,
-  emailHook: EnquiryEmailHook
-): Promise<{ enquiry: WebsiteEnquiryRow; outcome: EnquiryEmailDispatchResult['status'] }> {
-  const payload: EnquiryEmailPayload = {
-    workspaceId: enquiry.workspace_id,
-    to: enquiry.email,
-    customerName: enquiry.customer_name,
-    enquiryId: enquiry.id,
-    serviceRequested: enquiry.service_requested,
-    subject: `We received your enquiry (${enquiry.id})`,
-    text: `Hi ${enquiry.customer_name},\n\nThank you for contacting us regarding "${enquiry.service_requested}". Your enquiry reference is ${enquiry.id}.\n\nOur office team will review your request and follow up shortly.`,
-  };
-
-  let result: EnquiryEmailDispatchResult;
-  try {
-    result = await emailHook(payload, env);
-  } catch (err) {
-    result = {
-      status: 'FAILED',
-      error: err instanceof Error ? err.message : 'Acknowledgement email dispatch failed',
-    };
-  }
-
+  result: EnquiryEmailDispatchResult,
+) {
   let persistedStatus: WebsiteEnquiryRow['acknowledgement_status'];
   let persistedError: string | null;
   let eventType: 'ACK_EMAIL_DISPATCHED' | 'ACK_EMAIL_FAILED';
@@ -444,14 +430,18 @@ async function dispatchAcknowledgementEmail(
   }
 
   const now = new Date().toISOString();
-  await db
+  const settleOperation = db.prepare(`UPDATE website_enquiry_acknowledgement_operations SET state = ?, updated_at = ?
+    WHERE workspace_id = ? AND enquiry_id = ? AND claim_id = ?
+      AND (state = 'CLAIMED' OR (state = 'UNCERTAIN' AND ? <> 'UNCERTAIN'))`)
+    .bind(result.status, now, enquiry.workspace_id, enquiry.id, claim, result.status);
+  const updateAcknowledgement = db
     .prepare(
       `UPDATE website_enquiries
        SET acknowledgement_status = ?,
            acknowledgement_message_id = ?,
            acknowledgement_error = ?,
            updated_at = ?
-       WHERE workspace_id = ? AND id = ?`
+       WHERE workspace_id = ? AND id = ? AND changes() = 1`
     )
     .bind(
       persistedStatus,
@@ -460,10 +450,8 @@ async function dispatchAcknowledgementEmail(
       now,
       enquiry.workspace_id,
       enquiry.id
-    )
-    .run();
-
-  await recordAuditEvent(db, {
+    );
+  await db.batch([settleOperation, updateAcknowledgement, prepareAuditEvent(db, {
     workspaceId: enquiry.workspace_id,
     enquiryId: enquiry.id,
     eventType,
@@ -475,18 +463,158 @@ async function dispatchAcknowledgementEmail(
       message_id: result.messageId ?? null,
       ...(persistedError ? { error: persistedError } : {}),
     },
-  });
+  }, true)]);
+}
 
-  return {
-    enquiry: {
-      ...enquiry,
-      acknowledgement_status: persistedStatus,
-      acknowledgement_message_id: result.messageId ?? null,
-      acknowledgement_error: persistedError,
-      updated_at: now,
-    },
-    outcome: result.status,
+async function advanceAcknowledgement(
+  env: EnquiriesEnv,
+  enquiry: WebsiteEnquiryRow,
+  requestId: string,
+  emailHook?: EnquiryEmailHook,
+  staffAuth?: AuthContext,
+): Promise<WebsiteEnquiryRow> {
+  const { DB: db } = env;
+  const scope = [enquiry.workspace_id, enquiry.id] as const;
+  const lookup = () => db.prepare(`SELECT e.*, a.state AS acknowledgement_operation_state FROM website_enquiries e
+    JOIN website_enquiry_acknowledgement_operations a ON a.workspace_id = e.workspace_id AND a.enquiry_id = e.id
+    WHERE e.workspace_id = ? AND e.id = ?`).bind(...scope).first<WebsiteEnquiryRow>();
+  const op = await db.prepare(`SELECT state, claim_id, claimed_at, delivery_id
+    FROM website_enquiry_acknowledgement_operations WHERE workspace_id = ? AND enquiry_id = ?`)
+    .bind(...scope).first<{
+      state: AcknowledgementState; claim_id: string | null; claimed_at: string | null; delivery_id: string | null;
+    }>();
+  if (!op) return enquiry;
+
+  if (op.claim_id && (op.state === 'CLAIMED' || op.state === 'UNCERTAIN')) {
+    const delivery = await db.prepare(`SELECT id, status, transport_mode FROM email_deliveries
+      WHERE workspace_id = ? AND id = ? AND category = 'ENQUIRY_REPLY' AND recipient_email = ?`)
+      .bind(enquiry.workspace_id, op.delivery_id, enquiry.email)
+      .first<Pick<EmailDeliveryRecord, 'id' | 'status' | 'transport_mode'>>();
+    if (delivery?.status === 'SENT') {
+      await settleAcknowledgement(db, enquiry, op.claim_id, requestId, {
+        status: delivery.transport_mode === 'SANDBOX_SYNTHETIC' ? 'SANDBOX_SIMULATED' : 'SENT', messageId: delivery.id,
+      });
+    } else if (delivery?.status === 'FAILED' && delivery.transport_mode === 'SANDBOX_SYNTHETIC') {
+      await settleAcknowledgement(db, enquiry, op.claim_id, requestId, { status: 'FAILED', messageId: delivery.id });
+    } else if (op.state === 'CLAIMED' && (delivery?.status === 'UNCERTAIN' ||
+      Date.now() - Date.parse(op.claimed_at ?? '') >= ACKNOWLEDGEMENT_CLAIM_TIMEOUT_MS)) {
+      await settleAcknowledgement(db, enquiry, op.claim_id, requestId, { status: 'UNCERTAIN', messageId: delivery?.id });
+    }
+    return (await lookup()) ?? enquiry;
+  }
+  if (op.state !== 'QUEUED') return { ...enquiry, acknowledgement_operation_state: op.state };
+
+  const payload: EnquiryEmailPayload = {
+    workspaceId: enquiry.workspace_id,
+    to: enquiry.email,
+    customerName: enquiry.customer_name,
+    enquiryId: enquiry.id,
+    serviceRequested: enquiry.service_requested,
+    subject: `We received your enquiry (${enquiry.id})`,
+    text: `Hi ${enquiry.customer_name},\n\nThank you for contacting us regarding "${enquiry.service_requested}". Your enquiry reference is ${enquiry.id}.\n\nOur office team will review your request and follow up shortly.`,
   };
+  const prepared = await prepareEmailDelivery(db, env, {
+    workspaceId: payload.workspaceId, category: 'ENQUIRY_REPLY', toEmail: payload.to,
+    toName: payload.customerName, subject: payload.subject, bodyText: payload.text,
+    actorUserId: staffAuth?.userId, requestId,
+  }, true);
+  const token = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const [claimed, inserted, linked] = await db.batch([
+    db.prepare(`UPDATE website_enquiry_acknowledgement_operations
+      SET state = 'CLAIMED', claim_id = ?, claimed_at = ?, updated_at = ?
+      WHERE workspace_id = ? AND enquiry_id = ? AND state = 'QUEUED'
+        ${staffAuth ? `AND ${ALLOWED_STAFF_SQL}` : ''}`)
+      .bind(token, now, now, ...scope, ...(staffAuth ? staffBindings(enquiry.workspace_id, staffAuth) : [])),
+    prepared.insert,
+    db.prepare(`UPDATE website_enquiry_acknowledgement_operations SET delivery_id = ?
+      WHERE workspace_id = ? AND enquiry_id = ? AND claim_id = ? AND delivery_id IS NULL
+        AND EXISTS (SELECT 1 FROM email_deliveries WHERE workspace_id = ? AND id = ? AND category = 'ENQUIRY_REPLY')`)
+      .bind(prepared.deliveryId, ...scope, token, enquiry.workspace_id, prepared.deliveryId),
+    db.prepare(`INSERT INTO email_delivery_audit_events
+      (id, workspace_id, delivery_id, event_type, transport_mode, actor_user_id, request_id, details_json, created_at)
+      SELECT ?, workspace_id, id, 'EMAIL_QUEUED', transport_mode, ?, ?, ?, ?
+      FROM email_deliveries WHERE workspace_id = ? AND id = ? AND category = 'ENQUIRY_REPLY' AND changes() = 1`)
+      .bind(`eau_${crypto.randomUUID()}`, staffAuth?.userId ?? null, requestId, JSON.stringify({ enquiry_id: enquiry.id }),
+        now, enquiry.workspace_id, prepared.deliveryId),
+  ]);
+  if (claimed.meta.changes !== 1 || inserted.meta.changes !== 1 || linked.meta.changes !== 1) {
+    return (await lookup()) ?? enquiry;
+  }
+  let result: EnquiryEmailDispatchResult;
+  try {
+    if (emailHook) {
+      result = await emailHook(payload, env);
+    } else {
+      const { delivery, is_synthetic } = await prepared.dispatch();
+      result = {
+        status: delivery.status === 'SENT' ? (is_synthetic ? 'SANDBOX_SIMULATED' : 'SENT')
+          : delivery.status === 'FAILED' ? 'FAILED' : 'UNCERTAIN',
+        messageId: delivery.id,
+        error: delivery.error_message ?? undefined,
+      };
+    }
+  } catch {
+    result = { status: 'UNCERTAIN', messageId: prepared.deliveryId };
+  }
+  await settleAcknowledgement(db, enquiry, token, requestId, result);
+  return (await lookup()) ?? enquiry;
+}
+
+const MAX_ENQUIRY_BODY_BYTES = 64 * 1024;
+
+async function readBoundedJsonBody(
+  request: Request,
+  requestId: string,
+  allowEmpty = false
+): Promise<{ ok: true; data: unknown } | { ok: false; response: Response }> {
+  const lenHeader = request.headers.get('Content-Length');
+  if (lenHeader !== null) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > MAX_ENQUIRY_BODY_BYTES) {
+      return {
+        ok: false,
+        response: createProblemResponse(413, 'PAYLOAD_TOO_LARGE', 'payload-too-large', 'Payload Too Large', `Request body exceeds ${MAX_ENQUIRY_BODY_BYTES} bytes.`, requestId),
+      };
+    }
+  }
+  if (!request.body) {
+    return allowEmpty
+      ? { ok: true, data: {} }
+      : { ok: false, response: validationErrorResponse('Invalid JSON payload.', [], requestId) };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > MAX_ENQUIRY_BODY_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            response: createProblemResponse(413, 'PAYLOAD_TOO_LARGE', 'payload-too-large', 'Payload Too Large', `Request body exceeds ${MAX_ENQUIRY_BODY_BYTES} bytes.`, requestId),
+          };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+  const text = new TextDecoder().decode(merged);
+  if (allowEmpty && !text.trim()) return { ok: true, data: {} };
+  try {
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, response: validationErrorResponse('Invalid JSON payload.', [], requestId) };
+  }
 }
 
 async function createEnquiryInternal(
@@ -497,14 +625,18 @@ async function createEnquiryInternal(
     forcedWorkspaceId?: string;
     intakeChannel: 'PUBLIC_FORM' | 'STAFF_MANUAL';
     actorUserId: string | null;
-    emailHook: EnquiryEmailHook;
+    emailHook?: EnquiryEmailHook;
+    staffAuth?: AuthContext;
+    parsedBody?: unknown;
   }
 ): Promise<Response> {
   let raw: unknown;
-  try {
-    raw = await request.json();
-  } catch {
-    return validationErrorResponse('Invalid JSON payload.', [], requestId);
+  if (options.parsedBody !== undefined) {
+    raw = options.parsedBody;
+  } else {
+    const read = await readBoundedJsonBody(request, requestId);
+    if (!read.ok) return read.response;
+    raw = read.data;
   }
 
   const parsed = validateAndNormalizeIntake(
@@ -525,6 +657,10 @@ async function createEnquiryInternal(
       requestId
     );
   }
+  if (!await tableExists(env.DB, 'website_enquiry_acknowledgement_operations')) {
+    return createProblemResponse(503, 'ENQUIRY_STORAGE_NOT_READY', 'unavailable', 'Service Unavailable',
+      'Durable enquiry intake storage is unavailable.', requestId);
+  }
 
   const dedupFingerprint = await sha256Hex([
     workspaceId,
@@ -533,148 +669,159 @@ async function createEnquiryInternal(
     data.customerName.toLowerCase(),
   ]);
 
-  const duplicatePayload = (row: WebsiteEnquiryRow) => ({
-    enquiry: options.intakeChannel === 'PUBLIC_FORM' ? toPublicEnquiryReceipt(row) : row,
-    deduplicated: true,
+  const { intakeChannel, actorUserId, emailHook, staffAuth } = options;
+  const requestHash = (row: Pick<WebsiteEnquiryRow, 'customer_name' | 'email' | 'phone' | 'site_address' |
+    'service_requested' | 'notes' | 'source_website'>) => sha256Hex([
+    row.customer_name, row.email, row.phone, row.site_address, row.service_requested, row.notes, row.source_website,
+  ]);
+  const payloadHash = await requestHash({
+    customer_name: data.customerName, email: data.email, phone: data.phone, site_address: data.siteAddress,
+    service_requested: data.serviceRequested, notes: data.notes, source_website: data.sourceWebsite,
   });
+  const duplicate = async (row: WebsiteEnquiryRow) => {
+    const enquiry = await advanceAcknowledgement(env, row, requestId, emailHook, staffAuth);
+    return jsonReply({
+      enquiry: intakeChannel === 'PUBLIC_FORM' ? toPublicEnquiryReceipt(enquiry) : enquiry,
+      deduplicated: true,
+    }, requestId, 200);
+  };
 
-  if (data.idempotencyKey) {
-    const existingByKey = await env.DB
-      .prepare('SELECT * FROM website_enquiries WHERE workspace_id = ? AND idempotency_key = ?')
-      .bind(workspaceId, data.idempotencyKey)
-      .first<WebsiteEnquiryRow>();
+  const keyReplay = async (audit = true): Promise<Response | null> => {
+    if (!data.idempotencyKey) return null;
+    // New writes never populate the legacy workspace-wide unique column.
+    // Historical keys remain valid only in their original intake channel.
+    const existing = await env.DB.prepare(`SELECT e.*, k.request_hash FROM website_enquiry_intake_keys k
+      JOIN website_enquiries e ON e.workspace_id = k.workspace_id AND e.id = k.enquiry_id
+      WHERE k.workspace_id = ? AND k.intake_channel = ? AND k.idempotency_key = ?`)
+      .bind(workspaceId, intakeChannel, data.idempotencyKey).first<WebsiteEnquiryRow & { request_hash?: string }>()
+      ?? await env.DB.prepare(`SELECT * FROM website_enquiries
+        WHERE workspace_id = ? AND intake_channel = ? AND idempotency_key = ?`)
+        .bind(workspaceId, intakeChannel, data.idempotencyKey).first<WebsiteEnquiryRow & { request_hash?: string }>();
+    if (!existing) return null;
 
-    if (existingByKey) {
-      if (existingByKey.dedup_fingerprint !== dedupFingerprint) {
-        return createProblemResponse(
-          409,
-          'IDEMPOTENCY_KEY_REUSED',
-          'idempotency-key-reused',
-          'Conflict',
-          'Idempotency key was already used for a different enquiry payload.',
-          requestId
-        );
-      }
-      await recordAuditEvent(env.DB, {
-        workspaceId,
-        enquiryId: existingByKey.id,
-        eventType: 'INTAKE_DUPLICATE_REPLAYED',
-        actorUserId: options.actorUserId,
-        requestId,
-        details: { reason: 'idempotency_key' },
-      });
-      return jsonReply(duplicatePayload(existingByKey), requestId, 200);
+    if ((existing.request_hash ?? await requestHash(existing)) !== payloadHash) {
+      return createProblemResponse(
+        409, 'IDEMPOTENCY_KEY_REUSED', 'idempotency-key-reused', 'Conflict',
+        'Idempotency key was already used for a different enquiry payload.', requestId
+      );
     }
-  }
-
-  const recentDuplicate = await env.DB
-    .prepare(
-      `SELECT * FROM website_enquiries
-       WHERE workspace_id = ? AND dedup_fingerprint = ? AND status = 'PENDING_REVIEW'
-         AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')
-       ORDER BY created_at DESC LIMIT 1`
-    )
-    .bind(workspaceId, dedupFingerprint)
-    .first<WebsiteEnquiryRow>();
-
-  if (recentDuplicate) {
-    await recordAuditEvent(env.DB, {
+    if (audit) await recordAuditEvent(env.DB, {
       workspaceId,
-      enquiryId: recentDuplicate.id,
+      enquiryId: existing.id,
       eventType: 'INTAKE_DUPLICATE_REPLAYED',
       actorUserId: options.actorUserId,
       requestId,
-      details: { reason: 'recent_fingerprint' },
+      details: { reason: 'idempotency_key' },
     });
-    return jsonReply(duplicatePayload(recentDuplicate), requestId, 200);
-  }
+    const { request_hash: _requestHash, ...enquiry } = existing;
+    return duplicate(enquiry);
+  };
+
+  const existingReceipt = await keyReplay();
+  if (existingReceipt) return existingReceipt;
 
   const matchedCustomerId = await findMatchingCustomerId(env.DB, workspaceId, data.email, data.phone);
   const id = `ENQ-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
   const now = new Date().toISOString();
 
-  try {
-    await env.DB
-      .prepare(
-        `INSERT INTO website_enquiries (
-          id, workspace_id, source_website, customer_name, email, phone,
-          site_address, service_requested, notes, status, intake_channel,
-          idempotency_key, dedup_fingerprint, matched_customer_id,
-          acknowledgement_status, created_by_user_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', ?, ?, ?, ?, 'PENDING', ?, ?, ?)`
-      )
-      .bind(
-        id,
-        workspaceId,
-        data.sourceWebsite,
-        data.customerName,
-        data.email,
-        data.phone,
-        data.siteAddress,
-        data.serviceRequested,
-        data.notes,
-        options.intakeChannel,
-        data.idempotencyKey,
-        dedupFingerprint,
-        matchedCustomerId,
-        options.actorUserId,
-        now,
-        now
-      )
-      .run();
-  } catch (err) {
-    if (data.idempotencyKey && err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
-      const raced = await env.DB
-        .prepare('SELECT * FROM website_enquiries WHERE workspace_id = ? AND idempotency_key = ?')
-        .bind(workspaceId, data.idempotencyKey)
-        .first<WebsiteEnquiryRow>();
-      if (raced) {
-        if (raced.dedup_fingerprint !== dedupFingerprint) {
-          return createProblemResponse(
-            409,
-            'IDEMPOTENCY_KEY_REUSED',
-            'idempotency-key-reused',
-            'Conflict',
-            'Idempotency key was already used for a different enquiry payload.',
-            requestId
-          );
-        }
-        await recordAuditEvent(env.DB, {
-          workspaceId,
-          enquiryId: raced.id,
-          eventType: 'INTAKE_DUPLICATE_REPLAYED',
-          actorUserId: options.actorUserId,
-          requestId,
-          details: { reason: 'idempotency_key_race' },
-        });
-        return jsonReply(duplicatePayload(raced), requestId, 200);
-      }
+  const recent = `workspace_id = ? AND dedup_fingerprint = ? AND status = 'PENDING_REVIEW'
+    AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')`;
+  const scope = [workspaceId, dedupFingerprint] as const;
+  const keyBindings = [workspaceId, intakeChannel, data.idempotencyKey] as const;
+  const insertEnquiry = env.DB
+    .prepare(
+      `INSERT INTO website_enquiries (
+        id, workspace_id, source_website, customer_name, email, phone,
+        site_address, service_requested, notes, status, intake_channel,
+        idempotency_key, dedup_fingerprint, matched_customer_id,
+        acknowledgement_status, created_by_user_id, created_at, updated_at
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_REVIEW', ?, NULL, ?, ?, 'PENDING', ?, ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM website_enquiries WHERE ${recent})
+        AND NOT EXISTS (SELECT 1 FROM website_enquiry_intake_keys
+                        WHERE workspace_id = ? AND intake_channel = ? AND idempotency_key = ?)
+        ${staffAuth ? `AND ${ALLOWED_STAFF_SQL}` : ''}`
+    )
+    .bind(
+      id,
+      workspaceId,
+      data.sourceWebsite,
+      data.customerName,
+      data.email,
+      data.phone,
+      data.siteAddress,
+      data.serviceRequested,
+      data.notes,
+      intakeChannel,
+      dedupFingerprint,
+      matchedCustomerId,
+      actorUserId,
+      now,
+      now,
+      ...scope, ...keyBindings, ...(staffAuth ? staffBindings(workspaceId, staffAuth) : []),
+    );
+  const writes = [insertEnquiry, prepareAuditEvent(env.DB, {
+      workspaceId,
+      enquiryId: id,
+      eventType: 'INTAKE_CREATED',
+      actorUserId: options.actorUserId,
+      requestId,
+      details: { intake_channel: options.intakeChannel, source_website: data.sourceWebsite },
+    }, true), env.DB.prepare(`INSERT INTO website_enquiry_acknowledgement_operations (workspace_id, enquiry_id, state)
+      SELECT workspace_id, id, 'QUEUED' FROM website_enquiries WHERE workspace_id = ? AND id = ? AND changes() = 1`)
+    .bind(workspaceId, id)];
+  if (data.idempotencyKey) {
+    // The selected enquiry and its accepted alternate key are bound before another transaction
+    // can dismiss or convert the winner. An existing scoped key is never replaced.
+    writes.push(env.DB.prepare(`INSERT INTO website_enquiry_intake_keys
+      (workspace_id, intake_channel, idempotency_key, enquiry_id, request_hash)
+      SELECT ?, ?, ?, id, ? FROM website_enquiries
+      WHERE workspace_id = ? AND (id = ? OR (${recent}))
+        ${staffAuth ? `AND ${ALLOWED_STAFF_SQL}` : ''}
+      ORDER BY (id = ?) DESC, created_at DESC, id DESC LIMIT 1
+      ON CONFLICT(workspace_id, intake_channel, idempotency_key) DO NOTHING`)
+      .bind(...keyBindings, payloadHash, workspaceId, id, ...scope,
+        ...(staffAuth ? staffBindings(workspaceId, staffAuth) : []), id));
+    writes.push(env.DB.prepare(`INSERT INTO website_enquiry_audit_events
+      (id, workspace_id, enquiry_id, event_type, actor_user_id, request_id, details_json)
+      SELECT ?, workspace_id, enquiry_id, 'INTAKE_DUPLICATE_REPLAYED', ?, ?, ?
+      FROM website_enquiry_intake_keys WHERE workspace_id = ? AND intake_channel = ? AND idempotency_key = ?
+        AND enquiry_id <> ? AND changes() = 1`)
+      .bind(`eaud_${crypto.randomUUID()}`, actorUserId, requestId, '{"reason":"recent_fingerprint"}', ...keyBindings, id));
+  }
+  writes.push(env.DB.prepare(`SELECT * FROM website_enquiries WHERE workspace_id = ? AND (id = ? OR (${recent}))
+    ${staffAuth ? `AND ${ALLOWED_STAFF_SQL}` : ''} ORDER BY (id = ?) DESC, created_at DESC, id DESC LIMIT 1`)
+    .bind(workspaceId, id, ...scope, ...(staffAuth ? staffBindings(workspaceId, staffAuth) : []), id));
+  const results = await env.DB.batch<WebsiteEnquiryRow>(writes);
+  const winner = results.at(-1)?.results[0];
+
+  if (results[0].meta.changes === 0) {
+    if (data.idempotencyKey) {
+      const replay = await keyReplay(results[3].meta.changes !== 1);
+      if (replay) return replay;
     }
-    throw err;
+    if (!winner) {
+      return createProblemResponse(409, 'INTAKE_UNCONFIRMED', 'conflict', 'Conflict',
+        'The matching enquiry could not be confirmed. Retry with the same idempotency key.', requestId);
+    }
+    await recordAuditEvent(env.DB, {
+      workspaceId,
+      enquiryId: winner.id,
+      eventType: 'INTAKE_DUPLICATE_REPLAYED',
+      actorUserId: options.actorUserId,
+      requestId,
+      details: { reason: 'recent_fingerprint' },
+    });
+    return duplicate(winner);
   }
 
-  await recordAuditEvent(env.DB, {
-    workspaceId,
-    enquiryId: id,
-    eventType: 'INTAKE_CREATED',
-    actorUserId: options.actorUserId,
-    requestId,
-    details: { intake_channel: options.intakeChannel, source_website: data.sourceWebsite },
-  });
-
-  const created = await env.DB
-    .prepare('SELECT * FROM website_enquiries WHERE workspace_id = ? AND id = ?')
-    .bind(workspaceId, id)
-    .first<WebsiteEnquiryRow>();
-
-  const ackResult = created
-    ? await dispatchAcknowledgementEmail(env.DB, env, created, requestId, options.emailHook)
-    : null;
+  if (!winner || winner.id !== id) throw new Error('Created enquiry could not be read');
+  const enquiry = await advanceAcknowledgement(env, winner, requestId, emailHook, staffAuth);
+  const state = enquiry.acknowledgement_operation_state;
 
   return jsonReply(
     {
-      enquiry: ackResult?.enquiry ?? null,
-      ...(ackResult ? { acknowledgement_outcome: ackResult.outcome } : {}),
+      enquiry: intakeChannel === 'PUBLIC_FORM' ? toPublicEnquiryReceipt(enquiry) : enquiry,
+      ...(state && state !== 'QUEUED' && state !== 'CLAIMED' ? { acknowledgement_outcome: state } : {}),
       deduplicated: false,
     },
     requestId,
@@ -691,7 +838,7 @@ export async function handlePublicEnquiryIntake(
   request: Request,
   env: EnquiriesEnv,
   requestId: string,
-  emailHook: EnquiryEmailHook = defaultSandboxEmailHook
+  emailHook?: EnquiryEmailHook
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return createProblemResponse(
@@ -707,17 +854,44 @@ export async function handlePublicEnquiryIntake(
     );
   }
 
-  if (env.ENQUIRY_INTAKE_TOKEN) {
-    const provided = request.headers.get('X-Enquiry-Intake-Token') ?? '';
-    if (!provided || !constantTimeEqual(provided, env.ENQUIRY_INTAKE_TOKEN)) {
-      return authenticationRequiredResponse('Valid enquiry intake token is required', requestId);
+  const identities = [
+    {workspace:'solarcell',token:env.ENQUIRY_INTAKE_TOKEN_SOLARCELL},
+    {workspace:'smart_home',token:env.ENQUIRY_INTAKE_TOKEN_SMART_HOME},
+    {workspace:'cctv',token:env.ENQUIRY_INTAKE_TOKEN_CCTV},
+  ];
+  const provided = request.headers.get('X-Enquiry-Intake-Token') ?? '';
+  const configured = identities.some(identity => Boolean(identity.token));
+  let authorizedWorkspace: string | undefined;
+  let parsedBody: unknown;
+  if (configured || env.ENVIRONMENT !== 'test') {
+    const matches=identities.filter(identity=>Boolean(identity.token) && Boolean(provided) && constantTimeEqual(provided,identity.token!));
+    if (matches.length !== 1) return authenticationRequiredResponse('Valid enquiry intake identity is required',requestId);
+    authorizedWorkspace=matches[0].workspace;
+    const read = await readBoundedJsonBody(request, requestId);
+    if (!read.ok) return read.response;
+    const raw = read.data;
+    parsedBody = raw;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return validationErrorResponse('Enquiry payload must be a JSON object.',[],requestId);
+    const body=raw as Record<string,unknown>;
+    for (const key of ['workspace_id','brand_id']) {
+      if (typeof body[key] === 'string' && body[key].trim() && (await resolveWorkspaceId(env.DB,body[key].trim())) !== authorizedWorkspace) return accessDeniedResponse('Intake identity is not authorized for this workspace',requestId);
     }
+    if (typeof body.source_website === 'string') {
+      const source=body.source_website.trim().toLowerCase();
+      let hostname=source; try { hostname=new URL(source).hostname.toLowerCase(); } catch { /* A bare hostname is supported. */ }
+      const mapped=DOMAIN_WORKSPACE_MAP[hostname];
+      if (mapped && mapped !== authorizedWorkspace) return accessDeniedResponse('Intake identity is not authorized for this website',requestId);
+    }
+  } else if (env.ENQUIRY_INTAKE_TOKEN && (!provided || !constantTimeEqual(provided,env.ENQUIRY_INTAKE_TOKEN))) {
+    return authenticationRequiredResponse('Valid enquiry intake token is required',requestId);
   }
 
   return createEnquiryInternal(request, env, requestId, {
+    forcedWorkspaceId: authorizedWorkspace,
     intakeChannel: 'PUBLIC_FORM',
     actorUserId: null,
     emailHook,
+    parsedBody,
   });
 }
 
@@ -736,7 +910,7 @@ export async function handleEnquiries(
   action: string | undefined,
   requestId: string,
   authentication: AuthenticationService = productionAuthenticationService,
-  emailHook: EnquiryEmailHook = defaultSandboxEmailHook
+  emailHook?: EnquiryEmailHook
 ): Promise<Response> {
   const logger = new StructuredLogger(requestId, workspaceId);
   const access = await requireOfficeStaff(request, env, workspaceId, requestId, authentication);
@@ -747,6 +921,11 @@ export async function handleEnquiries(
   const { auth } = access;
 
   if (!enquiryId && !action && request.method === 'GET') {
+    const operationsReady = await tableExists(env.DB, 'website_enquiry_acknowledgement_operations');
+    const enquiriesSource = operationsReady
+      ? `SELECT e.*, a.state AS acknowledgement_operation_state FROM website_enquiries e
+         LEFT JOIN website_enquiry_acknowledgement_operations a ON a.workspace_id = e.workspace_id AND a.enquiry_id = e.id`
+      : 'SELECT e.* FROM website_enquiries e';
     const statusFilter = new URL(request.url).searchParams.get('status');
     const validFilter = statusFilter && ['PENDING_REVIEW', 'CONVERTED_TO_JOB', 'DISMISSED', 'SPAM_BLOCKED'].includes(statusFilter)
       ? statusFilter
@@ -755,7 +934,7 @@ export async function handleEnquiries(
     const rows = validFilter
       ? await env.DB
           .prepare(
-            `SELECT * FROM website_enquiries e
+            `${enquiriesSource}
              WHERE e.workspace_id = ? AND e.status = ? AND ${ALLOWED_STAFF_SQL}
              ORDER BY e.created_at DESC, e.id`
           )
@@ -763,7 +942,7 @@ export async function handleEnquiries(
           .all<WebsiteEnquiryRow>()
       : await env.DB
           .prepare(
-            `SELECT * FROM website_enquiries e
+            `${enquiriesSource}
              WHERE e.workspace_id = ? AND ${ALLOWED_STAFF_SQL}
              ORDER BY e.created_at DESC, e.id`
           )
@@ -803,7 +982,20 @@ export async function handleEnquiries(
       intakeChannel: 'STAFF_MANUAL',
       actorUserId: auth.userId,
       emailHook,
+      staffAuth: auth,
     });
+  }
+
+  if (enquiryId && action === 'check-acknowledgement' && request.method === 'POST') {
+    if (!await tableExists(env.DB, 'website_enquiry_acknowledgement_operations')) {
+      return createProblemResponse(503, 'ENQUIRY_STORAGE_NOT_READY', 'unavailable', 'Service Unavailable',
+        'Durable acknowledgement storage is unavailable.', requestId);
+    }
+    const enquiry = await env.DB.prepare(`SELECT * FROM website_enquiries
+      WHERE workspace_id = ? AND id = ? AND ${ALLOWED_STAFF_SQL}`)
+      .bind(workspaceId, enquiryId, ...staffBindings(workspaceId, auth)).first<WebsiteEnquiryRow>();
+    if (!enquiry) return resourceNotFoundResponse('Enquiry not found in this workspace.', requestId);
+    return jsonReply({ enquiry: await advanceAcknowledgement(env, enquiry, requestId, emailHook, auth) }, requestId);
   }
 
   if (enquiryId && action === 'convert' && request.method === 'POST') {
@@ -832,18 +1024,9 @@ async function handleConvertEnquiry(
   auth: AuthContext,
   requestId: string
 ): Promise<Response> {
-  let raw: unknown = {};
-  const contentLength = request.headers.get('Content-Length');
-  if (contentLength !== '0') {
-    const text = await request.text();
-    if (text.trim().length > 0) {
-      try {
-        raw = JSON.parse(text);
-      } catch {
-        return validationErrorResponse('Invalid JSON payload.', [], requestId);
-      }
-    }
-  }
+  const read = await readBoundedJsonBody(request, requestId, true);
+  if (!read.ok) return read.response;
+  const raw = read.data;
 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return validationErrorResponse('Conversion payload must be a JSON object.', [], requestId);
@@ -1099,6 +1282,20 @@ async function handleConvertEnquiry(
       )
   );
 
+  const updateIndex = batchStatements.length - 1;
+  batchStatements.push(prepareAuditEvent(db, {
+    workspaceId,
+    enquiryId,
+    eventType: 'ENQUIRY_CONVERTED',
+    actorUserId: auth.userId,
+    requestId,
+    details: {
+      customer_mode: customerMode,
+      matched_customer_id: resolvedCustomerId,
+      converted_job_id: convertedJobId,
+      converted_job_type_id: jt.id,
+    },
+  }, true));
   let batchResults;
   try {
     batchResults = await db.batch(batchStatements);
@@ -1117,7 +1314,7 @@ async function handleConvertEnquiry(
     throw err;
   }
 
-  const updateMeta = batchResults[batchResults.length - 1]?.meta;
+  const updateMeta = batchResults[updateIndex]?.meta;
   const updated =
     updateMeta && updateMeta.changes > 0
       ? await db
@@ -1136,20 +1333,6 @@ async function handleConvertEnquiry(
       requestId
     );
   }
-
-  await recordAuditEvent(db, {
-    workspaceId,
-    enquiryId,
-    eventType: 'ENQUIRY_CONVERTED',
-    actorUserId: auth.userId,
-    requestId,
-    details: {
-      customer_mode: customerMode,
-      matched_customer_id: resolvedCustomerId,
-      converted_job_id: convertedJobId,
-      converted_job_type_id: jt.id,
-    },
-  });
 
   return jsonReply(
     {
@@ -1189,30 +1372,32 @@ async function handleDismissEnquiry(
   }
 
   const now = new Date().toISOString();
-  const updated = await db
+  const dismiss = db
     .prepare(
       `UPDATE website_enquiries
        SET status = 'DISMISSED',
            reviewed_by_user_id = ?,
            reviewed_at = ?,
            updated_at = ?
-       WHERE workspace_id = ? AND id = ? AND status = 'PENDING_REVIEW' AND ${ALLOWED_STAFF_SQL}
-       RETURNING *`
+       WHERE workspace_id = ? AND id = ? AND status = 'PENDING_REVIEW' AND ${ALLOWED_STAFF_SQL}`
     )
-    .bind(auth.userId, now, now, workspaceId, enquiryId, ...staffBindings(workspaceId, auth))
-    .first<WebsiteEnquiryRow>();
+    .bind(auth.userId, now, now, workspaceId, enquiryId, ...staffBindings(workspaceId, auth));
+  const [transition, , result] = await db.batch<WebsiteEnquiryRow>([
+    dismiss,
+    prepareAuditEvent(db, {
+      workspaceId,
+      enquiryId,
+      eventType: 'ENQUIRY_DISMISSED',
+      actorUserId: auth.userId,
+      requestId,
+    }, true),
+    db.prepare('SELECT * FROM website_enquiries WHERE workspace_id = ? AND id = ?').bind(workspaceId, enquiryId),
+  ]);
+  const updated = transition.meta.changes === 1 ? result.results[0] : undefined;
 
   if (!updated) {
     return createProblemResponse(409, 'CONFLICT', 'conflict', 'Conflict', 'Enquiry was already processed.', requestId);
   }
-
-  await recordAuditEvent(db, {
-    workspaceId,
-    enquiryId,
-    eventType: 'ENQUIRY_DISMISSED',
-    actorUserId: auth.userId,
-    requestId,
-  });
 
   return jsonReply({ enquiry: updated }, requestId, 200);
 }

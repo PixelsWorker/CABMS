@@ -5,6 +5,7 @@ import {applicableFormAnswers} from '../../../contracts/applicableFormAnswers.ts
 import {photoDigest} from '../../modules/compliance/photoEvidence.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
 import {currentMembership} from './complianceJobs.ts';
+import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
 
 const intent='I confirm the saved answers and linked evidence for this form occurrence.';
 const revision='cabms-form-attestation-v1';
@@ -56,7 +57,7 @@ async function fieldsFor(env:Env,workspace:string,form:string):Promise<Field[]>{
     validation:JSON.parse(f.validation_json),visible_when:f.visible_when_json?JSON.parse(f.visible_when_json):undefined,autofill_source:f.autofill_source||undefined}));
 }
 
-export async function handleSignComplete(request:Request,env:Env,authService:AuthenticationService,requestId:string,match:RegExpExecArray){
+export async function handleSignComplete(request:Request,env:Env,authService:AuthenticationService,requestId:string,match:RegExpExecArray,clock=Date.now){
   const [,workspace,job,encoded]=match;
   const slot=encoded?decodeURIComponent(encoded):null;
   const action=slot?'SIGN':'COMPLETE';
@@ -235,6 +236,14 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
           AND EXISTS(SELECT 1 FROM compliance_operations WHERE id=?)`)
         .bind(auth.userId,op,workspace,job,op));
     }
+  }
+  if (!slot && await communicationStorageReady(env.DB)) {
+    const now = clock();
+    writes.push(...cancelQueuedReminders(env.DB, workspace, job, now,
+      "EXISTS (SELECT 1 FROM compliance_jobs WHERE workspace_id=? AND id=? AND operation_id=? AND status='COMPLETED')",
+      [workspace, job, op]));
+    const review = await prepareCommunication(env, { workspace, job, kind: 'REVIEW', actor: auth.userId, now, completionId: op });
+    if (review) writes.push(...review.statements);
   }
   const condition=slot?' AND '+grant:'';
   const operation=env.DB.prepare(`INSERT INTO compliance_operations SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 ${access}

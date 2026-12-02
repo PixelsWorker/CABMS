@@ -280,11 +280,17 @@ export async function handleTemplatesRoute(
       let body: any;
       try { body = await request.json(); } catch { return validationErrorResponse('Invalid JSON', [], requestId); }
       if (body && typeof body === 'object' && !Array.isArray(body)) {
+        if (body.sampleData !== undefined) {
+          if (!body.sampleData || typeof body.sampleData !== 'object' || Array.isArray(body.sampleData) ||
+              Object.values(body.sampleData).some(v => typeof v !== 'string')) {
+            return validationErrorResponse('sampleData must be a map of string values', [], requestId);
+          }
+        }
         options = {
           revisionId: typeof body.revisionId === 'string' ? body.revisionId : undefined,
           content: typeof body.content === 'string' ? body.content : undefined,
           dynamicFields: body.dynamicFields && typeof body.dynamicFields === 'object' && !Array.isArray(body.dynamicFields) ? body.dynamicFields : undefined,
-          sampleData: body.sampleData && typeof body.sampleData === 'object' && !Array.isArray(body.sampleData) ? body.sampleData : undefined,
+          sampleData: body.sampleData as Record<string, string> | undefined,
         };
       }
     }
@@ -443,8 +449,11 @@ export async function handleTemplatesRoute(
   if (request.method === 'POST' && templateId && subAction === 'revisions' && !subId) {
     let input: any;
     try { input = await request.json(); } catch { return validationErrorResponse('Invalid JSON', [], requestId); }
-    if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.content !== 'string' || !input.content.trim() || input.content.length > 100000) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.content !== 'string' || !input.content.trim()) {
       return validationErrorResponse('Content is required', [], requestId);
+    }
+    if (input.content.length > 100000) {
+      return validationErrorResponse('Content must not exceed 100000 characters', [], requestId);
     }
     const opts = parseDraftOptions(input);
     if (opts.rawMappingStatus !== undefined && !VALID_MAPPING_STATUSES.includes(String(opts.rawMappingStatus) as MappingStatusValue)) {

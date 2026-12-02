@@ -8,6 +8,7 @@ type TestEnv = Env & {
   TEST_PUBLIC_JWKS: string;
   TEST_RUN_ID: string;
   TEST_SETUP_SECRET: string;
+  TEST_COMMUNICATION_TIME?: string;
 };
 // One immutable service per local workerd isolate. A new run requires a new isolate.
 let service: { runId: string; jwks: string; worker: ReturnType<typeof createWorker> } | undefined;
@@ -30,7 +31,8 @@ export default {
         }
         throw new Error('Unexpected test identity transport request');
       };
-      current = { runId: env.TEST_RUN_ID, jwks, worker: createWorker(createAuthenticationService(transport)) };
+      const clock = env.TEST_COMMUNICATION_TIME ? () => Date.parse(env.TEST_COMMUNICATION_TIME!) : Date.now;
+      current = { runId: env.TEST_RUN_ID, jwks, worker: createWorker(createAuthenticationService(transport), clock) };
       service = current;
     }
 

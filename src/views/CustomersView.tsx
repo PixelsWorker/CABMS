@@ -59,7 +59,7 @@ function mapApiCustomer(row: ApiCustomerRecord): Customer {
     phone: row.phone,
     billingAddress: row.billing_address,
     brandAffiliations: row.brand_affiliations as BrandId[],
-    syncStatus: row.sync_status === 'PENDING' ? 'UNCERTAIN' : row.sync_status,
+    syncStatus: row.sync_status === 'PENDING' ? 'PENDING_WRITE' : row.sync_status,
     notes: row.notes ?? undefined,
     createdAt: row.created_at,
     isRecoverableDraft: row.is_recoverable_draft,
@@ -98,8 +98,12 @@ export const CustomersView: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [filterBrand, setFilterBrand] = useState<string>('all');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [pendingForceDistinct, setPendingForceDistinct] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [reconcileCustomerTarget, setReconcileCustomerTarget] = useState<Customer | null>(null);
+  const [investigationTarget, setInvestigationTarget] = useState<Customer | null>(null);
+  const [customerInvestigations, setCustomerInvestigations] = useState<{customer_status:string;operations:Array<{id:string;operation:string;outcome:string;created_at:string}>;investigations:Array<{id:string;sync_log_id:string;outcome:string;evidence_reference:string;created_at:string}>}|null>(null);
+  const [customerCaseReference, setCustomerCaseReference] = useState('');
 
   // New Customer Form State
   const [newCustName, setNewCustName] = useState('');
@@ -223,6 +227,7 @@ export const CustomersView: React.FC = () => {
     setNewCustPhone('');
     setNewCustAddress('');
     setNewCustNotes('');
+    setPendingForceDistinct(false);
   };
 
   const handleFormSubmit = (e: React.FormEvent, forceDistinct = false) => {
@@ -237,6 +242,27 @@ export const CustomersView: React.FC = () => {
         setApiBusy(true);
         setApiError(null);
         try {
+          const payload = {
+            name: newCustName.trim(),
+            contact_person: (newCustContact || newCustName).trim(),
+            email: newCustEmail.trim(),
+            phone: rawPhone,
+            billing_address: newCustAddress.trim(),
+            brand_affiliations: effectiveBrands,
+            notes: newCustNotes.trim() || undefined,
+            simulated_outcome: simOutcome,
+            force_distinct: forceDistinct,
+          };
+          const storageKey=`cabms:customer-create:${workspaceId}:${session.profile!.user.id}`;
+          const saved=window.sessionStorage.getItem(storageKey);
+          let pending:{id:string;payload:typeof payload};
+          if (saved) {
+            pending=JSON.parse(saved) as typeof pending;
+            if (!pending.id || JSON.stringify(pending.payload)!==JSON.stringify(payload)) throw new Error('A different customer creation is pending. Restore its original details and check the outcome before creating another.');
+          } else {
+            pending={id:crypto.randomUUID(),payload};
+            window.sessionStorage.setItem(storageKey,JSON.stringify(pending));
+          }
           const token = await session.token();
           const res = await fetch(
             buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers`),
@@ -245,23 +271,15 @@ export const CustomersView: React.FC = () => {
               headers: {
                 Authorization: `Bearer ${token}`,
                 'Content-Type': 'application/json',
-                'Idempotency-Key': `ui-create-${workspaceId}-${newCustEmail.trim().toLowerCase()}-${forceDistinct ? 'distinct' : 'std'}-${Date.now()}`,
+                'Idempotency-Key': pending.id,
               },
-              body: JSON.stringify({
-                name: newCustName.trim(),
-                contact_person: (newCustContact || newCustName).trim(),
-                email: newCustEmail.trim(),
-                phone: rawPhone || '0400 000 000',
-                billing_address: newCustAddress.trim() || '[Fictional] Gold Coast QLD',
-                brand_affiliations: effectiveBrands,
-                notes: newCustNotes.trim() || undefined,
-                simulated_outcome: simOutcome,
-                force_distinct: forceDistinct,
-              }),
+              body: JSON.stringify(pending.payload),
             }
           );
 
-          if (res.status === 409) {
+          const problem = !res.ok ? (await res.clone().json().catch(() => ({}))) as {code?:string;detail?:string} : null;
+          if (res.status === 422 || (res.status===409 && problem?.code==='DUPLICATE_CUSTOMER')) window.sessionStorage.removeItem(storageKey);
+          if (res.status === 409 && problem?.code === 'DUPLICATE_CUSTOMER') {
             const checkRes = await fetch(
               buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers/check-duplicate`),
               {
@@ -289,11 +307,11 @@ export const CustomersView: React.FC = () => {
           }
 
           if (!res.ok) {
-            const problem = (await res.json().catch(() => ({}))) as { detail?: string };
-            throw new Error(problem.detail || `Failed to save customer (HTTP ${res.status})`);
+            throw new Error(problem?.detail || `Failed to save customer (HTTP ${res.status})`);
           }
 
           const created = (await res.json()) as { customer: ApiCustomerRecord; myob_result?: { message?: string } };
+          window.sessionStorage.removeItem(storageKey);
           showDemoNotification(
             created.myob_result?.message || `[SANDBOX] Saved customer ${created.customer.name} (${created.customer.myob_customer_id}).`,
             created.customer.sync_status === 'SYNCED' ? 'success' : created.customer.sync_status === 'FAILED' ? 'error' : 'warning'
@@ -419,6 +437,9 @@ export const CustomersView: React.FC = () => {
       void (async () => {
         setApiBusy(true);
         try {
+          const storageKey=`cabms:customer-retry:${workspaceId}:${session.profile!.user.id}:${customerId}`;
+          let operationId=window.sessionStorage.getItem(storageKey);
+          if (!operationId) { operationId=crypto.randomUUID(); window.sessionStorage.setItem(storageKey,operationId); }
           const token = await session.token();
           const res = await fetch(
             buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers/${encodeURIComponent(customerId)}/retry-sync`),
@@ -427,7 +448,7 @@ export const CustomersView: React.FC = () => {
               headers: {
                 Authorization: `Bearer ${token}`,
                 'Content-Type': 'application/json',
-                'Idempotency-Key': `ui-retry-${customerId}-${Date.now()}`,
+                'Idempotency-Key': operationId,
               },
               body: JSON.stringify({ simulated_outcome: 'SUCCESS' }),
             }
@@ -436,7 +457,10 @@ export const CustomersView: React.FC = () => {
             const problem = (await res.json().catch(() => ({}))) as { detail?: string };
             throw new Error(problem.detail || `Retry failed (HTTP ${res.status})`);
           }
-          showDemoNotification(`[SANDBOX] Customer ${customerId} synced to MYOB Sandbox.`, 'success');
+          const result=await res.json() as {customer:ApiCustomerRecord;myob_result?:{message?:string}};
+          window.sessionStorage.removeItem(storageKey);
+          const status=result.customer.sync_status;
+          showDemoNotification(result.myob_result?.message || `[SANDBOX] Customer sync status: ${status}.`,status==='SYNCED'?'success':status==='FAILED'?'error':'warning');
           await loadCustomersFromApi();
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Retry sync failed');
@@ -447,6 +471,24 @@ export const CustomersView: React.FC = () => {
       return;
     }
     retryFailedCustomerSync(customerId);
+  };
+
+  const inspectCustomerOperation = async (customer:Customer, syncLogId?:string) => {
+    if (!session || !isPersistentMode) return;
+    setApiBusy(true); setApiError(null);
+    const base=buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers/${encodeURIComponent(customer.id)}/investigations`);
+    try {
+      const token=await session.token();
+      if(syncLogId) {
+        const response=await fetch(base,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({sync_log_id:syncLogId,evidence_reference:customerCaseReference.trim()})});
+        if(!response.ok) { const problem=await response.json().catch(()=>({})) as {detail?:string}; throw new Error(problem.detail || 'Unable to record the investigation'); }
+      }
+      const response=await fetch(base,{headers:{Authorization:`Bearer ${token}`}});
+      if(!response.ok) throw new Error('Unable to load customer investigations');
+      setCustomerInvestigations(await response.json() as NonNullable<typeof customerInvestigations>);
+      setInvestigationTarget(customer);
+    } catch(error) { setApiError(error instanceof Error ? error.message : 'Unable to load customer investigations'); }
+    finally { setApiBusy(false); }
   };
 
   const handleReconcile = (customerId: string, confirmSynced: boolean) => {
@@ -514,6 +556,18 @@ export const CustomersView: React.FC = () => {
             <button
               onClick={() => {
                 setNewCustBrands([activeBrandId]);
+                setPendingForceDistinct(false);
+                if (isPersistentMode && session?.profile) {
+                  const saved=window.sessionStorage.getItem(`cabms:customer-create:${workspaceId}:${session.profile.user.id}`);
+                  if (saved) {
+                    try {
+                      const p=(JSON.parse(saved) as {payload:{name:string;contact_person:string;email:string;phone:string;billing_address:string;brand_affiliations:BrandId[];notes?:string;simulated_outcome:'SUCCESS'|'FAILURE'|'UNCERTAIN';force_distinct:boolean}}).payload;
+                      setNewCustName(p.name); setNewCustContact(p.contact_person); setNewCustEmail(p.email); setNewCustPhone(p.phone);
+                      setNewCustAddress(p.billing_address); setNewCustBrands(p.brand_affiliations); setNewCustNotes(p.notes || ''); setSimOutcome(p.simulated_outcome); setPendingForceDistinct(p.force_distinct);
+                      setApiError('A previous customer creation is pending. Check the restored details and submit to retrieve its outcome.');
+                    } catch { setApiError('A previous customer operation requires investigation before another can be started.'); }
+                  }
+                }
                 setIsAddModalOpen(true);
               }}
               className="flex items-center space-x-1.5 px-3.5 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold rounded-lg transition shadow-md cursor-pointer"
@@ -530,7 +584,7 @@ export const CustomersView: React.FC = () => {
             <FontAwesomeIcon icon={faDatabase} className="w-4 h-4 text-emerald-400" />
             <span className="text-(--cabms-text-secondary)">Connection:</span>
             <strong className="text-(--cabms-text-primary) font-mono">
-              MYOB Business Sandbox — Synthetic Company File (No Live Credentials)
+              MYOB synthetic customer gateway
             </strong>
           </div>
           <div className="flex items-center space-x-2">
@@ -542,7 +596,7 @@ export const CustomersView: React.FC = () => {
                   : 'bg-red-950 text-red-400 border border-red-800'
               }`}
             >
-              {isPersistentMode ? 'SANDBOX_CONNECTED' : myobConnection.status}
+              {isPersistentMode ? 'Synthetic gateway active' : myobConnection.status}
             </span>
           </div>
         </div>
@@ -660,13 +714,14 @@ export const CustomersView: React.FC = () => {
                         {customer.syncStatus === 'SYNCED' && <FontAwesomeIcon icon={faCircleCheck} className="w-3 h-3" />}
                         {customer.syncStatus === 'FAILED' && <FontAwesomeIcon icon={faCircleXmark} className="w-3 h-3" />}
                         {customer.syncStatus === 'UNCERTAIN' && <FontAwesomeIcon icon={faTriangleExclamation} className="w-3 h-3" />}
-                        <span>{customer.syncStatus}</span>
+                        <span>{customer.syncStatus === 'PENDING_WRITE' ? 'PENDING — outcome unknown' : customer.syncStatus}</span>
                       </span>
                     </td>
                     <td className="p-3 text-right space-x-1.5">
                       <button
                         type="button"
                         onClick={() => openEditModal(customer)}
+                        disabled={customer.syncStatus === 'PENDING_WRITE'}
                         className="px-2 py-1 cabms-surface-subtle hover:bg-slate-700 border cabms-border text-(--cabms-text-secondary) rounded text-[11px] font-semibold cursor-pointer"
                       >
                         <FontAwesomeIcon icon={faPenToSquare} className="w-3 h-3 mr-1" />
@@ -689,8 +744,11 @@ export const CustomersView: React.FC = () => {
                           onClick={() => setReconcileCustomerTarget(customer)}
                           className="px-2.5 py-1 bg-amber-900/60 hover:bg-amber-800 border border-amber-700 text-amber-200 rounded text-[11px] font-semibold cursor-pointer"
                         >
-                          Reconcile Draft
+                          {isPersistentMode ? 'Simulate Reconciliation' : 'Reconcile Draft'}
                         </button>
+                      )}
+                      {isPersistentMode && customer.syncStatus === 'PENDING_WRITE' && (sessionRole === 'owner_admin' || sessionRole === 'super_admin') && (
+                        <button type="button" disabled={apiBusy} onClick={()=>void inspectCustomerOperation(customer)} className="px-2.5 py-1 bg-amber-900/60 text-amber-200 rounded text-[11px] font-semibold disabled:opacity-50">Investigate Pending Sync</button>
                       )}
                     </td>
                   </tr>
@@ -702,6 +760,20 @@ export const CustomersView: React.FC = () => {
       </div>
 
       {/* New Customer Write-Through Modal */}
+      {investigationTarget && customerInvestigations && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4" data-testid="customer-investigation-modal">
+          <div className="cabms-card max-w-lg w-full p-6 space-y-3">
+            <h3 className="font-bold">Investigate pending customer sync</h3>
+            <p className="text-xs">The pending outcome is unknown. These are uncertain sync logs; the application cannot yet prove which log owns the pending claim. Recording an investigation does not retry or resolve it. Enter a non-secret case ID such as CASE-EXAMPLE-123.</p>
+            {apiError && <p className="text-xs text-red-300" role="alert">{apiError}</p>}
+            <input value={customerCaseReference} onChange={e=>setCustomerCaseReference(e.target.value)} placeholder="CASE-EXAMPLE-123" className="w-full cabms-input rounded p-2 text-xs" />
+            {customerInvestigations.operations.map(op=><div key={op.id} className="text-xs space-y-1"><div>{op.operation}: {op.outcome} ({op.created_at})</div>
+              <button type="button" disabled={apiBusy || !customerCaseReference.trim()} onClick={()=>void inspectCustomerOperation(investigationTarget,op.id)} className="text-sky-300 underline disabled:opacity-50">Record unresolved investigation</button></div>)}
+            {customerInvestigations.investigations.map(item=><div key={item.id} className="text-xs text-slate-400">{item.created_at}: {item.outcome} — {item.evidence_reference}</div>)}
+            <button type="button" onClick={()=>{setInvestigationTarget(null);setCustomerInvestigations(null);setCustomerCaseReference('')}} className="text-xs underline">Close</button>
+          </div>
+        </div>
+      )}
       {isAddModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="cabms-card max-w-lg w-full p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
@@ -714,7 +786,7 @@ export const CustomersView: React.FC = () => {
               New customer records are written to the synthetic MYOB Sandbox company file. Test deterministic outcomes below.
             </p>
 
-            <form onSubmit={e => handleFormSubmit(e, false)} className="space-y-3 text-xs">
+            <form onSubmit={e => handleFormSubmit(e, pendingForceDistinct)} className="space-y-3 text-xs">
               <div>
                 <label className="text-(--cabms-text-secondary) block font-semibold mb-1">Customer / Business Name</label>
                 <input

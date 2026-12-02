@@ -29,27 +29,10 @@ export interface PublicQuotationLineItem {
   total: number;
 }
 
-export interface PublicQuotationFollowUp {
-  id: string;
-  stage: 'STAGE_1_COURTESY' | 'STAGE_2_EXPIRY';
-  scheduled_date: string;
-  status: 'SCHEDULED' | 'SENT' | 'CANCELLED';
-  channel: string;
-}
-
-export interface PublicQuotationEvent {
-  id: string;
-  event_type: string;
-  details: Record<string, unknown> | null;
-  created_at: string;
-}
-
 export interface PublicQuotationRecord {
   id: string;
-  workspace_id: string;
   job_id: string;
   brand_id: string;
-  external_myob_ref: string | null;
   title: string;
   subtotal: number;
   gst: number;
@@ -65,10 +48,8 @@ export interface PublicQuotationRecord {
   refused_at: string | null;
   refusal_reason: string | null;
   revoked_at: string | null;
-  revocation_reason: string | null;
   line_items: PublicQuotationLineItem[];
-  follow_ups: PublicQuotationFollowUp[];
-  events: PublicQuotationEvent[];
+  simulated_delivery: boolean;
 }
 
 interface ProblemPayload {
@@ -105,7 +86,7 @@ function describeNonActionableStatus(quote: PublicQuotationRecord): {
     case 'REVOKED':
       return {
         heading: 'Quotation Link Revoked',
-        detail: quote.revocation_reason || 'This quotation link has been revoked by the office.',
+        detail: 'This quotation link has been revoked by the office.',
         tone: 'danger',
       };
     case 'SUPERSEDED':
@@ -137,6 +118,10 @@ export interface PublicQuotationPortalProps {
 
 export const PublicQuotationPortal: React.FC<PublicQuotationPortalProps> = ({ token }) => {
   const trimmedToken = token.trim();
+  return <QuotationTokenSession key={trimmedToken} trimmedToken={trimmedToken} />;
+};
+
+function QuotationTokenSession({ trimmedToken }: { trimmedToken: string }) {
   const [quote, setQuote] = useState<PublicQuotationRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<{ heading: string; detail: string; code?: string } | null>(null);
@@ -342,17 +327,10 @@ export const PublicQuotationPortal: React.FC<PublicQuotationPortalProps> = ({ to
   };
 
   const brandName = quote
-    ? BRAND_DISPLAY_NAMES[quote.brand_id] || BRAND_DISPLAY_NAMES[quote.workspace_id] || quote.brand_id
+    ? BRAND_DISPLAY_NAMES[quote.brand_id] || quote.brand_id
     : 'CABMS Quotation Portal';
 
-  const hasSimulatedChannel = Boolean(
-    quote &&
-      (quote.follow_ups.some(f => f.channel === 'EMAIL_SIMULATED') ||
-        quote.events.some(e => {
-          const transport = typeof e.details?.transport === 'string' ? e.details.transport : '';
-          return transport.toLowerCase().includes('sandbox') || transport.toLowerCase().includes('simulated');
-        }))
-  );
+  const hasSimulatedChannel = quote?.simulated_delivery === true;
 
   const terminalInfo = quote && quote.acceptance_status !== 'SENT' ? describeNonActionableStatus(quote) : null;
 
@@ -413,7 +391,7 @@ export const PublicQuotationPortal: React.FC<PublicQuotationPortalProps> = ({ to
               <div className="sm:text-right">
                 <div className="text-xs text-(--cabms-text-secondary)">Formal Quotation</div>
                 <div className="font-mono text-sm font-bold text-sky-400">
-                  {quote.external_myob_ref || quote.id}
+                  {quote.id}
                 </div>
                 <div className="text-[11px] text-(--cabms-text-secondary) mt-0.5">
                   Work Order: {quote.job_id}
@@ -624,4 +602,4 @@ export const PublicQuotationPortal: React.FC<PublicQuotationPortalProps> = ({ to
       </main>
     </div>
   );
-};
+}

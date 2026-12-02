@@ -2,11 +2,12 @@ import type {Env} from '../../types.ts';
 import {authorizeWorkspaceAccess,type AuthenticationService} from '../auth.ts';
 import {currentMembership} from './complianceJobs.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
+import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
 
 type Visit={visit_id:string;job_id:string;technician_id:string;starts_at:string;duration_minutes:number;status:'SCHEDULED'|'CANCELLED';reason:string;version:number};
 const current=`v.version=(SELECT max(h.version) FROM compliance_visit_events h WHERE h.workspace_id=v.workspace_id AND h.visit_id=v.visit_id)`;
 
-export async function handleVisits(request:Request,env:Env,workspace:string,requestId:string,authentication:AuthenticationService){
+export async function handleVisits(request:Request,env:Env,workspace:string,requestId:string,authentication:AuthenticationService,clock=Date.now){
  const problem=(code:Parameters<typeof complianceProblem>[0])=>complianceProblem(code,requestId);
  const reply=(data:unknown)=>Response.json(data,{headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
  const auth=await authentication.authenticateRequest(env.DB,request,env);
@@ -39,14 +40,31 @@ export async function handleVisits(request:Request,env:Env,workspace:string,requ
  const reconcile=async()=>{const row=await receipt();if(!row)return null;return Object.keys(row).every(k=>row[k as keyof Visit]===body[k as keyof Visit])?reply(row):problem('IDEMPOTENCY_KEY_REUSED');};
  try{
   const saved=await reconcile();if(saved)return saved;
-  const result=await env.DB.prepare(`INSERT INTO compliance_visit_events(workspace_id,visit_id,version,job_id,technician_id,starts_at,duration_minutes,status,reason,actor_id,operation_key)
+  const write=env.DB.prepare(`INSERT INTO compliance_visit_events(workspace_id,visit_id,version,job_id,technician_id,starts_at,duration_minutes,status,reason,actor_id,operation_key)
    SELECT ?,?,?,?,?,?,?,?,?,?,? FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND (?='CANCELLED' OR j.status='OPEN') AND ${currentMembership}
    AND (?='CANCELLED' OR EXISTS(SELECT 1 FROM workspace_memberships m JOIN users u ON u.id=m.user_id
       WHERE m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id AND m.user_id=? AND m.role='technician' AND u.disabled=0))
    AND ?=1+coalesce((SELECT max(version) FROM compliance_visit_events WHERE workspace_id=j.workspace_id AND visit_id=?),0)
    AND (?=1 OR EXISTS(SELECT 1 FROM compliance_visit_events v WHERE v.workspace_id=j.workspace_id AND v.job_id=j.id AND v.visit_id=? AND v.version=? AND v.status='SCHEDULED'
       AND (?<>'CANCELLED' OR (v.starts_at=? AND v.technician_id=? AND v.duration_minutes=?))))`).bind(workspace,body.visit_id,body.version,body.job_id,body.technician_id,body.starts_at,body.duration_minutes,body.status,body.reason,auth.userId,key,
-     workspace,body.job_id,body.status,...who,body.status,body.technician_id,body.version,body.visit_id,body.version,body.visit_id,body.version-1,body.status,body.starts_at,body.technician_id,body.duration_minutes).run();
+     workspace,body.job_id,body.status,...who,body.status,body.technician_id,body.version,body.visit_id,body.version,body.visit_id,body.version-1,body.status,body.starts_at,body.technician_id,body.duration_minutes);
+  const writes = [write];
+  if (await communicationStorageReady(env.DB)) {
+    const now = clock();
+    const marker = `EXISTS (SELECT 1 FROM compliance_visit_events
+      WHERE workspace_id=? AND visit_id=? AND version=? AND actor_id=? AND operation_key=? AND ${currentMembership})`;
+    const bindings = [workspace, body.visit_id, body.version, auth.userId, key, ...who];
+    writes.push(...cancelQueuedReminders(env.DB, workspace, body.job_id, now, marker, bindings,
+      { id: body.visit_id, version: body.version }));
+    if (body.status === 'SCHEDULED') {
+      const reminder = await prepareCommunication(env, {
+        workspace, job: body.job_id, kind: 'REMINDER', actor: auth.userId, now,
+        visit: { id: body.visit_id, version: body.version, startsAt: body.starts_at },
+      }, { sql: marker, bindings });
+      if (reminder) writes.push(...reminder.statements);
+    }
+  }
+  const [result] = await env.DB.batch(writes);
   const savedAfterWrite=await reconcile();
   if(savedAfterWrite)return savedAfterWrite;
   if(result.meta.changes)return problem('OPERATION_UNCONFIRMED');

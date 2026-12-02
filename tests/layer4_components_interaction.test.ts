@@ -15,6 +15,7 @@ import { CustomersView } from '../src/views/CustomersView.tsx';
 import { ComplianceFormsView } from '../src/views/ComplianceFormsView.tsx';
 import { QuotesAcceptanceView } from '../src/views/QuotesAcceptanceView.tsx';
 import { ScheduleView } from '../src/views/ScheduleView.tsx';
+import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { CommunicationsView } from '../src/views/CommunicationsView.tsx';
 import { TemplatesSettingsView } from '../src/views/TemplatesSettingsView.tsx';
 import { WorkspaceSettingsView } from '../src/views/WorkspaceSettingsView.tsx';
@@ -303,6 +304,84 @@ async function mountView(view: React.ReactNode, run: (ctx: ReturnType<typeof use
   try { await run(ctx, container, dom.window); }
   finally { await act(async () => { root.unmount(); }); dom.window.close(); }
 }
+
+test('LAYER 4: persistent customer creation preserves blank contact fields and identifies the synthetic gateway', async () => {
+  const session: Session = {
+    profile: { user: { id: 'customer-owner', email: 'owner@example.invalid', display_name: 'Owner' },
+      memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' }] },
+    workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'fixture',
+    login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '',
+  };
+  const originalFetch = globalThis.fetch;
+  let submitted: { phone: string; billing_address: string } | undefined;
+  globalThis.fetch = async (_input, init) => {
+    if (init?.method === 'POST') {
+      submitted = JSON.parse(String(init.body));
+      return Response.json({ detail: 'End of synthetic request capture' }, { status: 422 });
+    }
+    return Response.json({ customers: [] });
+  };
+
+  try {
+    const view = React.createElement(SessionContext.Provider, { value: session }, React.createElement(CustomersView));
+    await mountView(view, async (_ctx, container, window) => {
+      const addButton = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('New Customer'));
+      assert.ok(addButton);
+      await act(async () => { addButton.click(); });
+      await act(async () => {
+        for (const [placeholder, value] of [
+          ['e.g. Oceanic Resort Group', 'Synthetic customer'],
+          ['accounts@example.com', 'customer@example.invalid'],
+        ]) {
+          const input = container.querySelector<HTMLInputElement>(`input[placeholder="${placeholder}"]`)!;
+          const reactProps = Object.entries(input).find(([key]) => key.startsWith('__reactProps'))?.[1];
+          reactProps.onChange({ target: { value } });
+        }
+      });
+      await act(async () => {
+        container.querySelector('form')!.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+      });
+      assert.ok(submitted);
+      assert.equal(submitted.phone, '');
+      assert.equal(submitted.billing_address, '');
+      assert.match(container.textContent || '', /Synthetic gateway active/);
+      assert.doesNotMatch(container.textContent || '', /SANDBOX_CONNECTED/);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('LAYER 4: Communications history reports a failed Worker response', async () => {
+  const session: Session = {
+    profile: { user: { id: 'history-owner', email: 'owner@example.invalid', display_name: 'Owner' },
+      memberships: [{workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin'}] },
+    workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'fixture',
+    login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '',
+  };
+  const originalFetch = globalThis.fetch;
+  let historyRequested = false;
+  globalThis.fetch = async input => {
+    if (String(input).includes('/communications/deliveries')) {
+      historyRequested = true;
+      return Response.json({}, {status: 503});
+    }
+    return Response.json({});
+  };
+  try {
+    const view = React.createElement(SessionContext.Provider, {value: session}, React.createElement(CommunicationsView));
+    await mountView(view, async (_ctx, container) => {
+      assert.ok(historyRequested);
+      const historyTab = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Email delivery history'));
+      assert.ok(historyTab);
+      await act(async () => { historyTab.click(); });
+      assert.match(container.textContent || '', /Unable to load email delivery history/);
+      assert.doesNotMatch(container.textContent || '', /No email deliveries recorded/);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test('LAYER 4: CP-01 — labelled work-order controls switch real context and retain full long identity', async () => {
   for (const [View, id] of [[CommunicationsView, 'communications-work-order'], [QuotesAcceptanceView, 'quote-work-order'], [ComplianceFormsView, 'compliance-work-order']] as const) {

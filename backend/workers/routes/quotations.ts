@@ -19,7 +19,7 @@
  * - POST   /api/v1/public/quotations/:token/refuse
  */
 
-import type { D1Database } from '../../db/d1.ts';
+import type { D1Database, D1PreparedStatement } from '../../db/d1.ts';
 import type { Env, WorkspaceAuthContext } from '../../types.ts';
 import {
   authorizeWorkspaceAccess,
@@ -35,6 +35,14 @@ import {
   internalErrorResponse,
 } from '../problem.ts';
 import { StructuredLogger } from '../logger.ts';
+import { approvedMembership } from '../privilegedApproval.ts';
+
+const currentQuotePrivilege = `EXISTS (SELECT 1 FROM workspace_memberships wm
+  JOIN users u ON u.id=wm.user_id AND u.disabled=0
+  JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+  WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=?
+    AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership})`;
+const currentQuoteAdmin = currentQuotePrivilege.replace("'office_staff','owner_admin','super_admin'", "'owner_admin','super_admin'");
 
 export interface QuoteEmailDispatchRequest {
   workspaceId: string;
@@ -349,10 +357,9 @@ async function recordQuotationEvent(
     .run();
 }
 
-function classifyDispatchFailure(err: unknown): { status: 'FAILED' | 'UNCERTAIN'; error: string } {
-  const error = err instanceof Error ? err.message : String(err);
-  const isUncertain = /timeout|timed out|abort|uncertain/i.test(error);
-  return { status: isUncertain ? 'UNCERTAIN' : 'FAILED', error };
+function classifyDispatchFailure(_err: unknown): { status: 'FAILED' | 'UNCERTAIN'; error: string } {
+  // An exception does not establish whether the provider accepted the message.
+  return { status: 'UNCERTAIN', error: 'Dispatcher failed; delivery outcome is uncertain.' };
 }
 
 async function dispatchQuoteEmail(params: {
@@ -399,6 +406,8 @@ async function dispatchQuoteEmail(params: {
     };
   }
 
+  if (dispatch.error) dispatch = { ...dispatch, error: 'Delivery provider reported an error.' };
+
   const eventType =
     dispatch.status === 'FAILED'
       ? 'EMAIL_DISPATCH_FAILED'
@@ -436,6 +445,7 @@ async function inspectQuoteEmailHistory(
   hasSucceededDispatch: boolean;
   lastFailedOrUncertainRecipient: string | null;
   hasFailedOrUncertain: boolean;
+  latestUnresolved: boolean;
 }> {
   const rows = await db
     .prepare(
@@ -478,7 +488,44 @@ async function inspectQuoteEmailHistory(
     }
   }
 
-  return { hasSucceededDispatch, hasFailedOrUncertain, lastFailedOrUncertainRecipient };
+  let latestUnresolved = false;
+  if (rows.results.length) {
+    const latest = rows.results[0];
+    let status = '';
+    try { status = String(JSON.parse(latest.details_json || '{}').status || ''); } catch { /* unknown is not proof of failure */ }
+    latestUnresolved = latest.event_type === 'EMAIL_DISPATCH_UNCERTAIN' || status === 'UNCERTAIN' || status === 'QUEUED';
+  }
+  return { hasSucceededDispatch, hasFailedOrUncertain, lastFailedOrUncertainRecipient, latestUnresolved };
+}
+
+async function commitQuotationTerminalTransition(
+  db: D1Database,
+  update: D1PreparedStatement,
+  event: {
+    quoteId: string;
+    workspaceId: string;
+    type: 'ACCEPTED' | 'EXPIRED';
+    actorId: string | null;
+    actorName: string;
+    requestId: string;
+    details: Record<string, unknown>;
+    now: string;
+  },
+): Promise<boolean> {
+  const eventId = `qevt_${crypto.randomUUID()}`;
+  const [transition] = await db.batch([
+    update,
+    db.prepare(
+      `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`
+    ).bind(eventId, event.workspaceId, event.quoteId, event.type, event.actorId, event.actorName, event.requestId, JSON.stringify(event.details), event.now),
+    db.prepare(
+      `UPDATE quotation_follow_ups SET status = 'CANCELLED', updated_at = ?
+       WHERE quote_id = ? AND workspace_id = ? AND status = 'SCHEDULED'
+         AND EXISTS (SELECT 1 FROM quotation_events WHERE id = ?)`
+    ).bind(event.now, event.quoteId, event.workspaceId, eventId),
+  ]);
+  return transition.meta.changes === 1;
 }
 
 async function expireQuoteIfNeeded(
@@ -492,37 +539,15 @@ async function expireQuoteIfNeeded(
     typeof row.expires_at === 'string' &&
     Date.parse(nowIso) >= Date.parse(row.expires_at)
   ) {
-    const expectedVersion = Number(row.version);
-    const res = await db
-      .prepare(
-        `UPDATE quotations
-         SET acceptance_status = 'EXPIRED', version = version + 1, updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-      )
-      .bind(nowIso, row.id, row.workspace_id, expectedVersion)
-      .run();
-    if (res.meta.changes > 0) {
-      await db
-        .prepare(
-          `UPDATE quotation_follow_ups
-           SET status = 'CANCELLED', updated_at = ?
-           WHERE quote_id = ? AND workspace_id = ? AND status = 'SCHEDULED'`
-        )
-        .bind(nowIso, row.id, row.workspace_id)
-        .run();
-      await recordQuotationEvent(
-        db,
-        String(row.workspace_id),
-        String(row.id),
-        'EXPIRED',
-        null,
-        'System',
-        requestId,
-        { expires_at: row.expires_at },
-        nowIso
-      );
-      return { ...row, acceptance_status: 'EXPIRED', updated_at: nowIso, version: expectedVersion + 1 };
-    }
+    const update = db.prepare(
+      `UPDATE quotations
+       SET acceptance_status = 'EXPIRED', version = version + 1, updated_at = ?
+       WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND expires_at = ?`
+    ).bind(nowIso, row.id, row.workspace_id, row.expires_at);
+    await commitQuotationTerminalTransition(db, update, {
+      quoteId: String(row.id), workspaceId: String(row.workspace_id), type: 'EXPIRED', actorId: null,
+      actorName: 'System', requestId, details: { expires_at: row.expires_at }, now: nowIso,
+    });
     const latest = await db
       .prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`)
       .bind(row.id, row.workspace_id)
@@ -531,6 +556,10 @@ async function expireQuoteIfNeeded(
   }
   return row;
 }
+
+// Register resend links by their digest before delivery. All links resolve to the same quotation lifecycle.
+const RESEND_LINK_EVENT = 'ACCEPTANCE_LINK_REGISTERED';
+const resendLinkId = (tokenHash: string) => `q-link:${tokenHash}`;
 
 async function hydrateQuotation(db: D1Database, row: Record<string, unknown>): Promise<QuotationResponse> {
   const quoteId = String(row.id);
@@ -566,10 +595,10 @@ async function hydrateQuotation(db: D1Database, row: Record<string, unknown>): P
       .prepare(
         `SELECT id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at
          FROM quotation_events
-         WHERE quote_id = ? AND workspace_id = ?
+         WHERE quote_id = ? AND workspace_id = ? AND event_type <> ?
          ORDER BY created_at ASC`
       )
-      .bind(quoteId, workspaceId)
+      .bind(quoteId, workspaceId, RESEND_LINK_EVENT)
       .all<{
         id: string;
         quote_id: string;
@@ -675,6 +704,31 @@ function replyJson(value: unknown, requestId: string, status = 200): Response {
   return Response.json(value, { status, headers: { 'X-Request-Id': requestId } });
 }
 
+async function quotationJob(db: D1Database, workspaceId: string, jobId: string) {
+  const { results } = await db.prepare(`
+    SELECT t.brand_id, c.id AS customer_id, e.matched_customer_id
+    FROM compliance_jobs j
+    JOIN job_types t ON t.workspace_id=j.workspace_id AND t.id=j.job_type_id
+    LEFT JOIN website_enquiries e ON e.workspace_id=j.workspace_id AND e.converted_job_id=j.id AND e.status='CONVERTED_TO_JOB'
+    LEFT JOIN customers c ON c.workspace_id=j.workspace_id AND c.id=e.matched_customer_id
+    WHERE j.workspace_id=? AND j.id=?
+    LIMIT 2
+  `).bind(workspaceId, jobId).all<{ brand_id: string; customer_id: string | null; matched_customer_id: string | null }>();
+  return results.length === 1 ? results[0] : null;
+}
+
+function invalidQuotationCustomer(requestId: string): Response {
+  return validationErrorResponse('Customer must match the selected job', [
+    { pointer: '/customer_id', code: 'INVALID', message: 'Choose the customer associated with the job' },
+  ], requestId);
+}
+
+async function quotationHasCurrentJob(db: D1Database, workspaceId: string, quote: Record<string, unknown>) {
+  const job = await quotationJob(db, workspaceId, String(quote.job_id));
+  return job !== null && job.brand_id === quote.brand_id &&
+    job.matched_customer_id === job.customer_id && job.customer_id === quote.customer_id;
+}
+
 export async function handleQuotations(
   request: Request,
   env: Env,
@@ -736,8 +790,16 @@ export async function handleQuotations(
 
         const jobId = typeof body.job_id === 'string' ? body.job_id.trim() : '';
         const title = typeof body.title === 'string' ? body.title.trim() : '';
-        const customerId = typeof body.customer_id === 'string' && body.customer_id.trim() ? body.customer_id.trim() : null;
-        const brandId = typeof body.brand_id === 'string' && body.brand_id.trim() ? body.brand_id.trim() : workspaceId;
+        if (body.customer_id != null && typeof body.customer_id !== 'string') {
+          return invalidQuotationCustomer(requestId);
+        }
+        if (body.brand_id != null && typeof body.brand_id !== 'string') {
+          return validationErrorResponse('Invalid brand', [
+            { pointer: '/brand_id', code: 'INVALID', message: 'Brand must be a string' },
+          ], requestId);
+        }
+        const requestedCustomerId = typeof body.customer_id === 'string' && body.customer_id.trim() ? body.customer_id.trim() : null;
+        const requestedBrandId = typeof body.brand_id === 'string' ? body.brand_id.trim() : '';
         const externalMyobRef =
           typeof body.external_myob_ref === 'string' && body.external_myob_ref.trim()
             ? body.external_myob_ref.trim()
@@ -754,6 +816,24 @@ export async function handleQuotations(
         if (!calc.valid || !calc.items) {
           return validationErrorResponse(calc.error || 'Invalid line items', [{ pointer: '/line_items', code: 'INVALID', message: calc.error || 'Invalid line items' }], requestId);
         }
+
+        const job = await quotationJob(env.DB, workspaceId, jobId);
+        if (!job) {
+          return validationErrorResponse('Choose a job in this workspace', [
+            { pointer: '/job_id', code: 'INVALID', message: 'Job not found in this workspace' },
+          ], requestId);
+        }
+        if (requestedBrandId && requestedBrandId !== job.brand_id) {
+          return validationErrorResponse('Brand must match the selected job', [
+            { pointer: '/brand_id', code: 'INVALID', message: 'Brand does not match the job' },
+          ], requestId);
+        }
+        if ((job.matched_customer_id && !job.customer_id) ||
+            (requestedCustomerId && requestedCustomerId !== job.customer_id)) {
+          return invalidQuotationCustomer(requestId);
+        }
+        const customerId = job.customer_id;
+        const brandId = job.brand_id;
 
         // Re-verify membership right before write
         if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) {
@@ -855,9 +935,15 @@ export async function handleQuotations(
           return validationErrorResponse('title must be 1..200 chars', [{ pointer: '/title', code: 'INVALID', message: 'Invalid title' }], requestId);
         }
 
-        const nextCustomerId = body.customer_id !== undefined
-          ? (typeof body.customer_id === 'string' && body.customer_id.trim() ? body.customer_id.trim() : null)
-          : (currentRow.customer_id as string | null);
+        let nextCustomerId = currentRow.customer_id as string | null;
+        if (body.customer_id !== undefined) {
+          const job = await quotationJob(env.DB, workspaceId, String(currentRow.job_id));
+          const requestedCustomerId = typeof body.customer_id === 'string' ? body.customer_id.trim() || null : body.customer_id;
+          if (!job || job.matched_customer_id !== job.customer_id || requestedCustomerId !== job.customer_id) {
+            return invalidQuotationCustomer(requestId);
+          }
+          nextCustomerId = job.customer_id;
+        }
         const nextMyobRef = body.external_myob_ref !== undefined
           ? (typeof body.external_myob_ref === 'string' && body.external_myob_ref.trim() ? body.external_myob_ref.trim() : null)
           : (currentRow.external_myob_ref as string | null);
@@ -937,11 +1023,140 @@ export async function handleQuotations(
       return createProblemResponse(405, 'METHOD_NOT_ALLOWED', 'method-not-allowed', 'Method Not Allowed', 'Only GET and PATCH are supported on quotation resource', requestId, undefined, undefined, { Allow: 'GET, PATCH' });
     }
 
+    if (action === 'dispatch-recovery' && request.method === 'GET') {
+      if (membership.role !== 'owner_admin' && membership.role !== 'super_admin') return accessDeniedResponse('Administrator permission required', requestId);
+      const scope = [workspaceId,auth.userId,auth.providerSubjectId];
+      const operations = await env.DB.prepare(`SELECT operation_id,action,phase,created_at,updated_at FROM quotation_dispatch_operations
+        WHERE workspace_id=? AND quote_id=? AND phase IN ('CLAIMED','DISPATCHING','UNCERTAIN') AND ${currentQuoteAdmin} ORDER BY created_at DESC`)
+        .bind(workspaceId,quoteId,...scope).all();
+      const investigations = await env.DB.prepare(`SELECT operation_id,historical_reference,outcome,evidence_reference,created_at FROM quotation_dispatch_reconciliations
+        WHERE workspace_id=? AND quote_id=? AND ${currentQuoteAdmin} ORDER BY created_at DESC`)
+        .bind(workspaceId,quoteId,...scope).all();
+      const historical = await env.DB.prepare(`SELECT e.request_id,e.event_type,e.created_at FROM quotation_events e
+        WHERE e.workspace_id=? AND e.quote_id=? AND e.request_id IS NOT NULL AND e.event_type IN ('EMAIL_DISPATCH_CLAIM','EMAIL_DISPATCH_UNCERTAIN')
+        AND NOT EXISTS (SELECT 1 FROM quotation_dispatch_operations o WHERE o.workspace_id=e.workspace_id AND o.quote_id=e.quote_id AND o.request_id=e.request_id)
+        AND NOT EXISTS (SELECT 1 FROM quotation_events resolved WHERE resolved.workspace_id=e.workspace_id AND resolved.quote_id=e.quote_id
+          AND resolved.event_type='EMAIL_DISPATCHED' AND json_valid(resolved.details_json) AND json_extract(resolved.details_json,'$.reconciled_request_id')=e.request_id)
+        AND ${currentQuoteAdmin} ORDER BY e.created_at DESC`).bind(workspaceId,quoteId,...scope).all();
+      const followUps = await env.DB.prepare(`SELECT stage,status,CASE WHEN email_delivery_id IS NULL THEN 0 ELSE 1 END AS has_claim FROM quotation_follow_ups
+        WHERE workspace_id=? AND quote_id=? AND status<>'SENT' AND email_delivery_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM quotation_events e WHERE e.workspace_id=quotation_follow_ups.workspace_id
+          AND e.quote_id=quotation_follow_ups.quote_id AND e.id='qfu-reconciled:'||quotation_follow_ups.id||':'||quotation_follow_ups.email_delivery_id) AND ${currentQuoteAdmin}`)
+        .bind(workspaceId,quoteId,...scope).all();
+      if (!(await authorizeQuoteRole(env.DB,workspaceId,auth)) || !(await env.DB.prepare(`SELECT 1 WHERE ${currentQuoteAdmin}`).bind(...scope).first())) return accessDeniedResponse('Permission changed',requestId);
+      return replyJson({operations:operations.results,historical:historical.results,investigations:investigations.results,follow_ups:followUps.results},requestId);
+    }
+
     if (request.method !== 'POST') {
       return createProblemResponse(405, 'METHOD_NOT_ALLOWED', 'method-not-allowed', 'Method Not Allowed', 'Only POST is supported for quotation actions', requestId, undefined, undefined, { Allow: 'POST' });
     }
 
     const body = (await parseJsonObject(request)) ?? {};
+
+    if (action === 'recover-link') {
+      if (membership.role !== 'owner_admin' && membership.role !== 'super_admin') return accessDeniedResponse('Administrator permission required', requestId);
+      const rawToken = `qtok_${crypto.randomUUID().replace(/-/g, '')}`;
+      const tokenHash = await sha256Hex(rawToken);
+      const recovered = await env.DB.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_user_id,actor_name,request_id,details_json,created_at)
+        SELECT ?,?,?,?, ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM quotations WHERE id=? AND workspace_id=? AND acceptance_status='SENT' AND julianday(expires_at)>julianday(?)) AND ${currentQuoteAdmin}`)
+        .bind(resendLinkId(tokenHash),workspaceId,quoteId,RESEND_LINK_EVENT,auth.userId,actorName,requestId,JSON.stringify({reason:'manual_link_recovery'}),nowIso,
+          quoteId,workspaceId,serializeBusinessInstant(nowFn()),workspaceId,auth.userId,auth.providerSubjectId).run();
+      if (recovered.meta.changes !== 1) return createProblemResponse(409,'QUOTE_NOT_RECOVERABLE','conflict','Conflict','Quotation or permission changed',requestId);
+      const refreshed = await env.DB.prepare('SELECT * FROM quotations WHERE id=? AND workspace_id=?').bind(quoteId,workspaceId).first<Record<string,unknown>>();
+      return replyJson({quotation:await hydrateQuotation(env.DB,refreshed!),acceptance_token:rawToken},requestId);
+    }
+
+    if (action === 'reconcile-dispatch') {
+      if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) return accessDeniedResponse('Permission changed', requestId);
+      if (typeof body.operation_id === 'string') {
+        if (membership.role !== 'owner_admin' && membership.role !== 'super_admin') return accessDeniedResponse('Administrator permission required', requestId);
+        const operation = body.operation_id.trim();
+        const outcome = body.outcome;
+        const evidence = typeof body.evidence_reference === 'string' ? body.evidence_reference.trim() : '';
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(operation) || !['SENT','FAILED','UNRESOLVED'].includes(String(outcome)) ||
+            !/^[A-Za-z0-9._:/-]{1,200}$/.test(evidence) || /qtok_/i.test(evidence)) {
+          return validationErrorResponse('A valid operation, outcome and evidence reference are required', [], requestId);
+        }
+        const auditId = `qrec_${crypto.randomUUID()}`;
+        if (outcome === 'UNRESOLVED') {
+          const saved = await env.DB.prepare(`INSERT INTO quotation_dispatch_reconciliations(id,workspace_id,quote_id,operation_id,actor_user_id,outcome,evidence_reference,request_id,created_at)
+            SELECT ?,workspace_id,quote_id,operation_id,?,'UNRESOLVED',?,?,? FROM quotation_dispatch_operations
+            WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase IN ('CLAIMED','DISPATCHING','UNCERTAIN') AND ${currentQuoteAdmin}`)
+            .bind(auditId,auth.userId,evidence,requestId,nowIso,workspaceId,quoteId,operation,workspaceId,auth.userId,auth.providerSubjectId).run();
+          if (saved.meta.changes !== 1) return createProblemResponse(409,'DISPATCH_UNCERTAIN','conflict','Conflict','Operation or permission changed',requestId);
+          return replyJson({reconciled:false,operation_id:operation,status:'UNRESOLVED'},requestId,202);
+        }
+        const eventId = `qevt_${crypto.randomUUID()}`;
+        const [audit, updated] = await env.DB.batch([
+          env.DB.prepare(`INSERT INTO quotation_dispatch_reconciliations(id,workspace_id,quote_id,operation_id,actor_user_id,outcome,evidence_reference,request_id,created_at)
+            SELECT ?,workspace_id,quote_id,operation_id,?,?,?,?,? FROM quotation_dispatch_operations
+            WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED' AND ?='FAILED' AND ${currentQuoteAdmin}`)
+            .bind(auditId,auth.userId,outcome,evidence,requestId,nowIso,workspaceId,quoteId,operation,outcome,workspaceId,auth.userId,auth.providerSubjectId),
+          env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase=?,updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=?
+            AND phase IN ('CLAIMED','UNCERTAIN') AND EXISTS (SELECT 1 FROM quotation_dispatch_reconciliations WHERE id=?)`)
+            .bind(outcome,nowIso,workspaceId,quoteId,operation,auditId),
+          env.DB.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_user_id,actor_name,request_id,details_json,created_at)
+            SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM quotation_dispatch_reconciliations WHERE id=?)`)
+            .bind(eventId,workspaceId,quoteId,outcome === 'SENT' ? 'EMAIL_DISPATCHED' : 'EMAIL_DISPATCH_FAILED',auth.userId,actorName,requestId,
+              JSON.stringify({status:outcome,operation_id:operation,reconciliation:'operator_attested',evidence_reference:evidence}),nowIso,auditId),
+          env.DB.prepare(`DELETE FROM quotation_events WHERE id=? AND workspace_id=? AND quote_id=? AND request_id=(SELECT request_id FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND operation_id=?)
+            AND EXISTS (SELECT 1 FROM quotation_dispatch_reconciliations WHERE id=?)`)
+            .bind(`qclaim:${quoteId}`,workspaceId,quoteId,workspaceId,quoteId,operation,auditId),
+        ]);
+        if (audit.meta.changes !== 1 || updated.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Operation or permission changed', requestId);
+        return replyJson({reconciled:true,operation_id:operation,status:outcome,evidence_reference:evidence,attested:true}, requestId);
+      }
+      if (typeof body.historical_reference === 'string') {
+        if (membership.role !== 'owner_admin' && membership.role !== 'super_admin') return accessDeniedResponse('Administrator permission required', requestId);
+        const historical = body.historical_reference.trim();
+        const outcome = body.outcome;
+        const evidence = typeof body.evidence_reference === 'string' ? body.evidence_reference.trim() : '';
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(historical) || !['SENT','FAILED','UNRESOLVED'].includes(String(outcome)) ||
+            !/^[A-Za-z0-9._:/-]{1,200}$/.test(evidence) || /qtok_/i.test(evidence)) {
+          return validationErrorResponse('A valid historical reference, outcome and evidence reference are required', [], requestId);
+        }
+        if (outcome !== 'UNRESOLVED') return createProblemResponse(409,'DISPATCH_UNCERTAIN','conflict','Conflict','Provider evidence is required before resolving a historical dispatch',requestId);
+        const auditId = `qrec_${crypto.randomUUID()}`;
+        const saved = await env.DB.prepare(`INSERT INTO quotation_dispatch_reconciliations(id,workspace_id,quote_id,historical_reference,actor_user_id,outcome,evidence_reference,request_id,created_at)
+          SELECT ?,?,?,?,?,'UNRESOLVED',?,?,? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE workspace_id=? AND quote_id=? AND request_id=? AND event_type IN ('EMAIL_DISPATCH_CLAIM','EMAIL_DISPATCH_UNCERTAIN')) AND ${currentQuoteAdmin}`)
+          .bind(auditId,workspaceId,quoteId,historical,auth.userId,evidence,requestId,nowIso,workspaceId,quoteId,historical,workspaceId,auth.userId,auth.providerSubjectId).run();
+        if (saved.meta.changes !== 1) return createProblemResponse(409,'DISPATCH_UNCERTAIN','conflict','Conflict','Historical record or permission changed',requestId);
+        return replyJson({reconciled:false,historical_reference:historical,status:'UNRESOLVED'},requestId,202);
+      }
+      const claimId = `qclaim:${quoteId}`;
+      const claim = await env.DB.prepare(`SELECT request_id FROM quotation_events WHERE id=? AND workspace_id=? AND quote_id=? AND event_type='EMAIL_DISPATCH_CLAIM'`)
+        .bind(claimId, workspaceId, quoteId).first<{request_id:string}>();
+      if (!claim) return createProblemResponse(409, 'NO_DISPATCH_CLAIM', 'conflict', 'Conflict', 'No dispatch claim is awaiting reconciliation', requestId);
+      const deliveries = await env.DB.prepare(`SELECT id, status, transport_mode FROM email_deliveries WHERE workspace_id=? AND category='QUOTE' AND request_id=?`)
+        .bind(workspaceId, claim.request_id).all<{id:string; status:string;transport_mode:string}>();
+      if (deliveries.results.length !== 1 || deliveries.results[0].status !== 'SENT') {
+        return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Delivery is not conclusively resolved', requestId);
+      }
+      const delivery = deliveries.results[0];
+      const eventId = `qevt_${crypto.randomUUID()}`;
+      const [recorded, , , released] = await env.DB.batch([
+        env.DB.prepare(`INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE id=? AND workspace_id=? AND request_id=?)
+          AND (SELECT COUNT(*) FROM email_deliveries WHERE workspace_id=? AND category='QUOTE' AND request_id=?)=1
+          AND EXISTS (SELECT 1 FROM email_deliveries WHERE id=? AND workspace_id=? AND request_id=? AND status=?) AND ${currentQuotePrivilege}`)
+          .bind(eventId, workspaceId, quoteId, delivery.status === 'SENT' ? 'EMAIL_DISPATCHED' : 'EMAIL_DISPATCH_FAILED', auth.userId, actorName, requestId,
+            JSON.stringify({ status: delivery.status, delivery_id: delivery.id, transport:delivery.transport_mode, is_synthetic:delivery.transport_mode==='SANDBOX_SYNTHETIC', reconciled_request_id: claim.request_id }), nowIso,
+            claimId, workspaceId, claim.request_id, workspaceId, claim.request_id, delivery.id, workspaceId, claim.request_id, delivery.status, workspaceId, auth.userId, auth.providerSubjectId),
+        env.DB.prepare(`INSERT INTO quotation_dispatch_reconciliations(id,workspace_id,quote_id,operation_id,actor_user_id,outcome,evidence_reference,request_id,created_at)
+          SELECT ?,workspace_id,quote_id,operation_id,?,?,?, ?,? FROM quotation_dispatch_operations
+          WHERE workspace_id=? AND quote_id=? AND request_id=? AND phase IN ('CLAIMED','DISPATCHING','UNCERTAIN')
+          AND EXISTS (SELECT 1 FROM quotation_events WHERE id=?)`)
+          .bind(`qrec_${crypto.randomUUID()}`,auth.userId,delivery.status,`delivery:${delivery.id}`,requestId,nowIso,workspaceId,quoteId,claim.request_id,eventId),
+        env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase=?,delivery_id=?,updated_at=?
+          WHERE workspace_id=? AND quote_id=? AND request_id=? AND phase IN ('CLAIMED','DISPATCHING','UNCERTAIN')
+          AND EXISTS (SELECT 1 FROM quotation_events WHERE id=?)`)
+          .bind(delivery.status,delivery.id,nowIso,workspaceId,quoteId,claim.request_id,eventId),
+        env.DB.prepare(`DELETE FROM quotation_events WHERE id=? AND workspace_id=? AND request_id=? AND EXISTS (SELECT 1 FROM quotation_events WHERE id=?)`)
+          .bind(claimId, workspaceId, claim.request_id, eventId),
+      ]);
+      if (recorded.meta.changes !== 1 || released.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Delivery changed during reconciliation', requestId);
+      return replyJson({ reconciled: true, status: delivery.status, delivery_id: delivery.id, transport:delivery.transport_mode, is_synthetic:delivery.transport_mode==='SANDBOX_SYNTHETIC' }, requestId);
+    }
 
     // Action: send (freezes immutable Terms snapshot + Issuer snapshot + schedules follow-ups + generates token)
     // and Action: resend (recoverable email re-dispatch for an already-SENT quote)
@@ -950,6 +1165,26 @@ export async function handleQuotations(
       const recipientEmailInput = typeof body.recipient_email === 'string' ? body.recipient_email.trim() : '';
       if (hasRecipientField && (!recipientEmailInput || !EMAIL_REGEX.test(recipientEmailInput))) {
         return validationErrorResponse('Invalid recipient_email', [{ pointer: '/recipient_email', code: 'INVALID', message: 'Invalid email address' }], requestId);
+      }
+
+      const operationId = typeof body.operation_id === 'string' ? body.operation_id.trim() : '';
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(operationId)) {
+        return validationErrorResponse('A valid operation_id is required', [{ pointer: '/operation_id', code: 'INVALID', message: 'Use a stable opaque operation identifier' }], requestId);
+      }
+      const payloadHash = await sha256Hex(JSON.stringify([action, recipientEmailInput, typeof body.terms_revision_id === 'string' ? body.terms_revision_id.trim() : null]));
+      const prior = await env.DB.prepare(`SELECT action,payload_hash,phase,delivery_id,transport FROM quotation_dispatch_operations
+        WHERE workspace_id=? AND quote_id=? AND operation_id=?`).bind(workspaceId, quoteId, operationId)
+        .first<{action:string;payload_hash:string;phase:string;delivery_id:string|null;transport:string|null}>();
+      if (prior) {
+        if (prior.payload_hash !== payloadHash || prior.action !== action.toUpperCase()) return createProblemResponse(409, 'IDEMPOTENCY_KEY_REUSED', 'conflict', 'Conflict', 'Operation ID was used with a different request', requestId);
+        if (!['SENT', 'FAILED'].includes(prior.phase)) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Operation requires reconciliation', requestId);
+        return replyJson({ quotation: await hydrateQuotation(env.DB, currentRow), operation_id: operationId, replayed: true,
+          email_dispatch: prior.transport ? { deliveryId: prior.delivery_id || '', status: prior.phase, transport: prior.transport } : null }, requestId);
+      }
+
+      if (['DRAFT', 'SENT'].includes(String(currentRow.acceptance_status)) &&
+          !(await quotationHasCurrentJob(env.DB, workspaceId, currentRow))) {
+        return invalidQuotationCustomer(requestId);
       }
 
       if (currentRow.acceptance_status === 'DRAFT') {
@@ -1037,7 +1272,8 @@ export async function handleQuotations(
                  version = version + 1,
                  updated_by = ?,
                  updated_at = ?
-             WHERE id = ? AND workspace_id = ? AND acceptance_status = 'DRAFT' AND version = ?`
+             WHERE id = ? AND workspace_id = ? AND acceptance_status = 'DRAFT' AND version = ? AND ${currentQuotePrivilege}
+               AND NOT EXISTS (SELECT 1 FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND (operation_id=? OR phase IN ('CLAIMED','DISPATCHING','UNCERTAIN')))`
           ).bind(
             termsRow.template_id,
             termsRow.revision_id,
@@ -1051,7 +1287,7 @@ export async function handleQuotations(
             nowIso,
             quoteId,
             workspaceId,
-            expectedVersion
+            expectedVersion, workspaceId, auth.userId, auth.providerSubjectId, workspaceId, quoteId, operationId
           ),
           env.DB.prepare(
             `INSERT INTO quotation_follow_ups (id, workspace_id, quote_id, stage, scheduled_date, status, channel, created_at, updated_at)
@@ -1084,6 +1320,15 @@ export async function handleQuotations(
             nextVersion,
             quoteId
           ),
+          env.DB.prepare(`INSERT INTO quotation_dispatch_operations(workspace_id,quote_id,operation_id,action,payload_hash,actor_user_id,request_id,phase,created_at,updated_at)
+            SELECT ?,?,?,'SEND',?,?,?,CASE WHEN ?='' THEN 'SENT' ELSE 'CLAIMED' END,?,?
+            WHERE EXISTS (SELECT 1 FROM quotation_events WHERE workspace_id=? AND quote_id=? AND event_type='SENT' AND request_id=?)`)
+            .bind(workspaceId,quoteId,operationId,payloadHash,auth.userId,requestId,recipientEmailInput,nowIso,nowIso,workspaceId,quoteId,requestId),
+          env.DB.prepare(
+            `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, created_at)
+             SELECT ?, ?, ?, 'EMAIL_DISPATCH_CLAIM', ?, ?, ?, ?
+             WHERE ? <> '' AND EXISTS (SELECT 1 FROM quotation_events WHERE quote_id = ? AND workspace_id = ? AND event_type = 'SENT' AND request_id = ?)`
+          ).bind(`qclaim:${quoteId}`, workspaceId, quoteId, auth.userId, actorName, requestId, nowIso, recipientEmailInput, quoteId, workspaceId, requestId),
         ]);
 
         if (batchRes[0].meta.changes !== 1) {
@@ -1092,6 +1337,10 @@ export async function handleQuotations(
 
         let emailDispatch: QuoteEmailDispatchResult | null = null;
         if (recipientEmailInput) {
+          const start = await env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase='DISPATCHING',updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED'
+            AND EXISTS (SELECT 1 FROM quotations q WHERE q.id=? AND q.workspace_id=? AND q.acceptance_status='SENT' AND julianday(q.expires_at)>julianday(?)) AND ${currentQuotePrivilege}`)
+            .bind(nowIso, workspaceId, quoteId, operationId,quoteId,workspaceId,serializeBusinessInstant(nowFn()),workspaceId,auth.userId,auth.providerSubjectId).run();
+          if (start.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Dispatch was not initiated; reconciliation is required', requestId);
           emailDispatch = await dispatchQuoteEmail({
             db: env.DB,
             emailDispatcher,
@@ -1108,11 +1357,20 @@ export async function handleQuotations(
             requestId,
             nowIso,
           });
+          const phase = emailDispatch.status === 'SENT' || emailDispatch.status === 'SANDBOX_LOGGED' ? 'SENT' : emailDispatch.status === 'FAILED' ? 'FAILED' : 'UNCERTAIN';
+          await env.DB.batch([
+            env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase=?,transport=?,delivery_id=(SELECT id FROM email_deliveries WHERE id=? AND workspace_id=? AND request_id=? AND category='QUOTE'),updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='DISPATCHING'`)
+              .bind(phase,emailDispatch.transport,emailDispatch.deliveryId,workspaceId,requestId,nowIso,workspaceId,quoteId,operationId),
+            env.DB.prepare(`DELETE FROM quotation_events WHERE id=? AND workspace_id=? AND quote_id=? AND request_id=? AND EXISTS
+              (SELECT 1 FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND operation_id=? AND request_id=? AND phase IN ('SENT','FAILED'))`)
+              .bind(`qclaim:${quoteId}`,workspaceId,quoteId,requestId,workspaceId,quoteId,operationId,requestId),
+          ]);
         }
 
         const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
         return replyJson({
           quotation: await hydrateQuotation(env.DB, refreshed!),
+          operation_id: operationId,
           acceptance_token: rawToken,
           email_dispatch: emailDispatch,
         }, requestId);
@@ -1120,6 +1378,9 @@ export async function handleQuotations(
 
       if (currentRow.acceptance_status === 'SENT') {
         const emailHistory = await inspectQuoteEmailHistory(env.DB, workspaceId, quoteId);
+        if (emailHistory.latestUnresolved) {
+          return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Previous delivery requires reconciliation', requestId);
+        }
 
         if (action === 'send') {
           if (emailHistory.hasSucceededDispatch) {
@@ -1147,20 +1408,37 @@ export async function handleQuotations(
         const tokenHash = await sha256Hex(rawToken);
         const expectedVersion = Number(currentRow.version);
 
-        const rotateRes = await env.DB
-          .prepare(
-            `UPDATE quotations
-             SET acceptance_token_hash = ?, version = version + 1, updated_by = ?, updated_at = ?
-             WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-          )
-          .bind(tokenHash, auth.userId, nowIso, quoteId, workspaceId, expectedVersion)
-          .run();
+        const linkId = resendLinkId(tokenHash);
+        const [claim] = await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE quotations SET version = version + 1, updated_by = ?, updated_at = ?
+             WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?
+               AND NOT EXISTS (SELECT 1 FROM quotation_events WHERE id = ? AND workspace_id = ?)
+               AND julianday(expires_at)>julianday(?) AND ${currentQuotePrivilege}
+               AND NOT EXISTS (SELECT 1 FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND (operation_id=? OR phase IN ('CLAIMED','DISPATCHING','UNCERTAIN')))`
+          ).bind(auth.userId, nowIso, quoteId, workspaceId, expectedVersion, `qclaim:${quoteId}`, workspaceId, serializeBusinessInstant(nowFn()), workspaceId, auth.userId, auth.providerSubjectId,workspaceId,quoteId,operationId),
+          env.DB.prepare(
+            `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, created_at)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE changes() = 1`
+          ).bind(linkId, workspaceId, quoteId, RESEND_LINK_EVENT, auth.userId, actorName, requestId, nowIso),
+          env.DB.prepare(
+            `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, created_at)
+             SELECT ?, ?, ?, 'EMAIL_DISPATCH_CLAIM', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE id = ? AND workspace_id = ?)`
+          ).bind(`qclaim:${quoteId}`, workspaceId, quoteId, auth.userId, actorName, requestId, nowIso, linkId, workspaceId),
+          env.DB.prepare(`INSERT INTO quotation_dispatch_operations(workspace_id,quote_id,operation_id,action,payload_hash,actor_user_id,request_id,phase,created_at,updated_at)
+            SELECT ?,?,?,'RESEND',?,?,?,'CLAIMED',?,? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE id=? AND workspace_id=? AND request_id=?)`)
+            .bind(workspaceId,quoteId,operationId,payloadHash,auth.userId,requestId,nowIso,nowIso,`qclaim:${quoteId}`,workspaceId,requestId),
+        ]);
 
-        if (rotateRes.meta.changes !== 1) {
+        if (claim.meta.changes !== 1) {
           const latest = await env.DB.prepare(`SELECT acceptance_status FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<{ acceptance_status: string }>();
           return quoteTerminalConflict(String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
         }
 
+        const start = await env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase='DISPATCHING',updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED'
+          AND EXISTS (SELECT 1 FROM quotations q WHERE q.id=? AND q.workspace_id=? AND q.acceptance_status='SENT' AND julianday(q.expires_at)>julianday(?)) AND ${currentQuotePrivilege}`)
+          .bind(nowIso,workspaceId,quoteId,operationId,quoteId,workspaceId,serializeBusinessInstant(nowFn()),workspaceId,auth.userId,auth.providerSubjectId).run();
+        if (start.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Dispatch was not initiated; reconciliation is required', requestId);
         const emailDispatch = await dispatchQuoteEmail({
           db: env.DB,
           emailDispatcher,
@@ -1178,10 +1456,25 @@ export async function handleQuotations(
           nowIso,
         });
 
+        const phase = emailDispatch.status === 'SENT' || emailDispatch.status === 'SANDBOX_LOGGED' ? 'SENT' : emailDispatch.status === 'FAILED' ? 'FAILED' : 'UNCERTAIN';
+        await env.DB.batch([
+          env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase=?,transport=?,delivery_id=(SELECT id FROM email_deliveries WHERE id=? AND workspace_id=? AND request_id=? AND category='QUOTE'),updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='DISPATCHING'`)
+            .bind(phase,emailDispatch.transport,emailDispatch.deliveryId,workspaceId,requestId,nowIso,workspaceId,quoteId,operationId),
+          env.DB.prepare(`DELETE FROM quotation_events WHERE id=? AND workspace_id=? AND quote_id=? AND request_id=? AND EXISTS
+            (SELECT 1 FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND operation_id=? AND request_id=? AND phase IN ('SENT','FAILED'))`)
+            .bind(`qclaim:${quoteId}`,workspaceId,quoteId,requestId,workspaceId,quoteId,operationId,requestId),
+        ]);
+
+        if (emailDispatch.status === 'FAILED') {
+          await env.DB.prepare('DELETE FROM quotation_events WHERE id = ? AND workspace_id = ? AND quote_id = ? AND event_type = ?')
+            .bind(linkId, workspaceId, quoteId, RESEND_LINK_EVENT).run();
+        }
+
         const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
         return replyJson({
           quotation: await hydrateQuotation(env.DB, refreshed!),
-          acceptance_token: rawToken,
+          operation_id: operationId,
+          ...(emailDispatch.status !== 'FAILED' ? { acceptance_token: rawToken } : {}),
           email_dispatch: emailDispatch,
         }, requestId);
       }
@@ -1206,27 +1499,19 @@ export async function handleQuotations(
       }
 
       const expectedVersion = Number(currentRow.version);
-      const res = await env.DB.prepare(
+      const update = env.DB.prepare(
         `UPDATE quotations
          SET acceptance_status = 'ACCEPTED', accepted_at = ?, accepted_by_name = ?, version = version + 1, updated_by = ?, updated_at = ?
          WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-      ).bind(nowIso, acceptedByName, auth.userId, nowIso, quoteId, workspaceId, expectedVersion).run();
-
-      if (res.meta.changes === 0) {
+      ).bind(nowIso, acceptedByName, auth.userId, nowIso, quoteId, workspaceId, expectedVersion);
+      const changed = await commitQuotationTerminalTransition(env.DB, update, {
+        workspaceId, quoteId, type: 'ACCEPTED', actorId: auth.userId, actorName: acceptedByName,
+        requestId, details: { accepted_by_name: acceptedByName }, now: nowIso,
+      });
+      if (!changed) {
         const latest = await env.DB.prepare(`SELECT acceptance_status FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<{ acceptance_status: string }>();
-        return quoteTerminalConflict(String(latest?.acceptance_status ?? 'ACCEPTED'), requestId);
+        return quoteTerminalConflict(latest?.acceptance_status === 'SENT' ? 'CONFLICT' : String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
       }
-
-      await env.DB.batch([
-        env.DB.prepare(
-          `UPDATE quotation_follow_ups SET status = 'CANCELLED', updated_at = ?
-           WHERE quote_id = ? AND workspace_id = ? AND status = 'SCHEDULED'`
-        ).bind(nowIso, quoteId, workspaceId),
-        env.DB.prepare(
-          `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
-           VALUES (?, ?, ?, 'ACCEPTED', ?, ?, ?, ?, ?)`
-        ).bind(`qevt_${crypto.randomUUID()}`, workspaceId, quoteId, auth.userId, acceptedByName, requestId, JSON.stringify({ accepted_by_name: acceptedByName }), nowIso),
-      ]);
 
       const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
       return replyJson({ quotation: await hydrateQuotation(env.DB, refreshed!) }, requestId);
@@ -1344,6 +1629,10 @@ export async function handleQuotations(
 
       if (!calc.valid || !calc.items) {
         return validationErrorResponse(calc.error || 'Invalid line items', [], requestId);
+      }
+
+      if (!(await quotationHasCurrentJob(env.DB, workspaceId, currentRow))) {
+        return invalidQuotationCustomer(requestId);
       }
 
       if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) {
@@ -1474,6 +1763,43 @@ export async function handleQuotations(
       return replyJson({ quotation: await hydrateQuotation(env.DB, revised!) }, requestId, 201);
     }
 
+    if (action === 'follow-ups/reconcile') {
+      if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) return accessDeniedResponse('Permission changed', requestId);
+      if (body.stage !== 'STAGE_1_COURTESY' && body.stage !== 'STAGE_2_EXPIRY') return validationErrorResponse('Valid stage required', [], requestId);
+      const fu = await env.DB.prepare(`SELECT * FROM quotation_follow_ups WHERE quote_id=? AND workspace_id=? AND stage=?`)
+        .bind(quoteId, workspaceId, body.stage).first<QuotationFollowUpRecord>();
+      if (!fu?.email_delivery_id) return createProblemResponse(409, 'NO_FOLLOW_UP_CLAIM', 'conflict', 'Conflict', 'No follow-up delivery awaits reconciliation', requestId);
+      const ref = fu.email_delivery_id;
+      if (body.outcome === 'UNRESOLVED') {
+        if (membership.role !== 'owner_admin' && membership.role !== 'super_admin') return accessDeniedResponse('Administrator permission required', requestId);
+        const evidence = typeof body.evidence_reference === 'string' ? body.evidence_reference.trim() : '';
+        if (!/^[A-Za-z0-9._:/-]{1,200}$/.test(evidence) || /qtok_/i.test(evidence)) return validationErrorResponse('A valid evidence reference is required', [], requestId);
+        const saved = await env.DB.prepare(`INSERT INTO quotation_dispatch_reconciliations(id,workspace_id,quote_id,historical_reference,actor_user_id,outcome,evidence_reference,request_id,created_at)
+          SELECT ?,?,?,?,?,'UNRESOLVED',?,?,? WHERE EXISTS (SELECT 1 FROM quotation_follow_ups WHERE id=? AND workspace_id=? AND quote_id=? AND email_delivery_id=?) AND ${currentQuoteAdmin}`)
+          .bind(`qrec_${crypto.randomUUID()}`,workspaceId,quoteId,`followup:${fu.id}:${ref}`,auth.userId,evidence,requestId,nowIso,fu.id,workspaceId,quoteId,ref,workspaceId,auth.userId,auth.providerSubjectId).run();
+        if (saved.meta.changes !== 1) return createProblemResponse(409,'DISPATCH_UNCERTAIN','conflict','Conflict','Follow-up or permission changed',requestId);
+        return replyJson({reconciled:false,status:'UNRESOLVED'},requestId,202);
+      }
+      const rows = await env.DB.prepare(`SELECT id, status, transport_mode FROM email_deliveries WHERE workspace_id=? AND category='QUOTE' AND (id=? OR request_id=?)`)
+        .bind(workspaceId, ref, /^(CLAIM|UNCERTAIN|QUEUED):/.test(ref) ? ref.slice(ref.indexOf(':') + 1) : '').all<{id:string;status:string;transport_mode:string}>();
+      if (rows.results.length !== 1 || rows.results[0].status !== 'SENT') return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Delivery is not conclusively resolved', requestId);
+      const delivery = rows.results[0];
+      const eventId = `qfu-reconciled:${fu.id}:${delivery.id}`;
+      const [recorded] = await env.DB.batch([
+        env.DB.prepare(`INSERT OR IGNORE INTO quotation_events (id,workspace_id,quote_id,event_type,actor_user_id,actor_name,request_id,details_json,created_at)
+          SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM quotation_follow_ups WHERE id=? AND workspace_id=? AND email_delivery_id=?)
+          AND EXISTS (SELECT 1 FROM email_deliveries WHERE id=? AND workspace_id=? AND status=?) AND ${currentQuotePrivilege}`)
+          .bind(eventId,workspaceId,quoteId,'FOLLOW_UP_RECONCILED',auth.userId,actorName,requestId,JSON.stringify({stage:body.stage,delivery_id:delivery.id,status:delivery.status,transport:delivery.transport_mode,is_synthetic:delivery.transport_mode==='SANDBOX_SYNTHETIC'}),nowIso,fu.id,workspaceId,ref,delivery.id,workspaceId,delivery.status,workspaceId,auth.userId,auth.providerSubjectId),
+        env.DB.prepare(`UPDATE quotation_follow_ups SET status=CASE WHEN status='SCHEDULED' AND ?='SENT' THEN 'SENT' ELSE status END,
+          sent_at=CASE WHEN status='SCHEDULED' AND ?='SENT' THEN ? ELSE sent_at END,
+          email_delivery_id=CASE WHEN status='SCHEDULED' AND ?='FAILED' THEN NULL ELSE ? END, updated_at=?
+          WHERE id=? AND workspace_id=? AND email_delivery_id=? AND EXISTS (SELECT 1 FROM quotation_events WHERE id=?)`)
+          .bind(delivery.status,delivery.status,nowIso,delivery.status,delivery.id,nowIso,fu.id,workspaceId,ref,eventId),
+      ]);
+      if (recorded.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Follow-up has already been reconciled or changed', requestId);
+      return replyJson({ reconciled: true, status: delivery.status, delivery_id: delivery.id, transport:delivery.transport_mode, is_synthetic:delivery.transport_mode==='SANDBOX_SYNTHETIC' }, requestId);
+    }
+
     // Action: follow-ups/dispatch
     if (action === 'follow-ups/dispatch') {
       if (currentRow.acceptance_status !== 'SENT') {
@@ -1504,9 +1830,11 @@ export async function handleQuotations(
         .prepare(
           `UPDATE quotation_follow_ups
            SET email_delivery_id = ?, updated_at = ?
-           WHERE id = ? AND workspace_id = ? AND status = 'SCHEDULED' AND email_delivery_id IS NULL`
+           WHERE id = ? AND workspace_id = ? AND status = 'SCHEDULED' AND email_delivery_id IS NULL
+             AND EXISTS (SELECT 1 FROM quotations q WHERE q.id=quotation_follow_ups.quote_id AND q.workspace_id=quotation_follow_ups.workspace_id
+               AND q.acceptance_status='SENT' AND julianday(q.expires_at)>julianday(?)) AND ${currentQuotePrivilege}`
         )
-        .bind(claimToken, nowIso, fu.id, workspaceId)
+        .bind(claimToken, nowIso, fu.id, workspaceId, serializeBusinessInstant(nowFn()), workspaceId, auth.userId, auth.providerSubjectId)
         .run();
 
       if (claimRes.meta.changes !== 1) {
@@ -1544,6 +1872,8 @@ export async function handleQuotations(
         };
       }
 
+      if (dispatch.error) dispatch = { ...dispatch, error: 'Delivery provider reported an error.' };
+
       if (dispatch.status === 'SENT' || dispatch.status === 'SANDBOX_LOGGED') {
         await env.DB.batch([
           env.DB.prepare(
@@ -1553,11 +1883,7 @@ export async function handleQuotations(
           ).bind(nowIso, dispatch.deliveryId, nowIso, fu.id, workspaceId, claimToken),
           env.DB.prepare(
             `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
-             SELECT ?, ?, ?, 'FOLLOW_UP_SENT', ?, ?, ?, ?, ?
-             WHERE EXISTS (
-               SELECT 1 FROM quotation_follow_ups
-               WHERE id = ? AND workspace_id = ? AND status = 'SENT' AND email_delivery_id = ?
-             )`
+             VALUES (?, ?, ?, 'FOLLOW_UP_SENT', ?, ?, ?, ?, ?)`
           ).bind(
             `qevt_${crypto.randomUUID()}`,
             workspaceId,
@@ -1566,10 +1892,7 @@ export async function handleQuotations(
             actorName,
             requestId,
             JSON.stringify({ stage, delivery_id: dispatch.deliveryId, status: dispatch.status, transport: dispatch.transport, recipient_email: recipientEmail }),
-            nowIso,
-            fu.id,
-            workspaceId,
-            dispatch.deliveryId
+            nowIso
           ),
         ]);
       } else if (dispatch.status === 'FAILED') {
@@ -1647,6 +1970,35 @@ export async function handleQuotations(
   }
 }
 
+async function hydratePublicQuotation(db: D1Database, row: Record<string, unknown>) {
+  const quote = await hydrateQuotation(db, row);
+  return {
+    id: quote.id,
+    job_id: quote.job_id,
+    brand_id: quote.brand_id,
+    title: quote.title,
+    subtotal: quote.subtotal,
+    gst: quote.gst,
+    total: quote.total,
+    terms_version: quote.terms_version,
+    terms_content_snapshot: quote.terms_content_snapshot,
+    frozen_issuer_snapshot: quote.frozen_issuer_snapshot,
+    acceptance_status: quote.acceptance_status,
+    issued_at: quote.issued_at,
+    expires_at: quote.expires_at,
+    accepted_at: quote.accepted_at,
+    accepted_by_name: quote.accepted_by_name,
+    refused_at: quote.refused_at,
+    refusal_reason: quote.refusal_reason,
+    revoked_at: quote.revoked_at,
+    line_items: quote.line_items.map(({ id, line_order, description, quantity, unit_price, total }) => ({
+      id, line_order, description, quantity, unit_price, total,
+    })),
+    simulated_delivery: quote.follow_ups.some(f => f.channel === 'EMAIL_SIMULATED') ||
+      quote.events.some(e => /sandbox|simulated/i.test(String(e.details?.transport ?? ''))),
+  };
+}
+
 export async function handlePublicQuotationToken(
   request: Request,
   env: Env,
@@ -1664,8 +2016,13 @@ export async function handlePublicQuotationToken(
 
   const tokenHash = await sha256Hex(token);
   const existing = await env.DB
-    .prepare(`SELECT * FROM quotations WHERE acceptance_token_hash = ?`)
-    .bind(tokenHash)
+    .prepare(`SELECT * FROM quotations WHERE acceptance_token_hash = ?
+      UNION ALL
+      SELECT q.* FROM quotation_events e
+      JOIN quotations q ON q.id = e.quote_id AND q.workspace_id = e.workspace_id
+      WHERE e.id = ? AND e.event_type = ?
+      LIMIT 1`)
+    .bind(tokenHash, resendLinkId(tokenHash), RESEND_LINK_EVENT)
     .first<Record<string, unknown>>();
 
   if (!existing) {
@@ -1680,7 +2037,7 @@ export async function handlePublicQuotationToken(
     if (request.method !== 'GET') {
       return createProblemResponse(405, 'METHOD_NOT_ALLOWED', 'method-not-allowed', 'Method Not Allowed', 'Only GET is supported', requestId, undefined, undefined, { Allow: 'GET' });
     }
-    return replyJson({ quotation: await hydrateQuotation(env.DB, current) }, requestId);
+    return replyJson({ quotation: await hydratePublicQuotation(env.DB, current) }, requestId);
   }
 
   if (request.method !== 'POST') {
@@ -1702,30 +2059,22 @@ export async function handlePublicQuotationToken(
       : 'Customer (Recipient Portal)';
 
     const expectedVersion = Number(current.version);
-    const res = await env.DB.prepare(
+    const update = env.DB.prepare(
       `UPDATE quotations
        SET acceptance_status = 'ACCEPTED', accepted_at = ?, accepted_by_name = ?, version = version + 1, updated_at = ?
        WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-    ).bind(nowIso, acceptedByName, nowIso, quoteId, workspaceId, expectedVersion).run();
-
-    if (res.meta.changes === 0) {
+    ).bind(nowIso, acceptedByName, nowIso, quoteId, workspaceId, expectedVersion);
+    const changed = await commitQuotationTerminalTransition(env.DB, update, {
+      workspaceId, quoteId, type: 'ACCEPTED', actorId: null, actorName: acceptedByName,
+      requestId, details: { via: 'public_token' }, now: nowIso,
+    });
+    if (!changed) {
       const latest = await env.DB.prepare(`SELECT acceptance_status FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<{ acceptance_status: string }>();
-      return quoteTerminalConflict(String(latest?.acceptance_status ?? 'ACCEPTED'), requestId);
+      return quoteTerminalConflict(latest?.acceptance_status === 'SENT' ? 'CONFLICT' : String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
     }
 
-    await env.DB.batch([
-      env.DB.prepare(
-        `UPDATE quotation_follow_ups SET status = 'CANCELLED', updated_at = ?
-         WHERE quote_id = ? AND workspace_id = ? AND status = 'SCHEDULED'`
-      ).bind(nowIso, quoteId, workspaceId),
-      env.DB.prepare(
-        `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
-         VALUES (?, ?, ?, 'ACCEPTED', NULL, ?, ?, ?, ?)`
-      ).bind(`qevt_${crypto.randomUUID()}`, workspaceId, quoteId, acceptedByName, requestId, JSON.stringify({ via: 'public_token' }), nowIso),
-    ]);
-
     const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
-    return replyJson({ quotation: await hydrateQuotation(env.DB, refreshed!) }, requestId);
+    return replyJson({ quotation: await hydratePublicQuotation(env.DB, refreshed!) }, requestId);
   }
 
   if (action === 'refuse') {
@@ -1761,7 +2110,7 @@ export async function handlePublicQuotationToken(
     }
 
     const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
-    return replyJson({ quotation: await hydrateQuotation(env.DB, refreshed!) }, requestId);
+    return replyJson({ quotation: await hydratePublicQuotation(env.DB, refreshed!) }, requestId);
   }
 
   return resourceNotFoundResponse('Unsupported action', requestId);

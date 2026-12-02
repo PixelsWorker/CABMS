@@ -32,6 +32,8 @@ import {
   type EmailDeliveryStatus,
   type EmailEnv,
 } from '../../services/emailService.ts';
+import { communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
+import { currentMembership } from './complianceJobs.ts';
 
 const VALID_CATEGORIES = new Set<EmailCategory>([
   'TEST_EMAIL',
@@ -55,6 +57,11 @@ function jsonResponse(data: unknown, status: number, requestId: string): Respons
   });
 }
 
+function decodePathIdentifier(value:string):string|null {
+  try { const decoded=decodeURIComponent(value); return decoded && !/[\u0000-\u001f\u007f]/.test(decoded) ? decoded : null; }
+  catch { return null; }
+}
+
 async function parseJsonObject(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const raw = await request.json();
@@ -71,7 +78,8 @@ export async function handleCommunications(
   workspaceId: string,
   subPath: string,
   requestId: string,
-  authentication: AuthenticationService = productionAuthenticationService
+  authentication: AuthenticationService = productionAuthenticationService,
+  clock = Date.now,
 ): Promise<Response> {
   const auth = await authentication.authenticateRequest(env.DB, request, env);
   if (!auth) {
@@ -95,6 +103,97 @@ export async function handleCommunications(
   const method = request.method;
   const url = new URL(request.url);
   const normalizedSub = subPath.replace(/^\/+|\/+$/g, '');
+  const managed = await communicationStorageReady(env.DB);
+  const who = [workspaceId, auth.userId, auth.providerSubjectId, membership.role];
+  const canConfigure = membership.role === 'owner_admin' || membership.role === 'super_admin';
+  const problem = (detail: string) => createProblemResponse(409, 'COMMUNICATION_NOT_AVAILABLE', 'conflict', 'Conflict', detail, requestId);
+
+  if (normalizedSub === 'operations' && method === 'GET') {
+    if (!managed) return jsonResponse({ configured: false }, 200, requestId);
+    const [operations, policies, templates, artifacts] = await Promise.all([
+      env.DB.prepare(`SELECT o.operation_id,o.job_id,o.kind,o.visit_id,o.visit_version,o.artifact_id,o.template_revision_id,
+        o.due_at_ms,o.state,
+        CASE WHEN o.state='CANCELLED' AND EXISTS (SELECT 1 FROM communication_audit_events h
+          WHERE h.workspace_id=o.workspace_id AND h.operation_id=o.operation_id AND json_extract(h.details_json,'$.reason')='EXPIRED')
+          THEN 'EXPIRED'
+          WHEN o.state='QUEUED' AND o.kind='REMINDER'
+            AND unixepoch(json_extract(o.frozen_input_json,'$.visitStart'),'subsec')*1000<=? THEN 'EXPIRED'
+          WHEN o.state='QUEUED' AND (json_extract(o.frozen_input_json,'$.hold')='LATE_BOOKING' OR NOT EXISTS (
+            SELECT 1 FROM communication_policies p WHERE p.workspace_id=o.workspace_id AND p.kind=o.kind
+              AND p.enabled=1 AND p.version=o.policy_version)) THEN 'HELD'
+          WHEN o.state='QUEUED' AND o.due_at_ms>? THEN 'SCHEDULED'
+          WHEN o.state='QUEUED' THEN 'HELD'
+          WHEN o.state='CLAIMED' THEN 'PENDING' ELSE o.state END AS display_state,
+        (SELECT json_group_array(json_object('attempt',a.attempt,'disposition',a.disposition,'claimed_at_ms',a.claimed_at_ms,
+          'finished_at_ms',a.finished_at_ms) ORDER BY a.attempt) FROM communication_attempts a
+          WHERE a.workspace_id=o.workspace_id AND a.operation_id=o.operation_id) AS attempts
+        FROM communication_operations o WHERE o.workspace_id=? AND ${currentMembership}
+        ORDER BY o.created_at_ms DESC,o.operation_id LIMIT 100`)
+        .bind(clock(), clock(), workspaceId, ...who).all<{ attempts: string }>(),
+      env.DB.prepare(`SELECT kind, enabled, template_revision_id, timezone, version FROM communication_policies
+        WHERE workspace_id=? AND ${currentMembership}`).bind(workspaceId, ...who).all(),
+      env.DB.prepare(`SELECT r.id, t.name, r.version FROM template_revisions r JOIN document_templates t ON t.id=r.template_id
+        WHERE t.workspace_id=? AND t.status='ACTIVE' AND t.template_type='EMAIL_COVER' AND r.status='PUBLISHED'
+          AND ${currentMembership} ORDER BY t.name,r.version`).bind(workspaceId, ...who).all(),
+      env.DB.prepare(`SELECT a.artifact_id,a.job_id,j.title,d.title AS document_title FROM communication_certificate_artifacts a
+        JOIN compliance_jobs j ON j.workspace_id=a.workspace_id AND j.id=a.job_id AND j.status='COMPLETED'
+        JOIN document_type_catalog d ON d.workspace_id=a.workspace_id AND d.id=a.document_type_id AND d.status='PUBLISHED'
+        WHERE a.workspace_id=? AND a.approved_at_ms>0 AND ${currentMembership} ORDER BY j.title,a.artifact_id`).bind(workspaceId, ...who).all(),
+    ]);
+    return jsonResponse({ configured: true, can_configure: canConfigure, policies: policies.results,
+      templates: templates.results, artifacts: artifacts.results,
+      operations: operations.results.map(row => ({ ...row, attempts: JSON.parse(row.attempts) })),
+    }, 200, requestId);
+  }
+
+  if (managed && normalizedSub === 'policy' && method === 'POST') {
+    if (!canConfigure) return accessDeniedResponse('Only workspace administrators may change communications policy.', requestId);
+    const body = await parseJsonObject(request);
+    const kind = body?.kind;
+    const enabled = body?.enabled;
+    const template = body?.template_revision_id;
+    const version = body?.expected_version;
+    if ((kind !== 'REVIEW' && kind !== 'REMINDER' && kind !== 'CERTIFICATE') ||
+      typeof enabled !== 'boolean' || typeof template !== 'string' || !Number.isSafeInteger(version) ||
+      (version as number) < 0 || Object.keys(body ?? {}).some(key => !['kind','enabled','template_revision_id','expected_version'].includes(key))) {
+      return validationErrorResponse('Invalid communications policy.', [], requestId);
+    }
+    const result = await env.DB.prepare(`INSERT INTO communication_policies
+      (workspace_id,kind,enabled,delay_seconds,timezone,template_revision_id,updated_by,updated_at_ms)
+      SELECT ?,?,?,?,?,?,?,? WHERE ${currentMembership}
+        AND ((?=0 AND NOT EXISTS(SELECT 1 FROM communication_policies WHERE workspace_id=? AND kind=?))
+          OR EXISTS (SELECT 1 FROM communication_policies WHERE workspace_id=? AND kind=? AND version=?))
+        AND EXISTS (SELECT 1 FROM template_revisions r JOIN document_templates t ON t.id=r.template_id
+          WHERE r.id=? AND r.status='PUBLISHED' AND t.status='ACTIVE' AND t.template_type='EMAIL_COVER' AND t.workspace_id=?)
+      ON CONFLICT(workspace_id,kind) DO UPDATE SET enabled=excluded.enabled,template_revision_id=excluded.template_revision_id,
+        updated_by=excluded.updated_by,updated_at_ms=excluded.updated_at_ms,version=communication_policies.version+1`)
+      .bind(workspaceId, kind, Number(enabled), kind === 'REVIEW' ? 3600 : kind === 'REMINDER' ? 86400 : null,
+        'Australia/Brisbane', template, auth.userId, clock(), ...who,
+        version, workspaceId, kind, workspaceId, kind, version, template, workspaceId).run();
+    return result.meta.changes === 1 ? jsonResponse({ saved: true }, 200, requestId)
+      : problem('Policy changed or the revision is unavailable in this workspace.');
+  }
+
+  if (managed && normalizedSub === 'certificates' && method === 'POST') {
+    const body = await parseJsonObject(request);
+    if (typeof body?.job_id !== 'string' || typeof body?.artifact_id !== 'string' ||
+      !/^[\w:-]{1,128}$/.test(body.job_id) || !/^[\w:-]{1,128}$/.test(body.artifact_id) ||
+      Object.keys(body).some(key => key !== 'job_id' && key !== 'artifact_id')) {
+      return validationErrorResponse('Choose an approved signed artifact for its job.', [], requestId);
+    }
+    const prepared = await prepareCommunication(env, {
+      workspace: workspaceId, job: body.job_id, artifactId: body.artifact_id,
+      kind: 'CERTIFICATE', actor: auth.userId, now: clock(),
+    }, { sql: currentMembership, bindings: who });
+    if (!prepared) return problem('The signed artifact, synthetic recipient or certificate policy is unavailable.');
+    const [result] = await env.DB.batch(prepared.statements);
+    return result.meta.changes === 1 ? jsonResponse({ operation_id: prepared.id }, 201, requestId)
+      : problem('The certificate operation already exists or the source is no longer eligible.');
+  }
+
+  if (managed && method === 'POST' && /^reviews(?:\/|$)/.test(normalizedSub)) {
+    return problem('Reviews use the persisted completion workflow. Historical entries are available for inspection.');
+  }
 
   // 1. GET /communications/status
   if (normalizedSub === 'status' && method === 'GET') {
@@ -205,6 +304,9 @@ export async function handleCommunications(
     const category = typeof body.category === 'string' && VALID_CATEGORIES.has(body.category as EmailCategory)
       ? (body.category as EmailCategory)
       : 'GENERAL';
+    if (category === 'ENQUIRY_REPLY' || (managed && ['REVIEW_REQUEST', 'REMINDER', 'CERTIFICATE'].includes(category))) {
+      return validationErrorResponse('Managed communications must use their source workflow.', [], requestId);
+    }
 
     const errors: Array<{ pointer: string; code: string; message: string }> = [];
     if (!emailService.isValidEmailAddress(recipientEmail)) {
@@ -245,12 +347,20 @@ export async function handleCommunications(
   // 5. POST /communications/deliveries/:deliveryId/retry
   const retryDeliveryMatch = /^deliveries\/([^/]+)\/retry$/.exec(normalizedSub);
   if (retryDeliveryMatch && method === 'POST') {
-    const deliveryId = decodeURIComponent(retryDeliveryMatch[1]);
-    const body = await parseJsonObject(request);
-    const simulateOutcome =
-      body && typeof body.simulate_outcome === 'string' && VALID_SIMULATE_OUTCOMES.has(body.simulate_outcome)
-        ? (body.simulate_outcome as 'SENT' | 'FAILED' | 'UNCERTAIN')
-        : undefined;
+    const deliveryId = decodePathIdentifier(retryDeliveryMatch[1]);
+    if (!deliveryId) return validationErrorResponse('Invalid delivery identifier',[],requestId);
+    if (managed && await env.DB.prepare(`SELECT 1 FROM email_deliveries WHERE workspace_id=? AND id=?
+      AND category IN ('REVIEW_REQUEST','REMINDER','CERTIFICATE')`).bind(workspaceId, deliveryId).first()) {
+      return problem('Managed deliveries cannot be retried through the generic email endpoint.');
+    }
+    const body = request.body === null ? {} : await parseJsonObject(request);
+    if (!body || (Object.hasOwn(body, 'simulate_outcome') &&
+        (typeof body.simulate_outcome !== 'string' || !VALID_SIMULATE_OUTCOMES.has(body.simulate_outcome)))) {
+      return validationErrorResponse('Invalid retry payload', [
+        { pointer: '/simulate_outcome', code: 'INVALID', message: 'Use SENT, FAILED or UNCERTAIN, or omit this field' },
+      ], requestId);
+    }
+    const simulateOutcome = body.simulate_outcome as 'SENT' | 'FAILED' | 'UNCERTAIN' | undefined;
     const res = await emailService.retryEmailDelivery(
       env.DB,
       emailEnv,
@@ -323,12 +433,16 @@ export async function handleCommunications(
   // 8. POST /communications/reviews/:jobId/retry
   const retryReviewMatch = /^reviews\/([^/]+)\/retry$/.exec(normalizedSub);
   if (retryReviewMatch && method === 'POST') {
-    const jobId = decodeURIComponent(retryReviewMatch[1]);
-    const body = await parseJsonObject(request);
-    const simulateOutcome =
-      body && typeof body.simulate_outcome === 'string' && VALID_SIMULATE_OUTCOMES.has(body.simulate_outcome)
-        ? (body.simulate_outcome as 'SENT' | 'FAILED' | 'UNCERTAIN')
-        : undefined;
+    const jobId = decodePathIdentifier(retryReviewMatch[1]);
+    if (!jobId) return validationErrorResponse('Invalid job identifier',[],requestId);
+    const body = request.body === null ? {} : await parseJsonObject(request);
+    if (!body || (Object.hasOwn(body, 'simulate_outcome') &&
+        (typeof body.simulate_outcome !== 'string' || !VALID_SIMULATE_OUTCOMES.has(body.simulate_outcome)))) {
+      return validationErrorResponse('Invalid retry payload', [
+        { pointer: '/simulate_outcome', code: 'INVALID', message: 'Use SENT, FAILED or UNCERTAIN, or omit this field' },
+      ], requestId);
+    }
+    const simulateOutcome = body.simulate_outcome as 'SENT' | 'FAILED' | 'UNCERTAIN' | undefined;
     const res = await emailService.retryReviewRequestDelivery(
       env.DB,
       emailEnv,
@@ -350,7 +464,8 @@ export async function handleCommunications(
   // 9. POST /communications/reviews/:jobId/reconcile
   const reconcileReviewMatch = /^reviews\/([^/]+)\/reconcile$/.exec(normalizedSub);
   if (reconcileReviewMatch && method === 'POST') {
-    const jobId = decodeURIComponent(reconcileReviewMatch[1]);
+    const jobId = decodePathIdentifier(reconcileReviewMatch[1]);
+    if (!jobId) return validationErrorResponse('Invalid job identifier',[],requestId);
     const body = await parseJsonObject(request);
     const outcome = body?.outcome;
     if (outcome !== 'SENT' && outcome !== 'FAILED') {

@@ -1479,3 +1479,29 @@ test('TASK D: F01 rejected publication, F02 stale base_policy_id, F03 unavailabl
     expected_job_version: 3, answer_version: 2, intent_version: 'cabms-form-attestation-v1', evidence_by_field: {},
   }, { 'Idempotency-Key': 'taskd-unauth-sign' })).status, 403);
 });
+
+test('signer grant rejects administrator demoted after initial authorization', async t => {
+  const db = await setupRemediatedDatabase();
+  t.after(() => db.getSqliteHandle().close());
+  const fixture = await createFirebaseFixture();
+  const worker = createWorker(createAuthenticationService(fixture.transport));
+  const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' } as any;
+  const token = await fixture.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email);
+  const formResponse = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/form-definitions', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: 'Race form', code: 'RACE-FORM', description: 'Race test', category: 'Custom', brand_id: 'solarcell', schema: { sections: [{ title: 'Check', fields: [{ key: 'ok', label: 'OK', type: 'TEXT' }] }] } }),
+  }), env);
+  assert.equal(formResponse.status, 201);
+  const form = await formResponse.json() as { id: string; revision_id: string };
+  const request = new Request(`http://localhost/api/v1/workspaces/solarcell/form-definitions/${form.id}/revisions/${form.revision_id}/signer-grants`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  request.json = async () => {
+    await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+    return { user_id: G01_TEST_AUTH.technician.userId };
+  };
+  const response = await worker.fetch(request, env);
+  assert.equal(response.status, 403);
+  const grant = await db.prepare('SELECT 1 FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=?').bind('solarcell', form.revision_id, G01_TEST_AUTH.technician.userId).first();
+  assert.equal(grant, null);
+});

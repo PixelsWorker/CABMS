@@ -45,6 +45,7 @@ export interface PersistentEnquiry {
   converted_job_id: string | null;
   converted_job_type_id: string | null;
   acknowledgement_status: 'PENDING' | 'SENT' | 'SANDBOX_SIMULATED' | 'FAILED' | 'SKIPPED' | 'UNCERTAIN';
+  acknowledgement_operation_state?: PersistentEnquiry['acknowledgement_status'] | 'QUEUED' | 'CLAIMED' | null;
   acknowledgement_message_id: string | null;
   acknowledgement_error: string | null;
   created_at: string;
@@ -192,6 +193,7 @@ export const EnquiriesView: React.FC = () => {
       setJobTypeOptions(list);
       const firstReady = list.find(jt => !jt.missing_mandatory_forms?.length);
       setSelectedJobTypeId(firstReady?.id ?? '');
+      setJobTypesLoading(false);
 
       try {
         const custRes = await enquiryApiRequest<{ customers: Array<{ id: string; name: string; email: string }> }>(
@@ -306,6 +308,40 @@ export const EnquiriesView: React.FC = () => {
     } finally {
       setBusy(false);
     }
+  };
+
+  const checkAcknowledgement = async (enquiryId: string) => {
+    if (!workspaceId || busy) return;
+    setBusy(true);
+    setError('');
+    setStatusMessage('');
+    try {
+      const token = await session.token();
+      await enquiryApiRequest(
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiryId)}/check-acknowledgement`,
+        token, { method: 'POST' }
+      );
+      await loadEnquiries();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to check the acknowledgement.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const acknowledgement = (enquiry: PersistentEnquiry) => {
+    const state = enquiry.acknowledgement_operation_state;
+    const label = state === 'QUEUED' ? 'Pending dispatch' : state === 'CLAIMED' ? 'Dispatch in progress'
+      : state === 'UNCERTAIN' ? 'Delivery unconfirmed' : enquiry.acknowledgement_status;
+    return <span>
+      Ack email: <strong>{label}</strong>
+      {(state === 'QUEUED' || state === 'CLAIMED' || state === 'UNCERTAIN') && (
+        <button type="button" disabled={busy} className="ml-2 underline"
+          onClick={() => void checkAcknowledgement(enquiry.id)}>
+          {state === 'QUEUED' ? 'Dispatch pending acknowledgement' : 'Check acknowledgement'}
+        </button>
+      )}
+    </span>;
   };
 
   const handleDismiss = async (enquiryId: string) => {
@@ -547,18 +583,7 @@ export const EnquiriesView: React.FC = () => {
                         {enq.created_at}
                       </span>
                       <span>Source: {enq.source_website}</span>
-                      <span>
-                        Ack Email:{' '}
-                        <strong>{enq.acknowledgement_status}</strong>
-                        {(enq.acknowledgement_status === 'UNCERTAIN' ||
-                          (enq.acknowledgement_status === 'PENDING' &&
-                            enq.acknowledgement_error?.toUpperCase().includes('UNCERTAIN'))) && (
-                          <span className="ml-1 text-amber-300">(delivery unconfirmed)</span>
-                        )}
-                        {enq.acknowledgement_status === 'FAILED' && enq.acknowledgement_error && (
-                          <span className="ml-1 text-red-300">({enq.acknowledgement_error})</span>
-                        )}
-                      </span>
+                      {acknowledgement(enq)}
                     </div>
                   </div>
                   <div className="text-xs">
@@ -643,6 +668,7 @@ export const EnquiriesView: React.FC = () => {
                   {enq.converted_job_id && (
                     <span className="ml-2 font-mono text-emerald-400">↳ Job: {enq.converted_job_id}</span>
                   )}
+                  <div className="mt-1">{acknowledgement(enq)}</div>
                 </div>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded border cabms-border">
                   {enq.status}

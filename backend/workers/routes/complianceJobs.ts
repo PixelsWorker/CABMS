@@ -1,9 +1,11 @@
+import { computeDisplayVersions } from '../../modules/forms/formRevisionLabels.ts';
 import { validateFormAnswers } from '../../modules/forms/formAnswers.ts';
 import { applicableFormAnswers } from '../../../contracts/applicableFormAnswers.ts';
 ﻿import type { Env } from '../../types.ts';
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
 import { approvedMembership } from '../privilegedApproval.ts';
 import { complianceProblem, complianceStorageProblem } from '../../modules/compliance/problems.ts';
+import { cancelQueuedReminders, communicationStorageReady } from '../../modules/communications/operations.ts';
 
 export const currentMembership = `EXISTS (
  SELECT 1 FROM workspace_memberships wm
@@ -37,7 +39,7 @@ export async function fingerprint(value: unknown) {
 /** Separate operational namespace, to preserve the existing demo /jobs route. */
 export async function handleComplianceJobs(
   request: Request, env: Env, workspace: string, id: string | undefined,
-  requestId: string, authentication: AuthenticationService,
+  requestId: string, authentication: AuthenticationService, communicationClock = Date.now,
 ): Promise<Response> {
   const respond = (data: unknown,status = 200) => Response.json(data,{status,headers:{'X-Request-Id':requestId}});
   const auth = await authentication.authenticateRequest(env.DB,request,env);
@@ -71,12 +73,19 @@ export async function handleComplianceJobs(
 
   if (id && request.method==='GET' && view==='form-options') {
     if (member.role==='technician') return complianceProblem('ACTION_DENIED',requestId);
-    const rows=await env.DB.prepare(`SELECT r.id,d.title,r.version FROM compliance_jobs j
+    const rows=await env.DB.prepare(`SELECT r.id,d.title,r.version,r.status,r.form_definition_id,r.approved_at,r.created_at FROM compliance_jobs j
       JOIN job_types t ON t.id=j.job_type_id AND t.workspace_id=j.workspace_id
       JOIN form_definitions d ON d.workspace_id=j.workspace_id AND d.brand_id=t.brand_id AND d.status='ACTIVE'
       JOIN form_revisions r ON r.workspace_id=d.workspace_id AND r.form_definition_id=d.id AND r.status='PUBLISHED'
-      WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN' AND ${currentMembership} ORDER BY d.title,r.id`).bind(workspace,id,...who).all();
-    return respond(rows.results);
+      WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN' AND ${currentMembership} ORDER BY d.title,d.id,COALESCE(r.approved_at,''),r.created_at,r.id`).bind(workspace,id,...who).all<Record<string, unknown>>();
+    const revisionsByForm = new Map<unknown, Record<string, unknown>[]>();
+    for (const row of rows.results) {
+      const revisions = revisionsByForm.get(row.form_definition_id) ?? [];
+      revisions.push(row);
+      revisionsByForm.set(row.form_definition_id, revisions);
+    }
+    for (const revisions of revisionsByForm.values()) computeDisplayVersions(revisions);
+    return respond(rows.results.map(({id,title,version,display_version}) => ({id,title,version,display_version})));
   }
 
   const action=new URL(request.url).searchParams.get('operation');
@@ -127,6 +136,11 @@ export async function handleComplianceJobs(
         SELECT ?,?,?,?,?,?,? WHERE ${currentMembership} ${assignmentGuard}`)
         .bind(op,workspace,auth.userId,action,id,version,digest,...who,...(hasVisitEvents?[workspace,id,input.assignee_id]:[])),write];
       if(action==='CANCEL'){
+        if (await communicationStorageReady(env.DB)) {
+          batchWrites.push(...cancelQueuedReminders(env.DB, workspace, id, communicationClock(),
+            "EXISTS (SELECT 1 FROM compliance_jobs WHERE workspace_id=? AND id=? AND operation_id=? AND status='CANCELLED')",
+            [workspace, id, op]));
+        }
         const hasVisits=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_visit_events'").first();
         if(hasVisits){
           batchWrites.push(env.DB.prepare(`INSERT INTO compliance_visit_events(workspace_id,visit_id,version,job_id,technician_id,starts_at,duration_minutes,status,reason,actor_id,operation_key)

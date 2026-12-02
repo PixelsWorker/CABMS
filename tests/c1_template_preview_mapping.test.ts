@@ -327,6 +327,47 @@ describe('Template Library & Sample Selection: Preview, Mapping & Business Termi
       assert.match(dialog.textContent || '', /handover-sample-v2\.txt/);
       assert.match(dialog.textContent || '', /Brisbane Commercial Properties Pty Ltd/);
       assert.match(dialog.textContent || '', /JOB-2026-101/);
+      const closePreview = dialog.querySelector<HTMLButtonElement>('button[aria-label="Close sample preview"]');
+      assert.ok(closePreview);
+      await act(async () => { closePreview.click(); });
+      let releaseSave: (() => void) | undefined;
+      const pendingSave = new Promise<void>(resolve => { releaseSave = resolve; });
+      let saveStarted = false;
+      setApiFetchHandler(async request => {
+        if (request.method === 'PATCH' && new URL(request.url).pathname.endsWith(`/templates/${createdTpl.id}`)) {
+          const input = await request.clone().json() as { action?: string };
+          if (!input.action) {
+            saveStarted = true;
+            await pendingSave;
+          }
+        }
+        return worker.fetch(request, env);
+      });
+      await act(async () => {
+        getReactProps(reloadedTextarea).onChange({ target: { value: 'Text captured for save.' } });
+      });
+      const reloadSave = Array.from(rootEl.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Save Draft Revision');
+      assert.ok(reloadSave);
+      await act(async () => { reloadSave.click(); });
+      await waitForCondition(() => saveStarted, 'Draft request started');
+      const submit = Array.from(rootEl.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Submit for Review');
+      assert.equal(submit?.disabled, true);
+      await act(async () => {
+        getReactProps(reloadedTextarea).onChange({ target: { value: 'Newer unsaved wording.' } });
+        releaseSave!();
+      });
+      await waitForCondition(() => Boolean(rootEl.textContent?.includes('output configuration, and field mappings saved')), 'Pending draft save completed');
+      assert.equal(reloadedTextarea.value, 'Newer unsaved wording.');
+      assert.equal(await db.prepare('SELECT content FROM template_revisions WHERE id=?').bind(createdTpl.revisionId).first('content'), 'Text captured for save.');
+
+      const archive = Array.from(rootEl.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Archive');
+      assert.ok(archive);
+      await act(async () => { archive.click(); });
+      await waitForCondition(
+        () => Array.from(rootEl.querySelectorAll('button')).some(button => button.textContent?.trim() === 'Restore'),
+        'Persisted archive updates the editor action without reload'
+      );
+      assert.equal(await db.prepare('SELECT status FROM document_templates WHERE id=?').bind(createdTpl.id).first('status'), 'ARCHIVED');
     } finally {
       if (activeRoot) {
         await act(async () => { activeRoot!.unmount(); });

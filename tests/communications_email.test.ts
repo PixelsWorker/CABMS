@@ -8,6 +8,35 @@ import type { AuthContext, Env } from '../backend/types.ts';
 import { emailService, type EmailEnv } from '../backend/services/emailService.ts';
 import { handleCommunications } from '../backend/workers/routes/communications.ts';
 
+test('relay disconnect after submission is uncertain and quote tokens are not retained', async () => {
+  const db = await setupCommunicationsDb();
+  const secret = 'qtok_0123456789abcdef0123456789abcdef';
+  let providerBody = '';
+  const env: EmailEnv = { DB: db, EMAIL_RELAY_URL: 'https://relay.example.invalid', EMAIL_RELAY_API_KEY: 'fixture',
+    EMAIL_FETCH_OVERRIDE: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      providerBody = String(init?.body); throw new Error('connection reset');
+    }) as typeof fetch };
+  const result = await emailService.sendEmail(db, env, { workspaceId: 'solarcell', category: 'QUOTE',
+    toEmail: 'customer@example.invalid', subject: 'Quote', bodyText: `https://example.invalid/?quote_token=${secret}`,
+    requestId: 'req-token-redaction' });
+  assert.ok(providerBody.includes(secret));
+  assert.equal(result.delivery.status, 'UNCERTAIN');
+  assert.equal(JSON.stringify(result).includes(secret), false);
+  const stored = await db.prepare('SELECT body_text, body_html FROM email_deliveries WHERE id=?').bind(result.delivery.id).first();
+  assert.equal(JSON.stringify(stored).includes(secret), false);
+  await db.prepare('UPDATE email_deliveries SET body_text=? WHERE id=?').bind(`historic link ${secret}`, result.delivery.id).run();
+  assert.equal(JSON.stringify(await emailService.listEmailDeliveries(db, 'solarcell')).includes(secret), false);
+  assert.equal(emailService.redactEmailText(`provider reported ${secret}`).includes(secret), false);
+  const serverError = await emailService.sendEmail(db, { ...env, EMAIL_FETCH_OVERRIDE: (async () => new Response('error', { status: 503 })) as typeof fetch }, {
+    workspaceId: 'solarcell', category: 'QUOTE', toEmail: 'customer@example.invalid', subject: 'Quote', bodyText: 'fixture', requestId: 'req-relay-503',
+  });
+  assert.equal(serverError.delivery.status, 'UNCERTAIN');
+  const clientError = await emailService.sendEmail(db, { ...env, EMAIL_FETCH_OVERRIDE: (async () => new Response('error', { status: 400 })) as typeof fetch }, {
+    workspaceId: 'solarcell', category: 'QUOTE', toEmail: 'customer@example.invalid', subject: 'Quote', bodyText: 'fixture', requestId: 'req-relay-400',
+  });
+  assert.equal(clientError.delivery.status, 'UNCERTAIN', 'A relay error without a provider non-acceptance contract is not conclusive');
+});
+
 async function setupCommunicationsDb() {
   const db = createLocalD1Database();
   const migrationFiles = [
@@ -334,6 +363,26 @@ test('handleCommunications enforces RBAC, validation, and workspace-scoped route
   assert.equal(retryBody.delivery.attempt_count, 2);
 });
 
+test('communications rejects malformed percent-encoded identifiers without dispatch', async () => {
+  const db=await setupCommunicationsDb(); const env:Env={DB:db};
+  for(const path of ['deliveries/%ZZ/retry','reviews/%ZZ/retry','reviews/%ZZ/reconcile']) {
+    const response=await handleCommunications(new Request(`http://localhost/api/v1/workspaces/solarcell/communications/${path}`,{method:'POST'}),env,'solarcell',path,'invalid-path',makeAuth(STAFF_AUTH));
+    assert.equal(response.status,422);
+  }
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM email_deliveries').first<{n:number}>())?.n,0);
+});
+
+test('SMTP refuses header and envelope injection before opening a socket', async () => {
+  let connections=0;
+  const connect=()=>{connections++;throw new Error('socket must not open')};
+  const base={fromName:'Fixture',fromEmail:'sender@example.invalid',toEmail:'recipient@example.invalid',subject:'Subject',bodyText:'Fixture'};
+  for(const payload of [{...base,subject:'Subject\r\nBcc: bad@example.invalid'},{...base,fromName:'Name\nBcc: bad@example.invalid'},{...base,toEmail:'recipient@example.invalid\r\nDATA'}]) {
+    const result=await emailService.dispatchViaSmtpTcp({SMTP_HOST:'smtp.example.invalid',SMTP_PORT:'465',SMTP_USER:'fixture',SMTP_PASS:'fixture'},payload,undefined,connect);
+    assert.equal(result.status,'FAILED'); assert.equal(result.errorCode,'SMTP_INVALID_HEADER');
+  }
+  assert.equal(connections,0);
+});
+
 test('P1 #4 & #5 regression: workspace provider settings wire into emailService and SMTP requires TLS before AUTH', async () => {
   const db = await setupCommunicationsDb();
   const now = new Date().toISOString();
@@ -471,7 +520,7 @@ test('Thread #11 regression: concurrent dispatchReviewRequest sends at most 1 em
   assert.equal(reviews[0].attempt_count, 1);
 
   // 2. Overlapping dispatches on a FAILED review request also send at most once
-  relayStatus = 500;
+  relayStatus = 400; // Synthetic relay explicitly rejects the request.
   const failedFirst = await emailService.dispatchReviewRequest(db, env, {
     workspaceId: 'solarcell',
     jobId: 'JOB-CONC-2',
@@ -511,7 +560,7 @@ test('Thread #11 regression: concurrent dispatchReviewRequest sends at most 1 em
 test('Thread #11 & #12 regression: concurrent retryEmailDelivery and /reviews/:jobId/retry send once', async () => {
   const db = await setupCommunicationsDb();
   let transportCalls = 0;
-  let relayStatus = 500;
+  let relayStatus = 400;
 
   const env: EmailEnv = {
     DB: db,
@@ -549,7 +598,7 @@ test('Thread #11 & #12 regression: concurrent retryEmailDelivery and /reviews/:j
   assert.equal(loser.code, 'INVALID_STATE');
 
   // 2. Concurrent /deliveries/:deliveryId/retry vs /reviews/:jobId/retry on a FAILED review request sends once
-  relayStatus = 500;
+  relayStatus = 400;
   const failedReview = await emailService.dispatchReviewRequest(db, env, {
     workspaceId: 'solarcell',
     jobId: 'JOB-RACE-RETRY',
@@ -611,6 +660,20 @@ test('Thread #12 regression: retrying REVIEW_REQUEST via /deliveries/:deliveryId
   assert.equal(initial.review_request.status, 'FAILED');
   assert.ok(initial.delivery);
   const deliveryId = initial.delivery!.id;
+
+  for (const path of [`deliveries/${deliveryId}/retry`, 'reviews/JOB-SYNC-1/retry']) {
+    for (const body of ['{', '[]', '{"simulate_outcome":"invalid"}']) {
+      const invalid = await handleCommunications(
+        new Request(`http://localhost/api/v1/workspaces/solarcell/communications/${path}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+        }),
+        env, 'solarcell', path, 'req_invalid_retry', makeAuth(STAFF_AUTH),
+      );
+      assert.equal(invalid.status, 422);
+    }
+  }
+  const [unmodified] = await emailService.listReviewRequests(db, 'solarcell', 'JOB-SYNC-1');
+  assert.equal(unmodified.attempt_count, 1);
 
   // 1. Retry resulting in FAILED keeps review_requests FAILED and updates last_error & attempt_count
   const retryFailRes = await handleCommunications(
@@ -819,4 +882,53 @@ test('Thread #4/#5/#6/#10 audit: resolveSenderIdentity preserves explicit sender
   );
   assert.equal(implicitRes.status, 'SENT');
   assert.equal(implicitOpts?.secureTransport, 'on');
+});
+
+test('SMTP honors Reply-To, multipart HTML body, and bounded socket read timeout', async () => {
+  const sentChunks: string[] = [];
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const responses = [
+    '220 smtp.example.invalid ESMTP\r\n',
+    '250-smtp.example.invalid\r\n250 AUTH LOGIN\r\n',
+    '334 VXNlcm5hbWU6\r\n',
+    '334 UGFzc3dvcmQ6\r\n',
+    '235 Authentication successful\r\n',
+    '250 OK\r\n',
+    '250 OK\r\n',
+    '354 End data\r\n',
+    '250 Queued\r\n',
+    '221 Bye\r\n',
+  ];
+  let idx = 0;
+  const res = await emailService.dispatchViaSmtpTcp(
+    {},
+    {
+      fromName: 'CABMS',
+      fromEmail: 'notifications@chinedigital.com.au',
+      replyTo: 'accounts@chinedigital.com.au',
+      toEmail: 'to@example.invalid',
+      subject: 'HTML + Reply-To',
+      bodyText: 'Plain text body',
+      bodyHtml: '<p>HTML body</p>',
+    },
+    { host: 'smtp.example.invalid', port: 465, user: 'smtp-user', pass: 'smtp-pass', useTls: true },
+    () => ({
+      readable: new ReadableStream<Uint8Array>({
+        pull(ctrl) {
+          if (idx < responses.length) ctrl.enqueue(encoder.encode(responses[idx++]));
+          else ctrl.close();
+        },
+      }),
+      writable: new WritableStream<Uint8Array>({
+        write(chunk) { sentChunks.push(decoder.decode(chunk)); },
+      }),
+      close: async () => undefined,
+    })
+  );
+  assert.equal(res.status, 'SENT');
+  const fullData = sentChunks.join('');
+  assert.ok(fullData.includes('Reply-To: <accounts@chinedigital.com.au>'), 'Expected Reply-To header');
+  assert.ok(fullData.includes('multipart/alternative'), 'Expected multipart/alternative for HTML');
+  assert.ok(fullData.includes('<p>HTML body</p>'), 'Expected HTML part in SMTP DATA');
 });

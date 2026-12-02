@@ -29,6 +29,7 @@ import {
   faTriangleExclamation,
 } from '@fortawesome/free-solid-svg-icons';
 import { Job } from '../types/cabms.ts';
+import { PersistentCommunications } from './PersistentCommunications.tsx';
 
 interface DeliveryHistoryItem {
   id: string;
@@ -100,54 +101,65 @@ export const CommunicationsView: React.FC = () => {
     is_synthetic_sender: !activeBrand.contactEmail,
   });
   const [deliveries, setDeliveries] = useState<DeliveryHistoryItem[]>([]);
+  const [deliveryScope, setDeliveryScope] = useState('');
+  const workspaceForDelivery = session?.workspaceId ?? activeBrandId;
+  const currentDeliveryScope = session?.profile ? `${workspaceForDelivery}:${session.profile.user.id}` : '';
+  const [deliveryError, setDeliveryError] = useState<string | null>(null);
   const [deliveryLoading, setDeliveryLoading] = useState(false);
   const [testRecipient, setTestRecipient] = useState('');
   const [testSubject, setTestSubject] = useState('');
   const [testOutcome, setTestOutcome] = useState<'SENT' | 'FAILED' | 'UNCERTAIN'>('SENT');
   const [testFeedback, setTestFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
-  const loadCommunicationsData = useCallback(async () => {
-    if (!session?.profile) {
-      setSenderIdentity({
-        sender_name: activeBrand.name,
-        sender_email: activeBrand.contactEmail || `noreply@${activeBrandId}.cabms-demo.invalid`,
-        is_synthetic_sender: !activeBrand.contactEmail,
-      });
-      return;
-    }
-    setDeliveryLoading(true);
-    try {
-      const token = await session.token();
-      const [statusRes, delivRes] = await Promise.all([
-        fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(activeBrandId)}/communications/status`), {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-        fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(activeBrandId)}/communications/deliveries?limit=25`), {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-      ]);
-      if (statusRes.ok) {
-        const sJson = (await statusRes.json()) as {
-          transport_status?: TransportStatusSummary;
-          sender_identity?: SenderIdentitySummary;
-        };
-        if (sJson.transport_status) setTransportStatus(sJson.transport_status);
-        if (sJson.sender_identity) setSenderIdentity(sJson.sender_identity);
-      }
-      if (delivRes.ok) {
-        const dJson = (await delivRes.json()) as { deliveries?: DeliveryHistoryItem[] };
-        if (Array.isArray(dJson.deliveries)) setDeliveries(dJson.deliveries);
-      }
-    } catch {
-      // Keep local preview fallback if Worker is unavailable
-    } finally {
-      setDeliveryLoading(false);
-    }
-  }, [session, activeBrandId, activeBrand.name, activeBrand.contactEmail]);
-
   useEffect(() => {
-    void loadCommunicationsData();
-  }, [loadCommunicationsData]);
+    let active = true;
+    const load = async () => {
+      setDeliveries([]);
+      setDeliveryScope(currentDeliveryScope);
+      setDeliveryError(null);
+      if (!session?.profile) {
+        setDeliveryLoading(false);
+        setSenderIdentity({
+          sender_name: activeBrand.name,
+          sender_email: activeBrand.contactEmail || `noreply@${activeBrandId}.cabms-demo.invalid`,
+          is_synthetic_sender: !activeBrand.contactEmail,
+        });
+        return;
+      }
+      setDeliveryLoading(true);
+      try {
+        const token = await session.token();
+        const [statusRes, delivRes] = await Promise.all([
+          fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspaceForDelivery)}/communications/status`), {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+          fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspaceForDelivery)}/communications/deliveries?limit=25`), {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        ]);
+        if (!active) return;
+        if (statusRes.ok) {
+          const sJson = (await statusRes.json()) as {
+            transport_status?: TransportStatusSummary;
+            sender_identity?: SenderIdentitySummary;
+          };
+          if (!active) return;
+          if (sJson.transport_status) setTransportStatus(sJson.transport_status);
+          if (sJson.sender_identity) setSenderIdentity(sJson.sender_identity);
+        }
+        if (!delivRes.ok) throw new Error('Delivery history request failed');
+        const data = (await delivRes.json()) as { deliveries?: DeliveryHistoryItem[] };
+        if (!Array.isArray(data.deliveries)) throw new Error('Invalid delivery history response');
+        if (active) setDeliveries(data.deliveries);
+      } catch {
+        if (active) setDeliveryError('Unable to load email delivery history.');
+      } finally {
+        if (active) setDeliveryLoading(false);
+      }
+    };
+    void load();
+    return () => { active = false; };
+  }, [session, workspaceForDelivery, currentDeliveryScope, activeBrandId, activeBrand.name, activeBrand.contactEmail]);
 
   // Scoped jobs for active business
   const brandJobs = jobs.filter(j => j.brandId === activeBrandId);
@@ -170,7 +182,9 @@ export const CommunicationsView: React.FC = () => {
   }, [currentJob?.id]);
 
   // Persona boundary: Technician is restricted
-  if (persona === 'technician') {
+  const authenticatedWorkspace = session?.workspaceId;
+  const authenticatedRole = session?.profile?.memberships.find(m => m.workspace_id === authenticatedWorkspace)?.role;
+  if (session?.profile ? !authenticatedRole || authenticatedRole === 'technician' : persona === 'technician') {
     return (
       <AccessDeniedView
         resourceName="Customer Communications & Review Automation"
@@ -178,6 +192,13 @@ export const CommunicationsView: React.FC = () => {
         customExplanation="Technicians do not dispatch automated customer communications, Google review requests, or customer certificate delivery packages."
       />
     );
+  }
+
+  if (session?.profile && authenticatedWorkspace) {
+    return <PersistentCommunications key={`${authenticatedWorkspace}:${session.profile.user.id}`} session={session} workspace={authenticatedWorkspace}
+      history={deliveryScope === currentDeliveryScope ? deliveries : []}
+      historyError={deliveryScope === currentDeliveryScope ? deliveryError : null}
+      historyLoading={deliveryScope !== currentDeliveryScope || deliveryLoading} />;
   }
 
   // Empty-state guard if no jobs exist in the active business
@@ -994,7 +1015,9 @@ export const CommunicationsView: React.FC = () => {
               <h3 className="text-sm font-bold text-(--cabms-text-primary)">Email Delivery History</h3>
               {deliveryLoading && <span className="text-(--cabms-text-secondary)">Loading...</span>}
             </div>
-            {deliveries.length === 0 ? (
+            {deliveryError ? (
+              <p role="alert" className="cabms-card-subtle p-4">{deliveryError}</p>
+            ) : deliveryLoading ? null : deliveries.length === 0 ? (
               <div className="cabms-card-subtle p-4 text-center text-(--cabms-text-secondary)">
                 No email deliveries recorded for {activeBrand.name} yet.
               </div>

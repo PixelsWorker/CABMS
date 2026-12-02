@@ -28,7 +28,8 @@ async function setupCustomerTestDb(): Promise<LocalD1Database> {
 function makeCall(
   db: LocalD1Database,
   authentication: ReturnType<typeof createAuthenticationService>,
-  defaultToken: string
+  defaultToken: string,
+  gateway?: SandboxMyobGateway
 ) {
   const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
   return async (
@@ -58,7 +59,7 @@ function makeCall(
       },
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
     });
-    return handleCustomers(req, env, workspace, customerId, action, `req_${crypto.randomUUID()}`, authentication);
+    return handleCustomers(req, env, workspace, customerId, action, `req_${crypto.randomUUID()}`, authentication, gateway);
   };
 }
 
@@ -130,6 +131,49 @@ test('SandboxMyobGateway provides idempotent, clearly labeled sandbox write-thro
   assert.match(reconciled.myobCustomerId, /^MYOB-SBX-REC-/);
 });
 
+test('customer creation claims the operation before dispatch and binds replays to the request', async t => {
+  const db = await setupCustomerTestDb();
+  t.after(() => db.getSqliteHandle().close());
+  const fixture = await createFirebaseFixture();
+  const auth = createAuthenticationService(fixture.transport);
+  const token = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  const gateway = new SandboxMyobGateway();
+  const dispatch = gateway.writeThroughCustomer.bind(gateway);
+  let dispatches = 0;
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  gateway.writeThroughCustomer = async (...args) => {
+    if (++dispatches === 1) {
+      entered();
+      await pending;
+    }
+    return dispatch(...args);
+  };
+  const call = makeCall(db, auth, token, gateway);
+  const input = { name: 'Concurrent customer', email: 'claim@example.invalid' };
+  const create = (body = input) => call('solarcell', '', {
+    method: 'POST', body, headers: { 'Idempotency-Key': 'customer-claim-test' },
+  });
+  const initial = create();
+  await started;
+  try {
+    const overlap = await create();
+    assert.equal(overlap.status, 409);
+    assert.equal((await overlap.json() as {code: string}).code, 'OPERATION_IN_PROGRESS');
+    assert.equal((await create({ ...input, name: 'Conflicting customer' })).status, 409);
+    assert.equal(dispatches, 1);
+  } finally {
+    release();
+    await initial;
+  }
+  assert.equal((await initial).status, 201);
+  assert.equal((await create()).status, 200);
+  assert.equal((await create({ ...input, name: 'Conflicting customer' })).status, 409);
+  assert.equal(dispatches, 1);
+});
+
 test('Customers API persists to D1, enforces RBAC & workspace isolation, detects duplicates, and supports idempotent MYOB sandbox sync', async t => {
   const db = await setupCustomerTestDb();
   t.after(() => db.getSqliteHandle().close());
@@ -185,14 +229,21 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
     headers: { 'Idempotency-Key': 'cust-create-1' },
     body: {
       name: 'Oceanic Resort Group',
+      contact_person: 'Alex Mercer',
       email: 'accounts@oceanic.example.invalid',
-      brand_affiliations: ['solarcell'],
+      phone: '0412 345 678',
+      billing_address: '120 Marine Parade, Southport QLD 4215',
+      brand_affiliations: ['solarcell', 'smart_home'],
+      simulated_outcome: 'SUCCESS',
     },
   });
   assert.equal(replayResp.status, 200);
   assert.equal(replayResp.headers.get('X-Idempotent-Replay'), 'true');
   const replayJson = (await replayResp.json()) as { customer: { id: string } };
   assert.equal(replayJson.customer.id, createdJson.customer.id);
+  await db.prepare("UPDATE customer_myob_sync_log SET detail='legacy record' WHERE workspace_id='solarcell' AND idempotency_key='cust-create-1'").run();
+  const historicalReplay = await call('solarcell', '', { method:'POST', headers:{'Idempotency-Key':'cust-create-1'}, body:{name:'Different payload',email:'different@example.invalid',brand_affiliations:['solarcell']} });
+  assert.equal(historicalReplay.status,409, 'A legacy operation without a fingerprint cannot prove payload identity');
 
   // 4. Duplicate detection & force_distinct override
   const dupResp = await call('solarcell', '', {
@@ -298,6 +349,8 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
   assert.equal(uncertainCreate.status, 201);
   const uncertainJson = (await uncertainCreate.json()) as { customer: { id: string; sync_status: string } };
   assert.equal(uncertainJson.customer.sync_status, 'UNCERTAIN');
+  const unsafeRetry = await call('solarcell', `${uncertainJson.customer.id}/retry-sync`, { method: 'POST', body: { simulated_outcome: 'SUCCESS' } });
+  assert.equal(unsafeRetry.status, 409, 'An uncertain MYOB write must be reconciled before another write');
 
   const reconcileResp = await call('solarcell', `${uncertainJson.customer.id}/reconcile`, {
     method: 'POST',
@@ -308,4 +361,237 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
   assert.equal(reconciledJson.customer.sync_status, 'SYNCED');
   assert.equal(reconciledJson.customer.is_recoverable_draft, false);
   assert.match(reconciledJson.customer.myob_customer_id, /^MYOB-SBX-REC-/);
+});
+
+test('concurrent retries of one failed customer call the synthetic gateway once', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport);
+  const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const gateway=new SandboxMyobGateway(); let calls=0; let entered!:()=>void; let release!:()=>void;
+  const started=new Promise<void>(r=>{entered=r}); const gate=new Promise<void>(r=>{release=r});
+  const retry=gateway.retryCustomerSync.bind(gateway);
+  gateway.retryCustomerSync=async (...args)=>{calls++;entered();await gate;return retry(...args)};
+  const call=makeCall(db,auth,token,gateway);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Retry race',email:'race@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'FAILURE'}})).json() as {customer:{id:string}};
+  const first=call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'SUCCESS'}});
+  await started;
+  const secondPromise=call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'SUCCESS'}});
+  await new Promise(resolve=>setTimeout(resolve,30));
+  release(); const second=await secondPromise; await first;
+  assert.equal(second.status,409);
+  assert.equal(calls,1);
+  const replay=await call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'SUCCESS'}});
+  assert.equal(replay.status,200); assert.equal(replay.headers.get('X-Idempotent-Replay'),'true'); assert.equal(calls,1);
+  assert.equal(((await replay.json()) as {operation_outcome:string}).operation_outcome,'SYNCED');
+  const changed=await call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'FAILURE'}});
+  assert.equal(changed.status,409); assert.equal(calls,1);
+  const stored=await db.prepare("SELECT detail FROM customer_myob_sync_log WHERE idempotency_key='retry-race-key'").first<{detail:string}>();
+  await db.prepare("UPDATE customer_myob_sync_log SET detail='retry-v1:synthetic-legacy' WHERE idempotency_key='retry-race-key'").run();
+  assert.equal((await call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'SUCCESS'}})).status,409);
+  await db.prepare("UPDATE customer_myob_sync_log SET detail=? WHERE idempotency_key='retry-race-key'").bind(stored!.detail).run();
+  assert.equal((await call('solarcell',created.customer.id,{method:'PATCH',body:{name:'Updated retry customer'}})).status,200);
+  const changedCustomer=await call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'SUCCESS'}});
+  assert.equal(changedCustomer.status,409,'A retry key cannot be replayed with a different customer payload');
+  assert.equal(calls,1);
+});
+
+test('competing synthetic reconciliations cannot overwrite each other', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport); const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const gateway=new SandboxMyobGateway(); let entered!:()=>void; let release!:()=>void;
+  const started=new Promise<void>(r=>{entered=r}); const gate=new Promise<void>(r=>{release=r});
+  const reconcile=gateway.reconcileUncertainCustomer.bind(gateway);
+  gateway.reconcileUncertainCustomer=async (...args)=>{entered();await gate;return reconcile(...args)};
+  const call=makeCall(db,auth,token,gateway);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Reconcile race',email:'reconcile-race@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'UNCERTAIN'}})).json() as {customer:{id:string}};
+  const first=call('solarcell',`${created.customer.id}/reconcile`,{method:'POST',body:{confirm_synced:true}});
+  await started;
+  const second=call('solarcell',`${created.customer.id}/reconcile`,{method:'POST',body:{confirm_synced:false}});
+  await new Promise(resolve=>setTimeout(resolve,30)); release();
+  const results=await Promise.all([first,second]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+});
+
+test('customer creation rechecks membership at the claim write', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport); const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const gateway=new SandboxMyobGateway(); let calls=0; const dispatch=gateway.writeThroughCustomer.bind(gateway);
+  gateway.writeThroughCustomer=async (...args)=>{calls++;return dispatch(...args)};
+  const call=makeCall(db,auth,token,gateway); const batch=db.batch.bind(db);
+  db.batch=async statements=>{
+    if(statements.some(s=>s.query.includes('INSERT INTO customers'))) await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run();
+    return batch(statements);
+  };
+  const response=await call('solarcell','',{method:'POST',body:{name:'Demotion',email:'demoted@example.invalid',brand_affiliations:['solarcell']}});
+  assert.equal(response.status,403); assert.equal(calls,0);
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM customers WHERE email='demoted@example.invalid'").first<{n:number}>())?.n,0);
+});
+
+test('customer reconciliation rechecks permission at the write boundary', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport); const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const gateway=new SandboxMyobGateway(); let entered!:()=>void; let release!:()=>void;
+  const started=new Promise<void>(r=>{entered=r}), gate=new Promise<void>(r=>{release=r});
+  const reconcile=gateway.reconcileUncertainCustomer.bind(gateway);
+  gateway.reconcileUncertainCustomer=async (...args)=>{entered();await gate;return reconcile(...args)};
+  const call=makeCall(db,auth,token,gateway);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Permission race',email:'permission-race@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'UNCERTAIN'}})).json() as {customer:{id:string}};
+  const pending=call('solarcell',`${created.customer.id}/reconcile`,{method:'POST',body:{confirm_synced:true}}); await started;
+  await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run();
+  release(); assert.equal((await pending).status,409);
+  assert.equal((await db.prepare('SELECT sync_status FROM customers WHERE id=?').bind(created.customer.id).first<{sync_status:string}>())?.sync_status,'UNCERTAIN');
+});
+
+test('an interrupted customer retry keeps a durable uncertain claim before the gateway completes', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport); const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const gateway=new SandboxMyobGateway(); let entered!:()=>void; let release!:()=>void;
+  const started=new Promise<void>(r=>{entered=r}), gate=new Promise<void>(r=>{release=r});
+  gateway.retryCustomerSync=async()=>{entered();await gate;throw new Error('synthetic interrupted response')};
+  const call=makeCall(db,auth,token,gateway);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Interrupted retry',email:'interrupted-retry@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'FAILURE'}})).json() as {customer:{id:string}};
+  const pending=call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'interrupted-retry'},body:{simulated_outcome:'SUCCESS'}}); await started;
+  assert.equal((await db.prepare('SELECT sync_status FROM customers WHERE id=?').bind(created.customer.id).first<{sync_status:string}>())?.sync_status,'PENDING');
+  assert.equal((await db.prepare("SELECT outcome FROM customer_myob_sync_log WHERE workspace_id='solarcell' AND idempotency_key='interrupted-retry'").first<{outcome:string}>())?.outcome,'UNCERTAIN');
+  assert.equal((await call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',body:{simulated_outcome:'SUCCESS'}})).status,409);
+  release(); const response=await pending; assert.equal(response.status,200);
+  assert.equal(((await response.json()) as {customer:{sync_status:string}}).customer.sync_status,'UNCERTAIN');
+});
+
+test('customer retry replay reads operation outcome and pending state consistently', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport); const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const gateway=new SandboxMyobGateway(); let entered!:()=>void; let release!:()=>void;
+  const started=new Promise<void>(r=>{entered=r}), gate=new Promise<void>(r=>{release=r});
+  const retry=gateway.retryCustomerSync.bind(gateway);
+  gateway.retryCustomerSync=async (...args)=>{entered();await gate;return retry(...args)};
+  const call=makeCall(db,auth,token,gateway);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Replay snapshot',email:'snapshot@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'FAILURE'}})).json() as {customer:{id:string}};
+  const options={method:'POST',headers:{'Idempotency-Key':'snapshot-retry'},body:{simulated_outcome:'SUCCESS'}};
+  let readInitial!:()=>void; let resumeInitial!:()=>void;
+  const initialRead=new Promise<void>(r=>{readInitial=r}), initialGate=new Promise<void>(r=>{resumeInitial=r});
+  const prepare=db.prepare.bind(db); let intercepted=false; let firstReadIntercepted=false; let armed=false;
+  let first:Promise<Response>;
+  db.prepare=(query:string)=>{
+    const stmt=prepare(query);
+    if (!firstReadIntercepted && query==='SELECT * FROM customers WHERE workspace_id = ? AND id = ?') {
+      firstReadIntercepted=true;
+      const bind=stmt.bind.bind(stmt);
+      stmt.bind=(...args:unknown[])=>{
+        const bound=bind(...args); const original=bound.first.bind(bound);
+        bound.first=async <T=unknown>(column?:string):Promise<T|null>=>{
+          const row=await original<T>(column); readInitial(); await initialGate; return row;
+        };
+        return bound;
+      };
+    }
+    if (armed && !intercepted && query.includes('FROM customer_myob_sync_log') && query.includes('idempotency_key')) {
+      const bind=stmt.bind.bind(stmt);
+      stmt.bind=(...args:unknown[])=>{
+        const bound=bind(...args); const original=bound.first.bind(bound);
+        bound.first=async <T=unknown>(column?:string):Promise<T|null>=>{
+          const row=await original<T>(column); intercepted=true; release(); await first; return row;
+        };
+        return bound;
+      };
+    }
+    return stmt;
+  };
+  const replayPromise=call('solarcell',`${created.customer.id}/retry-sync`,options);
+  await initialRead;
+  first=call('solarcell',`${created.customer.id}/retry-sync`,options); await started;
+  armed=true; resumeInitial();
+  const replay=await replayPromise;
+  assert.equal(intercepted,true);
+  assert.equal(replay.status,409,'a pending snapshot must not be paired with a later completed customer');
+  const finalReplay=await call('solarcell',`${created.customer.id}/retry-sync`,options);
+  assert.equal(finalReplay.status,200);
+  assert.equal(((await finalReplay.json()) as {operation_outcome:string}).operation_outcome,'SYNCED');
+});
+
+test('customer investigation history preserves scope and rejects replacement or cascading deletion', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport); const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const call=makeCall(db,auth,token);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Investigation fixture',email:'investigation@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'UNCERTAIN'}})).json() as {customer:{id:string}};
+  const id=created.customer.id;
+  const log=await db.prepare("SELECT id FROM customer_myob_sync_log WHERE customer_id=? AND operation='CREATE'").bind(id).first<{id:string}>();
+  const other=await (await call('solarcell','',{method:'POST',body:{name:'Other investigation fixture',email:'other-investigation@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'UNCERTAIN'}})).json() as {customer:{id:string}};
+  const otherLog=await db.prepare("SELECT id FROM customer_myob_sync_log WHERE customer_id=? AND operation='CREATE'").bind(other.customer.id).first<{id:string}>();
+  const insert=`INSERT INTO customer_sync_investigations(id,workspace_id,customer_id,sync_log_id,actor_user_id,request_id,outcome,evidence_reference,created_at) VALUES(?,?,?,?,?,?,'UNRESOLVED','fixture-case','2026')`;
+  const args=['audit-fixture','solarcell',id,log!.id,G01_TEST_AUTH.ownerAdmin.userId,'audit-request'];
+  await db.prepare(insert).bind(...args).run();
+  await assert.rejects(db.prepare(insert).bind('wrong-workspace','cctv',id,log!.id,G01_TEST_AUTH.ownerAdmin.userId,'x').run());
+  await assert.rejects(db.prepare(insert).bind('wrong-log','solarcell',id,'missing',G01_TEST_AUTH.ownerAdmin.userId,'x').run());
+  await assert.rejects(db.prepare(insert).bind('another-log','solarcell',id,otherLog!.id,G01_TEST_AUTH.ownerAdmin.userId,'x').run());
+  await assert.rejects(db.prepare(insert.replace('INSERT INTO','INSERT OR REPLACE INTO')).bind(...args).run());
+  await assert.rejects(db.prepare("UPDATE customer_sync_investigations SET evidence_reference='changed' WHERE id='audit-fixture'").run());
+  await assert.rejects(db.prepare("DELETE FROM customer_sync_investigations WHERE id='audit-fixture'").run());
+  await assert.rejects(db.prepare("UPDATE customers SET workspace_id='cctv' WHERE id=?").bind(id).run());
+  await assert.rejects(db.prepare("UPDATE customer_myob_sync_log SET workspace_id='cctv' WHERE id=?").bind(log!.id).run());
+  await assert.rejects(db.prepare("UPDATE customer_myob_sync_log SET customer_id='other-customer' WHERE id=?").bind(log!.id).run());
+  await assert.rejects(db.prepare("UPDATE customer_myob_sync_log SET request_id='changed' WHERE id=?").bind(log!.id).run());
+  await assert.rejects(db.prepare("UPDATE customer_myob_sync_log SET detail='changed' WHERE id=?").bind(log!.id).run());
+  await assert.rejects(db.prepare("UPDATE customer_myob_sync_log SET is_sandbox=0 WHERE id=?").bind(log!.id).run());
+  await assert.rejects(db.prepare("UPDATE customer_myob_sync_log SET created_at='changed' WHERE id=?").bind(log!.id).run());
+  await assert.rejects(db.prepare('INSERT OR REPLACE INTO customers SELECT * FROM customers WHERE id=?').bind(id).run());
+  await assert.rejects(db.prepare('INSERT OR REPLACE INTO customer_myob_sync_log SELECT * FROM customer_myob_sync_log WHERE id=?').bind(log!.id).run());
+  await assert.rejects(db.prepare('DELETE FROM customer_myob_sync_log WHERE id=?').bind(log!.id).run());
+  await assert.rejects(db.prepare('DELETE FROM customers WHERE id=?').bind(id).run());
+  await assert.rejects(db.prepare("DELETE FROM workspaces WHERE id='solarcell'").run());
+  await assert.rejects(db.prepare('DELETE FROM users WHERE id=?').bind(G01_TEST_AUTH.ownerAdmin.userId).run());
+  await db.prepare("UPDATE customers SET notes='allowed' WHERE id=?").bind(id).run();
+  await db.prepare("UPDATE customer_myob_sync_log SET outcome='FAILED' WHERE id=?").bind(log!.id).run();
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM customer_sync_investigations WHERE id='audit-fixture'").first<{n:number}>())?.n,1);
+});
+
+test('only an administrator can record a redacted investigation for a pending customer operation', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport);
+  const staff=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const admin=await fixture.token(G01_TEST_AUTH.ownerAdmin.uid,G01_TEST_AUTH.ownerAdmin.email);
+  const call=makeCall(db,auth,staff);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Pending investigation',email:'pending-investigation@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'UNCERTAIN'}})).json() as {customer:{id:string}};
+  const id=created.customer.id; const log=await db.prepare("SELECT id FROM customer_myob_sync_log WHERE customer_id=? AND operation='CREATE'").bind(id).first<{id:string}>();
+  await db.prepare("UPDATE customers SET sync_status='PENDING' WHERE id=?").bind(id).run();
+  const body={sync_log_id:log!.id,evidence_reference:'CASE-EXAMPLE-123'};
+  assert.equal((await call('solarcell',`${id}/investigations`,{method:'POST',body,token:staff})).status,403);
+  assert.equal((await call('cctv',`${id}/investigations`,{method:'POST',body,token:admin})).status,403);
+  for(const bad of ['https://example.invalid/secret','CASE-PASSWORD-123','CASE-QTOK_123','CASE-ABC\nSECRET','CASE-ABC\n']) {
+    const result=await call('solarcell',`${id}/investigations`,{method:'POST',body:{...body,evidence_reference:bad},token:admin});
+    assert.equal(result.status,422); assert.equal((await result.text()).includes(bad),false);
+  }
+  const valid=await call('solarcell',`${id}/investigations`,{method:'POST',body,token:admin}); assert.equal(valid.status,201);
+  await db.prepare(`INSERT INTO customer_myob_sync_log(id,workspace_id,customer_id,idempotency_key,operation,outcome,is_sandbox,actor_user_id,request_id,detail,created_at)
+    VALUES('older-log','solarcell',?,'older-key','RETRY_SYNC','UNCERTAIN',1,?,'older-request','fixture','2020')`).bind(id,G01_TEST_AUTH.officeStaff.userId).run();
+  const history=await call('solarcell',`${id}/investigations`,{token:admin}); assert.equal(history.status,200);
+  const data=await history.json() as {operations:Array<Record<string,unknown>>;investigations:Array<{outcome:string;evidence_reference:string}>};
+  assert.equal(data.operations.length,2); assert.ok(data.operations.every(op=>!Object.hasOwn(op,'is_current')));
+  assert.equal(data.investigations.length,1); assert.equal(data.investigations[0].outcome,'UNRESOLVED');
+  assert.equal(data.investigations[0].evidence_reference,'CASE-EXAMPLE-123');
+  assert.equal((await db.prepare('SELECT sync_status FROM customers WHERE id=?').bind(id).first<{sync_status:string}>())?.sync_status,'PENDING');
+});
+
+test('customer investigation checks administrator permission and operation state in its insert', async t => {
+  const db=await setupCustomerTestDb(); t.after(()=>db.getSqliteHandle().close()); const fixture=await createFirebaseFixture();
+  const auth=createAuthenticationService(fixture.transport); const staff=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const admin=await fixture.token(G01_TEST_AUTH.ownerAdmin.uid,G01_TEST_AUTH.ownerAdmin.email); const call=makeCall(db,auth,staff);
+  const created=await (await call('solarcell','',{method:'POST',body:{name:'Investigation boundary',email:'boundary@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'UNCERTAIN'}})).json() as {customer:{id:string}};
+  const id=created.customer.id; const log=await db.prepare("SELECT id FROM customer_myob_sync_log WHERE customer_id=? AND operation='CREATE'").bind(id).first<{id:string}>();
+  await db.prepare("UPDATE customers SET sync_status='PENDING' WHERE id=?").bind(id).run();
+  const prepare=db.prepare.bind(db); let intercepted=false;
+  db.prepare=(query:string)=>{
+    const stmt=prepare(query);
+    if(!intercepted && query.includes('INSERT INTO customer_sync_investigations')) {
+      intercepted=true; const bind=stmt.bind.bind(stmt);
+      stmt.bind=(...args:unknown[])=>{const bound=bind(...args),run=bound.run.bind(bound); bound.run=async <T=unknown>()=>{
+        await prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+        return run<T>();
+      };return bound;};
+    }
+    return stmt;
+  };
+  const response=await call('solarcell',`${id}/investigations`,{method:'POST',token:admin,body:{sync_log_id:log!.id,evidence_reference:'CASE-BOUNDARY'}});
+  assert.equal(response.status,409); assert.equal(intercepted,true);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM customer_sync_investigations WHERE customer_id=?').bind(id).first<{n:number}>())?.n,0);
 });

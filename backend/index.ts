@@ -42,7 +42,7 @@ import { handleQuotations, handlePublicQuotationToken } from './workers/routes/q
 import { handleEnquiries, handlePublicEnquiryIntake } from './workers/routes/enquiries.ts';
 import { sendEmail, type EmailEnv } from './services/emailService.ts';
 
-export function createWorker(authentication: AuthenticationService = productionAuthenticationService) {
+export function createWorker(authentication: AuthenticationService = productionAuthenticationService, communicationClock = Date.now) {
   return {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -174,14 +174,14 @@ export function createWorker(authentication: AuthenticationService = productionA
       const formOperation = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/forms\/([^/]+)\/(answer-receipt|withdrawal-request|withdrawal-decision|finding|finding-resolution)$/.exec(pathname);
       if (formOperation) return addCors(await handleFormOperation(request,env,authentication,requestId,formOperation),env);
       const signComplete = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/(?:(?:forms\/([^/]+)\/sign)|complete)$/.exec(pathname);
-      if (signComplete) return addCors(await handleSignComplete(request,env,authentication,requestId,signComplete),env);
+      if (signComplete) return addCors(await handleSignComplete(request,env,authentication,requestId,signComplete,communicationClock),env);
       const evidenceMatch = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/forms\/([^/]+)\/evidence(?:\/([a-f0-9-]{36}|[a-f0-9]{64})(?:\/(finalize|content|carry-forward))?)?$/.exec(pathname);
       if (evidenceMatch) return addCors(await handleEvidence(request,env,authentication,requestId,evidenceMatch),env);
       const complianceMatch = /^\/api\/v1\/workspaces\/([A-Za-z0-9_-]+)\/compliance-jobs(?:\/([A-Za-z0-9_-]+))?$/.exec(pathname);
-      if (complianceMatch) return addCors(await handleComplianceJobs(request, env, complianceMatch[1], complianceMatch[2], requestId, authentication), env);
+      if (complianceMatch) return addCors(await handleComplianceJobs(request, env, complianceMatch[1], complianceMatch[2], requestId, authentication, communicationClock), env);
 
       const visitsMatch=/^\/api\/v1\/workspaces\/([\w-]+)\/visits$/.exec(pathname);
-      if(visitsMatch)return addCors(await handleVisits(request,env,visitsMatch[1],requestId,authentication),env);
+      if(visitsMatch)return addCors(await handleVisits(request,env,visitsMatch[1],requestId,authentication,communicationClock),env);
 
       const appointmentMatch = /^\/api\/v1\/workspaces\/([^/]+)\/demo-appointments(?:\/([^/]+))?$/.exec(pathname);
       if (appointmentMatch) return addCors(await handleDemoAppointments(request, env, appointmentMatch[1], appointmentMatch[2], requestId, authentication), env);
@@ -226,11 +226,11 @@ export function createWorker(authentication: AuthenticationService = productionA
       // Communications & Shared Email Service
       const commsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/communications(.*)$/.exec(pathname);
       if (commsMatch) {
-        return addCors(await handleCommunications(request, env, commsMatch[1], commsMatch[2] || '', requestId, authentication), env);
+        return addCors(await handleCommunications(request, env, commsMatch[1], commsMatch[2] || '', requestId, authentication, communicationClock), env);
       }
 
       // Customers (MYOB Sandbox)
-      const customersMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customers(?:\/([^/]+))?(?:\/(check-duplicate|retry-sync|reconcile))?$/.exec(pathname);
+      const customersMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customers(?:\/([^/]+))?(?:\/(check-duplicate|retry-sync|reconcile|investigations))?$/.exec(pathname);
       if (customersMatch) {
         const custId = customersMatch[2] === 'check-duplicate' ? undefined : customersMatch[2];
         const custAction = customersMatch[2] === 'check-duplicate' ? 'check-duplicate' : customersMatch[3];
@@ -243,7 +243,7 @@ export function createWorker(authentication: AuthenticationService = productionA
         const pubAction = publicQuoteMatch[2] === 'accept' || publicQuoteMatch[2] === 'refuse' ? publicQuoteMatch[2] : undefined;
         return addCors(await handlePublicQuotationToken(request, env, publicQuoteMatch[1], pubAction, requestId), env);
       }
-      const quotesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/quotations(?:\/([^/]+)(?:\/(send|resend|accept|refuse|revoke|revise|follow-ups\/dispatch))?)?$/.exec(pathname);
+      const quotesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/quotations(?:\/([^/]+)(?:\/(send|resend|recover-link|dispatch-recovery|reconcile-dispatch|accept|refuse|revoke|revise|follow-ups\/(?:dispatch|reconcile)))?)?$/.exec(pathname);
       if (quotesMatch) {
         return addCors(await handleQuotations(request, env, quotesMatch[1], quotesMatch[2], quotesMatch[3], requestId, authentication, {
           emailDispatcher: async req => {
@@ -258,7 +258,7 @@ export function createWorker(authentication: AuthenticationService = productionA
             });
             const quoteDispatchStatus =
               res.delivery.status === 'FAILED'
-                ? 'FAILED'
+                ? (res.is_synthetic ? 'FAILED' : 'UNCERTAIN')
                 : res.delivery.status === 'UNCERTAIN'
                   ? 'UNCERTAIN'
                   : res.is_synthetic
@@ -276,40 +276,12 @@ export function createWorker(authentication: AuthenticationService = productionA
       }
 
       // Website Enquiries (Public Intake & Authenticated Management)
-      const enquiryEmailHook = async (
-        payload: { workspaceId: string; to: string; customerName: string; enquiryId: string; serviceRequested: string; subject: string; text: string },
-        e: { DB: typeof env.DB }
-      ) => {
-        try {
-          const res = await sendEmail(e.DB, env as unknown as EmailEnv, {
-            workspaceId: payload.workspaceId,
-            category: 'ENQUIRY_REPLY',
-            toEmail: payload.to,
-            toName: payload.customerName,
-            subject: payload.subject,
-            bodyText: payload.text,
-            requestId,
-          });
-          if (res.delivery.status === 'FAILED') {
-            return { status: 'FAILED' as const, messageId: res.delivery.id, error: res.delivery.error_message || 'Email dispatch failed' };
-          }
-          if (res.delivery.status === 'UNCERTAIN') {
-            return { status: 'UNCERTAIN' as const, messageId: res.delivery.id, error: res.delivery.error_message || 'Delivery outcome uncertain' };
-          }
-          return {
-            status: res.is_synthetic ? 'SANDBOX_SIMULATED' as const : 'SENT' as const,
-            messageId: res.delivery.id,
-          };
-        } catch (err) {
-          return { status: 'FAILED' as const, error: err instanceof Error ? err.message : 'Email dispatch failed' };
-        }
-      };
       if (pathname === '/api/v1/public/enquiries') {
-        return addCors(await handlePublicEnquiryIntake(request, env, requestId, enquiryEmailHook), env);
+        return addCors(await handlePublicEnquiryIntake(request, env, requestId), env);
       }
-      const websiteEnquiriesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/website-enquiries(?:\/([^/]+)(?:\/(convert|dismiss))?)?$/.exec(pathname);
+      const websiteEnquiriesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/website-enquiries(?:\/([^/]+)(?:\/(convert|dismiss|check-acknowledgement))?)?$/.exec(pathname);
       if (websiteEnquiriesMatch) {
-        return addCors(await handleEnquiries(request, env, websiteEnquiriesMatch[1], websiteEnquiriesMatch[2], websiteEnquiriesMatch[3], requestId, authentication, enquiryEmailHook), env);
+        return addCors(await handleEnquiries(request, env, websiteEnquiriesMatch[1], websiteEnquiriesMatch[2], websiteEnquiriesMatch[3], requestId, authentication), env);
       }
 
       // Unknown API route

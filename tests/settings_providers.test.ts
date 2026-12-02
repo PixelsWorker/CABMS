@@ -235,7 +235,9 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     assert.equal(myobTest.status, 200);
     const myobBody = await myobTest.json();
     assert.equal(myobBody.simulated, true);
-    assert.equal(myobBody.status, 'CONNECTED_SANDBOX');
+    assert.equal(myobBody.status, 'DISCONNECTED');
+    assert.equal(myobBody.ok, false);
+    assert.match(myobBody.message, /not connected/i);
 
     const calTest = await callProviderRoute('solarcell', 'test', 'POST', { Authorization: ownerAdminAuth }, { provider: 'calendar' });
     assert.equal(calTest.status, 200);
@@ -405,7 +407,7 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     assert.match(failBody.message, /TLS/i);
     const etag3 = testFail.headers.get('ETag') ?? etag2;
 
-    // Enable TLS -> test passes with PASSED_LIVE config check
+    // Enable TLS: a configuration check cannot establish live delivery.
     const patchTls = await handleSettingsProviders(
       new Request('http://localhost/api/v1/workspaces/solarcell/provider-settings', {
         method: 'PATCH',
@@ -434,8 +436,8 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     );
     assert.equal(testPass.status, 200);
     const passBody = (await testPass.json()) as { ok: boolean; status: string };
-    assert.equal(passBody.ok, true);
-    assert.equal(passBody.status, 'PASSED_LIVE');
+    assert.equal(passBody.ok, false);
+    assert.equal(passBody.status, 'UNTESTED');
   });
 
   it('Thread #9 regression: concurrent 412 race leaves existing and absent workspace_provider_secrets untouched', async () => {

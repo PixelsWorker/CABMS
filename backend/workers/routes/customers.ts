@@ -22,6 +22,7 @@ import {
   validationErrorResponse,
 } from '../problem.ts';
 import { StructuredLogger } from '../logger.ts';
+import { approvedMembership } from '../privilegedApproval.ts';
 import { SandboxMyobGateway, type MyobWriteThroughOutcome } from '../../../src/services/myobGateway.ts';
 
 const VALID_BRANDS = new Set(['solarcell', 'smart_home', 'cctv']);
@@ -354,19 +355,6 @@ export async function handleCustomers(
         (typeof b.idempotency_key === 'string' ? b.idempotency_key.trim() : '') ||
         `create-${crypto.randomUUID()}`;
 
-      // Check durable idempotency log first
-      const existingSync = await env.DB
-        .prepare('SELECT customer_id FROM customer_myob_sync_log WHERE workspace_id = ? AND idempotency_key = ?')
-        .bind(workspaceId, idempotencyKey)
-        .first<{ customer_id: string }>();
-
-      if (existingSync) {
-        const existingCustomer = await getCustomerWithDetails(env.DB, workspaceId, existingSync.customer_id);
-        if (existingCustomer) {
-          return reply({ customer: existingCustomer, idempotent_replay: true }, 200, { 'X-Idempotent-Replay': 'true' });
-        }
-      }
-
       const name = typeof b.name === 'string' ? b.name.trim() : '';
       const email = typeof b.email === 'string' ? b.email.trim() : '';
       const contactPerson = typeof b.contact_person === 'string' && b.contact_person.trim() ? b.contact_person.trim() : name;
@@ -394,6 +382,27 @@ export async function handleCustomers(
         return validationErrorResponse('Customer validation failed', errors, requestId);
       }
 
+      const requestDigest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([
+        name, email, contactPerson, phone, billingAddress, notes, [...brands].sort(), forceDistinct, simulatedOutcomeRaw,
+      ])));
+      const claimDetail = 'create-v1:' + Array.from(new Uint8Array(requestDigest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const existingOperationResponse = async (): Promise<Response | null> => {
+        const operation = await env.DB.prepare(
+          'SELECT customer_id, operation, detail FROM customer_myob_sync_log WHERE workspace_id=? AND idempotency_key=?'
+        ).bind(workspaceId, idempotencyKey).first<{ customer_id: string; operation: string; detail: string | null }>();
+        if (!operation) return null;
+        if (operation.operation !== 'CREATE' || operation.detail !== claimDetail) {
+          return createProblemResponse(409, 'IDEMPOTENCY_KEY_REUSED', 'conflict', 'Conflict', 'The key is already bound to another operation or payload.', requestId);
+        }
+        const customer = await getCustomerWithDetails(env.DB, workspaceId, operation.customer_id);
+        if (!customer || customer.sync_status === 'PENDING') {
+          return createProblemResponse(409, 'OPERATION_IN_PROGRESS', 'conflict', 'Conflict', 'The customer operation has been claimed and its outcome is pending.', requestId);
+        }
+        return reply({ customer, idempotent_replay: true }, 200, { 'X-Idempotent-Replay': 'true' });
+      };
+      const existingOperation = await existingOperationResponse();
+      if (existingOperation) return existingOperation;
+
       if (!forceDistinct) {
         const dup = await detectDuplicate(env.DB, workspaceId, { name, email, phone });
         if (dup.isDuplicate && dup.matchedCustomer) {
@@ -418,68 +427,58 @@ export async function handleCustomers(
 
       const nowIso = new Date().toISOString();
       const newCustomerId = `CUST-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+      const logId = `SYNC-${crypto.randomUUID()}`;
+      try {
+        const [createdClaim] = await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO customers (
+              id, workspace_id, myob_customer_id, name, contact_person, email, phone,
+              billing_address, sync_status, is_recoverable_draft, notes, myob_sandbox_mode,
+              version, created_by, created_at, updated_at
+            ) SELECT ?, ?, 'PENDING_MYOB_SYNC', ?, ?, ?, ?, ?, 'PENDING', 1, ?, 1, 1, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
+              JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+              WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership})`
+          ).bind(newCustomerId, workspaceId, name, contactPerson, email, phone, billingAddress, notes, auth.userId, nowIso, nowIso,workspaceId,auth.userId,auth.providerSubjectId),
+          ...brands.map(brandId => env.DB.prepare(
+            'INSERT INTO customer_brand_affiliations (customer_id, workspace_id, brand_id, created_at) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM customers WHERE id=? AND workspace_id=?)'
+          ).bind(newCustomerId, workspaceId, brandId, nowIso,newCustomerId,workspaceId)),
+          env.DB.prepare(
+            `INSERT INTO customer_myob_sync_log (
+              id, workspace_id, customer_id, idempotency_key, operation, outcome,
+              is_sandbox, actor_user_id, request_id, detail, created_at
+            ) SELECT ?, ?, ?, ?, 'CREATE', 'UNCERTAIN', 1, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM customers WHERE id=? AND workspace_id=?)`
+          ).bind(logId, workspaceId, newCustomerId, idempotencyKey, auth.userId, requestId, claimDetail, nowIso,newCustomerId,workspaceId),
+        ]);
+        if (createdClaim.meta.changes !== 1) return accessDeniedResponse('Membership or role no longer permits customer writes',requestId);
+      } catch (error) {
+        const replay = await existingOperationResponse();
+        if (replay) return replay;
+        throw error;
+      }
+
       const myobRes = await gateway.writeThroughCustomer(
         workspaceId,
         { name, contactPerson, email, phone, billingAddress, brandAffiliations: brands, notes: notes ?? undefined },
         { idempotencyKey, simulatedOutcome: simulatedOutcomeRaw as MyobWriteThroughOutcome, nowIso }
-      );
+      ).catch(() => ({
+        status: 'UNCERTAIN' as const, myobCustomerId: 'PENDING_MYOB_SYNC', isSandbox: true as const,
+        sandboxLabel: 'SANDBOX_SYNTHETIC' as const, idempotencyKey,
+        message: 'Sandbox customer outcome could not be confirmed.',
+        error: 'Sandbox customer outcome could not be confirmed.', syncedAt: undefined,
+      }));
 
-      const isDraft = myobRes.status === 'FAILED' || myobRes.status === 'UNCERTAIN' ? 1 : 0;
-
-      const statements = [
-        env.DB
-          .prepare(
-            `INSERT INTO customers (
-              id, workspace_id, myob_customer_id, name, contact_person, email, phone,
-              billing_address, sync_status, is_recoverable_draft, notes, myob_sandbox_mode,
-              last_sync_error, last_synced_at, version, created_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?, ?, ?)`
-          )
-          .bind(
-            newCustomerId,
-            workspaceId,
-            myobRes.myobCustomerId,
-            name,
-            contactPerson,
-            email,
-            phone,
-            billingAddress,
-            myobRes.status,
-            isDraft,
-            notes,
-            myobRes.error ?? null,
-            myobRes.syncedAt ?? null,
-            auth.userId,
-            nowIso,
-            nowIso
-          ),
-        ...brands.map(brandId =>
-          env.DB
-            .prepare('INSERT INTO customer_brand_affiliations (customer_id, workspace_id, brand_id, created_at) VALUES (?, ?, ?, ?)')
-            .bind(newCustomerId, workspaceId, brandId, nowIso)
+      await env.DB.batch([
+        env.DB.prepare(
+          `UPDATE customers SET myob_customer_id=?,sync_status=?,is_recoverable_draft=?,last_sync_error=?,last_synced_at=?,updated_at=?
+           WHERE id=? AND workspace_id=? AND sync_status='PENDING'`
+        ).bind(
+          myobRes.myobCustomerId, myobRes.status, myobRes.status === 'SYNCED' ? 0 : 1,
+          myobRes.error ?? null, myobRes.syncedAt ?? null, nowIso, newCustomerId, workspaceId
         ),
-        env.DB
-          .prepare(
-            `INSERT INTO customer_myob_sync_log (
-              id, workspace_id, customer_id, idempotency_key, operation, outcome,
-              myob_card_id, is_sandbox, actor_user_id, request_id, detail, created_at
-            ) VALUES (?, ?, ?, ?, 'CREATE', ?, ?, 1, ?, ?, ?, ?)`
-          )
-          .bind(
-            `SYNC-${crypto.randomUUID().slice(0, 8)}`,
-            workspaceId,
-            newCustomerId,
-            idempotencyKey,
-            myobRes.status,
-            myobRes.myobCustomerId,
-            auth.userId,
-            requestId,
-            myobRes.message,
-            nowIso
-          ),
-      ];
-
-      await env.DB.batch(statements);
+        env.DB.prepare('UPDATE customer_myob_sync_log SET outcome=?,myob_card_id=? WHERE id=? AND workspace_id=?')
+          .bind(myobRes.status === 'PENDING' ? 'UNCERTAIN' : myobRes.status, myobRes.myobCustomerId, logId, workspaceId),
+      ]);
       logger.info('CUSTOMER_CREATED', 'Customer persisted with MYOB sandbox write-through', {
         fields: { customer_id: newCustomerId, sync_status: myobRes.status, myob_customer_id: myobRes.myobCustomerId },
       });
@@ -495,6 +494,44 @@ export async function handleCustomers(
   const existing = await getCustomerWithDetails(env.DB, workspaceId, customerId);
   if (!existing) {
     return resourceNotFoundResponse(`Customer '${customerId}' not found in workspace`, requestId);
+  }
+
+  if (action === 'investigations') {
+    if (membership.role !== 'owner_admin' && membership.role !== 'super_admin') return accessDeniedResponse('Administrator permission required',requestId);
+    const currentAdmin = `EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
+      JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+      WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('owner_admin','super_admin') AND ${approvedMembership})`;
+    const who=[workspaceId,auth.userId,auth.providerSubjectId];
+    if (method === 'GET') {
+      if (!(await env.DB.prepare(`SELECT 1 WHERE ${currentAdmin}`).bind(...who).first())) return accessDeniedResponse('Permission changed',requestId);
+      const [operations,investigations]=await Promise.all([
+        env.DB.prepare(`SELECT id,operation,outcome,created_at FROM customer_myob_sync_log WHERE workspace_id=? AND customer_id=? AND outcome='UNCERTAIN' AND ${currentAdmin} ORDER BY created_at DESC`).bind(workspaceId,customerId,...who).all(),
+        env.DB.prepare(`SELECT id,sync_log_id,outcome,evidence_reference,actor_user_id,created_at FROM customer_sync_investigations WHERE workspace_id=? AND customer_id=? AND ${currentAdmin} ORDER BY created_at DESC`).bind(workspaceId,customerId,...who).all(),
+      ]);
+      if (!(await env.DB.prepare(`SELECT 1 WHERE ${currentAdmin}`).bind(...who).first())) return accessDeniedResponse('Permission changed',requestId);
+      return reply({customer_status:existing.sync_status,operations:operations.results,investigations:investigations.results});
+    }
+    if (method !== 'POST') return createProblemResponse(405,'METHOD_NOT_ALLOWED','method-not-allowed','Method Not Allowed','Only GET and POST are supported',requestId);
+    let body:unknown;
+    try { body=await request.json(); } catch { return validationErrorResponse('Invalid JSON payload',[],requestId); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return validationErrorResponse('A valid investigation is required',[],requestId);
+    const data=body as Record<string,unknown>;
+    const logId=typeof data.sync_log_id==='string' ? data.sync_log_id.trim() : '';
+    const evidence=typeof data.evidence_reference==='string' ? data.evidence_reference.trim() : '';
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(logId) || data.evidence_reference !== evidence || !/^CASE-[A-Z0-9][A-Z0-9_-]{0,63}$/.test(evidence) || /TOKEN|SECRET|PASSWORD|BEARER|API[_-]?KEY|QTOK/i.test(evidence)) {
+      return validationErrorResponse('Use a non-secret case identifier in the form CASE-EXAMPLE-123',[],requestId);
+    }
+    const id=`cinv_${crypto.randomUUID()}`; const now=new Date().toISOString();
+    const saved=await env.DB.prepare(`INSERT INTO customer_sync_investigations(id,workspace_id,customer_id,sync_log_id,actor_user_id,request_id,outcome,evidence_reference,created_at)
+      SELECT ?,?,?,?,?,?,'UNRESOLVED',?,? WHERE EXISTS (SELECT 1 FROM customers c JOIN customer_myob_sync_log l ON l.customer_id=c.id AND l.workspace_id=c.workspace_id
+        WHERE c.workspace_id=? AND c.id=? AND c.sync_status='PENDING' AND l.id=? AND l.outcome='UNCERTAIN' AND l.operation IN ('CREATE','RETRY_SYNC')) AND ${currentAdmin}`)
+      .bind(id,workspaceId,customerId,logId,auth.userId,requestId,evidence,now,workspaceId,customerId,logId,...who).run();
+    if (saved.meta.changes !== 1) return createProblemResponse(409,'INVESTIGATION_STATE_CHANGED','conflict','Conflict','Customer state, operation, or permission changed',requestId);
+    return reply({investigation:{id,sync_log_id:logId,outcome:'UNRESOLVED',evidence_reference:evidence,created_at:now}},201);
+  }
+
+  if (existing.sync_status === 'PENDING' && method !== 'GET') {
+    return createProblemResponse(409, 'OPERATION_IN_PROGRESS', 'conflict', 'Conflict', 'The customer operation outcome is pending.', requestId);
   }
 
   if (!action) {
@@ -613,24 +650,58 @@ export async function handleCustomers(
       (typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '') ||
       `retry-${customerId}-${existing.version}`;
 
+    const simulatedOutcome =
+      typeof body.simulated_outcome === 'string' && VALID_OUTCOMES.has(body.simulated_outcome as MyobWriteThroughOutcome)
+        ? (body.simulated_outcome as MyobWriteThroughOutcome)
+        : 'SUCCESS';
+    const digest = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify([
+      customerId,simulatedOutcome,existing.name,existing.contact_person,existing.email,existing.phone,
+      existing.billing_address,[...existing.brand_affiliations].sort(),existing.notes ?? null,
+    ])));
+    const retryFingerprint='retry-v2:'+Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
     const existingSync = await env.DB
-      .prepare('SELECT id FROM customer_myob_sync_log WHERE workspace_id = ? AND idempotency_key = ?')
+      .prepare(`SELECT l.id,l.customer_id,l.operation,l.detail,l.outcome,l.myob_card_id,c.sync_status AS customer_status
+        FROM customer_myob_sync_log l JOIN customers c ON c.id=l.customer_id AND c.workspace_id=l.workspace_id
+        WHERE l.workspace_id=? AND l.idempotency_key=?`)
       .bind(workspaceId, idempotencyKey)
-      .first<{ id: string }>();
+      .first<{ id: string;customer_id:string;operation:string;detail:string|null;outcome:string;myob_card_id:string|null;customer_status:string }>();
     if (existingSync) {
-      return reply({ customer: existing, idempotent_replay: true }, 200, { 'X-Idempotent-Replay': 'true' });
+      if (existingSync.customer_id !== customerId || existingSync.operation !== 'RETRY_SYNC' || existingSync.detail !== retryFingerprint) return createProblemResponse(409,'IDEMPOTENCY_KEY_REUSED','conflict','Conflict','The key is already bound to another operation or payload',requestId);
+      if (existingSync.customer_status === 'PENDING') return createProblemResponse(409,'OPERATION_IN_PROGRESS','conflict','Conflict','The customer operation is still unresolved',requestId);
+      const current = await getCustomerWithDetails(env.DB,workspaceId,customerId);
+      if (!current) return resourceNotFoundResponse('Customer not found',requestId);
+      return reply({ customer: current, operation_outcome:existingSync.outcome, operation_myob_card_id:existingSync.myob_card_id, idempotent_replay: true }, 200, { 'X-Idempotent-Replay': 'true' });
     }
 
     if (existing.sync_status === 'SYNCED') {
       return createProblemResponse(409, 'ALREADY_SYNCED', 'already-synced', 'Conflict', 'Customer is already synced to MYOB sandbox', requestId);
     }
 
-    const simulatedOutcome =
-      typeof body.simulated_outcome === 'string' && VALID_OUTCOMES.has(body.simulated_outcome as MyobWriteThroughOutcome)
-        ? (body.simulated_outcome as MyobWriteThroughOutcome)
-        : 'SUCCESS';
+    if (existing.sync_status === 'UNCERTAIN' || existing.sync_status === 'PENDING') {
+      return createProblemResponse(409, 'MYOB_RECONCILIATION_REQUIRED', 'conflict', 'Conflict', 'The previous customer sync is unresolved and must be reconciled before retrying', requestId);
+    }
 
     const nowIso = new Date().toISOString();
+    const logId=`SYNC-${crypto.randomUUID()}`;
+    let claim;
+    try {
+      [claim] = await env.DB.batch([
+      env.DB.prepare(`UPDATE customers SET sync_status='PENDING',version=version+1,updated_at=? WHERE workspace_id=? AND id=? AND sync_status='FAILED' AND version=?
+        AND EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
+          JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+          WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership})`)
+        .bind(nowIso,workspaceId,customerId,existing.version,workspaceId,auth.userId,auth.providerSubjectId),
+      env.DB.prepare(`INSERT INTO customer_myob_sync_log(id,workspace_id,customer_id,idempotency_key,operation,outcome,is_sandbox,actor_user_id,request_id,detail,created_at)
+        SELECT ?,?,?,?,'RETRY_SYNC','UNCERTAIN',1,?,?,?,? WHERE changes()=1`)
+        .bind(logId,workspaceId,customerId,idempotencyKey,auth.userId,requestId,retryFingerprint,nowIso),
+      ]);
+    } catch (error) {
+      const collision=await env.DB.prepare('SELECT customer_id,operation,detail FROM customer_myob_sync_log WHERE workspace_id=? AND idempotency_key=?')
+        .bind(workspaceId,idempotencyKey).first<{customer_id:string;operation:string;detail:string|null}>();
+      if (collision) return createProblemResponse(409,collision.customer_id===customerId && collision.operation==='RETRY_SYNC' && collision.detail===retryFingerprint ? 'OPERATION_IN_PROGRESS' : 'IDEMPOTENCY_KEY_REUSED','conflict','Conflict','The operation key is already claimed',requestId);
+      throw error;
+    }
+    if (claim.meta.changes !== 1) return createProblemResponse(409,'OPERATION_IN_PROGRESS','conflict','Conflict','Customer state or permission changed',requestId);
     const myobRes = await gateway.retryCustomerSync(
       workspaceId,
       customerId,
@@ -644,7 +715,7 @@ export async function handleCustomers(
         notes: existing.notes ?? undefined,
       },
       { idempotencyKey, simulatedOutcome, nowIso }
-    );
+    ).catch(() => ({status:'UNCERTAIN' as const,myobCustomerId:'PENDING_MYOB_SYNC',isSandbox:true as const,sandboxLabel:'SANDBOX_SYNTHETIC' as const,idempotencyKey,message:'Synthetic customer outcome could not be confirmed.',error:'Synthetic customer outcome could not be confirmed.',syncedAt:undefined}));
 
     const isDraft = myobRes.status === 'SYNCED' ? 0 : 1;
     await env.DB.batch([
@@ -652,37 +723,29 @@ export async function handleCustomers(
         .prepare(
           `UPDATE customers
            SET myob_customer_id = ?, sync_status = ?, is_recoverable_draft = ?,
-               last_sync_error = ?, last_synced_at = ?, version = version + 1, updated_at = ?
-           WHERE workspace_id = ? AND id = ?`
+               last_sync_error = ?, last_synced_at = ?, updated_at = ?
+           WHERE workspace_id = ? AND id = ? AND sync_status='PENDING' AND version=?`
         )
         .bind(
           myobRes.myobCustomerId,
-          myobRes.status,
+          myobRes.status === 'PENDING' ? 'UNCERTAIN' : myobRes.status,
           isDraft,
           myobRes.error ?? null,
           myobRes.syncedAt ?? existing.last_synced_at,
           nowIso,
           workspaceId,
-          customerId
+          customerId,
+          existing.version+1
         ),
       env.DB
         .prepare(
-          `INSERT INTO customer_myob_sync_log (
-            id, workspace_id, customer_id, idempotency_key, operation, outcome,
-            myob_card_id, is_sandbox, actor_user_id, request_id, detail, created_at
-          ) VALUES (?, ?, ?, ?, 'RETRY_SYNC', ?, ?, 1, ?, ?, ?, ?)`
+          `UPDATE customer_myob_sync_log SET outcome=?,myob_card_id=? WHERE id=? AND workspace_id=?`
         )
         .bind(
-          `SYNC-${crypto.randomUUID().slice(0, 8)}`,
-          workspaceId,
-          customerId,
-          idempotencyKey,
-          myobRes.status,
+          myobRes.status === 'PENDING' ? 'UNCERTAIN' : myobRes.status,
           myobRes.myobCustomerId,
-          auth.userId,
-          requestId,
-          myobRes.message,
-          nowIso
+          logId,
+          workspaceId
         ),
     ]);
 
@@ -718,13 +781,16 @@ export async function handleCustomers(
       request.headers.get('Idempotency-Key')?.trim() ||
       `reconcile-${customerId}-${existing.version}-${b.confirm_synced ? 'confirm' : 'reject'}`;
 
-    await env.DB.batch([
+    const [reconciled] = await env.DB.batch([
       env.DB
         .prepare(
           `UPDATE customers
            SET myob_customer_id = ?, sync_status = ?, is_recoverable_draft = ?,
                notes = ?, last_synced_at = ?, version = version + 1, updated_at = ?
-           WHERE workspace_id = ? AND id = ?`
+           WHERE workspace_id = ? AND id = ? AND sync_status='UNCERTAIN' AND version=?
+             AND EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
+               JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+               WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership})`
         )
         .bind(
           myobRes.myobCustomerId,
@@ -734,14 +800,15 @@ export async function handleCustomers(
           b.confirm_synced ? myobRes.syncedAt ?? nowIso : existing.last_synced_at,
           nowIso,
           workspaceId,
-          customerId
+          customerId,
+          existing.version,workspaceId,auth.userId,auth.providerSubjectId
         ),
       env.DB
         .prepare(
           `INSERT INTO customer_myob_sync_log (
             id, workspace_id, customer_id, idempotency_key, operation, outcome,
             myob_card_id, is_sandbox, actor_user_id, request_id, detail, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`
+          ) SELECT ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ? WHERE changes()=1`
         )
         .bind(
           `SYNC-${crypto.randomUUID().slice(0, 8)}`,
@@ -757,6 +824,8 @@ export async function handleCustomers(
           nowIso
         ),
     ]);
+
+    if (reconciled.meta.changes !== 1) return createProblemResponse(409,'CUSTOMER_STATE_CHANGED','conflict','Conflict','Customer state or permission changed',requestId);
 
     const updated = await getCustomerWithDetails(env.DB, workspaceId, customerId);
     return reply({ customer: updated, myob_result: myobRes });

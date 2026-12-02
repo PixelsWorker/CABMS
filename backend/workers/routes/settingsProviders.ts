@@ -786,9 +786,9 @@ async function handleTestProviderConnection(
       status = 'FAILED';
       message = '[PROVIDER TEST] SMTP username and server-side secret are required for smtp_relay.';
     } else if (resolvedTransport.mode === 'SMTP_TCP') {
-      ok = true;
-      status = 'PASSED_LIVE';
-      message = `[TLS SMTP CONFIGURED] Verified sender ${resolvedSender.sender_name} <${resolvedSender.sender_email}> via ${current.smtp_host}:${current.smtp_port} with TLS enabled and server-side secret.`;
+      ok = false;
+      status = 'UNTESTED';
+      message = `[SMTP CONFIGURATION CHECK] Configuration is present for ${resolvedSender.sender_name} <${resolvedSender.sender_email}> via ${current.smtp_host}:${current.smtp_port}. No connection or delivery was tested.`;
     } else {
       ok = true;
       status = 'PASSED_SANDBOX';
@@ -810,10 +810,10 @@ async function handleTestProviderConnection(
       status = 'FAILED';
       message = '[SIMULATED SANDBOX TEST] Missing MYOB sandbox company file name or ID.';
     } else {
-      ok = true;
-      status = 'CONNECTED_SANDBOX';
+      ok = false;
+      status = 'DISCONNECTED';
       const secretNote = current.has_myob_secret ? 'server-side client secret present' : 'sandbox stub credentials';
-      message = `[SIMULATED SANDBOX TEST] Connected to MYOB Sandbox (${current.myob_company_file_name || current.myob_company_file_id}; ${secretNote}). No live MYOB production API call was made.`;
+      message = `[SIMULATED SANDBOX TEST] MYOB is not connected. Configuration supplied for ${current.myob_company_file_name || current.myob_company_file_id} (${secretNote}); no MYOB API call was made.`;
     }
     updateSql = `UPDATE workspace_provider_configs
                  SET myob_connection_status = ?, myob_last_test_at = ?, myob_last_test_message = ?,

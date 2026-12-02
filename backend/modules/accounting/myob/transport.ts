@@ -3,8 +3,11 @@ import {
   type MyobSandboxSettings,
 } from './security.ts';
 
+import type { AccountingInvoiceProvider, InvoiceInput, InvoiceLookupIdentity, InvoiceNonDeliveryProof, InvoiceProviderResult, InvoiceReceipt } from '../provider.ts';
+
 const API = 'https://api.myob.com';
 const CUSTOMERS = '/Contact/Customer';
+const INVOICES = '/Sale/Invoice/Service';
 
 type Failure = { kind: 'rejected'; code: string; retryAfterSeconds?: number } |
   { kind: 'uncertain'; code: string } | { kind: 'not_found' };
@@ -33,6 +36,20 @@ function failure(response: Response, write: boolean): Failure {
 
 async function parseBody(response: Response) {
   return providerRecord(await response.json().catch(() => null));
+}
+
+async function invoiceNonDelivery(response: Response): Promise<InvoiceNonDeliveryProof | undefined> {
+  if (response.status !== 400) return undefined;
+  const data = await parseBody(response);
+  const errors = Array.isArray(data.Errors) ? data.Errors : [data];
+  if (errors.length !== 1) return undefined;
+  const error = providerRecord(errors[0]);
+  if (error.Severity !== 'Error' || typeof error.Name !== 'string' ||
+      (typeof error.ErrorCode !== 'string' && typeof error.ErrorCode !== 'number')) return undefined;
+  const key = error.Name + ':' + error.ErrorCode;
+  if (key === 'SerializationError:50') return 'MYOB_HTTP_400_SERIALIZATION';
+  if (key === 'Required:100') return 'MYOB_HTTP_400_REQUIRED';
+  if (key === 'NotFound:150') return 'MYOB_HTTP_400_NOT_FOUND';
 }
 
 export async function customerReference(workspaceId: string, operationId: string) {
@@ -67,7 +84,48 @@ function matchesCustomer(value: Record<string, unknown>, fields: NonNullable<Ret
     !!address && Object.entries(Addresses[0]).every(([key, expected]) => (address[key] ?? '') === expected);
 }
 
-export class SandboxMyobTransport {
+function minor(value: unknown) {
+  const lexical = typeof value === 'number' || typeof value === 'string' ? String(value) : '';
+  if (!/^-?\d{1,13}(?:\.\d{1,2})?$/.test(lexical)) return null;
+  const amount = Math.round(Number(lexical) * 100);
+  return Number.isSafeInteger(amount) ? amount : null;
+}
+
+function calendarDate(value: unknown) {
+  if (typeof value !== 'string') return null;
+  const date = value.match(/^\d{4}-\d{2}-\d{2}(?=$|T| )/)?.[0];
+  if (!date) return null;
+  const parsed = new Date(date + 'T00:00:00Z');
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date ? date : null;
+}
+
+function invoiceReceipt(data: Record<string, unknown>): InvoiceReceipt | null {
+  const uid = normalizeGuid(data.UID);
+  const customerUid = normalizeGuid(providerRecord(data.Customer).UID);
+  const dueDate = calendarDate(providerRecord(data.Terms).DueDate);
+  const subtotalMinor = minor(data.Subtotal);
+  const taxMinor = minor(data.TotalTax);
+  const totalMinor = minor(data.TotalAmount);
+  const balanceDueMinor = minor(data.BalanceDueAmount);
+  const number = data.Number;
+  const reference = data.CustomerPurchaseOrderNumber;
+  if (!uid || !customerUid || !dueDate || subtotalMinor === null || taxMinor === null ||
+      totalMinor === null || balanceDueMinor === null || data.ForeignCurrency != null ||
+      typeof number !== 'string' || !number || typeof reference !== 'string' || !reference ||
+      subtotalMinor + taxMinor !== totalMinor) return null;
+  let paymentState: InvoiceReceipt['paymentState'];
+  if (data.Status === 'Credit') paymentState = 'credit';
+  else if (data.Status === 'Closed' && balanceDueMinor === 0) paymentState = 'paid';
+  else if (data.Status === 'Open' && balanceDueMinor > 0 && balanceDueMinor <= totalMinor) {
+    paymentState = balanceDueMinor < totalMinor ? 'partially_paid' : 'unpaid';
+  } else return null;
+  return {
+    uid, customerUid, dueDate, subtotalMinor, taxMinor, totalMinor, balanceDueMinor, number, reference, paymentState,
+    rowVersion: typeof data.RowVersion === 'string' && data.RowVersion ? data.RowVersion : null,
+  };
+}
+
+export class SandboxMyobTransport implements AccountingInvoiceProvider {
   readonly mode = 'sandbox' as const;
   constructor(
     private readonly settings: MyobSandboxSettings,
@@ -75,15 +133,17 @@ export class SandboxMyobTransport {
     private readonly fetcher: typeof fetch = fetch,
   ) {}
 
-  private config(workspace: string, companyGuid?: string) {
-    if (workspace !== this.settings.workspaceId) throw new MyobError('AUTHORIZATION_REQUIRED');
+  private config(workspace: string, sales = false, companyGuid?: string) {
+    if (workspace !== this.settings.workspaceId || sales && !this.settings.enableSalesScope) {
+      throw new MyobError('AUTHORIZATION_REQUIRED');
+    }
     const company = assertSandboxSettings(this.settings);
     if (companyGuid !== undefined && normalizeGuid(companyGuid) !== company) throw new MyobError('AUTHORIZATION_REQUIRED');
     return company;
   }
 
-  private async request(workspace: string, path: string, method: 'GET' | 'PUT' | 'POST', body?: object) {
-    const guid = this.config(workspace);
+  private async request(workspace: string, path: string, method: 'GET' | 'PUT' | 'POST', body?: object, sales = false) {
+    const guid = this.config(workspace, sales);
     const write = method !== 'GET';
     if (write && !this.settings.allowSandboxWrites) throw new MyobError('WRITE_DISABLED');
     const token = await this.accessToken();
@@ -115,9 +175,9 @@ export class SandboxMyobTransport {
     if (!Array.isArray((await parseBody(response)).Items)) throw new MyobError('PROVIDER_UNAVAILABLE');
   }
 
-  private async find(workspace: string, path: string, field: string, value: string): Promise<Result<Record<string, unknown>>> {
+  private async find(workspace: string, path: string, field: string, value: string, sales = false): Promise<Result<Record<string, unknown>>> {
     const query = new URLSearchParams({ '$filter': `${field} eq '${value.replaceAll("'", "''")}'`, '$top': '2' });
-    const response = await this.request(workspace, `${path}?${query}`, 'GET');
+    const response = await this.request(workspace, `${path}?${query}`, 'GET', undefined, sales);
     if (!response?.ok) return response ? failure(response, false) : unconfirmed;
     const data = await parseBody(response);
     if (!Array.isArray(data.Items)) return unconfirmed;
@@ -127,23 +187,23 @@ export class SandboxMyobTransport {
     return item[field] === value ? { kind: 'confirmed', receipt: item } : unconfirmed;
   }
 
-  private async current(workspace: string, path: string, uid: string): Promise<Result<Record<string, unknown>>> {
+  private async current(workspace: string, path: string, uid: string, sales = false): Promise<Result<Record<string, unknown>>> {
     if (!normalizeGuid(uid)) return invalid;
-    const response = await this.request(workspace, path + '/' + uid, 'GET');
+    const response = await this.request(workspace, path + '/' + uid, 'GET', undefined, sales);
     if (!response?.ok) return response ? failure(response, false) : unconfirmed;
     const data = await parseBody(response);
     return normalizeGuid(data.UID) === normalizeGuid(uid) ? { kind: 'confirmed', receipt: data } : unconfirmed;
   }
 
-  private async written(workspace: string, path: string, response: Response) {
+  private async written(workspace: string, path: string, response: Response, sales = false) {
     const data = await parseBody(response);
     if (normalizeGuid(data.UID)) return data;
     const location = response.headers.get('Location');
     if (!location) return null;
-    const prefix = `${API}/accountright/${this.config(workspace)}${path}/`;
+    const prefix = `${API}/accountright/${this.config(workspace, sales)}${path}/`;
     const uid = location.startsWith(prefix) ? normalizeGuid(location.slice(prefix.length)) : null;
     if (!uid) return null;
-    const found = await this.current(workspace, path, uid).catch(() => unconfirmed);
+    const found = await this.current(workspace, path, uid, sales).catch(() => unconfirmed);
     return found.kind === 'confirmed' ? found.receipt : null;
   }
 
@@ -215,4 +275,66 @@ export class SandboxMyobTransport {
     }
   }
 
+  async createInvoice(workspace: string, operationId: string, input: InvoiceInput): Promise<InvoiceProviderResult> {
+    const invalidBeforeDispatch = {kind: 'not_dispatched', code: 'INVALID_REQUEST'} as const;
+    const issue = calendarDate(input.issueDate);
+    const due = calendarDate(input.dueDate);
+    if (!issue || !due || !operationId || !/^[A-Za-z0-9._:-]{1,100}$/.test(input.reference) ||
+        !normalizeGuid(input.customerUid) || input.currency !== 'AUD' || input.lines.length === 0) return invalidBeforeDispatch;
+    const days = (Date.parse(due + 'T00:00:00Z') - Date.parse(issue + 'T00:00:00Z')) / 86_400_000;
+    if (days < 0 || days > 365 || input.lines.some(line =>
+      !normalizeGuid(line.ledgerAccountUid) || !normalizeGuid(line.taxCodeUid) ||
+      !Number.isFinite(line.quantity) || line.quantity <= 0 || !Number.isSafeInteger(line.unitAmountMinor) ||
+      line.unitAmountMinor < 0 || !Number.isSafeInteger(line.lineTotalMinor) || line.lineTotalMinor < 0 || !line.description || line.description.length > 1000)) return invalidBeforeDispatch;
+    if (![input.subtotalMinor, input.taxMinor, input.totalMinor].every(value => Number.isSafeInteger(value) && value >= 0) ||
+        BigInt(input.subtotalMinor) + BigInt(input.taxMinor) !== BigInt(input.totalMinor) ||
+        input.lines.reduce((sum, line) => sum + BigInt(line.lineTotalMinor), 0n) !== BigInt(input.subtotalMinor)) return invalidBeforeDispatch;
+    let response: Response | null;
+    try {
+      this.config(workspace, true, input.companyGuid);
+      response = await this.request(workspace, INVOICES, 'POST', {
+        Date: issue + 'T00:00:00',
+        CustomerPurchaseOrderNumber: input.reference,
+        Customer: { UID: input.customerUid },
+        Terms: { PaymentIsDue: 'InAGivenNumberOfDays', BalanceDueDate: days },
+        IsTaxInclusive: false,
+        InvoiceDeliveryStatus: 'Nothing',
+        OnlinePaymentMethod: 'None',
+        Lines: input.lines.map(line => ({
+          Type: 'Transaction', Description: line.description, UnitCount: line.quantity,
+          UnitPrice: line.unitAmountMinor / 100, Total: line.lineTotalMinor / 100,
+          Account: { UID: line.ledgerAccountUid }, TaxCode: { UID: line.taxCodeUid },
+        })),
+      }, true);
+    } catch (error) {
+      // A write fetch failure is returned as null by request. MyobError here is pre-fetch.
+      return error instanceof MyobError ? { kind: 'not_dispatched', code: error.code } : unconfirmed;
+    }
+    if (!response?.ok) {
+      const proof = response && await invoiceNonDelivery(response);
+      return proof ? {kind: 'rejected', code: 'INVALID_REQUEST', proof} : unconfirmed;
+    }
+    try {
+      const data = await this.written(workspace, INVOICES, response, true);
+      const receipt = data && invoiceReceipt(data);
+      return receipt && receipt.reference === input.reference && receipt.customerUid === normalizeGuid(input.customerUid) &&
+        receipt.dueDate === due && receipt.subtotalMinor === input.subtotalMinor && receipt.taxMinor === input.taxMinor &&
+        receipt.totalMinor === input.totalMinor ? { kind: 'confirmed', receipt } : unconfirmed;
+    } catch { return unconfirmed; }
+  }
+
+  async lookupInvoice(workspace: string, identity: InvoiceLookupIdentity): Promise<Result<InvoiceReceipt>> {
+    if ((!identity.uid === !identity.reference) || identity.reference && !/^[A-Za-z0-9._:-]{1,100}$/.test(identity.reference)) return invalid;
+    try {
+      this.config(workspace, true, identity.companyGuid);
+      const found = identity.uid
+        ? await this.current(workspace, INVOICES, identity.uid, true)
+        : await this.find(workspace, INVOICES, 'CustomerPurchaseOrderNumber', identity.reference!, true);
+      if (found.kind !== 'confirmed') return found;
+      const receipt = invoiceReceipt(found.receipt);
+      return receipt ? { kind: 'confirmed', receipt } : unconfirmed;
+    } catch (error) {
+      return { kind: 'rejected', code: error instanceof MyobError ? error.code : 'PROVIDER_UNAVAILABLE' };
+    }
+  }
 }

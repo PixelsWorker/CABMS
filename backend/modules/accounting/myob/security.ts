@@ -10,6 +10,7 @@ export interface MyobSandboxSettings {
   clientId: string;
   clientSecret: string;
   redirectUri: string;
+  enableSalesScope: boolean;
   allowSandboxWrites: boolean;
   approvedCustomerIds: ReadonlySet<string>;
   companyFileToken?: string;
@@ -55,6 +56,10 @@ export function assertSandboxSettings(settings: MyobSandboxSettings) {
   return verified;
 }
 
+function scopes(settings: MyobSandboxSettings) {
+  return settings.enableSalesScope ? [...CUSTOMER_SCOPES, 'sme-sales'] : CUSTOMER_SCOPES;
+}
+
 export function createMyobAuthorizationUrl(settings: MyobSandboxSettings, state: string): string {
   assertSandboxSettings(settings);
   if (!/^[a-f0-9]{64}$/.test(state)) throw new MyobError('INVALID_REQUEST');
@@ -63,7 +68,7 @@ export function createMyobAuthorizationUrl(settings: MyobSandboxSettings, state:
     client_id: settings.clientId,
     redirect_uri: settings.redirectUri,
     response_type: 'code',
-    scope: CUSTOMER_SCOPES.join(' '),
+    scope: scopes(settings).join(' '),
     prompt: 'consent',
     state,
   }).toString();
@@ -183,7 +188,7 @@ export async function requestTokens(
   }
   if (exchange || data.scope !== undefined) {
     const actual = typeof data.scope === 'string' ? new Set(data.scope.trim().split(/\s+/)) : new Set();
-    const expected = CUSTOMER_SCOPES;
+    const expected = scopes(settings);
     if (actual.size !== expected.length || expected.some(scope => !actual.has(scope))) {
       throw new MyobError('AUTHORIZATION_REQUIRED');
     }

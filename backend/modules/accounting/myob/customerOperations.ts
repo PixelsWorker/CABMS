@@ -54,6 +54,20 @@ export class MyobCustomerOperations {
     return row ? asStatus(row) : null;
   }
 
+  async resolveCustomerIdentity(workspaceId: string, customerId: string) {
+    const settings = this.connection.settings;
+    if (workspaceId !== settings.workspaceId || !settings.approvedCustomerIds.has(customerId)) return null;
+    const companyGuid = assertSandboxSettings(settings);
+    return this.db.prepare(`SELECT l.provider_uid as customerUid,l.company_guid as companyGuid
+      FROM myob_customer_links l JOIN myob_sandbox_connections c
+        ON c.workspace_id=l.workspace_id AND c.company_guid=l.company_guid
+      JOIN customers a ON a.workspace_id=l.workspace_id AND a.id=l.customer_id
+      WHERE l.workspace_id=? AND l.customer_id=? AND l.company_guid=?
+        AND c.status='CONNECTED' AND c.sales_scope=1
+        AND a.version=l.customer_version AND a.sync_status='SYNCED' AND a.myob_customer_id=l.provider_uid`)
+      .bind(workspaceId, customerId, companyGuid).first<{ customerUid: string; companyGuid: string }>();
+  }
+
   async sync(actor: MyobActor, workspace: string, customerId: string, expectedVersion: number, identity: CustomerIdentity) {
     const gate = this.parameters(actor, workspace);
     const customer = await this.db.prepare(`SELECT version,name,contact_person,email,phone,billing_address FROM customers

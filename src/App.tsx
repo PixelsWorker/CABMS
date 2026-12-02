@@ -33,6 +33,11 @@ import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
 import { PublicQuotationPortal } from './components/PublicQuotationPortal.tsx';
+import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
+
+function isMyobCallback(): boolean {
+  return typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
+}
 
 function getQuoteTokenFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
@@ -61,6 +66,10 @@ export const AppContent: React.FC = () => {
   const permitted = canAccessDestination(persona, activeTab);
   const publicQuoteToken = getQuoteTokenFromLocation();
   const isMyobOAuthCallback = typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
+
+  if (session && isMyobCallback()) {
+    return <MyobOAuthCallback />;
+  }
 
   if (publicQuoteToken !== null) {
     return <PublicQuotationPortal token={publicQuoteToken} />;
@@ -135,7 +144,7 @@ export const AppContent: React.FC = () => {
 
 export default function App({ demoMode = false }: { demoMode?: boolean }) {
   const publicQuoteToken = getQuoteTokenFromLocation();
-  if (publicQuoteToken !== null) {
+  if (publicQuoteToken !== null && !isMyobCallback()) {
     return <PublicQuotationPortal token={publicQuoteToken} />;
   }
   const content = (

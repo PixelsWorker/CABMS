@@ -18,6 +18,7 @@ type ConnectionRow = {
   company_guid: string;
   token_ciphertext: string | null;
   expires_at: number;
+  sales_scope: number;
   status: 'CONNECTED' | 'REFRESHING' | 'REAUTH_REQUIRED';
   refresh_deadline: number | null;
   revision: number;
@@ -25,7 +26,7 @@ type ConnectionRow = {
 
 export async function configDigest(settings: MyobSandboxSettings) {
   return sha256(JSON.stringify([
-    settings.workspaceId, assertSandboxSettings(settings), settings.clientId, settings.redirectUri,
+    settings.workspaceId, assertSandboxSettings(settings), settings.clientId, settings.redirectUri, settings.enableSalesScope,
   ]));
 }
 
@@ -88,13 +89,13 @@ export class MyobConnection {
     const ciphertext = await this.vault.seal(workspaceId, companyGuid, tokens);
     const [persisted] = await this.db.batch([this.db.prepare(`INSERT INTO myob_sandbox_connections
       (workspace_id,company_guid,token_ciphertext,expires_at,sales_scope,status,connected_at)
-      SELECT ?,?,?,?,0,'CONNECTED',? WHERE ${adminMember} AND EXISTS (
+      SELECT ?,?,?,?,?,'CONNECTED',? WHERE ${adminMember} AND EXISTS (
         SELECT 1 FROM myob_oauth_sessions s WHERE s.workspace_id=? AND s.state_digest=? AND s.consumed_at=?)
       ON CONFLICT(workspace_id) DO UPDATE SET token_ciphertext=excluded.token_ciphertext,expires_at=excluded.expires_at,
-        sales_scope=0,status='CONNECTED',connected_at=excluded.connected_at,refresh_claim=NULL,
+        sales_scope=excluded.sales_scope,status='CONNECTED',connected_at=excluded.connected_at,refresh_claim=NULL,
         refresh_deadline=NULL,revision=myob_sandbox_connections.revision+1
       WHERE myob_sandbox_connections.company_guid=excluded.company_guid`)
-      .bind(workspaceId, companyGuid, ciphertext, tokens.expiresAt, now,
+      .bind(workspaceId, companyGuid, ciphertext, tokens.expiresAt, Number(this.settings.enableSalesScope), now,
         workspaceId, actor.userId, actor.providerSubjectId, workspaceId, stateDigest, now),
     this.db.prepare(`UPDATE myob_oauth_sessions SET finished_at=?
       WHERE workspace_id=? AND state_digest=? AND consumed_at=?
@@ -105,9 +106,10 @@ export class MyobConnection {
 
   private async connection() {
     const company = assertSandboxSettings(this.settings);
-    const row = await this.db.prepare(`SELECT company_guid, token_ciphertext,expires_at,status,refresh_deadline,revision
+    const row = await this.db.prepare(`SELECT company_guid, token_ciphertext,expires_at,sales_scope,status,refresh_deadline,revision
       FROM myob_sandbox_connections WHERE workspace_id=? AND company_guid=?`)
       .bind(this.settings.workspaceId, company).first<ConnectionRow>();
+    if (row && row.sales_scope !== Number(this.settings.enableSalesScope)) throw new MyobError('AUTHORIZATION_REQUIRED');
     return row;
   }
 

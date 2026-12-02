@@ -7,6 +7,7 @@ import { approvedMembership } from '../privilegedApproval.ts';
 import { complianceProblem, complianceStorageProblem } from '../../modules/compliance/problems.ts';
 import { detectPhotoMediaType, photoDigest } from '../../modules/compliance/photoEvidence.ts';
 import { cancelQueuedReminders, communicationStorageReady } from '../../modules/communications/operations.ts';
+import { billingCustomerState, billingStorageReady } from '../../modules/accounting/billingCustomer.ts';
 
 export const currentMembership = `EXISTS (
  SELECT 1 FROM workspace_memberships wm
@@ -37,6 +38,50 @@ export async function fingerprint(value: unknown) {
   return [...new Uint8Array(bytes)].map(x=>x.toString(16).padStart(2,'0')).join('');
 }
 
+export async function handleJobBillingCustomer(
+  request: Request, env: Env, workspace: string, id: string, requestId: string, authentication: AuthenticationService,
+) {
+  const auth = await authentication.authenticateRequest(env.DB, request, env);
+  if (!auth) return complianceProblem('AUTHENTICATION_REQUIRED', requestId);
+  const member = await authorizeWorkspaceAccess(env.DB, workspace, auth);
+  if (!member || member.role === 'technician') return complianceProblem('ACTION_DENIED', requestId);
+  if (request.method !== 'GET' && request.method !== 'PUT') return new Response(null, {status: 405});
+  if (!await billingStorageReady(env.DB)) return complianceProblem('OPERATIONAL_STORAGE_NOT_READY', requestId);
+  const who = [workspace, auth.userId, auth.providerSubjectId, member.role];
+  const current = await billingCustomerState(env.DB, workspace, id);
+  if (!current) return complianceProblem('RESOURCE_NOT_FOUND', requestId);
+  const respond = (value: typeof current) => Response.json(value, {
+    headers: {'X-Request-Id': requestId, 'Cache-Control': 'no-store', ETag: '"' + value.version + '"'},
+  });
+  if (request.method === 'GET') return respond(current);
+  const match = /^"(0|[1-9][0-9]*)"$/.exec(request.headers.get('If-Match') ?? '');
+  if (!match) return complianceProblem('VERSION_REQUIRED', requestId);
+  const expected = Number(match[1]);
+  const input = await request.json().catch(() => null);
+  if (!Number.isSafeInteger(expected) || !input || typeof input !== 'object' || Array.isArray(input) ||
+      !isKey(input.customer_id) || typeof input.reason !== 'string' || !input.reason.trim() || input.reason.trim().length > 500) {
+    return complianceProblem('INVALID_FIELD', requestId);
+  }
+  if (current.version !== expected) return complianceProblem('VERSION_CONFLICT', requestId);
+  // Staff can link a new manual job. Only a workspace administrator can replace an explicit choice.
+  if (current.version > 0 && member.role === 'office_staff') return complianceProblem('ACTION_DENIED', requestId);
+  try {
+    const result = await env.DB.prepare(`INSERT INTO accounting_job_billing_events
+      (workspace_id,job_id,version,customer_id,actor_id,reason,occurred_at)
+      SELECT ?,?,?,?,?,?,? WHERE ${currentMembership}
+        AND coalesce((SELECT max(version) FROM accounting_job_billing_events WHERE workspace_id=? AND job_id=?),0)=?
+      RETURNING version`)
+      .bind(workspace,id,expected+1,input.customer_id,auth.userId,input.reason.trim(),new Date().toISOString(),
+        ...who,workspace,id,expected).first();
+    if (!result) return complianceProblem('VERSION_CONFLICT', requestId);
+    const saved = await billingCustomerState(env.DB, workspace, id);
+    return saved ? respond(saved) : complianceProblem('OPERATION_UNCONFIRMED', requestId);
+  } catch (error) {
+    return complianceProblem(String(error).includes('JOB_BILLING_LINK_CONFLICT') ?
+      'VERSION_CONFLICT' : complianceStorageProblem(error), requestId);
+  }
+}
+
 /** Separate operational namespace, to preserve the existing demo /jobs route. */
 export async function handleComplianceJobs(
   request: Request, env: Env, workspace: string, id: string | undefined,
@@ -54,14 +99,15 @@ export async function handleComplianceJobs(
 
   if (!id && request.method==='GET' && view==='creation-options') {
     if (member.role==='technician') return complianceProblem('ACTION_DENIED',requestId);
-    const rows=await env.DB.prepare(`SELECT t.id,t.name,p.id AS current_policy_version_id,
+    const billingCustomerRequired=Boolean(await billingStorageReady(env.DB));
+    const rows=await env.DB.prepare(`SELECT t.id,t.name,t.brand_id,p.id AS current_policy_version_id,
       (SELECT json_group_array(l.form_type ORDER BY l.display_order,l.id) FROM job_type_required_forms l
        LEFT JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=t.workspace_id
        WHERE l.policy_version_id=p.id AND l.required=1 AND m.legacy_rule_id IS NULL) AS missing
       FROM job_types t JOIN job_type_compliance_policies p ON p.id=t.current_policy_version_id AND p.job_type_id=t.id
       WHERE t.workspace_id=? AND t.status='ACTIVE' AND p.status='PUBLISHED' AND ${currentMembership}
       ORDER BY t.name,t.id`).bind(workspace,...who).all<{id:string;name:string;current_policy_version_id:string;missing:string}>();
-    return respond(rows.results.map(({missing,...row})=>({...row,missing_mandatory_forms:JSON.parse(missing)})));
+    return respond(rows.results.map(({missing,...row})=>({...row,billing_customer_required:billingCustomerRequired,missing_mandatory_forms:JSON.parse(missing)})));
   }
 
   if (!id && request.method==='GET' && view==='technicians') {
@@ -380,7 +426,10 @@ export async function handleComplianceJobs(
       JOIN users actor ON actor.id=v.actor_id JOIN users tech ON tech.id=v.technician_id
       WHERE v.workspace_id=? AND v.job_id=? AND (?<>'technician' OR (j.assignee_id=? AND v.technician_id=?)) AND ${currentMembership}
       ORDER BY v.occurred_at,v.visit_id,v.version`).bind(workspace,id,member.role,auth.userId,auth.userId,...who).all():null;
+    const billing = member.role!=='technician' && await billingStorageReady(env.DB)
+      ? await billingCustomerState(env.DB,workspace,id) : null;
     return respond({job: jobs.results[0],history:history.results,visit_history:visitHistory?.results??[],
+      ...(billing?{billing_customer:billing}:{}),
       requirements:requirements.results.map(({fields_json,answers_json,photos_json,findings_json,...row})=>{
         const fields=JSON.parse(fields_json);
         const saved=JSON.parse(answers_json??'{}');
@@ -396,20 +445,21 @@ export async function handleComplianceJobs(
   let value: unknown;
   try { value = await request.json(); } catch { return complianceProblem('INVALID_FIELD',requestId); }
   if (!isKey(key) || !value || typeof value !== 'object' || Array.isArray(value)) return complianceProblem('INVALID_FIELD',requestId);
-  const { job_type_id, expected_policy_id, title, assignee_id = null, customer_name, site_address } = value as Record<string,unknown>;
+  const { job_type_id, expected_policy_id, title, assignee_id = null, customer_name, site_address, billing_customer_id } = value as Record<string,unknown>;
   const hasSnapshot=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_job_site_snapshot_create'").first();
   const validText=(input:unknown,max:number):input is string=>typeof input==='string'&&input.trim().length>0&&input.trim().length<=max;
   if (!isKey(job_type_id) || !isKey(expected_policy_id) || (assignee_id !== null && !isKey(assignee_id))
-    || !validText(title,500)) return complianceProblem('INVALID_FIELD',requestId);
+    || !validText(title,500) || (billing_customer_id !== undefined && !isKey(billing_customer_id))) return complianceProblem('INVALID_FIELD',requestId);
   let snapshot:string[]=[];
-  if (customer_name!==undefined || site_address!==undefined) {
-    if (!validText(customer_name,200)||!validText(site_address,500)) return complianceProblem('INVALID_FIELD',requestId);
+  if (customer_name!==undefined || site_address!==undefined || billing_customer_id!==undefined) {
+    if (!validText(site_address,500)||(!isKey(billing_customer_id)&&!validText(customer_name,200))) return complianceProblem('INVALID_FIELD',requestId);
     if (!hasSnapshot) return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
-    snapshot=[customer_name.trim(),site_address.trim()];
+    snapshot=[typeof customer_name==='string'?customer_name.trim():'',site_address.trim()];
   }
 
   const operationId = await fingerprint([workspace,auth.userId,'CREATE',key]);
-  const digest = await fingerprint([job_type_id,expected_policy_id,title.trim(),assignee_id,...snapshot]);
+  const digest = await fingerprint([job_type_id,expected_policy_id,title.trim(),assignee_id,
+    ...(isKey(billing_customer_id)?[snapshot[1],{billing_customer_id}]:snapshot)]);
   const jobId = crypto.randomUUID();
   const reconcile = async () => {
     const prior = await env.DB.prepare(`SELECT o.fingerprint,r.operation_id,o.target_id FROM compliance_operations o
@@ -426,12 +476,27 @@ export async function handleComplianceJobs(
     const prior = await reconcile();
     if (prior) return prior;
     if (hasSnapshot && !snapshot.length) return complianceProblem('INVALID_FIELD',requestId);
+    const hasBilling = await billingStorageReady(env.DB);
+    if (hasBilling && !isKey(billing_customer_id)) return complianceProblem('INVALID_FIELD',requestId);
+    if (!hasBilling && billing_customer_id !== undefined) return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+    if (isKey(billing_customer_id)) {
+      const billing = await env.DB.prepare(`SELECT c.name FROM customers c
+        JOIN customer_brand_affiliations a ON a.workspace_id=c.workspace_id AND a.customer_id=c.id
+        JOIN job_types t ON t.workspace_id=a.workspace_id AND t.brand_id=a.brand_id
+        WHERE c.workspace_id=? AND c.id=? AND t.id=? AND ${currentMembership}`)
+        .bind(workspace,billing_customer_id,job_type_id,...who).first<{name:string}>();
+      if (!billing) return complianceProblem('INVALID_FIELD',requestId);
+      snapshot[0]=billing.name;
+    }
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
         SELECT ?,?,?,'CREATE',?,0,? WHERE ${currentMembership}`)
         .bind(operationId,workspace,auth.userId,jobId,digest,...who),
       env.DB.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,assignee_id,operation_id${hasSnapshot?',customer_name,site_address':''})
         VALUES(?,?,?,?,?,?,?${hasSnapshot?',?,?':''})`).bind(jobId,workspace,job_type_id,expected_policy_id,title.trim(),assignee_id,operationId,...snapshot),
+      ...(isKey(billing_customer_id) ? [env.DB.prepare(`INSERT INTO accounting_job_billing_events
+        (workspace_id,job_id,version,customer_id,actor_id,reason,occurred_at) VALUES(?,?,1,?,?,'Manual job creation',?)`)
+        .bind(workspace,jobId,billing_customer_id,auth.userId,new Date().toISOString())] : []),
     ]);
     return await reconcile() ?? complianceProblem('OPERATION_UNCONFIRMED',requestId);
   } catch (error) {

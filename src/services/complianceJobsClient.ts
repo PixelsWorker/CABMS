@@ -9,7 +9,8 @@ export type Field={key:string;label:string;type:string;required?:boolean;choices
 export type Finding={id:string;reason:string;resolution:string|null};
 export type Requirement={occurrence_key:string;revision_id:string;title:string;origin:string;required:number;answer_version:number;signed_digest:string|null;has_signed_history?:number;withdrawal_reason?:string|null;may_sign:number;answers:Record<string,unknown>;needs_answer_review?:boolean;fields:Field[];photos:{id:string;bytes:number}[];findings?:Finding[]};
 type VisitEvent=Pick<Visit,'visit_id'|'version'|'status'|'reason'|'starts_at'|'technician'|'duration_minutes'> & {actor:string;occurred_at:string};
-export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];job:Job;requirements:Requirement[]};
+export type BillingCustomer={brand_id:string;customer_id:string|null;customer_name:string|null;version:number;state:'UNLINKED'|'LINKED'|'CONFLICT';frozen:number};
+export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];billing_customer?:BillingCustomer;job:Job;requirements:Requirement[]};
 export type Blocker={code:string;occurrence_key?:string;field?:string;evidence_id?:string};
 type Problem={code?:string;detail?:string;request_id?:string;blockers?:Blocker[]};
 export class JobError extends Error {
@@ -59,15 +60,20 @@ export function jobsClient(token:()=>Promise<string>){
  return {
   visits:(w:string)=>request<Visit[]>(part(w)+'/visits'),
   saveVisit:(w:string,data:VisitWrite,key:string)=>mutation(part(w)+'/visits','POST',data,key,part(w)+'/visits'),
-  publishedTypes:(w:string)=>request<{id:string;name:string;current_policy_version_id:string;missing_mandatory_forms:string[]}[]>(path(w)+'?view=creation-options'),
+  publishedTypes:(w:string)=>request<{id:string;name:string;brand_id?:string;billing_customer_required?:boolean;current_policy_version_id:string;missing_mandatory_forms:string[]}[]>(path(w)+'?view=creation-options'),
   updateJob:(job:Job,action:'ASSIGN'|'CANCEL'|'ADD',input:Record<string,unknown>,key:string)=>{
     const url=path(job.workspace_id,job.id)+'?operation='+action;
     return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'});
   },
   formOptions:(job:Job)=>request<{id:string;title:string;version:string;display_version:string}[]>(path(job.workspace_id,job.id)+'?view=form-options'),
   technicians:(w:string)=>request<{id:string;display_name:string}[]>(path(w)+'?view=technicians'),
-  create:(w:string,title:string,type:string,policy:string,key:string,assignee:string|null,customer_name:string,site_address:string)=>request<{job_id:string}>(path(w),'POST',
-   {title,job_type_id:type,expected_policy_id:policy,assignee_id:assignee,customer_name,site_address},{'Idempotency-Key':key}),
+  create:(w:string,title:string,type:string,policy:string,key:string,assignee:string|null,customer_name:string,site_address:string,billing_customer_id?:string)=>request<{job_id:string}>(path(w),'POST',
+   {title,job_type_id:type,expected_policy_id:policy,assignee_id:assignee,customer_name,site_address,billing_customer_id},{'Idempotency-Key':key}),
+  billingCustomers:(w:string,brand:string)=>request<{customers:{id:string;name:string}[]}>(part(w)+'/customers?brand='+part(brand)),
+  createBillingCustomer:(w:string,brand:string,name:string,email:string,key:string)=>
+    request<{customer:{id:string;name:string}}>(part(w)+'/customers','POST',{name,email,brand_affiliations:[brand]},{'Idempotency-Key':key}),
+  setBillingCustomer:(job:Job,customer_id:string,reason:string,version:number)=>
+    request<BillingCustomer>(path(job.workspace_id,job.id)+'/billing-customer','PUT',{customer_id,reason},{'If-Match':'"'+version+'"'}),
   async list(w:string){let after:string|null=null;const rows:Job[]=[];
    do{const page:{jobs:Job[];after:string|null}=await request(path(w)+(after?'?after='+part(after):''));rows.push(...page.jobs);after=page.after;}while(after);
    return rows;

@@ -9,7 +9,7 @@ import react from '@vitejs/plugin-react';
 import { tmpdir } from 'node:os';
 
 const fixturePath = '/tests/support/wp03-browser.html';
-const browserTools = createRequire(join(tmpdir(), 'cabms-browser-tools', 'entry.js'));
+const browserTools = createRequire(import.meta.url);
 let frontend: ViteDevServer | undefined;
 let cacheDir: string | undefined;
 let origin: string;

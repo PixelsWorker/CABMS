@@ -558,7 +558,7 @@ test('integrated client journey: website enquiry -> customer -> job -> quote -> 
     assert.equal((await call(techToken, `${comm}/certificates`, 'POST', certificate)).status, 403);
     assert.equal((await call(officeToken, `${comm}/certificates`, 'POST', { ...certificate, job_id: 'another-job' })).status, 409);
     if (process.env.CABMS_RUN_COMMUNICATIONS_CHROMIUM === '1') {
-      const browserTools = createRequire(path.join(tmpdir(), 'cabms-browser-tools', 'entry.js'));
+      const browserTools = createRequire(import.meta.url);
       const { chromium } = browserTools('playwright-core');
       const browser = await chromium.launch({ headless: true, executablePath: process.env.CABMS_CHROME_PATH ??
         'C:/Program Files/Google/Chrome/Application/chrome.exe' });

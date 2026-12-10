@@ -4182,10 +4182,12 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     if (session?.workspaceId && session?.profile) {
+      const targetWorkspace = session.workspaceId;
+      const targetGen = presetSyncGenRef.current;
       const execute = async () => {
         try {
           const token = await session.token();
-          const apiRes = await apiCreateTemplate(session.workspaceId!, token, {
+          const apiRes = await apiCreateTemplate(targetWorkspace, token, {
             name: tpl.name.trim(),
             code: tpl.code?.trim(),
             templateType: tpl.type === 'TERMS' ? 'QUOTE_TERMS' : 'COMPLIANCE_DISCLAIMER',
@@ -4195,6 +4197,9 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             output: tpl.output,
             status: tpl.status,
           });
+          if (latestWorkspaceRef.current !== targetWorkspace || presetSyncGenRef.current !== targetGen) {
+            return { success: false, error: 'Workspace changed before template creation completed' };
+          }
           if (!apiRes.ok || !apiRes.data?.id || !apiRes.data.revisionId || !apiRes.data.updated_at) {
             const errMsg = apiRes.problem?.detail || 'Could not create template';
             showDemoNotification(errMsg, 'error');

@@ -250,6 +250,9 @@ async function recoveryHarness(t: import('node:test').TestContext, postStatus: n
  setApiBase('http://localhost');let posts=0,gets=0;let rows:any[]=[];let failGet=false;let pendingGet:Promise<Response>|null=null;
  mock.method(globalThis,'fetch',async(_input:RequestInfo|URL,init?:RequestInit)=>{
   if(init?.method==='POST'){posts++;if(postStatus==='lost')throw Error('connection lost');return Response.json({detail:'Request failed'},{status:postStatus});}
+  const url = _input instanceof Request ? _input.url : String(_input);
+  // Other provider requests must not count as enquiry reconciliation reads.
+  if (!new URL(url, 'http://localhost').pathname.endsWith('/enquiries')) return Response.json([]);
   gets++;if(pendingGet){const value=pendingGet;pendingGet=null;return value;}if(failGet)return Response.json({detail:'List unavailable'},{status:503});return Response.json(rows);
  });
  const actor=G01_TEST_AUTH.officeStaff;const session:Session={profile:{user:{id:actor.userId,email:actor.email,display_name:actor.name},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'},{workspace_id:'cctv',name:'CCTV',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=> 'token',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
@@ -264,7 +267,7 @@ async function recoveryHarness(t: import('node:test').TestContext, postStatus: n
 
 test('uncertain save refreshes GET only and never unlocks on empty or matching results',async t=>{
  const h=await recoveryHarness(t,'lost');await h.input();await h.submit();
- assert.equal(h.posts,1);assert.equal(h.gets,3);assert.equal(h.button('Save enquiry').disabled,true);
+ assert.equal(h.posts,1);assert.equal(h.gets,2);assert.equal(h.button('Save enquiry').disabled,true);
  assert.match(h.doc.body.textContent!,/may have succeeded/);assert.match(h.doc.body.textContent!,/does not resubmit/);assert.match(h.doc.body.textContent!,/connection lost/);
  assert.equal(h.doc.querySelectorAll('input')[0].value,'Synthetic');assert.equal(h.doc.querySelectorAll('input')[1].value,'Demo');
  h.setFail(true);await h.click('Refresh saved enquiries');assert.match(h.doc.body.textContent!,/save outcome is unknown.*could not be reloaded/i);assert.equal(h.button('Save enquiry').disabled,true);
@@ -276,7 +279,7 @@ test('uncertain save refreshes GET only and never unlocks on empty or matching r
  delayedCommit();await h.click('Refresh saved enquiries');assert.match(h.doc.body.textContent!,/Synthetic — Demo/);assert.equal(h.button('Save enquiry').disabled,true);assert.equal(h.posts,1);
 });
 for(const status of [408,503,422] as const) test(`save HTTP ${status} ${status===422?'remains correctable':'remains uncertain'}`,async t=>{
- const h=await recoveryHarness(t,status);await h.input();await h.submit();assert.equal(h.posts,1);assert.equal(h.button('Save enquiry').disabled,status!==422);assert.equal(h.doc.querySelectorAll('input')[0].value,'Synthetic');assert.equal(h.gets,3, 'refreshes the authorized list without repeating the write');if(status===422)assert.match(h.doc.body.textContent!,/Request failed/);else {assert.match(h.doc.body.textContent!,/outcome is unknown/);assert.match(h.doc.body.textContent!,/Request failed/);}
+ const h=await recoveryHarness(t,status);await h.input();await h.submit();assert.equal(h.posts,1);assert.equal(h.button('Save enquiry').disabled,status!==422);assert.equal(h.doc.querySelectorAll('input')[0].value,'Synthetic');assert.equal(h.gets,2, 'loads and refreshes the authorized enquiry list without repeating the write');if(status===422)assert.match(h.doc.body.textContent!,/Request failed/);else {assert.match(h.doc.body.textContent!,/outcome is unknown/);assert.match(h.doc.body.textContent!,/Request failed/);}
 });
 
 test('late refresh from previous workspace and user does not replace current data',async t=>{

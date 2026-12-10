@@ -284,7 +284,11 @@ export const TemplatesSettingsView: React.FC = () => {
   const deletedTemplateIds = React.useRef(new Set<string>());
   const templateScope = `${session?.workspaceId ?? ''}:${session?.profile?.user.id ?? ''}`;
   const templateScopeRef = React.useRef(templateScope);
-  templateScopeRef.current = templateScope;
+  const templateScopeGenerationRef = React.useRef(0);
+  if (templateScopeRef.current !== templateScope) {
+    templateScopeRef.current = templateScope;
+    templateScopeGenerationRef.current += 1;
+  }
   const [templateFilter, setTemplateFilter] = useState<'ALL' | 'PUBLISHED' | 'REVIEW' | 'DRAFT' | 'ARCHIVED'>('ALL');
   const [templateSearch, setTemplateSearch] = useState('');
   const [templateTypeFilter, setTemplateTypeFilter] = useState<'ALL' | TemplateSetting['type']>('ALL');
@@ -564,9 +568,13 @@ export const TemplatesSettingsView: React.FC = () => {
 
   const refreshServerTemplate = async (templateId: string, force = false) => {
     if (!session?.workspaceId || !session?.profile) return null;
+    const scope = templateScope;
+    const generation = templateScopeGenerationRef.current;
     const token = await session.token();
+    if (templateScopeRef.current !== scope || templateScopeGenerationRef.current !== generation) return null;
     const res = await apiGetTemplate(session.workspaceId, templateId, token);
-    if (res.ok && res.data && !deletedTemplateIds.current.has(templateId)) {
+    if (templateScopeRef.current !== scope || templateScopeGenerationRef.current !== generation) return null;
+    if (res.ok && res.data && res.data.id === templateId && res.data.workspace_id === session.workspaceId && !deletedTemplateIds.current.has(templateId)) {
       hydrateFromServerDetail(templateId, res.data, force);
       const mapped = mapTemplateDetail(res.data);
       if (mapped && standaloneTemplates !== null) {
@@ -951,6 +959,8 @@ export const TemplatesSettingsView: React.FC = () => {
           dynamic_fields: newTplMappings,
         }
       : undefined;
+    const expectedScope = templateScope;
+    const expectedGeneration = templateScopeGenerationRef.current;
     const res = await addTemplate({
       name: newTplName,
       code: newTplCode,
@@ -960,6 +970,9 @@ export const TemplatesSettingsView: React.FC = () => {
       sampleFileName: newTplSampleFile,
       ...(createdOutput ? { output: createdOutput } : {}),
     });
+    if (templateScopeRef.current !== expectedScope || templateScopeGenerationRef.current !== expectedGeneration) {
+      return;
+    }
     if (res.success && res.id) {
       const createdId = res.id;
       if (Object.keys(newTplMappings).length > 0) {

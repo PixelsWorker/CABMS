@@ -284,7 +284,7 @@ interface CabmsContextType {
   }) => Promise<{ success: boolean; id?: string; error?: string }> & { success: boolean; id?: string; error?: string };
   archiveTemplate: (id: string) => void;
   restoreTemplate: (id: string) => void;
-  deleteTemplateDraft: (id: string) => { success: boolean; error?: string };
+  deleteTemplateDraft: (id: string) => Promise<{ success: boolean; error?: string }>;
 
   // Website Handoff Queue (G00-011)
   websiteEnquiries: WebsiteEnquiry[];
@@ -581,11 +581,12 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [sampleAttachments] = useState<SampleAttachment[]>(INITIAL_SAMPLE_ATTACHMENTS);
 
   useEffect(() => {
-    if (!session?.workspaceId || !session?.profile || activeTab !== 'templates') return;
+    if (!session?.workspaceId || !session?.profile) return;
     let active = true;
     setTemplates([]);
-    setJobTypes([]);
+    if (activeTab === 'templates') setJobTypes([]);
     void session.token().then(token => {
+      if (activeTab === 'templates') {
       apiListJobTypes(session.workspaceId!, token).then(async res => {
         if (!active) return;
         if (!res.ok) {
@@ -621,6 +622,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }).catch(err => {
         if (active) showDemoNotification(`Failed to load job types: ${err?.message || 'Network error'}`, 'error');
       });
+      }
 
       apiListTemplates(session.workspaceId!, token).then(async res => {
         if (!active) return;
@@ -4319,7 +4321,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showDemoNotification('Template restored to active catalog.', 'success');
   };
 
-  const deleteTemplateDraft = (id: string) => {
+  const deleteTemplateDraft = async (id: string) => {
     const access = verifyPersonaAccess(persona, 'template_editing');
     if (!access.allowed) {
       showDemoNotification(`DENIED: ${access.reason}`, 'error');
@@ -4353,13 +4355,19 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, error: 'Cannot delete published templates' };
     }
     if (session?.workspaceId && session?.profile) {
-      void session.token().then(token => {
-        apiDeleteTemplate(session.workspaceId!, id, token).then(res => {
-          if (!res.ok) {
-            showDemoNotification(res.problem?.detail || 'Failed to delete template draft on server', 'error');
-          }
-        }).catch(() => {});
-      }).catch(() => {});
+      try {
+        const token = await session.token();
+        const res = await apiDeleteTemplate(session.workspaceId, id, token);
+        if (!res.ok) {
+          const error = res.problem?.detail || 'Failed to delete template draft on server';
+          showDemoNotification(error, 'error');
+          return { success: false, error };
+        }
+      } catch {
+        const error = 'Failed to delete template draft on server';
+        showDemoNotification(error, 'error');
+        return { success: false, error };
+      }
     }
     setTemplates(prev => prev.filter(t => t.id !== id));
     showDemoNotification(`Draft template '${target.name}' deleted.`, 'info');

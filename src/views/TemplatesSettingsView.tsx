@@ -247,7 +247,7 @@ export const TemplatesSettingsView: React.FC = () => {
     demoClock,
   } = useCabms();
 
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('TPL-001');
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [editingContent, setEditingContent] = useState<string>('');
   const [hasEditedTemplate, setHasEditedTemplate] = useState(false);
   const [previewModalDoc, setPreviewModalDoc] = useState<TemplateSetting | null>(null);
@@ -280,6 +280,11 @@ export const TemplatesSettingsView: React.FC = () => {
   // Template Modals & State
   const [isAddTemplateOpen, setIsAddTemplateOpen] = useState(false);
   const [confirmDeleteTemplateId, setConfirmDeleteTemplateId] = useState<string | null>(null);
+  const [templateDeletePending, setTemplateDeletePending] = useState(false);
+  const deletedTemplateIds = React.useRef(new Set<string>());
+  const templateScope = `${session?.workspaceId ?? ''}:${session?.profile?.user.id ?? ''}`;
+  const templateScopeRef = React.useRef(templateScope);
+  templateScopeRef.current = templateScope;
   const [templateFilter, setTemplateFilter] = useState<'ALL' | 'PUBLISHED' | 'REVIEW' | 'DRAFT' | 'ARCHIVED'>('ALL');
   const [templateSearch, setTemplateSearch] = useState('');
   const [templateTypeFilter, setTemplateTypeFilter] = useState<'ALL' | TemplateSetting['type']>('ALL');
@@ -299,6 +304,7 @@ export const TemplatesSettingsView: React.FC = () => {
   const [templateMappingStatuses, setTemplateMappingStatuses] = useState<Record<string, TemplateSetting['mappingStatus']>>({});
   const [serverTemplateDetails, setServerTemplateDetails] = useState<Record<string, any>>({});
   const [standaloneTemplates, setStandaloneTemplates] = useState<TemplateSetting[] | null>(null);
+  const [templateLoad, setTemplateLoad] = useState<{ workspace: string; user: string; status: 'loading' | 'ready' | 'unauthorized' | 'missing' | 'error' } | null>(null);
   const [dirtyTemplateMeta, setDirtyTemplateMeta] = useState<Record<string, boolean>>({});
   const [editorPublishedForms, setEditorPublishedForms] = useState<Array<{id:string;title:string;code:string;published_revision_id:string}>>([]);
   const [editorDocumentTypes, setEditorDocumentTypes] = useState<Array<{id:string;title:string;code:string}>>([]);
@@ -334,7 +340,7 @@ export const TemplatesSettingsView: React.FC = () => {
   latestTemplateMappingStatusesRef.current = templateMappingStatuses;
 
   const hydrateFromServerDetail = (templateId: string, detail: any, force = false) => {
-    if (!detail || typeof detail !== 'object') return;
+    if (!detail || typeof detail !== 'object' || deletedTemplateIds.current.has(templateId)) return;
     setServerTemplateDetails(prev => ({ ...prev, [templateId]: detail }));
     const activeRev = getActiveServerRevision(detail);
     const revOutput = activeRev?.output || detail.output || null;
@@ -372,6 +378,9 @@ export const TemplatesSettingsView: React.FC = () => {
   };
 
   useEffect(() => {
+    deletedTemplateIds.current.clear();
+    setConfirmDeleteTemplateId(null);
+    setTemplateDeletePending(false);
     latestTemplateMappingsRef.current = {};
     latestTemplateOutputsRef.current = {};
     latestTemplateSampleFilesRef.current = {};
@@ -383,6 +392,7 @@ export const TemplatesSettingsView: React.FC = () => {
     setConfirmedTemplateStatuses({});
     setServerTemplateDetails({});
     setStandaloneTemplates(null);
+    setSelectedTemplateId('');
     setTemplateOutputs({});
     setTemplateMappingStatuses({});
     setTemplateMappings({});
@@ -418,29 +428,40 @@ export const TemplatesSettingsView: React.FC = () => {
   }, [session?.workspaceId, session?.profile?.user.id]);
 
   useEffect(() => {
-    if (!session?.workspaceId || !session?.profile || activeTab === 'templates') {
-      if (activeTab === 'templates') setStandaloneTemplates(null);
-      return;
-    }
+    if (!session?.workspaceId || !session?.profile) return;
     let active = true;
     const workspace = session.workspaceId;
+    const user = session.profile.user.id;
+    setStandaloneTemplates(null);
+    setTemplateLoad({ workspace, user, status: 'loading' });
     void (async () => {
       try {
         const token = await session.token();
         const listRes = await apiListTemplates(workspace, token);
-        if (!active || !listRes.ok || !Array.isArray(listRes.data)) return;
+        if (!active) return;
+        if (!listRes.ok || !Array.isArray(listRes.data)) {
+          setTemplateLoad({ workspace, user, status: listRes.status === 401 || listRes.status === 403 ? 'unauthorized' : listRes.status === 404 ? 'missing' : 'error' });
+          return;
+        }
         const details = await Promise.all(listRes.data.map(row => apiGetTemplate(workspace, row.id, token)));
         if (!active) return;
+        const failed = details.find(d => !d.ok || !d.data);
+        if (failed) {
+          setTemplateLoad({ workspace, user, status: failed.status === 401 || failed.status === 403 ? 'unauthorized' : failed.status === 404 ? 'missing' : 'error' });
+          return;
+        }
         const mappedList: TemplateSetting[] = [];
         for (const d of details) {
           if (!d.ok || !d.data) continue;
           const mapped = mapTemplateDetail(d.data);
-          if (mapped) mappedList.push(mapped);
+          if (!mapped) { setTemplateLoad({ workspace, user, status: 'error' }); return; }
+          mappedList.push(mapped);
           hydrateFromServerDetail(d.data.id, d.data);
         }
         setStandaloneTemplates(mappedList);
+        setTemplateLoad({ workspace, user, status: 'ready' });
       } catch {
-        // Keep existing template list if standalone load fails
+        if (active) setTemplateLoad({ workspace, user, status: 'error' });
       }
     })();
     return () => { active = false; };
@@ -475,8 +496,10 @@ export const TemplatesSettingsView: React.FC = () => {
     return () => { active = false; };
   }, [isAddTemplateOpen,session?.workspaceId,session?.profile?.user.id]);
 
-  const baseTemplates = (session?.workspaceId && session?.profile && standaloneTemplates !== null)
-    ? standaloneTemplates
+  const authenticated = Boolean(session?.workspaceId && session?.profile);
+  const loadMatchesWorkspace = templateLoad?.workspace === session?.workspaceId && templateLoad?.user === session?.profile?.user.id;
+  const baseTemplates = authenticated
+    ? (loadMatchesWorkspace && templateLoad?.status === 'ready' ? standaloneTemplates ?? [] : [])
     : templates;
 
   const effectiveTemplates = baseTemplates.map(tpl => {
@@ -543,7 +566,7 @@ export const TemplatesSettingsView: React.FC = () => {
     if (!session?.workspaceId || !session?.profile) return null;
     const token = await session.token();
     const res = await apiGetTemplate(session.workspaceId, templateId, token);
-    if (res.ok && res.data) {
+    if (res.ok && res.data && !deletedTemplateIds.current.has(templateId)) {
       hydrateFromServerDetail(templateId, res.data, force);
       const mapped = mapTemplateDetail(res.data);
       if (mapped && standaloneTemplates !== null) {
@@ -1292,7 +1315,7 @@ export const TemplatesSettingsView: React.FC = () => {
           </div>
 
           <p className="text-xs text-(--cabms-text-secondary)">
-            Select built-in synthetic templates to inspect content snapshots and version states.
+            Select a template to inspect content snapshots and version states.
           </p>
 
           <DocumentTypeCatalog />
@@ -1341,7 +1364,7 @@ export const TemplatesSettingsView: React.FC = () => {
           <div className="space-y-2 max-h-125 overflow-y-auto">
             {filteredTemplates.length === 0 && (
               <p className="cabms-card-subtle p-4 text-xs text-(--cabms-text-secondary)">
-                No templates match the current search or filter.
+                {authenticated && (!loadMatchesWorkspace || templateLoad?.status === 'loading') ? 'Loading templates…' : authenticated && templateLoad?.status === 'unauthorized' ? 'You are not authorized to view templates.' : authenticated && templateLoad?.status === 'missing' ? 'A template is no longer available. Refresh to load the current list.' : authenticated && templateLoad?.status === 'error' ? 'Templates could not be loaded. Refresh and try again.' : baseTemplates.length === 0 ? 'No templates are available for this workspace.' : 'No templates match the current search or filter.'}
               </p>
             )}
             {filteredTemplates.map(tpl => {
@@ -2511,11 +2534,11 @@ export const TemplatesSettingsView: React.FC = () => {
 
       {/* Modal 8: Confirm Delete Template Draft */}
       {confirmDeleteTemplateId && (() => {
-        const target = templates.find(t => t.id === confirmDeleteTemplateId);
+        const target = effectiveTemplates.find(t => t.id === confirmDeleteTemplateId);
         if (!target) return null;
 
         return (
-          <TemplateModal onClose={() => setConfirmDeleteTemplateId(null)} titleId="delete-template-title" maxWidthClass="max-w-sm">
+          <TemplateModal onClose={() => { if (!templateDeletePending) setConfirmDeleteTemplateId(null); }} titleId="delete-template-title" maxWidthClass="max-w-sm">
               <div className="flex items-center space-x-2 text-rose-400">
                 <FontAwesomeIcon icon={faTriangleExclamation} className="w-5 h-5" />
                 <h3 id="delete-template-title" className="text-base font-bold text-(--cabms-text-primary)">Delete Draft Template?</h3>
@@ -2527,6 +2550,7 @@ export const TemplatesSettingsView: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={templateDeletePending}
                   onClick={() => setConfirmDeleteTemplateId(null)}
                   className="px-3 py-1.5 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) font-semibold rounded-lg"
                 >
@@ -2534,8 +2558,38 @@ export const TemplatesSettingsView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    deleteTemplateDraft(target.id);
+                  disabled={templateDeletePending}
+                  onClick={async () => {
+                    if (templateDeletePending) return;
+                    const scope = templateScope;
+                    setTemplateDeletePending(true);
+                    const result = await deleteTemplateDraft(target.id);
+                    if (templateScopeRef.current !== scope) return;
+                    setTemplateDeletePending(false);
+                    if (!result.success) return;
+                    deletedTemplateIds.current.add(target.id);
+                    draftSaveRequest.current = null;
+                    setIsSavingDraft(false);
+                    setStandaloneTemplates(prev => prev?.filter(item => item.id !== target.id) ?? null);
+                    setServerTemplateDetails(prev => {
+                      const next = { ...prev };
+                      delete next[target.id];
+                      return next;
+                    });
+                    const removeCached = <T,>(prev: Record<string, T>) => {
+                      const next = { ...prev };
+                      delete next[target.id];
+                      return next;
+                    };
+                    setTemplateOutputs(removeCached);
+                    setTemplateMappings(removeCached);
+                    setTemplateSampleFiles(removeCached);
+                    setTemplateMappingStatuses(removeCached);
+                    setDirtyTemplateMeta(removeCached);
+                    setConfirmedTemplateStatuses(removeCached);
+                    setSelectedTemplateId(prev => prev === target.id ? '' : prev);
+                    setEditingContent('');
+                    setHasEditedTemplate(false);
                     setConfirmDeleteTemplateId(null);
                   }}
                   className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-lg shadow-sm"

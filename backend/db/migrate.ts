@@ -33,6 +33,7 @@ export const G01_MIGRATION_MANIFEST = [
   ['0025_customer_sync_investigations.sql', '9435891f5fa517884363f790a5c6cd172c9fe1d0ea9b5255d33b80942d4eb21f'],
   ['0026_enquiry_acknowledgement_operations.sql', '8b8c3c18f72939790d1c8ca0764ffc0d43585c733d321218971e3af6aed9d341'],
   ['0027_persistent_communications.sql', '5167c2cfd706f0aad09b295ec1d76a1ed2d1a84b6785ae1fe4694b7bbb6bb69b'],
+  ['0030_quotation_line_item_immutability.sql', 'c6a57ae9253ee2b4cf6fa14ba3cce623c3b342c5c31835059d69d9e23fdb455a'],
 ] as const;
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../migrations');

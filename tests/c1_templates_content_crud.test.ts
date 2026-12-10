@@ -252,7 +252,7 @@ test('C1: Template Library CRUD: Add, Draft Revision, Review, Publish, Archive a
 
     // 6. Delete published template is rejected
     await act(async () => {
-      const delFail = ctx.deleteTemplateDraft(tplId);
+      const delFail = await ctx.deleteTemplateDraft(tplId);
       assert.equal(delFail.success, false);
       assert.equal(delFail.error, 'Cannot delete published templates');
     });
@@ -262,7 +262,7 @@ test('C1: Template Library CRUD: Add, Draft Revision, Review, Publish, Archive a
       ctx.createTemplateDraftRevision(tplId, 'Temporary draft content to be discarded');
     });
     await act(async () => {
-      const discardRes = ctx.deleteTemplateDraft(tplId);
+      const discardRes = await ctx.deleteTemplateDraft(tplId);
       assert.equal(discardRes.success, true);
     });
     tpl = ctx.templates.find(t => t.id === tplId)!;
@@ -281,7 +281,7 @@ test('C1: Template Library CRUD: Add, Draft Revision, Review, Publish, Archive a
     });
     assert.ok(ctx.templates.some(t => t.id === pureDraftId));
     await act(async () => {
-      const delOk = ctx.deleteTemplateDraft(pureDraftId);
+      const delOk = await ctx.deleteTemplateDraft(pureDraftId);
       assert.equal(delOk.success, true);
     });
     assert.ok(!ctx.templates.some(t => t.id === pureDraftId), 'Pure draft template permanently deleted');

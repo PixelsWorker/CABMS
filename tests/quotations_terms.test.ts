@@ -155,6 +155,32 @@ function assertPublicQuotation(quote: Record<string, unknown>) {
   assert.equal(typeof quote.simulated_delivery, 'boolean');
 }
 
+test('quotation creation rejects existing foreign-workspace job and customer identities', async t => {
+  const db = await setupQuotationDb(t);
+  const fixture = await createFirebaseFixture();
+  const token = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  const { callWorkspace } = makeHarness(db, createAuthenticationService(fixture.transport));
+  await db.prepare(`INSERT INTO customers(id,workspace_id,myob_customer_id,name,contact_person,email,sync_status,created_at,updated_at)
+    VALUES('CUST-FOREIGN','cctv','foreign-fixture','Foreign customer','Contact','foreign@example.invalid','SYNCED','2026','2026')`).run();
+  await db.prepare(`INSERT INTO job_types(id,workspace_id,code,name,brand_id,status,current_policy_version_id,created_at,updated_at)
+    VALUES('jt-foreign','cctv','foreign-test','Foreign fixture','cctv','ACTIVE','policy-foreign','2026','2026')`).run();
+  await db.prepare(`INSERT INTO job_type_compliance_policies(id,job_type_id,version,status,created_at,updated_at)
+    VALUES('policy-foreign','jt-foreign','v1','PUBLISHED','2026','2026')`).run();
+  await db.prepare("INSERT INTO compliance_operations VALUES('foreign-op','cctv',?,'CREATE','JOB-FOREIGN',0,?)")
+    .bind(G01_TEST_AUTH.superAdmin.userId, 'a'.repeat(64)).run();
+  await db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address)
+    VALUES('JOB-FOREIGN','cctv','jt-foreign','policy-foreign','Foreign job','foreign-op','Foreign customer','Fixture address')`).run();
+  const items = [{ description: 'Inspection', quantity: 1, unit_price: 100 }];
+  for (const body of [
+    { job_id: 'JOB-FOREIGN', title: 'Foreign job', line_items: items },
+    { job_id: 'JOB-2026-101', customer_id: 'CUST-FOREIGN', title: 'Foreign customer', line_items: items },
+  ]) {
+    const response = await callWorkspace('solarcell', '', 'POST', body, token);
+    assert.equal(response.status, 422);
+  }
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM quotations').first('n'), 0);
+});
+
 test('quotations: enforces RBAC, workspace isolation, and GST half-up cent calculations', async t => {
   const db = await setupQuotationDb(t);
   const fixture = await createFirebaseFixture();

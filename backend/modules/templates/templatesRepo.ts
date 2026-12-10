@@ -621,11 +621,22 @@ export async function deleteTemplateDraft(
   if (!target) return { success: false, error: 'Template not found' };
   if (target.status !== 'DRAFT') return { success: false, error: 'Only DRAFT templates can be deleted. Use Archive for active templates.' };
 
-  const del = await db.prepare(
-    `DELETE FROM document_templates WHERE workspace_id = ? AND id = ? AND status = 'DRAFT' AND ${allowedStaff}`
-  ).bind(workspace, id, ...who(workspace, auth)).run();
+  const draftOnly = `NOT EXISTS (SELECT 1 FROM template_revisions r
+    WHERE r.template_id = ? AND r.status <> 'DRAFT')`;
+  const statements: D1PreparedStatement[] = [];
+  const hasOutput = await db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='template_revision_output'`).first();
+  if (hasOutput) statements.push(db.prepare(`DELETE FROM template_revision_output
+      WHERE workspace_id = ? AND revision_id IN (SELECT r.id FROM template_revisions r
+        JOIN document_templates t ON t.id = r.template_id
+        WHERE t.workspace_id = ? AND t.id = ? AND t.status = 'DRAFT')
+        AND ${draftOnly} AND ${allowedStaff}`)
+      .bind(workspace, workspace, id, id, ...who(workspace, auth)));
+  statements.push(db.prepare(`DELETE FROM document_templates WHERE workspace_id = ? AND id = ?
+      AND status = 'DRAFT' AND ${draftOnly} AND ${allowedStaff}`)
+      .bind(workspace, id, id, ...who(workspace, auth)));
+  const results = await db.batch(statements);
 
-  return { success: del.meta.changes === 1 };
+  return { success: (results.at(-1)?.meta.changes ?? 0) > 0 };
 }
 
 let lastDraftUpdatedAtMs = 0;

@@ -46,6 +46,101 @@ function getReactProps(el: Element): any {
 }
 
 describe('Template Library & Sample Selection: Preview, Mapping & Business Terminology', () => {
+  it('removes the selected draft and its actions only after successful deletion', async (t) => {
+    const db = createLocalD1Database() as LocalD1Database;
+    t.after(() => db.getSqliteHandle().close());
+    await runLocalMigrations(db, { disposableTest: true });
+    await installG01TestAuthFixtures(db);
+    const fixture = await createFirebaseFixture();
+    const worker = createWorker(createAuthenticationService(fixture.transport));
+    const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
+    const token = await fixture.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email);
+    const response = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/templates', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Delete selection regression', templateType: 'EMAIL_COVER', content: 'Deleted detail content' }) }), env);
+    assert.equal(response.status, 201);
+    const { id } = await response.json() as { id: string };
+    const { dom, restore } = setupDom();
+    const rootEl = dom.window.document.getElementById('root')!;
+    const root = createRoot(rootEl);
+    setApiBase('http://localhost');
+    let rejectDelete = true;
+    setApiFetchHandler(req => req.method === 'DELETE' && rejectDelete ? Promise.resolve(Response.json({ detail: 'Deletion rejected' }, { status: 500 })) : worker.fetch(req, env));
+    const session: Session = { profile: { user: { id: G01_TEST_AUTH.ownerAdmin.userId, email: G01_TEST_AUTH.ownerAdmin.email, display_name: 'Owner' }, memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' }] }, workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => token, login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' };
+    const waitFor = async (predicate: () => boolean) => { for (let i = 0; i < 80 && !predicate(); i++) await act(async () => { await new Promise(r => setTimeout(r, 25)); }); assert.ok(predicate()); };
+    const button = (label: string) => Array.from(rootEl.querySelectorAll('button')).find(el => el.textContent?.trim() === label);
+    try {
+      await act(async () => { root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(TemplatesSettingsView)))); });
+      await waitFor(() => Boolean(rootEl.textContent?.includes('Delete selection regression')));
+      const card = Array.from(rootEl.querySelectorAll('div.cursor-pointer')).find(el => el.textContent?.includes('Delete selection regression')) as HTMLElement;
+      assert.ok(card);
+      await act(async () => { card.click(); });
+      await waitFor(() => Boolean(button('Delete Draft')));
+      await act(async () => { button('Delete Draft')!.click(); });
+      await waitFor(() => Boolean(button('Confirm Delete')));
+      await act(async () => { button('Confirm Delete')!.click(); await new Promise(r => setTimeout(r, 50)); });
+      assert.ok(rootEl.textContent?.includes('Delete selection regression'));
+      assert.ok(button('Confirm Delete'));
+      rejectDelete = false;
+      await act(async () => { button('Confirm Delete')!.click(); });
+      await waitFor(() => !rootEl.textContent?.includes('Delete selection regression'));
+      assert.ok(!Array.from(rootEl.querySelectorAll('textarea')).some(el => el.value === 'Deleted detail content'));
+      assert.ok(!rootEl.textContent?.includes('Delete selection regression'));
+      assert.equal((await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/templates/${id}`, { headers: { Authorization: `Bearer ${token}` } }), env)).status, 404);
+    } finally { await act(async () => root.unmount()); resetApiFetchHandler(); resetApiBase(); restore(); }
+  });
+  it('does not request legacy fixture templates while the authenticated list is loading or empty', async () => {
+    const { dom, restore } = setupDom();
+    const root = createRoot(dom.window.document.getElementById('root')!);
+    const requests: string[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    setApiBase('http://localhost');
+    setApiFetchHandler(async req => {
+      const url = new URL(req.url);
+      requests.push(url.pathname);
+      if (url.pathname.endsWith('/templates')) { await pending; return Response.json([]); }
+      return Response.json([], { status: 200 });
+    });
+    const session: Session = {
+      profile: { user: { id: 'owner', email: 'owner@example.invalid', display_name: 'Owner' }, memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' }] },
+      workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'synthetic', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '',
+    };
+    try {
+      await act(async () => { root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(TemplatesSettingsView)))); });
+      await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+      assert.equal(requests.some(path => path.endsWith('/templates/TPL-001')), false);
+      await act(async () => { release(); await new Promise(r => setTimeout(r, 50)); });
+      assert.equal(requests.some(path => path.endsWith('/templates/TPL-001')), false);
+    } finally { release(); await act(async () => root.unmount()); resetApiFetchHandler(); resetApiBase(); restore(); }
+  });
+  it('ignores an old workspace list and shows unauthorized state for the new workspace', async () => {
+    const { dom, restore } = setupDom();
+    const rootEl = dom.window.document.getElementById('root')!;
+    const root = createRoot(rootEl);
+    const requests: string[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    setApiBase('http://localhost');
+    setApiFetchHandler(async req => {
+      const path = new URL(req.url).pathname;
+      requests.push(path);
+      if (path.endsWith('/solarcell/templates')) { await pending; return Response.json([{ id: 'old-workspace-template' }]); }
+      if (path.endsWith('/cctv/templates')) return Response.json({ detail: 'Denied' }, { status: 403 });
+      return Response.json([]);
+    });
+    const session: Session = {
+      profile: { user: { id: 'owner', email: 'owner@example.invalid', display_name: 'Owner' }, memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' }, { workspace_id: 'cctv', name: 'CCTV', role: 'owner_admin' }] },
+      workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'synthetic', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '',
+    };
+    const render = (value: Session) => root.render(React.createElement(SessionContext.Provider, { value }, React.createElement(CabmsProvider, null, React.createElement(TemplatesSettingsView))));
+    try {
+      await act(async () => { render(session); await new Promise(r => setTimeout(r, 30)); });
+      await act(async () => { render({ ...session, workspaceId: 'cctv' }); await new Promise(r => setTimeout(r, 50)); });
+      await act(async () => { release(); await new Promise(r => setTimeout(r, 50)); });
+      assert.ok(rootEl.textContent?.includes('You are not authorized to view templates.'));
+      assert.equal(requests.some(path => path.includes('/cctv/templates/old-workspace-template')), false);
+      assert.equal(rootEl.textContent?.includes('old-workspace-template'), false);
+    } finally { release(); await act(async () => root.unmount()); resetApiFetchHandler(); resetApiBase(); restore(); }
+  });
   it('extractTemplatePlaceholders extracts unique placeholder keys in order', () => {
     const keys = extractTemplatePlaceholders(
       'Issued by {{business.name}} for {{customer.name}} at {{site.address}} ({{customer.name}}).'
@@ -344,7 +439,7 @@ describe('Template Library & Sample Selection: Preview, Mapping & Business Termi
         return worker.fetch(request, env);
       });
       await act(async () => {
-        getReactProps(reloadedTextarea).onChange({ target: { value: 'Text captured for save.' } });
+        getReactProps(reloadedTextarea).onChange({ target: { value: 'Text captured for {{client_entity}}.' } });
       });
       const reloadSave = Array.from(rootEl.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Save Draft Revision');
       assert.ok(reloadSave);
@@ -353,12 +448,34 @@ describe('Template Library & Sample Selection: Preview, Mapping & Business Termi
       const submit = Array.from(rootEl.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Submit for Review');
       assert.equal(submit?.disabled, true);
       await act(async () => {
-        getReactProps(reloadedTextarea).onChange({ target: { value: 'Newer unsaved wording.' } });
+        getReactProps(reloadedTextarea).onChange({ target: { value: 'Newer wording for {{client_entity}}.' } });
+        const mapping = rootEl.querySelector('select[aria-label="Map placeholder client_entity"]') as HTMLSelectElement;
+        assert.ok(mapping);
+        getReactProps(mapping).onChange({ target: { value: 'job.id' } });
         releaseSave!();
       });
       await waitForCondition(() => Boolean(rootEl.textContent?.includes('output configuration, and field mappings saved')), 'Pending draft save completed');
-      assert.equal(reloadedTextarea.value, 'Newer unsaved wording.');
-      assert.equal(await db.prepare('SELECT content FROM template_revisions WHERE id=?').bind(createdTpl.revisionId).first('content'), 'Text captured for save.');
+      assert.equal(reloadedTextarea.value, 'Newer wording for {{client_entity}}.');
+      const currentMapping = rootEl.querySelector('select[aria-label="Map placeholder client_entity"]') as HTMLSelectElement;
+      assert.equal(currentMapping.value, 'job.id', 'A mapping edited during the pending save remains visible');
+      assert.equal(await db.prepare('SELECT content FROM template_revisions WHERE id=?').bind(createdTpl.revisionId).first('content'), 'Text captured for {{client_entity}}.');
+      const readMappings = async () => JSON.parse(String(await db.prepare('SELECT dynamic_fields_json FROM template_revision_output WHERE revision_id=?').bind(createdTpl.revisionId).first('dynamic_fields_json')));
+      assert.equal((await readMappings()).client_entity, 'customer.name', 'The first save persists the mapping captured before the edit');
+      await act(async () => { reloadSave.click(); });
+      let savedMapping = await readMappings();
+      for (let i = 0; i < 40 && savedMapping.client_entity !== 'job.id'; i++) {
+        await settle();
+        savedMapping = await readMappings();
+      }
+      assert.equal(savedMapping.client_entity, 'job.id', 'The newer mapping can be saved in a subsequent request');
+
+      // Publish through the supported review and approval workflow before testing restoration.
+      for (const action of ['review', 'approve']) {
+        const response = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/templates/${createdTpl.id}/revisions/${createdTpl.revisionId}/${action}`, {
+          method: 'POST', headers: { Authorization: `Bearer ${ownerToken}` },
+        }), env);
+        assert.equal(response.status, 200, `${action}: ${await response.text()}`);
+      }
 
       const archive = Array.from(rootEl.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Archive');
       assert.ok(archive);
@@ -368,6 +485,11 @@ describe('Template Library & Sample Selection: Preview, Mapping & Business Termi
         'Persisted archive updates the editor action without reload'
       );
       assert.equal(await db.prepare('SELECT status FROM document_templates WHERE id=?').bind(createdTpl.id).first('status'), 'ARCHIVED');
+      const restoreButton = Array.from(rootEl.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Restore');
+      assert.ok(restoreButton);
+      await act(async () => { restoreButton.click(); });
+      await waitForCondition(() => Array.from(rootEl.querySelectorAll('button')).some(button => button.textContent?.trim() === 'Archive'), 'Restored template returns to active state without reload');
+      assert.equal(await db.prepare('SELECT status FROM document_templates WHERE id=?').bind(createdTpl.id).first('status'), 'ACTIVE');
     } finally {
       if (activeRoot) {
         await act(async () => { activeRoot!.unmount(); });

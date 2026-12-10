@@ -15,9 +15,10 @@ for (const mode of ['fresh', 'upgrade'] as const) {
     const migrations = join(dir, 'migrations');
     mkdirSync(migrations);
     const verified = loadVerifiedMigrations();
-    const addition = verified.at(-1)!;
-    assert.equal(addition.name, '0027_persistent_communications.sql');
-    for (const item of verified) if (mode === 'fresh' || item !== addition) writeFileSync(join(migrations, item.name), item.bytes);
+    const addition = verified.find(item => item.name === '0027_persistent_communications.sql');
+    assert.ok(addition, 'Verified inventory includes the 0027 communications migration');
+    const initial = mode === 'fresh' ? verified : verified.slice(0, verified.indexOf(addition));
+    for (const item of initial) writeFileSync(join(migrations, item.name), item.bytes);
     const name = `fixture-communications-${mode}`;
     const config = join(dir, 'wrangler.json');
     writeFileSync(config, JSON.stringify({

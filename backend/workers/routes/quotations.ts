@@ -1165,7 +1165,10 @@ export async function handleQuotations(
           .bind(claimId, workspaceId, claim.request_id, eventId),
       ]);
       if (recorded.meta.changes !== 1 || released.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Delivery changed during reconciliation', requestId);
-      return replyJson({ reconciled: true, status: delivery.status, delivery_id: delivery.id, transport:delivery.transport_mode, is_synthetic:delivery.transport_mode==='SANDBOX_SYNTHETIC' }, requestId);
+      const resolvedOperation=await env.DB.prepare(`SELECT operation_id FROM quotation_dispatch_operations
+        WHERE workspace_id=? AND quote_id=? AND request_id=? AND delivery_id=? AND phase=?`)
+        .bind(workspaceId,quoteId,claim.request_id,delivery.id,delivery.status).first<{operation_id:string}>();
+      return replyJson({ reconciled: true, operation_id:resolvedOperation?.operation_id, status: delivery.status, delivery_id: delivery.id, transport:delivery.transport_mode, is_synthetic:delivery.transport_mode==='SANDBOX_SYNTHETIC' }, requestId);
     }
 
     // Action: send (freezes immutable Terms snapshot + Issuer snapshot + schedules follow-ups + generates token)

@@ -498,23 +498,29 @@ export async function handleCommunications(
       }
       const now = new Date(clock()).toISOString();
       const transport = await emailService.getWorkspaceTransportStatus(env.DB, workspaceId, emailEnv);
+      const observed=await env.DB.prepare(`SELECT status,attempt_count,delivery_id,updated_at FROM review_requests
+        WHERE workspace_id=? AND job_id=? AND ${currentMembership}`).bind(workspaceId,jobId,...who)
+        .first<{status:string;attempt_count:number;delivery_id:string|null;updated_at:string}>();
+      if(!observed||!['UNCERTAIN','PENDING'].includes(observed.status))return problem('Historical review is no longer pending reconciliation; reload before proceeding.');
+      if(observed.status==='PENDING'&&new Date(clock()).getTime()-Date.parse(observed.updated_at)<5*60*1000)return problem('Review dispatch may still be active; wait for the stale-claim window before reconciling.');
       const auditId = `ema_${crypto.randomUUID()}`;
       const [updated] = await env.DB.batch([
         env.DB.prepare(`UPDATE review_requests SET status=?, uncertain_reconciliation_needed=0, reconciled_by_user_id=?, reconciled_at=?,
           sent_at=CASE WHEN ?='SENT' THEN COALESCE(sent_at,?) ELSE sent_at END, updated_at=?
-          WHERE workspace_id=? AND job_id=? AND status='UNCERTAIN' AND ${currentMembership}
+          WHERE workspace_id=? AND job_id=? AND status=? AND attempt_count=? AND delivery_id IS ? AND ${currentMembership}
           AND (delivery_id IS NULL OR EXISTS (SELECT 1 FROM email_deliveries d WHERE d.id=review_requests.delivery_id
             AND d.workspace_id=review_requests.workspace_id AND d.job_id=review_requests.job_id AND d.category='REVIEW_REQUEST'
             AND d.status IN ('QUEUED','UNCERTAIN',?)))`)
-          .bind(outcome,auth.userId,now,outcome,now,now,workspaceId,jobId,...who,outcome),
+          .bind(outcome,auth.userId,now,outcome,now,now,workspaceId,jobId,observed.status,observed.attempt_count,observed.delivery_id,...who,outcome),
         env.DB.prepare(`INSERT INTO email_delivery_audit_events(id,workspace_id,delivery_id,event_type,transport_mode,actor_user_id,request_id,details_json,created_at)
           SELECT ?,workspace_id,delivery_id,'REVIEW_RECONCILED',?,?,?, ?,? FROM review_requests
-          WHERE workspace_id=? AND job_id=? AND status=? AND reconciled_by_user_id=? AND reconciled_at=? AND changes()=1`)
-          .bind(auditId,transport.mode,auth.userId,requestId,JSON.stringify({job_id:jobId,reconciled_to:outcome,evidence_reference:evidence}),now,workspaceId,jobId,outcome,auth.userId,now),
+          WHERE workspace_id=? AND job_id=? AND status=? AND attempt_count=? AND delivery_id IS ? AND reconciled_by_user_id=? AND reconciled_at=? AND changes()=1`)
+          .bind(auditId,transport.mode,auth.userId,requestId,JSON.stringify({job_id:jobId,reconciled_to:outcome,evidence_reference:evidence,observed_attempt_count:observed.attempt_count}),now,workspaceId,jobId,outcome,observed.attempt_count,observed.delivery_id,auth.userId,now),
         env.DB.prepare(`UPDATE email_deliveries SET status=?,sent_at=CASE WHEN ?='SENT' THEN COALESCE(sent_at,?) ELSE sent_at END,updated_at=?
-          WHERE workspace_id=? AND id=(SELECT delivery_id FROM review_requests WHERE workspace_id=? AND job_id=?)
+          WHERE workspace_id=? AND id=(SELECT delivery_id FROM review_requests WHERE workspace_id=? AND job_id=? AND attempt_count=? AND delivery_id IS ?)
+          AND status IN ('QUEUED','UNCERTAIN',?)
           AND EXISTS (SELECT 1 FROM email_delivery_audit_events WHERE id=?)`)
-          .bind(outcome,outcome,now,now,workspaceId,workspaceId,jobId,auditId),
+          .bind(outcome,outcome,now,now,workspaceId,workspaceId,jobId,observed.attempt_count,observed.delivery_id,outcome,auditId),
       ]);
       if (updated.meta.changes !== 1) return problem('Historical review, receipt, or permission changed; reload before reconciling.');
       const review = await env.DB.prepare('SELECT * FROM review_requests WHERE workspace_id=? AND job_id=?').bind(workspaceId,jobId).first();

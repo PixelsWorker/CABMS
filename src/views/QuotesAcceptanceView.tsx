@@ -616,9 +616,18 @@ export const QuotesAcceptanceView: React.FC = () => {
       if (action) {
         const result=await fetch(base+action.path,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(action.body)});
         if (!result.ok) { const problem=await result.json().catch(()=>({})) as {detail?:string}; throw new Error(problem.detail || 'Unable to update the investigation'); }
-        const outcome=await result.json().catch(()=>({})) as {reconciled?:boolean};
+        const outcome=await result.json().catch(()=>({})) as {reconciled?:boolean;operation_id?:string};
         if (!isCurrentAction()) return;
         if (action.path==='/reconcile-dispatch' && outcome.reconciled===true) {
+          // A resend's stable operation ID is retained until the server confirms
+          // reconciliation. Clear only the matching operation for this quote.
+          const resendKey=`cabms:quote-operation:${workspace}:${quote}:/resend`;
+          const savedResend=window.sessionStorage.getItem(resendKey);
+          const reconciledOperation=outcome.operation_id ?? (typeof action.body.operation_id==='string'?action.body.operation_id:undefined);
+          if(savedResend&&reconciledOperation){
+            try { if((JSON.parse(savedResend) as {id?:string}).id===reconciledOperation) window.sessionStorage.removeItem(resendKey); }
+            catch { /* Keep malformed recovery state for explicit inspection. */ }
+          }
           // The durable event is authoritative once reconciliation succeeds.
           await loadD1Quotation(workspace,job);
           if (!isCurrentAction()) return;
@@ -701,9 +710,15 @@ export const QuotesAcceptanceView: React.FC = () => {
         }
       );
       const data = (await res.json().catch(() => ({}))) as { quotation?: ApiQuotationRecord; detail?: string };
-      if (
-        !isCurrentAction()
-      ) {
+      if(!isCurrentAction()) {
+        // A successful create belongs to its original job even if the user
+        // navigated away and back while the POST was pending. Refresh that
+        // job's list instead of dropping the committed draft or inserting it
+        // directly into a potentially newer view.
+        if(res.ok && data.quotation?.job_id===targetJobId && data.quotation.workspace_id===targetWorkspaceId &&
+          latestSelectionRef.current.workspaceId===targetWorkspaceId && latestSelectionRef.current.jobId===targetJobId){
+          await loadD1Quotation(targetWorkspaceId,targetJobId);
+        }
         return;
       }
       if (!res.ok) {

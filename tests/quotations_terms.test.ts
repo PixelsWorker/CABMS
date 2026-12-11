@@ -1325,7 +1325,7 @@ test('interrupted quotation claim reconciles only a conclusive workspace deliver
   ]);
   assert.deepEqual(competing.map(response=>response.status).sort(),[200,409]);
   const resolved=competing.find(response=>response.status===200)!;
-  assert.equal(((await resolved.json()) as {is_synthetic:boolean}).is_synthetic,true);
+  const resolvedBody=await resolved.json() as {is_synthetic:boolean;operation_id:string};assert.equal(resolvedBody.is_synthetic,true);assert.equal(typeof resolvedBody.operation_id,'string','conclusive delivery reconciliation returns the exact local resend key to release');
   const audit=await db.prepare("SELECT details_json FROM quotation_events WHERE quote_id=? AND event_type='EMAIL_DISPATCHED' ORDER BY rowid DESC LIMIT 1").bind(path).first<{details_json:string}>();
   assert.equal((JSON.parse(audit!.details_json) as {is_synthetic:boolean}).is_synthetic,true);
   assert.equal((await restarted.callWorkspace('solarcell', `${path}/reconcile-dispatch`, 'POST', {}, token)).status, 409);
@@ -1771,21 +1771,48 @@ test('quotation decisions use database time at the write boundary', async t => {
  }
 });
 
-test('confirmed quotation delivery refreshes the visible dispatch state', async()=>{
- await withJsdom('http://localhost/',async({container,settle})=>{
+test('confirmed quotation delivery refreshes the visible dispatch state and releases the reconciled resend key', async()=>{
+ await withJsdom('http://localhost/',async({dom,container,settle})=>{
   const job={id:'JOB-REC',workspace_id:'solarcell',job_type_id:'JT',policy_id:'POL',title:'Job',status:'OPEN',version:1,assignee_id:null,customer_name:'Fixture',site_address:'Fixture'};
   const quote=(status:'DRAFT'|'SENT',resolved=false)=>({id:'Q-REC',workspace_id:'solarcell',job_id:job.id,customer_id:null,brand_id:'solarcell',title:'Recovery',subtotal:10,gst:1,total:11,terms_version:status==='SENT'?'v1':null,terms_content_snapshot:'Terms',frozen_issuer_snapshot:'Fixture',acceptance_status:status,issued_at:'2026-11-02T00:00:00Z',expires_at:'2030-01-01T00:00:00Z',line_items:[{id:'L',description:'Fixture',quantity:1,unit_price:10,total:10}],follow_ups:[],events:status==='SENT'?[{id:'E',quote_id:'Q-REC',event_type:resolved?'EMAIL_DISPATCHED':'EMAIL_DISPATCH_UNCERTAIN',actor_name:'Fixture',details:{status:resolved?'SENT':'UNCERTAIN',recipient_email:'x@example.invalid'},created_at:'2026-11-02'}]:[]});
-  let resolved=false;let checks=0;globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{const u=typeof input==='string'?input:input instanceof URL?input.toString():input.url;
+  let resolved=false;let checks=0;const resendBodies:Record<string,unknown>[]=[];let observedOperation='';globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{const u=typeof input==='string'?input:input instanceof URL?input.toString():input.url;
    if(u.includes('/compliance-jobs'))return Response.json({jobs:[job],after:null});if(u.includes('/quotations?'))return Response.json({quotations:[quote(resolved?'SENT':'DRAFT',resolved)]});
    if(u.endsWith('/send'))return Response.json({quotation:quote('SENT'),email_dispatch:{deliveryId:'uncertain',status:'UNCERTAIN',transport:'test'}});
-   if(u.endsWith('/reconcile-dispatch')){checks++;if(checks===1)return Response.json({reconciled:false,status:'UNRESOLVED'},{status:202});resolved=true;return Response.json({reconciled:true,status:'SENT',delivery_id:'d1',transport:'test'})}
-   if(u.endsWith('/dispatch-recovery'))return Response.json({operations:[],historical:[],follow_ups:[],investigations:[]});return Response.json([])
+   if(u.endsWith('/resend')){const body=JSON.parse(String(init?.body??'{}')) as Record<string,unknown>;resendBodies.push(body);if(resendBodies.length===1){observedOperation=String(body.operation_id);return Response.json({quotation:quote('SENT'),email_dispatch:{deliveryId:'uncertain-resend',status:'UNCERTAIN',transport:'test'}})}return Response.json({quotation:quote('SENT'),email_dispatch:{deliveryId:'sent-resend',status:'SENT',transport:'test'}})}
+   if(u.endsWith('/reconcile-dispatch')){checks++;if(checks===1)return Response.json({reconciled:false,status:'UNRESOLVED'},{status:202});resolved=true;const body=JSON.parse(String(init?.body??'{}')) as {operation_id?:string};return Response.json({reconciled:true,operation_id:body.operation_id??observedOperation,status:'SENT',delivery_id:'d1',transport:'test'})}
+   if(u.endsWith('/dispatch-recovery'))return Response.json({operations:resolved?[]:[{operation_id:observedOperation,action:'RESEND',phase:'UNCERTAIN'}],historical:[],follow_ups:[],investigations:[]});return Response.json([])
   }) as typeof fetch;
-  const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=> 'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};const root=createRoot(container);
+  const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=> 'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};window.sessionStorage.setItem('cabms:quote-operation:solarcell:Q-REC:/send',JSON.stringify({id:'send-op-1',payload:{recipient_email:'x@example.invalid'}}));const root=createRoot(container);
   const wait=async(f:()=>boolean,label:string)=>{for(let i=0;i<100&&!f();i++)await settle(15);assert.ok(f(),label)};const btn=(s:string)=>Array.from(container.querySelectorAll('button')).find(x=>x.textContent?.includes(s));
   try{await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(QuotesAcceptanceView))))});await wait(()=>!!btn('Send & Freeze Terms Snapshot'),'draft loaded');await act(async()=>{btn('Send & Freeze Terms Snapshot')!.click()});await wait(()=>container.textContent!.includes('Email Dispatch Recovery (UNCERTAIN)'),'uncertain state');
    await act(async()=>{btn('Inspect dispatch investigations')!.click()});await wait(()=>!!btn('Check for a recorded delivery outcome'),'investigation loaded');await act(async()=>{btn('Check for a recorded delivery outcome')!.click()});await wait(()=>checks===1,'unresolved check');assert.ok(container.textContent!.includes('Email Dispatch Recovery (UNCERTAIN)'),'unresolved evidence keeps dispatch locked');await act(async()=>{btn('Check for a recorded delivery outcome')!.click()});await wait(()=>resolved,'reconciled');await wait(()=>!!btn('Resend quotation email'),'confirmed delivery unlocks resend');assert.ok(!container.textContent!.includes('Email Dispatch Recovery (UNCERTAIN)'));
+   const setInput=(input:HTMLInputElement,value:string)=>{Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,'value')!.set!.call(input,value);input.dispatchEvent(new dom.window.Event('input',{bubbles:true}));input.dispatchEvent(new dom.window.Event('change',{bubbles:true}))};await wait(()=>!!btn('Resend quotation email')&&!btn('Resend quotation email')!.disabled,'resend control is ready after reconciliation');const firstRecipient=container.querySelector<HTMLInputElement>('input[placeholder="Recipient email for resend"]')!;await act(async()=>setInput(firstRecipient,'x@example.invalid'));await act(async()=>{btn('Resend quotation email')!.click()});await wait(()=>resendBodies.length===1,'first resend enters uncertain state');
+   await act(async()=>{btn('Inspect dispatch investigations')!.click()});await wait(()=>!!btn('Check for a recorded delivery outcome'),'resend investigation loaded');await act(async()=>{btn('Check for a recorded delivery outcome')!.click()});await wait(()=>resendBodies.length===1&&checks===3,'unresolved resend inspection');
+   await act(async()=>{btn('Check for a recorded delivery outcome')!.click()});await wait(()=>checks===4,'resend reconciled');await wait(()=>!!btn('Resend quotation email')&&!btn('Resend quotation email')!.disabled,'reconciled resend control is released');
+   assert.equal(window.sessionStorage.getItem('cabms:quote-operation:solarcell:Q-REC:/resend'),null,'only the matching reconciled resend operation is removed');assert.equal(resendBodies.length,1);assert.equal(resendBodies[0].recipient_email,'x@example.invalid');
   }finally{await act(async()=>root.unmount())}
+ });
+});
+
+test('successful draft creation refreshes the job after A → B → A selection race',async()=>{
+ await withJsdom('http://localhost/',async({dom,container,settle})=>{
+  const jobs=['JOB-A','JOB-B'].map(id=>({id,workspace_id:'solarcell',job_type_id:'JT',policy_id:'POL',title:id,status:'OPEN',version:1,assignee_id:null,customer_name:'Fixture',site_address:'Fixture'}));
+  const created={id:'QUOTE-A-ONCE',workspace_id:'solarcell',job_id:'JOB-A',customer_id:null,brand_id:'solarcell',title:'Delayed draft',subtotal:1450,gst:145,total:1595,terms_version:null,terms_content_snapshot:null,frozen_issuer_snapshot:null,acceptance_status:'DRAFT',issued_at:'2026-11-02T00:00:00Z',expires_at:null,line_items:[{id:'L',description:'Item',quantity:1,unit_price:1450,total:1450}],follow_ups:[],events:[]};
+  let release!:()=>void;const pending=new Promise<void>(r=>release=r);let postCount=0,saved=false;const reads:{job:string;rows:number}[]=[];
+  globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{const u=typeof input==='string'?input:input instanceof URL?input.toString():input.url;const url=new URL(u,'http://localhost');
+   if(url.pathname.endsWith('/compliance-jobs'))return Response.json({jobs,after:null});
+   if(url.pathname.endsWith('/quotations')&&init?.method==='POST'){postCount++;await pending;saved=true;return Response.json({quotation:created},{status:201})}
+   if(url.pathname.endsWith('/quotations')&&url.search){const job=url.searchParams.get('job_id')!;const rows=saved&&job==='JOB-A'?[created]:[];reads.push({job,rows:rows.length});return Response.json({quotations:rows})}
+   return Response.json([])}) as typeof fetch;
+  const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=> 'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};const root=createRoot(container);
+  const wait=async(f:()=>boolean,label:string)=>{for(let i=0;i<120&&!f();i++)await settle(15);assert.ok(f(),label)};const btn=(s:string)=>Array.from(container.querySelectorAll('button')).find(x=>x.textContent?.includes(s));
+  const choose=async(id:string)=>{const select=container.querySelector<HTMLSelectElement>('#quote-work-order')!;await act(async()=>{select.value=id;select.dispatchEvent(new dom.window.Event('change',{bubbles:true}))})};
+  try{await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(QuotesAcceptanceView))))});await wait(()=>!!btn('Prepare / Link MYOB Quote'),'initial A selection');
+   await act(async()=>{btn('Prepare / Link MYOB Quote')!.click()});await act(async()=>{btn('Create & Link Quote')!.click()});await wait(()=>postCount===1,'A draft POST is pending');
+   await choose('JOB-B');await wait(()=>!!btn('Prepare / Link MYOB Quote'),'B has no draft');await choose('JOB-A');await wait(()=>!!btn('Prepare / Link MYOB Quote'),'second A list read is empty before the POST commits');
+   await act(async()=>{release();await new Promise(r=>setTimeout(r,20))});await wait(()=>container.textContent!.includes('QUOTE-A-ONCE'),'successful stale POST invalidates and reloads the active A quotation list');
+   assert.equal(postCount,1,'the discovered saved draft prevents a second create');assert.ok(reads.filter(x=>x.job==='JOB-A').length>=3,'A list is refreshed after the successful stale create');
+  }finally{release();await act(async()=>root.unmount())}
  });
 });
 

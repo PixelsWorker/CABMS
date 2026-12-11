@@ -1602,24 +1602,42 @@ export async function dispatchReviewRequest(
       throw new Error('Failed to claim or load review request record');
     }
 
-    if (existing.status === 'PENDING' && existing.delivery_id) {
+    if (existing.status === 'PENDING') {
       const recoveredAt = new Date().toISOString();
+      const receipt=existing.delivery_id?await db.prepare(`SELECT status,sent_at FROM email_deliveries
+        WHERE workspace_id=? AND id=? AND category='REVIEW_REQUEST' AND job_id=?`)
+        .bind(input.workspaceId,existing.delivery_id,input.jobId).first<{status:EmailDeliveryStatus;sent_at:string|null}>():null;
+      // Do not mistake a concurrently active dispatch for a crashed worker.
+      // Conclusive receipts can be recovered immediately; QUEUED or missing
+      // receipts are quarantined only after the claim has aged out.
+      const claimAge=Date.now()-Date.parse(existing.updated_at);
+      const staleAmbiguous=Number.isFinite(claimAge)&&claimAge>=5*60*1000;
+      const canRecover=receipt?.status==='SENT'||receipt?.status==='FAILED'||receipt?.status==='UNCERTAIN'||staleAmbiguous;
+      if(canRecover){
+      // A linked SENT/FAILED receipt is conclusive. QUEUED, UNCERTAIN, and a
+      // missing receipt are ambiguous after a process interruption: quarantine
+      // the claim for reconciliation and never dispatch it again automatically.
+      const recoveredStatus:ReviewRequestStatus=receipt?.status==='SENT'?'SENT':receipt?.status==='FAILED'?'FAILED':'UNCERTAIN';
       await db.batch([
-        db.prepare(`UPDATE review_requests SET status='SENT', uncertain_reconciliation_needed=0,
-          sent_at=COALESCE(sent_at,(SELECT sent_at FROM email_deliveries WHERE workspace_id=? AND id=?),?), updated_at=?
-          WHERE workspace_id=? AND job_id=? AND status='PENDING' AND delivery_id=? AND EXISTS
-          (SELECT 1 FROM email_deliveries WHERE workspace_id=? AND id=? AND category='REVIEW_REQUEST' AND job_id=? AND status='SENT')`)
-          .bind(input.workspaceId, existing.delivery_id, recoveredAt, recoveredAt, input.workspaceId, input.jobId,
-            existing.delivery_id, input.workspaceId, existing.delivery_id, input.jobId),
+        db.prepare(`UPDATE review_requests SET status=?, uncertain_reconciliation_needed=?,
+          sent_at=CASE WHEN ?='SENT' THEN COALESCE(sent_at,?) ELSE sent_at END,
+          attempt_count=attempt_count+1, last_error=CASE WHEN ?='UNCERTAIN' THEN COALESCE(last_error,'Interrupted dispatch requires reconciliation') ELSE last_error END,
+          updated_at=? WHERE workspace_id=? AND job_id=? AND status='PENDING' AND delivery_id IS ? AND attempt_count=?`)
+          .bind(recoveredStatus,recoveredStatus==='UNCERTAIN'?1:0,recoveredStatus,receipt?.sent_at??recoveredAt,
+            recoveredStatus,recoveredAt,input.workspaceId,input.jobId,existing.delivery_id,existing.attempt_count),
+        db.prepare(`UPDATE email_deliveries SET status='UNCERTAIN',updated_at=? WHERE workspace_id=? AND id=? AND status='QUEUED' AND changes()=1`)
+          .bind(recoveredAt,input.workspaceId,existing.delivery_id),
         db.prepare(`INSERT INTO email_delivery_audit_events
           (id,workspace_id,delivery_id,event_type,transport_mode,actor_user_id,request_id,details_json,created_at)
-          SELECT ?,workspace_id,id,'REVIEW_RECONCILED',transport_mode,?,?,?,? FROM email_deliveries
-          WHERE workspace_id=? AND id=? AND changes()=1`)
-          .bind(`ema_${crypto.randomUUID()}`, input.actorUserId, input.requestId,
-            JSON.stringify({job_id:input.jobId, reason:'recovered_sent_receipt'}), recoveredAt, input.workspaceId, existing.delivery_id),
+          SELECT ?,r.workspace_id,r.delivery_id,'REVIEW_RECONCILED',?, ?,?,?,? FROM review_requests r
+          WHERE r.workspace_id=? AND r.job_id=? AND r.status=? AND r.attempt_count=? AND r.delivery_id IS ? AND r.updated_at=?`)
+          .bind(`ema_${crypto.randomUUID()}`, transport.mode, input.actorUserId, input.requestId,
+            JSON.stringify({job_id:input.jobId, reason:'recovered_interrupted_claim',recovered_status:recoveredStatus}), recoveredAt,
+            input.workspaceId,input.jobId,recoveredStatus,existing.attempt_count+1,existing.delivery_id,recoveredAt),
       ]);
       existing = (await db.prepare(`SELECT * FROM review_requests WHERE workspace_id = ? AND job_id = ?`)
         .bind(input.workspaceId, input.jobId).first<ReviewRequestRecord>()) ?? existing;
+      }
     }
 
     const now = new Date().toISOString();
@@ -1802,23 +1820,23 @@ export async function reconcileReviewRequestStatus(
       (id,workspace_id,delivery_id,event_type,transport_mode,actor_user_id,request_id,details_json,created_at)
       SELECT ?,?,?, 'REVIEW_RECONCILED',?,?,?,?,? WHERE EXISTS
       (SELECT 1 FROM review_requests r WHERE r.workspace_id=? AND r.job_id=? AND r.status='UNCERTAIN'
-        AND r.delivery_id IS ? AND (r.delivery_id IS NULL OR EXISTS
+        AND r.attempt_count=? AND r.delivery_id IS ? AND (r.delivery_id IS NULL OR EXISTS
           (SELECT 1 FROM email_deliveries d WHERE d.id=r.delivery_id AND d.workspace_id=r.workspace_id
             AND d.category='REVIEW_REQUEST' AND d.job_id=r.job_id AND d.status IN ('QUEUED','UNCERTAIN', ?))))`)
       .bind(auditId,workspaceId,existing.delivery_id,transport.mode,actorUserId,requestId,
         JSON.stringify(redactEmailAuditDetails({job_id:jobId,reconciled_to:outcome})),now,
-        workspaceId,jobId,existing.delivery_id,outcome),
+        workspaceId,jobId,existing.attempt_count,existing.delivery_id,outcome),
     db.prepare(`UPDATE review_requests
        SET status = ?, uncertain_reconciliation_needed = 0,
            reconciled_by_user_id = ?, reconciled_at = ?,
            sent_at = COALESCE(?, sent_at), updated_at = ?
-       WHERE workspace_id = ? AND job_id = ? AND status = 'UNCERTAIN' AND delivery_id IS ?
+       WHERE workspace_id = ? AND job_id = ? AND status = 'UNCERTAIN' AND attempt_count=? AND delivery_id IS ?
          AND EXISTS (SELECT 1 FROM email_delivery_audit_events WHERE id=?)
          AND (delivery_id IS NULL OR EXISTS (SELECT 1 FROM email_deliveries d
            WHERE d.id=review_requests.delivery_id AND d.workspace_id=review_requests.workspace_id
              AND d.category='REVIEW_REQUEST' AND d.job_id=review_requests.job_id
              AND d.status IN ('QUEUED','UNCERTAIN', ?)))`)
-      .bind(outcome,actorUserId,now,outcome === 'SENT' ? now : null,now,workspaceId,jobId,existing.delivery_id,auditId,outcome),
+      .bind(outcome,actorUserId,now,outcome === 'SENT' ? now : null,now,workspaceId,jobId,existing.attempt_count,existing.delivery_id,auditId,outcome),
     db.prepare(`UPDATE email_deliveries SET status=?, sent_at=COALESCE(?, sent_at), updated_at=?
       WHERE id=? AND workspace_id=? AND status IN ('QUEUED','UNCERTAIN', ?) AND changes()=1`)
       .bind(outcome,outcome === 'SENT' ? now : null,now,existing.delivery_id,workspaceId,outcome),

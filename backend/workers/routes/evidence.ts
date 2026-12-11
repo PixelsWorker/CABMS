@@ -110,15 +110,26 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
     if('error' in inspected)return fail(inspected.error);
     const digest=await photoDigest(bytes);
     const upload=operationKey?await fingerprint(['UPLOAD',...scope,auth.userId,expectedVersion,expectedAnswer,operationKey]):crypto.randomUUID();
-    const savedUpload=()=>db.prepare(`SELECT u.digest,u.media_type,u.job_version,u.answer_version,
+    // 0031 adds job/answer versions to keyed upload IDs. During upgrade, old
+    // pending reservations retain the pre-0031 key, so look up that exact row
+    // as a compatibility fallback and validate its stored versions below.
+    const legacyUpload=operationKey?await fingerprint(['UPLOAD',...scope,auth.userId,operationKey]):null;
+    const savedUpload=(id=upload)=>db.prepare(`SELECT u.id AS upload_id,u.digest,u.media_type,u.job_version,u.answer_version,
       g.storage_key AS stage_key,
       EXISTS(SELECT 1 FROM compliance_evidence e JOIN compliance_receipts r ON r.operation_id=e.operation_id WHERE e.id=u.id) AS verified
       FROM compliance_uploads u LEFT JOIN compliance_upload_stage_generations g ON g.upload_id=u.id AND g.state='ACTIVE'
       WHERE u.id=? AND u.workspace_id=? AND u.job_id=? AND u.occurrence_key=? AND u.actor_id=?
-      AND EXISTS(SELECT 1 ${access})`).bind(upload,...scope,auth.userId,...args)
-      .first<{digest:string;media_type:string;job_version:number;answer_version:number;verified:number;stage_key:string|null}>();
+      AND EXISTS(SELECT 1 ${access})`).bind(id,...scope,auth.userId,...args)
+      .first<{upload_id:string;digest:string;media_type:string;job_version:number;answer_version:number;verified:number;stage_key:string|null}>();
     try {
-      let reservation=await savedUpload();
+      let reservation=await savedUpload(upload);
+      if(!reservation&&legacyUpload) reservation=await savedUpload(legacyUpload);
+      if(reservation&&reservation.upload_id===legacyUpload&&
+        (reservation.job_version!==expectedVersion||reservation.answer_version!==expectedAnswer)){
+        // A pre-0031 ID did not include versions. Let a new version use its
+        // version-scoped key; the stale legacy reservation is reclaimed below.
+        reservation=null;
+      }
       if(!reservation){
         if(state.status!=='OPEN')return fail('JOB_STATE_CONFLICT');
         if(state.version!==expectedVersion||state.answer_version!==expectedAnswer)return fail('VERSION_CONFLICT');
@@ -151,10 +162,10 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
           ]);
           if(inserted.some(result=>result.meta.changes!==1))throw new Error('Upload generation could not be reserved atomically');
         }catch(error){
-          reservation=await savedUpload();
+          reservation=await savedUpload(upload);
           if(!reservation)return fail(complianceStorageProblem(error));
         }
-        reservation??=await savedUpload();
+        reservation??=await savedUpload(upload);
       }
       if(!reservation)return fail('VERSION_CONFLICT');
       if(reservation.digest!==digest||reservation.media_type!==media||
@@ -165,7 +176,7 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
         if(!reservation.stage_key)return fail('TEMPORARILY_UNAVAILABLE');
         await store.put(reservation.stage_key,bytes);
       }
-      return respond({upload_id:upload,status:reservation.verified?'verified':'staged'},201);
+      return respond({upload_id:reservation.upload_id,status:reservation.verified?'verified':'staged'},201);
     } catch(error){
       return fail(complianceStorageProblem(error)==='EVIDENCE_INVALID'?'EVIDENCE_INVALID':'TEMPORARILY_UNAVAILABLE');
     }

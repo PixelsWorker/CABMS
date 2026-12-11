@@ -19,6 +19,7 @@ import type { D1Database } from '../../backend/db/d1.ts';
 import type { Env } from '../../backend/types.ts';
 import { dispatchDueCommunications, type SyntheticCommunications } from '../../backend/modules/communications/operations.ts';
 import { cleanStagedEvidence } from '../../backend/modules/compliance/stagedEvidenceCleanup.ts';
+import { fingerprint } from '../../backend/workers/routes/complianceJobs.ts';
 
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
 
@@ -446,14 +447,25 @@ test('proposed correction preserves valid pending reservations and verified carr
       assert.equal(saved.status,200,JSON.stringify(saved.json));
     }
     const bpath=prefix+'/forms/additional-revision/evidence';
+    const bucket=env.PRIVATE_EVIDENCE!;
     const staged:string[]=[];
     const idempotencyKeys:string[]=[];
+    // Model a reservation created immediately before 0031. The migration's
+    // legacy backfill uses this original key and the stage/<upload-id> object.
+    const legacyKey='legacy-cutover-retry';
+    const legacyUploadId=await fingerprint(['UPLOAD','solarcell',jobId,'additional-revision',G01_TEST_AUTH.technician.userId,legacyKey]);
+    const legacyStageKey='stage/'+legacyUploadId;
+    await db.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
+      VALUES(?,'solarcell',?,'additional-revision',?, ?,2,'image/png',?,?)`).bind(legacyUploadId,jobId,G01_TEST_AUTH.technician.userId,Number(version),png.length,createHash('sha256').update(png).digest('hex')).run();
+    await db.prepare(`INSERT INTO compliance_upload_stage_generations(generation_id,upload_id,workspace_id,job_id,occurrence_key,storage_key,state,created_at)
+      VALUES(?,?,'solarcell',?,'additional-revision',?,'ACTIVE',unixepoch())`).bind('legacy-'+legacyUploadId,legacyUploadId,jobId,legacyStageKey).run();
+    await bucket.put(legacyStageKey,new Uint8Array(png));
     for(let i=0;i<20;i++){
-      const key=i===0?'generation-retry-test':randomUUID();idempotencyKeys.push(key);
+      const key=i===0?legacyKey:randomUUID();idempotencyKeys.push(key);
       const resp=await worker.fetch('http://localhost'+bpath,{method:'POST',headers:{Authorization:`Bearer ${techToken}`,'Content-Type':'image/png','If-Match':`"${version}"`,'X-Answer-Version':'2','Idempotency-Key':key},body:new Uint8Array(png)});
-      assert.equal(resp.status,201,await resp.clone().text());staged.push(((await resp.json()) as {upload_id:string}).upload_id);
+      assert.equal(resp.status,201,await resp.clone().text());const uploaded=(await resp.json()) as {upload_id:string};staged.push(uploaded.upload_id);
+      if(i===0){assert.equal(uploaded.upload_id,legacyUploadId,'same keyed retry reuses the pre-0031 reservation');assert.equal(await db.prepare('SELECT COUNT(*) n FROM compliance_uploads WHERE job_id=? AND NOT EXISTS(SELECT 1 FROM compliance_evidence e WHERE e.id=compliance_uploads.id)').bind(jobId).first('n'),1,'legacy retry consumes no additional capacity');}
     }
-    const bucket=env.PRIVATE_EVIDENCE!;
     const stageKeys:string[]=[];
     for(const id of staged){const key=await db.prepare("SELECT storage_key FROM compliance_upload_stage_generations WHERE upload_id=? AND state='ACTIVE'").bind(id).first('storage_key');assert.equal(typeof key,'string');stageKeys.push(String(key));assert.ok(await bucket.get(String(key)));}
     const agedOrphan='stage/orphan-active-proof';await bucket.put(agedOrphan,new Uint8Array(png));

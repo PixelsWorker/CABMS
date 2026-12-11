@@ -1007,6 +1007,33 @@ test('legacy review replay recovers a durable sent receipt after interruption',a
  assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM email_deliveries WHERE category='REVIEW_REQUEST' AND job_id=?").bind('JOB-REVIEW-RECOVER').first('n'),1);
 });
 
+test('interrupted review claims recover conclusive receipts and quarantine ambiguous receipts without resending',async()=>{
+ const db=await setupCommunicationsDb();const env:EmailEnv={DB:db};
+ for(const [jobId,receiptStatus,expected] of [['JOB-INT-FAILED','FAILED','FAILED'],['JOB-INT-UNCERTAIN','UNCERTAIN','UNCERTAIN']] as const){
+  const first=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId,recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:`first-${jobId}`,simulateOutcome:receiptStatus});
+  assert.ok(first.delivery);await db.prepare("UPDATE review_requests SET status='PENDING',attempt_count=0,updated_at='2020-01-01T00:00:00.000Z' WHERE workspace_id='solarcell' AND job_id=?").bind(jobId).run();
+  const replay=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId,recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:`replay-${jobId}`,simulateOutcome:'SENT'});
+  assert.equal(replay.deduplicated,true);assert.equal(replay.review_request.status,expected);assert.equal(replay.review_request.attempt_count,1);
+  assert.equal(await db.prepare('SELECT COUNT(*) FROM email_deliveries WHERE workspace_id=? AND job_id=? AND category=\'REVIEW_REQUEST\'').bind('solarcell',jobId).first('COUNT(*)'),1,'recovery never creates a replacement delivery');
+ }
+ const missing=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId:'JOB-INT-MISSING',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'first-missing',simulateOutcome:'SENT'});
+ await db.prepare("UPDATE review_requests SET status='PENDING',attempt_count=0,delivery_id=NULL,updated_at='2020-01-01T00:00:00.000Z' WHERE workspace_id='solarcell' AND job_id='JOB-INT-MISSING'").run();
+ const recovered=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId:'JOB-INT-MISSING',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'replay-missing',simulateOutcome:'SENT'});
+ assert.ok(missing.delivery);assert.equal(recovered.review_request.status,'UNCERTAIN','missing linked receipt is ambiguous');
+ assert.equal(await db.prepare("SELECT COUNT(*) FROM email_delivery_audit_events WHERE workspace_id='solarcell' AND event_type='REVIEW_RECONCILED' AND delivery_id IS NULL").first('COUNT(*)'),1);
+});
+
+test('review reconciliation is fenced by the observed attempt even when delivery ID is reused',async()=>{
+ const db=await setupCommunicationsDb();const env:EmailEnv={DB:db};
+ const first=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId:'JOB-ATTEMPT-FENCE',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'attempt-first',simulateOutcome:'UNCERTAIN'});assert.ok(first.delivery);
+ const oldBatch=db.batch.bind(db);let advanced=false;(db as any).batch=async(statements:any[])=>{if(!advanced){advanced=true;await db.prepare("UPDATE review_requests SET attempt_count=attempt_count+1 WHERE workspace_id='solarcell' AND job_id='JOB-ATTEMPT-FENCE' AND status='UNCERTAIN'").run()}return oldBatch(statements)};
+ const result=await emailService.reconcileReviewRequestStatus(db,env,'solarcell','JOB-ATTEMPT-FENCE','SENT','usr_admin','attempt-stale-reconcile');(db as any).batch=oldBatch;
+ assert.equal(advanced,true);assert.equal(result.ok,false,'stale observation cannot reconcile a later attempt on the same delivery');
+ assert.equal(await db.prepare("SELECT status FROM review_requests WHERE job_id='JOB-ATTEMPT-FENCE'").first('status'),'UNCERTAIN');
+ assert.equal(await db.prepare("SELECT status FROM email_deliveries WHERE id=?").bind(first.delivery!.id).first('status'),'UNCERTAIN');
+ assert.equal(await db.prepare("SELECT COUNT(*) FROM email_delivery_audit_events WHERE request_id='attempt-stale-reconcile'").first('COUNT(*)'),0);
+});
+
 test('an unexpected retry transport exception cannot make a review retryable again',async()=>{
  const db=await setupCommunicationsDb();const sandbox:EmailEnv={DB:db};const initial=await emailService.dispatchReviewRequest(db,sandbox,{workspaceId:'solarcell',jobId:'JOB-RETRY-UNCERTAIN',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'retry-uncertain-create',simulateOutcome:'FAILED'});assert.equal(initial.review_request.status,'FAILED');assert.ok(initial.delivery);
  const env:EmailEnv={DB:db,EMAIL_RELAY_URL:'https://relay.example.invalid/send',EMAIL_RELAY_API_KEY:'test',get EMAIL_FETCH_OVERRIDE():typeof fetch {throw new Error('Synthetic unexpected transport exception')}};

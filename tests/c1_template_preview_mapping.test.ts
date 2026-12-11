@@ -46,6 +46,20 @@ function getReactProps(el: Element): any {
 }
 
 describe('Template Library & Sample Selection: Preview, Mapping & Business Terminology', () => {
+  it('preserves unmapped prototype-named placeholders as literal text', () => {
+    const result = renderSimulatedTemplatePreview('{{constructor}}/{{__proto__}}');
+    assert.equal(result.rendered_text, '{{constructor}}/{{__proto__}}');
+    assert.deepEqual(result.unmapped_placeholders, ['constructor', '__proto__']);
+    assert.equal(Object.getPrototypeOf(result.mapped_fields), null);
+  });
+  it('maps __proto__ as a regular placeholder key', () => {
+    const sampleData = Object.create(null) as Record<string, string>;
+    sampleData.__proto__ = 'Safe fixture value';
+    const result = renderSimulatedTemplatePreview('{{__proto__}}', {}, sampleData);
+    assert.equal(result.rendered_text, 'Safe fixture value');
+    assert.equal(Object.hasOwn(result.mapped_fields, '__proto__'), true);
+    assert.deepEqual(result.unmapped_placeholders, []);
+  });
   it('removes the selected draft and its actions only after successful deletion', async (t) => {
     const db = createLocalD1Database() as LocalD1Database;
     t.after(() => db.getSqliteHandle().close());

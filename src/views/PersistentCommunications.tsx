@@ -127,8 +127,9 @@ function CommunicationsPanel({ session, workspace, history, historyError, histor
       <p className="cabms-card p-4">Persistent communications storage is unavailable for this workspace.</p>
     ) : <section className="cabms-card p-4 space-y-4">
       <h2 className="font-semibold">{label[tab]}</h2>
-      <p className="text-sm">{tab === 'REVIEW' ? 'One hour after eligible completion.' : tab === 'REMINDER'
+      <p className="text-sm">{tab === 'REVIEW' ? 'Due one hour after eligible completion.' : tab === 'REMINDER'
         ? '24 hours before a visit. Late bookings stay on hold.' : 'A staff member must explicitly request an approved signed artifact.'}</p>
+      <p className="text-xs" role="note">This preview stages communications operations; it does not automatically dispatch them.</p>
       {data.can_configure && <form className="flex flex-wrap gap-3 items-center" onSubmit={event => {
         event.preventDefault();
         if (draftIsStale) return;
@@ -140,7 +141,7 @@ function CommunicationsPanel({ session, workspace, history, historyError, histor
           <option value="">Choose a revision</option>
           {data.templates?.map(item => <option key={item.id} value={item.id}>{item.name} · {item.version}</option>)}
         </select></label>
-        <label className="text-sm"><input type="checkbox" checked={enabled} disabled={busy} onChange={e => edit(tab, { enabled: e.target.checked })} /> {tab === 'CERTIFICATE' ? 'Allow manual requests' : 'Enable synthetic automation'}</label>
+        <label className="text-sm"><input type="checkbox" checked={enabled} disabled={busy} onChange={e => edit(tab, { enabled: e.target.checked })} /> {tab === 'CERTIFICATE' ? 'Allow manual requests' : 'Stage communications only'}</label>
         <button className="cabms-card-subtle px-2 py-1 rounded" disabled={!template || busy || draftIsStale}>Save policy</button>
         {draftIsStale && <p role="status">The policy changed while you were editing. <button type="button" className="underline"
           onClick={() => setDrafts(current => ({ ...current, [tab]: undefined }))}>Discard draft</button> to load the current policy.</p>}

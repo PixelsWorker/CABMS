@@ -793,7 +793,7 @@ export function renderSimulatedTemplatePreview(
   notice: string;
 } {
   const placeholders = Array.from(new Set(Array.from(content.matchAll(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g), m => m[1])));
-  const mappedFields: Record<string, string> = {};
+  const mappedFields = Object.create(null) as Record<string, string>;
   const unmappedPlaceholders: string[] = [];
 
   for (const key of placeholders) {

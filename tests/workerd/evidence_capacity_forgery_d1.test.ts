@@ -625,7 +625,7 @@ test('proposed carry exemption rejects forged metadata and rolls back on real Wo
         });
         await page.goto('http://127.0.0.1:3000/tests/support/wp03-browser.html?view=communications&switch=1');
         await page.getByRole('row').filter({ hasText: 'SYNTHETIC ACCEPTED' }).waitFor();
-        const enabled = page.getByRole('checkbox', { name: 'Enable synthetic automation' });
+        const enabled = page.getByRole('checkbox', { name: 'Stage communications only' });
         const refresh = page.getByRole('button', { name: 'Refresh operations' });
         const savePolicy = page.getByRole('button', { name: 'Save policy' });
         const staleRead = holdNextOperations();

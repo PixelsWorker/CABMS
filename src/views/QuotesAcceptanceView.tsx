@@ -137,7 +137,7 @@ export const QuotesAcceptanceView: React.FC = () => {
   const [activeLinkScenario, setActiveLinkScenario] = useState<
     'valid' | 'invalid' | 'expired' | 'revoked' | 'superseded' | 'already_accepted'
   >('valid');
-  const [customerAcceptedCheck, setCustomerAcceptedCheck] = useState(false);
+  const [customerAcceptedKey, setCustomerAcceptedKey] = useState<string | null>(null);
   const [acceptanceFeedback, setAcceptanceFeedback] = useState<{ success: boolean; message: string } | null>(null);
   const [showReferralModal, setShowReferralModal] = useState(false);
   const [isPrepareModalOpen, setIsPrepareModalOpen] = useState(false);
@@ -151,6 +151,7 @@ export const QuotesAcceptanceView: React.FC = () => {
   // D1-backed quotation state (active when authenticated G01 session is present)
   const [d1Quote, setD1Quote] = useState<ApiQuotationRecord | null>(null);
   const [d1Loading, setD1Loading] = useState(false);
+  const quoteCreateInFlight = useRef(false);
   const [d1Error, setD1Error] = useState<string | null>(null);
   const [d1ActionNotice, setD1ActionNotice] = useState<string | null>(null);
   const [recipientEmail, setRecipientEmail] = useState('');
@@ -170,6 +171,8 @@ export const QuotesAcceptanceView: React.FC = () => {
   const jobsAbortRef = useRef<AbortController | null>(null);
   const quoteRequestSeqRef = useRef(0);
   const quoteAbortRef = useRef<AbortController | null>(null);
+  // Identity changes, selection changes and newer actions invalidate old completions.
+  const actionRequestSeqRef = useRef(0);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const d1SelectedJobIdRef = useRef(d1SelectedJobId);
@@ -376,6 +379,7 @@ export const QuotesAcceptanceView: React.FC = () => {
 
   useEffect(() => {
     // Immediately clear stale quote state whenever selectedJobId or workspace changes
+    actionRequestSeqRef.current += 1;
     quoteAbortRef.current?.abort();
     quoteRequestSeqRef.current += 1;
     setD1Quote(null);
@@ -398,6 +402,7 @@ export const QuotesAcceptanceView: React.FC = () => {
     }
 
     return () => {
+      actionRequestSeqRef.current += 1;
       quoteAbortRef.current?.abort();
     };
   }, [isAuthenticatedWorkspace, activeWorkspaceId, currentJob?.id, currentJob?.brandId, loadD1Quotation]);
@@ -456,9 +461,12 @@ export const QuotesAcceptanceView: React.FC = () => {
       : undefined
     : currentJob?.quote; // Truthful: no fallback to jobs[0].quote! (G00-006)
 
+  const confirmationKey = quote ? JSON.stringify([activeWorkspaceId, currentJob?.id, quote.id]) : null;
+  const customerAcceptedCheck = confirmationKey !== null && customerAcceptedKey === confirmationKey;
+
   // Reset simulator state when job or workspace changes (G00-017)
   useEffect(() => {
-    setCustomerAcceptedCheck(false);
+    setCustomerAcceptedKey(null);
     setAcceptanceFeedback(null);
   }, [currentJob?.id, activeWorkspaceId]);
 
@@ -483,6 +491,9 @@ export const QuotesAcceptanceView: React.FC = () => {
     const targetWorkspaceId = d1Quote.workspace_id;
     const targetJobId = d1Quote.job_id;
     const targetQuoteId = d1Quote.id;
+    const actionSeq = ++actionRequestSeqRef.current;
+    const isCurrentAction = () => actionRequestSeqRef.current === actionSeq &&
+      latestSelectionRef.current.workspaceId === targetWorkspaceId && latestSelectionRef.current.jobId === targetJobId;
     const isDispatch = pathSuffix === '/send' || pathSuffix === '/resend';
     const operationKey = `cabms:quote-operation:${targetWorkspaceId}:${targetQuoteId}:${pathSuffix}`;
     let requestPayload = payload;
@@ -514,8 +525,7 @@ export const QuotesAcceptanceView: React.FC = () => {
     try {
       const token = await session!.token();
       if (
-        latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
-        latestSelectionRef.current.jobId !== targetJobId
+        !isCurrentAction()
       ) {
         return;
       }
@@ -539,15 +549,14 @@ export const QuotesAcceptanceView: React.FC = () => {
       if (res.status === 422 && isDispatch) {
         // Quotation validation rejects before a dispatch operation is claimed.
         window.sessionStorage.removeItem(operationKey);
-        if (pathSuffix === '/send' && latestSelectionRef.current.workspaceId === targetWorkspaceId && latestSelectionRef.current.jobId === targetJobId) setPendingSendPayload(null);
+        if (pathSuffix === '/send' && isCurrentAction()) setPendingSendPayload(null);
       }
       if (res.ok && isDispatch && (!data.email_dispatch || ['SENT', 'SANDBOX_LOGGED', 'FAILED'].includes(data.email_dispatch.status))) {
         window.sessionStorage.removeItem(operationKey);
-        if (pathSuffix === '/send' && latestSelectionRef.current.workspaceId === targetWorkspaceId && latestSelectionRef.current.jobId === targetJobId) setPendingSendPayload(null);
+        if (pathSuffix === '/send' && isCurrentAction()) setPendingSendPayload(null);
       }
       if (
-        latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
-        latestSelectionRef.current.jobId !== targetJobId
+        !isCurrentAction()
       ) {
         return;
       }
@@ -581,15 +590,13 @@ export const QuotesAcceptanceView: React.FC = () => {
       }
     } catch (err) {
       if (
-        latestSelectionRef.current.workspaceId === targetWorkspaceId &&
-        latestSelectionRef.current.jobId === targetJobId
+        isCurrentAction()
       ) {
         setD1Error(err instanceof Error ? err.message : 'Quotation action failed');
       }
     } finally {
       if (
-        latestSelectionRef.current.workspaceId === targetWorkspaceId &&
-        latestSelectionRef.current.jobId === targetJobId
+        isCurrentAction()
       ) {
         setD1Loading(false);
       }
@@ -599,20 +606,31 @@ export const QuotesAcceptanceView: React.FC = () => {
   const inspectDispatchRecovery = async (action?: {path:string;body:Record<string,unknown>}) => {
     if (!session || !d1Quote || !activeWorkspaceId || !isActiveD1QuoteValid) return;
     const workspace=d1Quote.workspace_id, quote=d1Quote.id;
+    const job=d1Quote.job_id, actionSeq=++actionRequestSeqRef.current;
+    const isCurrentAction=()=>actionRequestSeqRef.current===actionSeq && latestSelectionRef.current.workspaceId===workspace && latestSelectionRef.current.jobId===job;
     const base=buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/quotations/${encodeURIComponent(quote)}`);
     setD1Loading(true); setD1Error(null);
     try {
       const token=await session.token();
+      if(!isCurrentAction()) return;
       if (action) {
         const result=await fetch(base+action.path,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(action.body)});
         if (!result.ok) { const problem=await result.json().catch(()=>({})) as {detail?:string}; throw new Error(problem.detail || 'Unable to update the investigation'); }
+        const outcome=await result.json().catch(()=>({})) as {reconciled?:boolean};
+        if (!isCurrentAction()) return;
+        if (action.path==='/reconcile-dispatch' && outcome.reconciled===true) {
+          // The durable event is authoritative once reconciliation succeeds.
+          await loadD1Quotation(workspace,job);
+          if (!isCurrentAction()) return;
+          setDispatchByQuoteId(previous=>{const next={...previous};delete next[quote];return next});
+        }
       }
       const response=await fetch(base+'/dispatch-recovery',{headers:{Authorization:`Bearer ${token}`}});
       if (!response.ok) throw new Error('Unable to load dispatch investigations');
       const result=await response.json() as NonNullable<typeof dispatchRecovery>;
-      if(latestSelectionRef.current.workspaceId===workspace && latestSelectionRef.current.jobId===d1Quote.job_id) setDispatchRecovery(result);
-    } catch(error) { setD1Error(error instanceof Error ? error.message : 'Unable to load dispatch investigations'); }
-    finally { setD1Loading(false); }
+      if(isCurrentAction()) setDispatchRecovery(result);
+    } catch(error) { if(isCurrentAction()) setD1Error(error instanceof Error ? error.message : 'Unable to load dispatch investigations'); }
+    finally { if(isCurrentAction()) setD1Loading(false); }
   };
 
   const handleSimulateAcceptance = () => {
@@ -643,16 +661,18 @@ export const QuotesAcceptanceView: React.FC = () => {
   };
 
   const createD1Quote = async (exSubtotal: number) => {
-    if (!isAuthenticatedWorkspace || !activeWorkspaceId || !currentJob || currentJob.brandId !== activeWorkspaceId) return;
+    if (!isAuthenticatedWorkspace || !activeWorkspaceId || !currentJob || currentJob.brandId !== activeWorkspaceId || quoteCreateInFlight.current) return;
+    quoteCreateInFlight.current = true;
     const targetWorkspaceId = activeWorkspaceId;
     const targetJobId = currentJob.id;
+    const actionSeq=++actionRequestSeqRef.current;
+    const isCurrentAction=()=>actionRequestSeqRef.current===actionSeq && latestSelectionRef.current.workspaceId===targetWorkspaceId && latestSelectionRef.current.jobId===targetJobId;
     setD1Loading(true);
     setD1Error(null);
     try {
       const token = await session!.token();
       if (
-        latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
-        latestSelectionRef.current.jobId !== targetJobId
+        !isCurrentAction()
       ) {
         return;
       }
@@ -682,8 +702,7 @@ export const QuotesAcceptanceView: React.FC = () => {
       );
       const data = (await res.json().catch(() => ({}))) as { quotation?: ApiQuotationRecord; detail?: string };
       if (
-        latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
-        latestSelectionRef.current.jobId !== targetJobId
+        !isCurrentAction()
       ) {
         return;
       }
@@ -697,18 +716,31 @@ export const QuotesAcceptanceView: React.FC = () => {
       setD1ActionNotice('Draft quotation saved to D1.');
       setIsPrepareModalOpen(false);
     } catch (err) {
-      setD1Error(err instanceof Error ? err.message : 'Failed to create quotation');
+      if(isCurrentAction()) setD1Error(err instanceof Error ? err.message : 'Failed to create quotation');
     } finally {
-      setD1Loading(false);
+      quoteCreateInFlight.current = false;
+      if(isCurrentAction()) setD1Loading(false);
     }
   };
 
   const handlePrepareQuoteSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentJob) return;
-    const grossTotal = parseFloat(quoteAmount) || 1450;
-    // GST convention: Gross total / 1.1 = Subtotal ex-GST
-    const exSubtotal = Math.round((grossTotal / 1.1) * 100) / 100;
+    const amount = quoteAmount.trim();
+    if (amount.length > 18 || !/^\d+(?:\.\d{1,2})?$/.test(amount)) {
+      setD1Error('Enter a non-negative amount with at most two decimal places.');
+      return;
+    }
+    const [whole, fraction = ''] = amount.split('.');
+    const grossCents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+    const exCents = (grossCents * 10n + 5n) / 11n;
+    const calculatedGross = exCents + (exCents + 5n) / 10n;
+    if (calculatedGross !== grossCents || grossCents > BigInt(Number.MAX_SAFE_INTEGER)) {
+      setD1Error('This total cannot be represented exactly with the current GST calculation. Enter a different amount.');
+      return;
+    }
+    const exSubtotal = Number(exCents) / 100;
+    setD1Error(null);
 
     if (isAuthenticatedWorkspace) {
       void createD1Quote(exSubtotal);
@@ -887,6 +919,7 @@ export const QuotesAcceptanceView: React.FC = () => {
                 onChange={e => {
                   const nextId = e.target.value;
                   if (nextId === currentJob.id) return;
+                  actionRequestSeqRef.current += 1;
                   quoteAbortRef.current?.abort();
                   quoteRequestSeqRef.current += 1;
                   latestSelectionRef.current = { workspaceId: activeWorkspaceId, jobId: nextId || null };
@@ -1194,7 +1227,7 @@ export const QuotesAcceptanceView: React.FC = () => {
                 <input
                   type="checkbox"
                   checked={customerAcceptedCheck}
-                  onChange={e => setCustomerAcceptedCheck(e.target.checked)}
+                  onChange={e => setCustomerAcceptedKey(e.target.checked ? confirmationKey : null)}
                   className="mt-0.5 rounded bg-slate-900 border-slate-700 text-emerald-600 focus:ring-0"
                 />
                 <span>
@@ -1421,7 +1454,7 @@ export const QuotesAcceptanceView: React.FC = () => {
                     <input
                       type="checkbox"
                       checked={customerAcceptedCheck}
-                      onChange={e => setCustomerAcceptedCheck(e.target.checked)}
+                      onChange={e => setCustomerAcceptedKey(e.target.checked ? confirmationKey : null)}
                       className="mt-0.5 rounded bg-slate-900 border-slate-700 text-sky-600 focus:ring-0"
                     />
                     <span className="text-[11px]">
@@ -1538,7 +1571,7 @@ export const QuotesAcceptanceView: React.FC = () => {
                           disabled={d1Loading || !isActiveD1QuoteValid || !recoveryRecipient || effectiveDispatchStatus === 'UNCERTAIN' || effectiveDispatchStatus === 'QUEUED'}
                           onClick={() =>
                             void runD1Action(
-                              '/send',
+                              '/resend',
                               'POST',
                               { recipient_email: recoveryRecipient },
                               'Quotation email re-dispatched.'
@@ -1632,6 +1665,7 @@ export const QuotesAcceptanceView: React.FC = () => {
             </p>
 
             <form onSubmit={handlePrepareQuoteSubmit} className="space-y-3 text-xs">
+              {d1Error && <p role="alert" className="text-rose-300">{d1Error}</p>}
               <div>
                 <label className="text-(--cabms-text-secondary) block font-semibold mb-1">Quote Title / Scope</label>
                 <input
@@ -1664,6 +1698,7 @@ export const QuotesAcceptanceView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
+                  disabled={isAuthenticatedWorkspace && d1Loading}
                   className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white font-bold rounded transition cursor-pointer"
                 >
                   Create & Link Quote

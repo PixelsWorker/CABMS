@@ -26,6 +26,7 @@ export default {
     const actor = request.headers.get('X-Test-Admin') === env.TEST_SECRET ? G01_TEST_AUTH.ownerAdmin : G01_TEST_AUTH.officeStaff;
     const auth = { ...productionAuthenticationService, authenticateRequest: async () => ({ userId: actor.userId, email: actor.email, displayName: actor.name, providerId: 'firebase', providerSubjectId: actor.uid }) };
     return handleQuotations(request, env, 'solarcell', match[1], match[2], crypto.randomUUID(), auth, {
+      fencedDispatcher: true,
       emailDispatcher: async input => {
         if (env.TEST_BOUNDARY === 'before_delivery') await fetch(`${env.TEST_PROVIDER}/before_delivery`, {method:'POST'});
         const emailEnv: EmailEnv = { DB:env.DB, EMAIL_RELAY_URL:'https://synthetic.invalid/send', EMAIL_RELAY_API_KEY:'synthetic-test-only',
@@ -35,7 +36,7 @@ export default {
             if (env.TEST_BOUNDARY === 'after_acceptance') await fetch(`${env.TEST_PROVIDER}/after_acceptance`, {method:'POST'});
             return response;
           } };
-        const result=await sendEmail(env.DB,emailEnv,{workspaceId:input.workspaceId,category:'QUOTE',toEmail:input.to,subject:input.subject,bodyText:input.textBody,requestId:input.requestId});
+        const result=await sendEmail(env.DB,emailEnv,{workspaceId:input.workspaceId,category:'QUOTE',toEmail:input.to,subject:input.subject,bodyText:input.textBody,requestId:input.requestId,beforeProviderDispatch:input.beginDispatch});
         if (env.TEST_BOUNDARY === 'after_delivery') await fetch(`${env.TEST_PROVIDER}/after_delivery`, {method:'POST'});
         return { deliveryId:result.delivery.id,status:result.delivery.status,transport:result.transport_mode };
       },

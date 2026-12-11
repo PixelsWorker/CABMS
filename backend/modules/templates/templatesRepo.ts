@@ -649,12 +649,10 @@ function allocateDraftTimestamp(minAfterIso?: string): string | null {
     minTime = parsed + 1;
   }
   const nextTime = Math.max(Date.now(), minTime, lastDraftUpdatedAtMs + 1);
+  const nextDate = new Date(nextTime);
+  if (!Number.isFinite(nextDate.getTime())) return null;
+  const ts = nextDate.toISOString();
   lastDraftUpdatedAtMs = nextTime;
-  let ts = new Date(nextTime).toISOString();
-  if (minAfterIso !== undefined && ts === minAfterIso) {
-    lastDraftUpdatedAtMs = nextTime + 1;
-    ts = new Date(lastDraftUpdatedAtMs).toISOString();
-  }
   return ts;
 }
 
@@ -668,6 +666,7 @@ export async function createTemplateRevisionDraft(
     sampleFileName?: string;
     mappingStatus?: 'Mapped' | 'Pending Review' | 'Unsupported';
     output?: TemplateOutputConfig;
+    firstSaveBaseRevisionId?: string | null;
   }
 ): Promise<{ id: string; version: string; updated_at:string } | null> {
   if (options?.output && options.output.brand_id !== workspace) return null;
@@ -693,8 +692,9 @@ export async function createTemplateRevisionDraft(
     db.prepare(
       `INSERT INTO template_revisions (id, template_id, version, status, content, sample_file_name, effective_at, created_at, updated_at, created_by)
        SELECT ?, ?, ?, 'DRAFT', ?, ?, NULL, ?, ?, ?
-       WHERE EXISTS (SELECT 1 FROM document_templates t WHERE t.id = ? AND t.workspace_id = ? AND t.status <> 'ARCHIVED' AND ${allowedStaff})`
-    ).bind(revId, templateId, version, content, sampleFileName ?? tpl.sample_file_name, now, now, auth.userId, templateId, workspace, ...who(workspace, auth)),
+       WHERE EXISTS (SELECT 1 FROM document_templates t WHERE t.id = ? AND t.workspace_id = ? AND t.status <> 'ARCHIVED' AND ${allowedStaff}
+         AND (? = 0 OR (t.current_revision_id IS ? AND NOT EXISTS (SELECT 1 FROM template_revisions d WHERE d.template_id=t.id AND d.status='DRAFT'))))`
+    ).bind(revId, templateId, version, content, sampleFileName ?? tpl.sample_file_name, now, now, auth.userId, templateId, workspace, ...who(workspace, auth), options && 'firstSaveBaseRevisionId' in options ? 1 : 0, options?.firstSaveBaseRevisionId ?? null),
   ];
 
   if (sampleFileName || mappingStatus) {
@@ -840,7 +840,16 @@ export async function updateTemplateDraftContent(
     output?: TemplateOutputConfig;
   }
 ): Promise<string | null> {
-  const updatedAt = allocateDraftTimestamp(expectedUpdatedAt);
+  // A caller-supplied precondition must match a stored editable draft before
+  // it can influence the isolate's monotonic timestamp allocator.
+  const existing = await db.prepare(`SELECT r.updated_at FROM template_revisions r
+    JOIN document_templates t ON t.id=r.template_id
+    WHERE r.id=? AND r.template_id=? AND r.status='DRAFT' AND r.updated_at=?
+      AND t.workspace_id=? AND t.status<>'ARCHIVED' AND ${allowedStaff}`)
+    .bind(revisionId, templateId, expectedUpdatedAt, workspace, ...who(workspace, auth))
+    .first<{updated_at:string}>();
+  if (!existing) return null;
+  const updatedAt = allocateDraftTimestamp(existing.updated_at);
   if (!updatedAt) return null;
   if (options?.output && options.output.brand_id !== workspace) return null;
 

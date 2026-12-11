@@ -59,6 +59,45 @@ interface SenderIdentitySummary {
   is_synthetic_sender: boolean;
 }
 
+function SignedInTestEmail({session, workspace, onDelivery}: {
+  session: NonNullable<ReturnType<typeof useG01Session>>; workspace: string; onDelivery: (delivery: DeliveryHistoryItem) => void;
+}) {
+  const [recipient, setRecipient] = useState('');
+  const [subject, setSubject] = useState('');
+  const [feedback, setFeedback] = useState('');
+  const [busy, setBusy] = useState(false);
+  const live = React.useRef(false);
+  const inFlight = React.useRef(false);
+  useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  return <section className="cabms-card p-5 space-y-3">
+    <h2 className="font-semibold">Send Test Email</h2>
+    <form className="flex flex-wrap gap-3 items-end" onSubmit={async event => {
+      event.preventDefault();
+      if (inFlight.current || !recipient.trim()) return;
+      inFlight.current = true; setBusy(true); setFeedback('');
+      try {
+        const token = await session.token();
+        if (!live.current) return;
+        const res = await fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/communications/test-email`), {
+          method:'POST', headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
+          body:JSON.stringify({recipient_email:recipient.trim(), ...(subject.trim() ? {subject:subject.trim()} : {})}),
+        });
+        const data = await res.json().catch(() => ({})) as {delivery?:DeliveryHistoryItem; detail?:string; transport_mode?:string; is_synthetic?:boolean};
+        if (!live.current) return;
+        if (!res.ok || !data.delivery) { setFeedback(data.detail || 'Test email dispatch failed.'); return; }
+        onDelivery(data.delivery);
+        setFeedback(`Test email ${data.delivery.status} via ${data.transport_mode ?? 'configured transport'}${data.is_synthetic ? ' (Sandbox/Synthetic)' : ''}.`);
+      } catch { if (live.current) setFeedback('Network error while dispatching test email.'); }
+      finally { inFlight.current = false; if (live.current) setBusy(false); }
+    }}>
+      <label>Recipient Email <input aria-label="Test email recipient" className="cabms-input" type="email" required value={recipient} onChange={e=>setRecipient(e.target.value)} /></label>
+      <label>Subject (Optional) <input className="cabms-input" value={subject} onChange={e=>setSubject(e.target.value)} /></label>
+      <button className="cabms-card-subtle px-3 py-2 rounded" disabled={busy}>{busy ? 'Sending...' : 'Send Test Email'}</button>
+    </form>
+    {feedback && <p role="status">{feedback}</p>}
+  </section>;
+}
+
 export const CommunicationsView: React.FC = () => {
   const session = useG01Session();
   const {
@@ -195,10 +234,14 @@ export const CommunicationsView: React.FC = () => {
   }
 
   if (session?.profile && authenticatedWorkspace) {
-    return <PersistentCommunications key={`${authenticatedWorkspace}:${session.profile.user.id}`} session={session} workspace={authenticatedWorkspace}
-      history={deliveryScope === currentDeliveryScope ? deliveries : []}
-      historyError={deliveryScope === currentDeliveryScope ? deliveryError : null}
-      historyLoading={deliveryScope !== currentDeliveryScope || deliveryLoading} />;
+    const scopeKey = JSON.stringify([authenticatedWorkspace, session.profile.user.id]);
+    return <React.Fragment key={scopeKey}>
+      <PersistentCommunications session={session} workspace={authenticatedWorkspace}
+        history={deliveryScope === currentDeliveryScope ? deliveries : []}
+        historyError={deliveryScope === currentDeliveryScope ? deliveryError : null}
+        historyLoading={deliveryScope !== currentDeliveryScope || deliveryLoading} />
+      <SignedInTestEmail session={session} workspace={authenticatedWorkspace} onDelivery={delivery => setDeliveries(previous => [delivery, ...previous])} />
+    </React.Fragment>;
   }
 
   // Empty-state guard if no jobs exist in the active business

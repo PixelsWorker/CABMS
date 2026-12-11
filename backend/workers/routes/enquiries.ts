@@ -54,6 +54,7 @@ const ALLOWED_CONVERT_KEYS = new Set([
   'customer_id',
   'job_type_id',
   'job_title',
+  'site_address',
 ]);
 
 const ALLOWED_STAFF_SQL = `EXISTS (
@@ -383,15 +384,15 @@ async function findMatchingCustomerId(
 ): Promise<string | null> {
   if (!(await tableExists(db, 'customers'))) return null;
   try {
-    const row = await db
+    const rows = await db
       .prepare(
         `SELECT id FROM customers
          WHERE workspace_id = ? AND (lower(email) = lower(?) OR phone = ?)
-         LIMIT 1`
+         LIMIT 2`
       )
       .bind(workspaceId, email, phone)
-      .first<{ id: string }>();
-    return row?.id ?? null;
+      .all<{ id: string }>();
+    return rows.results.length === 1 ? rows.results[0].id : null;
   } catch {
     return null;
   }
@@ -490,6 +491,25 @@ async function advanceAcknowledgement(
       WHERE workspace_id = ? AND id = ? AND category = 'ENQUIRY_REPLY' AND recipient_email = ?`)
       .bind(enquiry.workspace_id, op.delivery_id, enquiry.email)
       .first<Pick<EmailDeliveryRecord, 'id' | 'status' | 'transport_mode'>>();
+    const expired = Date.now() - Date.parse(op.claimed_at ?? '') >= ACKNOWLEDGEMENT_CLAIM_TIMEOUT_MS;
+    if (op.state === 'CLAIMED' && expired && delivery?.status === 'QUEUED') {
+      // Atomically release only an attempt whose dispatch-start marker was never
+      // written. A late original request cannot start after losing this claim.
+      const [released] = await db.batch([
+        db.prepare(`UPDATE website_enquiry_acknowledgement_operations
+          SET state='QUEUED', claim_id=NULL, claimed_at=NULL, delivery_id=NULL, updated_at=?
+          WHERE workspace_id=? AND enquiry_id=? AND state='CLAIMED' AND claim_id=? AND claimed_at=? AND delivery_id=?
+            AND EXISTS (SELECT 1 FROM email_delivery_audit_events WHERE workspace_id=? AND id=?)
+            AND NOT EXISTS (SELECT 1 FROM email_delivery_audit_events WHERE workspace_id=? AND id=?)`)
+          .bind(new Date().toISOString(), ...scope, op.claim_id, op.claimed_at, op.delivery_id,
+            enquiry.workspace_id, `ackclaim-v2:${op.claim_id}`, enquiry.workspace_id, `ackstart:${op.claim_id}`),
+        db.prepare(`UPDATE email_deliveries SET status='FAILED', error_code='DISPATCH_NOT_STARTED',
+          error_message='Expired before provider invocation', updated_at=?
+          WHERE workspace_id=? AND id=? AND status='QUEUED' AND changes()=1`)
+          .bind(new Date().toISOString(), enquiry.workspace_id, op.delivery_id),
+      ]);
+      if (released.meta.changes === 1) return advanceAcknowledgement(env, enquiry, requestId, emailHook, staffAuth);
+    }
     if (delivery?.status === 'SENT') {
       await settleAcknowledgement(db, enquiry, op.claim_id, requestId, {
         status: delivery.transport_mode === 'SANDBOX_SYNTHETIC' ? 'SANDBOX_SIMULATED' : 'SENT', messageId: delivery.id,
@@ -497,7 +517,7 @@ async function advanceAcknowledgement(
     } else if (delivery?.status === 'FAILED' && delivery.transport_mode === 'SANDBOX_SYNTHETIC') {
       await settleAcknowledgement(db, enquiry, op.claim_id, requestId, { status: 'FAILED', messageId: delivery.id });
     } else if (op.state === 'CLAIMED' && (delivery?.status === 'UNCERTAIN' ||
-      Date.now() - Date.parse(op.claimed_at ?? '') >= ACKNOWLEDGEMENT_CLAIM_TIMEOUT_MS)) {
+      expired)) {
       await settleAcknowledgement(db, enquiry, op.claim_id, requestId, { status: 'UNCERTAIN', messageId: delivery?.id });
     }
     return (await lookup()) ?? enquiry;
@@ -537,10 +557,31 @@ async function advanceAcknowledgement(
       FROM email_deliveries WHERE workspace_id = ? AND id = ? AND category = 'ENQUIRY_REPLY' AND changes() = 1`)
       .bind(`eau_${crypto.randomUUID()}`, staffAuth?.userId ?? null, requestId, JSON.stringify({ enquiry_id: enquiry.id }),
         now, enquiry.workspace_id, prepared.deliveryId),
+    // Distinguish new protocol claims from pre-upgrade claims. A missing start
+    // marker on a legacy claim does not prove that dispatch never began.
+    db.prepare(`INSERT INTO email_delivery_audit_events
+      (id, workspace_id, delivery_id, event_type, transport_mode, actor_user_id, request_id, details_json, created_at)
+      SELECT ?, d.workspace_id, d.id, 'EMAIL_QUEUED', d.transport_mode, ?, ?, ?, ?
+      FROM email_deliveries d JOIN website_enquiry_acknowledgement_operations a
+        ON a.workspace_id=d.workspace_id AND a.delivery_id=d.id
+      WHERE a.workspace_id=? AND a.enquiry_id=? AND a.state='CLAIMED' AND a.claim_id=?`)
+      .bind(`ackclaim-v2:${token}`, staffAuth?.userId ?? null, requestId,
+        JSON.stringify({enquiry_id:enquiry.id, phase:'claim_recorded_v2'}), now, ...scope, token),
   ]);
   if (claimed.meta.changes !== 1 || inserted.meta.changes !== 1 || linked.meta.changes !== 1) {
     return (await lookup()) ?? enquiry;
   }
+  // This durable marker is the conservative boundary before invoking the
+  // transport. If it exists, timeout recovery must never assume no send occurred.
+  const started = await db.prepare(`INSERT INTO email_delivery_audit_events
+    (id, workspace_id, delivery_id, event_type, transport_mode, actor_user_id, request_id, details_json, created_at)
+    SELECT ?, d.workspace_id, d.id, 'EMAIL_QUEUED', d.transport_mode, ?, ?, ?, ?
+    FROM email_deliveries d JOIN website_enquiry_acknowledgement_operations a
+      ON a.workspace_id=d.workspace_id AND a.delivery_id=d.id
+    WHERE a.workspace_id=? AND a.enquiry_id=? AND a.state='CLAIMED' AND a.claim_id=? AND d.status='QUEUED'`)
+    .bind(`ackstart:${token}`, staffAuth?.userId ?? null, requestId, JSON.stringify({enquiry_id:enquiry.id, phase:'dispatch_started'}),
+      new Date().toISOString(), ...scope, token).run();
+  if (started.meta.changes !== 1) return (await lookup()) ?? enquiry;
   let result: EnquiryEmailDispatchResult;
   try {
     if (emailHook) {
@@ -725,8 +766,9 @@ async function createEnquiryInternal(
   const now = new Date().toISOString();
 
   const recent = `workspace_id = ? AND dedup_fingerprint = ? AND status = 'PENDING_REVIEW'
+    AND lower(trim(COALESCE(site_address,''))) = lower(trim(COALESCE(?,'')))
     AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')`;
-  const scope = [workspaceId, dedupFingerprint] as const;
+  const scope = [workspaceId, dedupFingerprint, data.siteAddress] as const;
   const keyBindings = [workspaceId, intakeChannel, data.idempotencyKey] as const;
   const insertEnquiry = env.DB
     .prepare(
@@ -1072,6 +1114,16 @@ async function handleConvertEnquiry(
     );
   }
 
+  if (body.site_address !== undefined && (typeof body.site_address !== 'string' || !body.site_address.trim() || body.site_address.trim().length > 500)) {
+    return validationErrorResponse('Site address must be 1-500 characters.',
+      [{ pointer: '/site_address', code: 'INVALID_ADDRESS', message: 'Site address must be 1-500 characters' }], requestId);
+  }
+  const siteAddress = existing.site_address?.trim() || (typeof body.site_address === 'string' ? body.site_address.trim() : '');
+  if (!siteAddress) {
+    return validationErrorResponse('A site address is required before converting this enquiry.',
+      [{ pointer: '/site_address', code: 'REQUIRED', message: 'Site address is required' }], requestId);
+  }
+
   const storageChecks = await Promise.all([
     tableExists(db, 'customers'),
     tableExists(db, 'customer_brand_affiliations'),
@@ -1162,7 +1214,7 @@ async function handleConvertEnquiry(
           existing.customer_name,
           existing.email,
           existing.phone,
-          existing.site_address ?? '',
+          siteAddress,
           auth.userId,
           now,
           now,
@@ -1197,7 +1249,6 @@ async function handleConvertEnquiry(
   }
 
   const jobTitle = requestedJobTitle ?? `${existing.service_requested} — ${existing.customer_name}`.slice(0, 500);
-  const siteAddress = (existing.site_address ?? 'Site address pending').trim() || 'Site address pending';
   const convertedJobId = `JOB-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
   const opId = await sha256Hex(['ENQUIRY_CONVERT', workspaceId, enquiryId, auth.userId, convertedJobId]);
   const opFingerprint = await sha256Hex([enquiryId, jt.id, jt.policy_id, jobTitle, existing.customer_name, siteAddress]);

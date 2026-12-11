@@ -1,8 +1,7 @@
 import type { TemplateRevision, TemplateSetting } from '../types/cabms.ts';
 
 export function templateDraftContent(editingContent:string,currentContent:string,hasEdited = false):string {
- if (hasEdited) return editingContent;
- return editingContent === '' ? currentContent : editingContent;
+ return hasEdited ? editingContent : currentContent;
 }
 
 /** Convert an authorized detail response without guessing revision identifiers or history. */

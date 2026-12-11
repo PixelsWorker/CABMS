@@ -932,3 +932,86 @@ test('SMTP honors Reply-To, multipart HTML body, and bounded socket read timeout
   assert.ok(fullData.includes('multipart/alternative'), 'Expected multipart/alternative for HTML');
   assert.ok(fullData.includes('<p>HTML body</p>'), 'Expected HTML part in SMTP DATA');
 });
+
+test('SMTP final DATA replies require complete lines and preserve definite rejection', async () => {
+  const prefix=['220 Ready\r\n','250 AUTH LOGIN\r\n','334 User\r\n','334 Pass\r\n','235 OK\r\n','250 OK\r\n','250 OK\r\n','354 Go\r\n'];
+  for (const [chunks, expected] of [
+    [['250 Accepted\r\n','221 Bye\r\n'],'SENT'],
+    [['550 Rejected\r\n','221 Bye\r\n'],'FAILED'],
+    [[], 'UNCERTAIN'],
+    [['250 Accepted\r'], 'UNCERTAIN'],
+    [['250 '], 'UNCERTAIN'],
+  ] as Array<[string[], 'SENT'|'FAILED'|'UNCERTAIN']>) {
+    let i=0;const all=[...prefix,...chunks], enc=new TextEncoder();
+    const result=await emailService.dispatchViaSmtpTcp({},
+      {fromName:'Fixture',fromEmail:'from@example.invalid',toEmail:'to@example.invalid',subject:'Synthetic',bodyText:'Fixture'},
+      {host:'smtp.example.invalid',port:465,user:'fixture',pass:'fixture',useTls:true},
+      ()=>({readable:new ReadableStream<Uint8Array>({pull(c){if(i<all.length)c.enqueue(enc.encode(all[i++]));else c.close()}}),writable:new WritableStream<Uint8Array>({write(){}}),close:async()=>{}}));
+    assert.equal(result.status,expected,`final reply ${JSON.stringify(chunks)}`);
+  }
+});
+
+test('SMTP transport resolves host and credential from one snapshot and preserves password characters', async () => {
+  const db=await setupCommunicationsDb();const now=new Date().toISOString();
+  await db.prepare("INSERT OR IGNORE INTO workspaces (id,name,slug,created_at,updated_at) VALUES ('cctv','CCTV','cctv',?,?)").bind(now,now).run();
+  await db.exec(readFileSync(resolve('migrations/0019_settings_providers.sql'),'utf8'));
+  await db.prepare('DELETE FROM workspace_provider_configs WHERE workspace_id=?').bind('solarcell').run();
+  await db.prepare(`INSERT INTO workspace_provider_configs(workspace_id,sender_name,sender_email,smtp_host,smtp_port,smtp_username,smtp_use_tls,smtp_transport_mode,version,updated_at,updated_by_user_id) VALUES('solarcell','Fixture','from@example.invalid','old.example.invalid',465,'fixture',1,'smtp_relay',1,?,'usr_admin')`).bind(now).run();
+  await db.prepare(`INSERT INTO workspace_provider_secrets(workspace_id,secret_key,secret_value,updated_at,updated_by_user_id) VALUES('solarcell','smtp_secret','old-secret',?,'usr_admin')`).bind(now).run();
+  let changed=false;const wrapper=new Proxy(db,{get(target,key,receiver){
+    if(key==='prepare')return (sql:string)=>{
+      const stmt=target.prepare(sql);
+      if(!/FROM workspace_provider_configs(?:\s| c)/.test(sql)||!/smtp_host/.test(sql))return stmt;
+      return {bind(...args:unknown[]){const bound=stmt.bind(...args as any);return {async first(){const row=await bound.first();changed=true;await target.prepare(`UPDATE workspace_provider_secrets SET secret_value='' WHERE workspace_id='solarcell' AND secret_key='smtp_secret'`).run();return row}}}};
+    };
+    const value=Reflect.get(target,key,receiver);return typeof value==='function'?value.bind(target):value;
+  }});
+  const status=await emailService.getWorkspaceTransportStatus(wrapper as typeof db,'solarcell');assert.equal(changed,true);assert.equal(status.mode,'SMTP_TCP','a later credential rotation must not alter the selected snapshot');
+  const replies=['220 Ready\r\n','250 AUTH LOGIN\r\n','334 User\r\n','334 Pass\r\n','235 OK\r\n','250 OK\r\n','250 OK\r\n','354 Go\r\n','250 Accepted\r\n','221 Bye\r\n'];let i=0;const writes:string[]=[],enc=new TextEncoder(),dec=new TextDecoder();
+  const sent=await emailService.dispatchViaSmtpTcp({}, {fromName:'Fixture',fromEmail:'from@example.invalid',toEmail:'to@example.invalid',subject:'Synthetic',bodyText:'Fixture'}, {host:'smtp.example.invalid',port:465,user:'fixture',pass:'  spaced  ',useTls:true},()=>({readable:new ReadableStream<Uint8Array>({pull(c){if(i<replies.length)c.enqueue(enc.encode(replies[i++]));else c.close()}}),writable:new WritableStream<Uint8Array>({write(x){writes.push(dec.decode(x))}}),close:async()=>{}}));
+  assert.equal(sent.status,'SENT');assert.equal(writes[3],`${btoa('  spaced  ')}\r\n`,'SMTP password whitespace must be preserved');
+});
+
+test('failed pre-dispatch retry preparation restores retryable delivery and review together', async () => {
+ const db=await setupCommunicationsDb();const env:EmailEnv={DB:db};
+ const initial=await emailService.sendTestEmail(db,env,{workspaceId:'solarcell',toEmail:'retry@example.invalid',actorUserId:'usr_admin',requestId:'retry-prep',simulateOutcome:'FAILED'});assert.equal(initial.delivery.status,'FAILED');
+ const review=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId:'JOB-RETRY-PREP',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'review-prep',simulateOutcome:'FAILED'});assert.equal(review.review_request.status,'FAILED');assert.ok(review.delivery);
+ await db.exec("CREATE TRIGGER synthetic_fail_retry_audit BEFORE INSERT ON email_delivery_audit_events WHEN NEW.event_type='EMAIL_RETRIED' BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END;");
+ await assert.rejects(emailService.retryEmailDelivery(db,env,'solarcell',initial.delivery.id,'usr_admin','retry-attempt'));
+ assert.equal(await db.prepare('SELECT status FROM email_deliveries WHERE id=?').bind(initial.delivery.id).first('status'),'FAILED');
+ await assert.rejects(emailService.retryEmailDelivery(db,env,'solarcell',review.delivery!.id,'usr_admin','review-retry-attempt'));
+ assert.equal(await db.prepare('SELECT status FROM email_deliveries WHERE id=?').bind(review.delivery!.id).first('status'),'FAILED');
+ assert.equal(await db.prepare('SELECT status FROM review_requests WHERE job_id=?').bind('JOB-RETRY-PREP').first('status'),'FAILED');
+ await db.exec('DROP TRIGGER synthetic_fail_retry_audit');const retry=await emailService.retryEmailDelivery(db,env,'solarcell',initial.delivery.id,'usr_admin','retry-after-failure');assert.equal(retry.ok,true);
+});
+
+test('legacy review links a delivery and never resends after accepted email audit failure', async () => {
+ const db=await setupCommunicationsDb(); const env:EmailEnv={DB:db};
+ await db.exec("CREATE TRIGGER synthetic_fail_sent_audit BEFORE INSERT ON email_delivery_audit_events WHEN NEW.event_type='EMAIL_SENT' BEGIN SELECT RAISE(ABORT,'synthetic audit failure'); END;");
+ const input={workspaceId:'solarcell',jobId:'JOB-REVIEW-AUDIT',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'review-audit',simulateOutcome:'SENT' as const};
+ await assert.rejects(emailService.dispatchReviewRequest(db,env,input));
+ const review=await db.prepare('SELECT status,delivery_id FROM review_requests WHERE workspace_id=? AND job_id=?').bind('solarcell',input.jobId).first<{status:string;delivery_id:string|null}>();
+ assert.equal(review?.status,'SENT'); assert.ok(review?.delivery_id);
+ assert.equal(await db.prepare('SELECT status FROM email_deliveries WHERE id=?').bind(review!.delivery_id).first('status'),'SENT');
+ await db.exec('DROP TRIGGER synthetic_fail_sent_audit');
+ const again=await emailService.dispatchReviewRequest(db,env,{...input,requestId:'review-audit-retry'});
+ assert.equal(again.deduplicated,true);
+ const count=await db.prepare("SELECT COUNT(*) AS n FROM email_deliveries WHERE workspace_id=? AND category='REVIEW_REQUEST' AND job_id=?").bind('solarcell',input.jobId).first<{n:number}>(); assert.equal(count?.n,1);
+});
+
+test('legacy review replay recovers a durable sent receipt after interruption',async()=>{
+ const db=await setupCommunicationsDb();const env:EmailEnv={DB:db};const first=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId:'JOB-REVIEW-RECOVER',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'review-recover',simulateOutcome:'SENT'});
+ assert.ok(first.delivery);await db.prepare("UPDATE review_requests SET status='PENDING',sent_at=NULL WHERE workspace_id=? AND job_id=?").bind('solarcell','JOB-REVIEW-RECOVER').run();
+ const replay=await emailService.dispatchReviewRequest(db,env,{workspaceId:'solarcell',jobId:'JOB-REVIEW-RECOVER',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'review-recover-again',simulateOutcome:'SENT'});
+ assert.equal(replay.deduplicated,true);assert.equal(replay.review_request.status,'SENT');assert.equal(replay.review_request.delivery_id,first.delivery.id);
+ assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM email_deliveries WHERE category='REVIEW_REQUEST' AND job_id=?").bind('JOB-REVIEW-RECOVER').first('n'),1);
+});
+
+test('an unexpected retry transport exception cannot make a review retryable again',async()=>{
+ const db=await setupCommunicationsDb();const sandbox:EmailEnv={DB:db};const initial=await emailService.dispatchReviewRequest(db,sandbox,{workspaceId:'solarcell',jobId:'JOB-RETRY-UNCERTAIN',recipientEmail:'review@example.invalid',actorUserId:'usr_admin',requestId:'retry-uncertain-create',simulateOutcome:'FAILED'});assert.equal(initial.review_request.status,'FAILED');assert.ok(initial.delivery);
+ const env:EmailEnv={DB:db,EMAIL_RELAY_URL:'https://relay.example.invalid/send',EMAIL_RELAY_API_KEY:'test',get EMAIL_FETCH_OVERRIDE():typeof fetch {throw new Error('Synthetic unexpected transport exception')}};
+ await assert.rejects(emailService.retryEmailDelivery(db,env,'solarcell',initial.delivery!.id,'usr_admin','retry-uncertain'));
+ assert.equal(await db.prepare('SELECT status FROM email_deliveries WHERE id=?').bind(initial.delivery!.id).first('status'),'UNCERTAIN');
+ const review=await db.prepare('SELECT status,uncertain_reconciliation_needed FROM review_requests WHERE job_id=?').bind('JOB-RETRY-UNCERTAIN').first<{status:string;uncertain_reconciliation_needed:number}>();assert.equal(review?.status,'UNCERTAIN');assert.equal(review?.uncertain_reconciliation_needed,1);
+ assert.equal((await emailService.retryEmailDelivery(db,env,'solarcell',initial.delivery!.id,'usr_admin','retry-again')).ok,false);
+});

@@ -297,6 +297,7 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
     method: 'PATCH',
     body: {
       name: 'Oceanic Resort Group Pty Ltd',
+      expected_version: 1,
       brand_affiliations: ['solarcell', 'smart_home', 'cctv'],
       notes: 'VIP commercial account',
     },
@@ -389,7 +390,8 @@ test('concurrent retries of one failed customer call the synthetic gateway once'
   await db.prepare("UPDATE customer_myob_sync_log SET detail='retry-v1:synthetic-legacy' WHERE idempotency_key='retry-race-key'").run();
   assert.equal((await call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'SUCCESS'}})).status,409);
   await db.prepare("UPDATE customer_myob_sync_log SET detail=? WHERE idempotency_key='retry-race-key'").bind(stored!.detail).run();
-  assert.equal((await call('solarcell',created.customer.id,{method:'PATCH',body:{name:'Updated retry customer'}})).status,200);
+  const currentCustomer=await db.prepare('SELECT version FROM customers WHERE id=?').bind(created.customer.id).first<{version:number}>();
+  assert.equal((await call('solarcell',created.customer.id,{method:'PATCH',body:{name:'Updated retry customer',expected_version:currentCustomer!.version}})).status,200);
   const changedCustomer=await call('solarcell',`${created.customer.id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'retry-race-key'},body:{simulated_outcome:'SUCCESS'}});
   assert.equal(changedCustomer.status,409,'A retry key cannot be replayed with a different customer payload');
   assert.equal(calls,1);
@@ -594,4 +596,65 @@ test('customer investigation checks administrator permission and operation state
   const response=await call('solarcell',`${id}/investigations`,{method:'POST',token:admin,body:{sync_log_id:log!.id,evidence_reference:'CASE-BOUNDARY'}});
   assert.equal(response.status,409); assert.equal(intercepted,true);
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM customer_sync_investigations WHERE customer_id=?').bind(id).first<{n:number}>())?.n,0);
+});
+
+test('customer PATCH rejects stale version or permission changes without partial writes', async t=>{
+ const db=await setupCustomerTestDb();t.after(()=>db.getSqliteHandle().close());const fixture=await createFirebaseFixture(),auth=createAuthenticationService(fixture.transport),token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email),call=makeCall(db,auth,token);
+ for(const mode of ['stale-form','concurrent','permission'] as const){
+  await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run();
+  const created=await call('solarcell','',{method:'POST',body:{name:`Synthetic ${mode}`,email:`${mode}@example.invalid`,brand_affiliations:['solarcell']}});assert.equal(created.status,201);const row=(await created.json() as {customer:{id:string;version:number}}).customer;
+  if(mode==='stale-form')await db.prepare("UPDATE customers SET phone='updated',version=version+1 WHERE id=?").bind(row.id).run();
+  const originalBatch=db.batch.bind(db);let inject=mode!=='stale-form';(db as any).batch=async(statements:any[])=>{if(inject && statements.some(s=>/UPDATE customers\s+SET name/.test(s.query??''))){inject=false;if(mode==='concurrent')await db.prepare("UPDATE customers SET sync_status='PENDING',version=version+1 WHERE id=?").bind(row.id).run();else await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run()}return originalBatch(statements)};
+  const res=await call('solarcell',row.id,{method:'PATCH',body:{name:'Stale write',brand_affiliations:['smart_home'],expected_version:row.version}});(db as any).batch=originalBatch;
+  assert.ok(res.status===409||res.status===403,`${mode} must be rejected`);assert.equal(await db.prepare('SELECT name FROM customers WHERE id=?').bind(row.id).first('name'),`Synthetic ${mode}`);assert.equal(await db.prepare("SELECT count(*) FROM customer_myob_sync_log WHERE customer_id=? AND operation='UPDATE'").bind(row.id).first('count(*)'),0);assert.equal(await db.prepare("SELECT count(*) FROM customer_brand_affiliations WHERE customer_id=? AND brand_id='smart_home'").bind(row.id).first('count(*)'),0);
+ }
+});
+
+test('customer retry does not finalize a log after losing the customer version', async t=>{
+ const db=await setupCustomerTestDb();t.after(()=>db.getSqliteHandle().close());const fixture=await createFirebaseFixture(),auth=createAuthenticationService(fixture.transport),token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email),gateway=new SandboxMyobGateway(),call=makeCall(db,auth,token,gateway);
+ const created=await call('solarcell','',{method:'POST',body:{name:'Synthetic retry',email:'retry-version@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'FAILURE'}});assert.equal(created.status,201);const id=(await created.json() as {customer:{id:string}}).customer.id;
+ const base=gateway.retryCustomerSync.bind(gateway);gateway.retryCustomerSync=async(...args)=>{const value=await base(...args);await db.prepare('UPDATE customers SET version=version+1 WHERE id=?').bind(id).run();return value};
+ const result=await call('solarcell',`${id}/retry-sync`,{method:'POST',headers:{'Idempotency-Key':'race-retry-unique'},body:{simulated_outcome:'SUCCESS'}});assert.equal(result.status,409);
+ assert.equal(await db.prepare("SELECT outcome FROM customer_myob_sync_log WHERE workspace_id='solarcell' AND idempotency_key='race-retry-unique'").first('outcome'),'UNCERTAIN');assert.equal(await db.prepare('SELECT sync_status FROM customers WHERE id=?').bind(id).first('sync_status'),'PENDING');
+});
+
+test('customer create checks duplicate at the claim boundary and respects force_distinct', async t => {
+ const db=await setupCustomerTestDb();const fixture=await createFirebaseFixture();const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);const call=makeCall(db,createAuthenticationService(fixture.transport),token);
+ const payload={name:'Concurrent First',email:'race@example.invalid',phone:'0400000000',billing_address:'10 Fixture St',brand_affiliations:['solarcell']};
+ const batch=db.batch.bind(db);let inject=true;let competingStatus=0;
+ (db as any).batch=async(statements:any[])=>{if(inject&&statements.some(s=>(s.query??'').includes('INSERT INTO customers'))){inject=false;const other=await call('solarcell','',{method:'POST',body:{...payload,name:'Concurrent Second'},headers:{'Idempotency-Key':'race-second'}});competingStatus=other.status}return batch(statements)};
+ const result=await call('solarcell','',{method:'POST',body:payload,headers:{'Idempotency-Key':'race-first'}});assert.equal(competingStatus,201);assert.equal(result.status,409);assert.equal((await result.json() as any).code,'DUPLICATE_CUSTOMER');
+ const rows=await db.prepare("SELECT count(*) n FROM customers WHERE workspace_id='solarcell' AND email='race@example.invalid'").first<{n:number}>();assert.equal(rows?.n,1);
+ const forced=await call('solarcell','',{method:'POST',body:{...payload,force_distinct:true},headers:{'Idempotency-Key':'race-forced'}});assert.equal(forced.status,201);
+});
+
+test('customer directory batches affiliation reads within the D1 parameter limit', async () => {
+ const db=await setupCustomerTestDb();const fixture=await createFirebaseFixture();const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);const call=makeCall(db,createAuthenticationService(fixture.transport),token);
+ for(let i=0;i<101;i++){const id=`MANY-${i}`;await db.prepare(`INSERT INTO customers(id,workspace_id,myob_customer_id,name,contact_person,email,phone,billing_address,sync_status,is_recoverable_draft,myob_sandbox_mode,version,created_by,created_at,updated_at) VALUES(?,'solarcell','fixture',?,'Person',?,'0400000000','Fixture','SYNCED',0,1,1,?,'2026','2026')`).bind(id,`Many ${i}`,`many${i}@example.invalid`,G01_TEST_AUTH.officeStaff.userId).run();await db.prepare(`INSERT INTO customer_brand_affiliations(customer_id,workspace_id,brand_id,created_at) VALUES(?,'solarcell','solarcell','2026')`).bind(id).run()}
+ const original=db.prepare.bind(db);(db as any).prepare=(sql:string)=>{const stmt=original(sql);if(sql.includes('SELECT customer_id, brand_id')){const bind=stmt.bind.bind(stmt);stmt.bind=(...args:any[])=>{assert.ok(args.length<=100,`D1 bind count ${args.length} exceeds limit`);return bind(...args)}}return stmt};
+ const response=await call('solarcell','');assert.equal(response.status,200);const body=await response.json() as any;assert.equal(body.customers.length,101);assert.ok(body.customers.every((row:any)=>row.brand_affiliations.includes('solarcell')));
+});
+
+test('customer PATCH requires the caller loaded version and preserves customer on missing precondition',async()=>{
+ const db=await setupCustomerTestDb();const fixture=await createFirebaseFixture();const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);const call=makeCall(db,createAuthenticationService(fixture.transport),token);const response=await call('solarcell','',{method:'POST',body:{name:'Versioned',email:'versioned@example.invalid',brand_affiliations:['solarcell']}});const created=await response.json() as any;const id=created.customer.id;const before=await db.prepare('SELECT name,version FROM customers WHERE id=?').bind(id).first<{name:string,version:number}>();assert.ok(before);
+ const missing=await call('solarcell',id,{method:'PATCH',body:{name:'Blind update'}});assert.equal(missing.status,428);assert.deepEqual(await db.prepare('SELECT name,version FROM customers WHERE id=?').bind(id).first(),before);
+ const valid=await call('solarcell',id,{method:'PATCH',body:{name:'Guarded update',expected_version:before.version}});assert.equal(valid.status,200);
+});
+
+test('customer create claim rejects Unicode case variants inserted after duplicate review',async()=>{
+ const db=await setupCustomerTestDb();const fixture=await createFirebaseFixture();const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);const call=makeCall(db,createAuthenticationService(fixture.transport),token);const batch=db.batch.bind(db);let inject=true;let status=0;
+ (db as any).batch=async(statements:any[])=>{if(inject&&statements.some(s=>(s.query??'').includes('INSERT INTO customers'))){inject=false;status=(await call('solarcell','',{method:'POST',body:{name:'Other',email:'\u00c4@example.invalid',phone:'0400000000',brand_affiliations:['solarcell']},headers:{'Idempotency-Key':'unicode-other'}})).status}return batch(statements)};
+ const result=await call('solarcell','',{method:'POST',body:{name:'Original',email:'\u00e4@example.invalid',phone:'0400000000',brand_affiliations:['solarcell']},headers:{'Idempotency-Key':'unicode-first'}});assert.equal(status,201);assert.equal(result.status,409);assert.equal((await result.json() as any).code,'DUPLICATE_CUSTOMER');
+});
+
+test('customer create retries when a different customer appears during duplicate review',async()=>{
+ const db=await setupCustomerTestDb();const fixture=await createFirebaseFixture();const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);const call=makeCall(db,createAuthenticationService(fixture.transport),token);const batch=db.batch.bind(db);let inject=true;
+ (db as any).batch=async(statements:any[])=>{if(inject&&statements.some(s=>(s.query??'').includes('INSERT INTO customers'))){inject=false;assert.equal((await call('solarcell','',{method:'POST',body:{name:'Other',email:'other-distinct@example.invalid',phone:'0400000000',brand_affiliations:['solarcell']},headers:{'Idempotency-Key':'other-distinct'}})).status,201)}return batch(statements)};
+ const payload={name:'Original',email:'original-distinct@example.invalid',phone:'0400000000',brand_affiliations:['solarcell']},options={method:'POST',body:payload,headers:{'Idempotency-Key':'first-distinct'}};const result=await call('solarcell','',options);assert.equal(result.status,409);assert.equal((await result.json() as any).code,'CUSTOMER_DIRECTORY_CHANGED');assert.equal((await call('solarcell','',options)).status,201);
+});
+
+test('customer create claim rejects a Unicode duplicate introduced by concurrent edit',async()=>{
+ const db=await setupCustomerTestDb();const fixture=await createFirebaseFixture();const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);const call=makeCall(db,createAuthenticationService(fixture.transport),token);const seed=await call('solarcell','',{method:'POST',body:{name:'Existing',email:'other@example.invalid',phone:'0400000000',brand_affiliations:['solarcell']},headers:{'Idempotency-Key':'unicode-edit-seed'}});const id=((await seed.json()) as any).customer.id;
+ const batch=db.batch.bind(db);let inject=true;(db as any).batch=async(statements:any[])=>{if(inject&&statements.some(s=>(s.query??'').includes('INSERT INTO customers'))){inject=false;await db.prepare('UPDATE customers SET email=?,version=version+1 WHERE id=?').bind('\u00c4@example.invalid',id).run()}return batch(statements)};
+ const result=await call('solarcell','',{method:'POST',body:{name:'New',email:'\u00e4@example.invalid',phone:'0400000000',brand_affiliations:['solarcell']},headers:{'Idempotency-Key':'unicode-edit-new'}});assert.equal(result.status,409);assert.equal((await result.json() as any).code,'DUPLICATE_CUSTOMER');
 });

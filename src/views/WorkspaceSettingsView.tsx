@@ -68,6 +68,16 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const serverValues = resource.value as WorkspaceSettingsRow | undefined;
   const currentBrand = brands[activeBrandId];
   const canEdit = persona === 'super_admin' || persona === 'owner_admin';
+  const providerScope = JSON.stringify([session?.workspaceId ?? null, session?.profile?.user.id ?? null]);
+  const providerScopeRef = React.useRef({ scope: providerScope, generation: 0, mounted: true });
+  if (providerScopeRef.current.scope !== providerScope) {
+    providerScopeRef.current = { ...providerScopeRef.current, scope: providerScope, generation: providerScopeRef.current.generation + 1 };
+  }
+  useEffect(() => {
+    providerScopeRef.current.mounted = true;
+    return () => { providerScopeRef.current.mounted = false; providerScopeRef.current.generation += 1; };
+  }, []);
+  const providerRequestIsCurrent = (generation: number) => providerScopeRef.current.mounted && providerScopeRef.current.generation === generation;
 
   // Provider & System Configuration (D1-backed when session is active)
   const [providerConfig, setProviderConfig] = useState<WorkspaceProviderConfigPublic | null>(null);
@@ -84,6 +94,14 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const [providerTestOutput, setProviderTestOutput] = useState<ProviderTestResponse | null>(null);
   const [providerAudit, setProviderAudit] = useState<ProviderAuditEventRow[]>([]);
 
+  useEffect(() => {
+    setProviderDraft({});
+    setSmtpSecretInput('');
+    setMyobSecretInput('');
+    setClearSmtpSecret(false);
+    setClearMyobSecret(false);
+  }, [providerScope]);
+
   const loadProviderConfig = useCallback(async () => {
     if (!isActive || !session?.workspaceId || !canEdit) {
       if (!session?.workspaceId || !canEdit) {
@@ -93,29 +111,29 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
       }
       return;
     }
+    const generation = providerScopeRef.current.generation;
     setProviderLoading(true);
     try {
       const token = await session.token();
+      if (!providerRequestIsCurrent(generation)) return;
       const ws = encodeURIComponent(session.workspaceId);
       const res = await fetch(buildApiUrl(`/api/v1/workspaces/${ws}/provider-settings`), {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/json, application/problem+json' },
       });
+      if (!providerRequestIsCurrent(generation)) return;
       if (res.ok) {
         const data = (await res.json()) as WorkspaceProviderConfigPublic;
+        if (!providerRequestIsCurrent(generation)) return;
         setProviderConfig(data);
         setProviderEtag(res.headers.get('ETag') || `"${data.version}"`);
-        setProviderDraft({});
-        setSmtpSecretInput('');
-        setMyobSecretInput('');
-        setClearSmtpSecret(false);
-        setClearMyobSecret(false);
         const auditRes = await fetch(buildApiUrl(`/api/v1/workspaces/${ws}/provider-settings/audit`), {
           method: 'GET',
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
         });
         if (auditRes.ok) {
           const auditBody = (await auditRes.json()) as { events?: ProviderAuditEventRow[] };
+          if (!providerRequestIsCurrent(generation)) return;
           setProviderAudit(auditBody.events || []);
         }
       } else if (res.status === 404) {
@@ -125,7 +143,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
     } catch {
       // Non-fatal if provider-settings route is not mounted in a partial test harness
     } finally {
-      setProviderLoading(false);
+      if (providerRequestIsCurrent(generation)) setProviderLoading(false);
     }
   }, [isActive, session?.workspaceId, canEdit, session]);
 
@@ -156,10 +174,12 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
       return;
     }
 
+    const generation = providerScopeRef.current.generation;
     setProviderSaving(true);
     setProviderMessage(null);
     try {
       const token = await session.token();
+      if (!providerRequestIsCurrent(generation)) return;
       const ws = encodeURIComponent(session.workspaceId);
       const res = await fetch(buildApiUrl(`/api/v1/workspaces/${ws}/provider-settings`), {
         method: 'PATCH',
@@ -171,34 +191,40 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
         },
         body: JSON.stringify(payload),
       });
+      if (!providerRequestIsCurrent(generation)) return;
       if (res.ok) {
         const updated = (await res.json()) as WorkspaceProviderConfigPublic;
+        if (!providerRequestIsCurrent(generation)) return;
         setProviderConfig(updated);
         setProviderEtag(res.headers.get('ETag') || `"${updated.version}"`);
-        setProviderDraft({});
-        setSmtpSecretInput('');
-        setMyobSecretInput('');
-        setClearSmtpSecret(false);
-        setClearMyobSecret(false);
+        setProviderDraft(previous => Object.fromEntries(Object.entries(previous).filter(([key, value]) =>
+          !Object.prototype.hasOwnProperty.call(payload, key) || !Object.is(payload[key], value))));
+        setSmtpSecretInput(previous => previous === smtpSecretInput ? '' : previous);
+        setMyobSecretInput(previous => previous === myobSecretInput ? '' : previous);
+        setClearSmtpSecret(previous => previous === clearSmtpSecret ? false : previous);
+        setClearMyobSecret(previous => previous === clearMyobSecret ? false : previous);
         setProviderMessage({ text: 'Provider settings saved to D1 (secrets stored server-side only).', error: false });
         void loadProviderConfig();
       } else {
         const prob = (await res.json().catch(() => null)) as { detail?: string } | null;
+        if (!providerRequestIsCurrent(generation)) return;
         setProviderMessage({ text: prob?.detail || `Failed to save provider settings (HTTP ${res.status}).`, error: true });
       }
     } catch {
-      setProviderMessage({ text: 'Network error while saving provider settings.', error: true });
+      if (providerRequestIsCurrent(generation)) setProviderMessage({ text: 'Network error while saving provider settings.', error: true });
     } finally {
-      setProviderSaving(false);
+      if (providerRequestIsCurrent(generation)) setProviderSaving(false);
     }
   };
 
   const handleTestProvider = async (provider: 'smtp' | 'myob' | 'calendar') => {
     if (!session?.workspaceId || providerTesting) return;
+    const generation = providerScopeRef.current.generation;
     setProviderTesting(provider);
     setProviderMessage(null);
     try {
       const token = await session.token();
+      if (!providerRequestIsCurrent(generation)) return;
       const ws = encodeURIComponent(session.workspaceId);
       const res = await fetch(buildApiUrl(`/api/v1/workspaces/${ws}/provider-settings/test`), {
         method: 'POST',
@@ -209,20 +235,23 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
         },
         body: JSON.stringify({ provider }),
       });
+      if (!providerRequestIsCurrent(generation)) return;
       if (res.ok) {
         const result = (await res.json()) as ProviderTestResponse;
+        if (!providerRequestIsCurrent(generation)) return;
         setProviderTestOutput(result);
         setProviderConfig(result.config);
         setProviderEtag(res.headers.get('ETag') || `"${result.config.version}"`);
         void loadProviderConfig();
       } else {
         const prob = (await res.json().catch(() => null)) as { detail?: string } | null;
+        if (!providerRequestIsCurrent(generation)) return;
         setProviderMessage({ text: prob?.detail || `Connection test failed (HTTP ${res.status}).`, error: true });
       }
     } catch {
-      setProviderMessage({ text: 'Network error running simulated provider test.', error: true });
+      if (providerRequestIsCurrent(generation)) setProviderMessage({ text: 'Network error running simulated provider test.', error: true });
     } finally {
-      setProviderTesting(null);
+      if (providerRequestIsCurrent(generation)) setProviderTesting(null);
     }
   };
 
@@ -701,6 +730,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                     {providerTesting === 'smtp' ? 'Testing...' : 'Test SMTP (Sandbox)'}
                   </button>
                 </div>
+                <p className="text-xs text-(--cabms-text-secondary)">Connection tests use saved settings.</p>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                   <label className="block">
                     <span className="text-(--cabms-text-secondary) block mb-1">Sender Display Name</span>

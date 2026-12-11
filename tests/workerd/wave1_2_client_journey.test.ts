@@ -302,6 +302,9 @@ test('integrated client journey: website enquiry -> customer -> job -> quote -> 
         VALUES(?,'solarcell',?,'EMAIL_DISPATCH_CLAIM','Fixture','fixture-claim-request','2026')`).bind(`qclaim:${quoteId}`,quoteId),
     ]);
     const cancelUnstarted={operation_id:'fixture-unstarted',outcome:'FAILED',evidence_reference:'fixture-review'};
+    assert.equal((await call(adminToken,reconcilePath,'POST',cancelUnstarted)).status,409, 'legacy unmarked claim remains uncertain');
+    await db.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_name,request_id,created_at)
+      VALUES(?,'solarcell',?,'EMAIL_DISPATCH_FENCE_V1','Fixture','fixture-claim-request','2026')`).bind(`qfence:${quoteId}:fixture-unstarted`,quoteId).run();
     const racing=await Promise.all([call(adminToken,reconcilePath,'POST',cancelUnstarted),call(adminToken,reconcilePath,'POST',cancelUnstarted)]);
     assert.deepEqual(racing.map(item=>item.status).sort(),[200,409]);
     assert.equal((await db.prepare('SELECT acceptance_status FROM quotations WHERE id=?').bind(quoteId).first<{acceptance_status:string}>())?.acceptance_status,'ACCEPTED');
@@ -538,7 +541,7 @@ test('integrated client journey: website enquiry -> customer -> job -> quote -> 
     const acceptedReview = (await operations()).find(o => o.kind === 'REVIEW')!;
     assert.equal(acceptedReview.display_state, 'SYNTHETIC_ACCEPTED');
     assert.equal(acceptedReview.attempts.length, 1);
-    assert.equal((await call(officeToken, `${comm}/reviews/${jobId}/reconcile`, 'POST', { outcome: 'SENT' })).status, 409);
+    assert.equal((await call(officeToken, `${comm}/reviews/${jobId}/reconcile`, 'POST', { outcome: 'SENT' })).status, 403); // Historical reconciliation is administrator-only.
 
     const catalog = '/api/v1/workspaces/solarcell/document-types';
     const doc = await call(adminToken, catalog, 'POST', { code: 'FixtureCertificate', title: 'Fixture certificate' });

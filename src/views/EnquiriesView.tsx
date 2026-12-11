@@ -134,6 +134,7 @@ export const EnquiriesView: React.FC = () => {
   const [customerMode, setCustomerMode] = useState<'matched' | 'existing' | 'new'>('new');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [selectedJobTypeId, setSelectedJobTypeId] = useState('');
+  const [conversionSiteAddress, setConversionSiteAddress] = useState('');
   const [jobTypeOptions, setJobTypeOptions] = useState<CreationJobTypeOption[]>([]);
   const [jobTypesLoading, setJobTypesLoading] = useState(false);
   const [jobTypesError, setJobTypesError] = useState('');
@@ -143,6 +144,20 @@ export const EnquiriesView: React.FC = () => {
   const creationReqGen = useRef(0);
   const workspaceId = session?.workspaceId ?? '';
   const userId = session?.profile?.user.id;
+  const scopeRef = useRef({key: '', revision: 0, mounted: false});
+  const scopeKey = JSON.stringify([workspaceId, userId]);
+  if (scopeRef.current.key !== scopeKey) {
+    scopeRef.current.key = scopeKey;
+    scopeRef.current.revision++;
+  }
+  useEffect(() => {
+    scopeRef.current.mounted = true;
+    return () => { scopeRef.current.mounted = false; scopeRef.current.revision++; };
+  }, []);
+  const captureScope = () => {
+    const revision = scopeRef.current.revision;
+    return () => scopeRef.current.mounted && scopeRef.current.revision === revision;
+  };
 
   const isTechnician =
     persona === 'technician' ||
@@ -228,6 +243,8 @@ export const EnquiriesView: React.FC = () => {
 
   useEffect(() => {
     creationReqGen.current++;
+    setBusy(false);
+    setStatusMessage('');
     setConvertTarget(null);
     setJobTypeOptions([]);
     setJobTypesLoading(false);
@@ -238,7 +255,7 @@ export const EnquiriesView: React.FC = () => {
     return () => {
       creationReqGen.current++;
     };
-  }, [workspaceId]);
+  }, [workspaceId, userId]);
 
   if (isTechnician) {
     return (
@@ -267,11 +284,13 @@ export const EnquiriesView: React.FC = () => {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!workspaceId || busy) return;
+    const current = captureScope();
     setBusy(true);
     setError('');
     setStatusMessage('');
     try {
       const token = await session.token();
+      if (!current()) return;
       const result = await enquiryApiRequest<{ enquiry: PersistentEnquiry; deduplicated: boolean }>(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries`,
         token,
@@ -289,6 +308,7 @@ export const EnquiriesView: React.FC = () => {
           },
         }
       );
+      if (!current()) return;
       setCustomerName('');
       setEmail('');
       setPhone('');
@@ -302,30 +322,33 @@ export const EnquiriesView: React.FC = () => {
           : `Enquiry ${result.enquiry.id} saved (${result.enquiry.acknowledgement_status}).`
       );
       await loadEnquiries();
-      if (userId) invalidateOtherTabs(workspaceId);
+      if (current() && userId) invalidateOtherTabs(workspaceId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create enquiry.');
+      if (current()) setError(err instanceof Error ? err.message : 'Failed to create enquiry.');
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
   };
 
   const checkAcknowledgement = async (enquiryId: string) => {
     if (!workspaceId || busy) return;
+    const current = captureScope();
     setBusy(true);
     setError('');
     setStatusMessage('');
     try {
       const token = await session.token();
+      if (!current()) return;
       await enquiryApiRequest(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiryId)}/check-acknowledgement`,
         token, { method: 'POST' }
       );
+      if (!current()) return;
       await loadEnquiries();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to check the acknowledgement.');
+      if (current()) setError(err instanceof Error ? err.message : 'Failed to check the acknowledgement.');
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
   };
 
@@ -346,23 +369,26 @@ export const EnquiriesView: React.FC = () => {
 
   const handleDismiss = async (enquiryId: string) => {
     if (!workspaceId || busy) return;
+    const current = captureScope();
     setBusy(true);
     setError('');
     setStatusMessage('');
     try {
       const token = await session.token();
+      if (!current()) return;
       await enquiryApiRequest(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiryId)}/dismiss`,
         token,
         { method: 'POST' }
       );
+      if (!current()) return;
       setStatusMessage(`Enquiry ${enquiryId} dismissed.`);
       await loadEnquiries();
-      if (userId) invalidateOtherTabs(workspaceId);
+      if (current() && userId) invalidateOtherTabs(workspaceId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to dismiss enquiry.');
+      if (current()) setError(err instanceof Error ? err.message : 'Failed to dismiss enquiry.');
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
   };
 
@@ -370,6 +396,7 @@ export const EnquiriesView: React.FC = () => {
     setError('');
     setStatusMessage('');
     setConvertTarget(enq);
+    setConversionSiteAddress(enq.site_address ?? '');
     setCustomerMode(enq.matched_customer_id ? 'matched' : 'new');
     setSelectedCustomerId(enq.matched_customer_id ?? '');
     void loadConversionOptions(enq);
@@ -377,6 +404,11 @@ export const EnquiriesView: React.FC = () => {
 
   const handleConvert = async () => {
     if (!workspaceId || !convertTarget || busy) return;
+    const current = captureScope();
+    if (!conversionSiteAddress.trim() || conversionSiteAddress.trim().length > 500) {
+      setError('Enter a site address of at most 500 characters before conversion.');
+      return;
+    }
     const chosenJobType = jobTypeOptions.find(jt => jt.id === selectedJobTypeId);
     if (!chosenJobType || chosenJobType.missing_mandatory_forms?.length) {
       setError('Select an active published job type before converting this enquiry.');
@@ -384,7 +416,7 @@ export const EnquiriesView: React.FC = () => {
     }
     const customerIdForRequest =
       customerMode === 'matched'
-        ? (selectedCustomerId.trim() || convertTarget.matched_customer_id || '')
+        ? (convertTarget.matched_customer_id || '')
         : customerMode === 'existing'
           ? selectedCustomerId.trim()
           : '';
@@ -398,6 +430,7 @@ export const EnquiriesView: React.FC = () => {
     setStatusMessage('');
     try {
       const token = await session.token();
+      if (!current()) return;
       const res = await enquiryApiRequest<{ enquiry: PersistentEnquiry; customer_id: string; job_id: string }>(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(convertTarget.id)}/convert`,
         token,
@@ -407,17 +440,19 @@ export const EnquiriesView: React.FC = () => {
             customer_mode: customerMode,
             ...(customerMode !== 'new' && customerIdForRequest ? { customer_id: customerIdForRequest } : {}),
             job_type_id: chosenJobType.id,
+            ...(!convertTarget.site_address?.trim() ? { site_address: conversionSiteAddress.trim() } : {}),
           },
         }
       );
+      if (!current()) return;
       setConvertTarget(null);
       setStatusMessage(`Converted ${res.enquiry.id} to job ${res.job_id} (Customer ${res.customer_id}).`);
       await loadEnquiries();
-      if (userId) invalidateOtherTabs(workspaceId);
+      if (current() && userId) invalidateOtherTabs(workspaceId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to convert enquiry.');
+      if (current()) setError(err instanceof Error ? err.message : 'Failed to convert enquiry.');
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
   };
 
@@ -430,6 +465,7 @@ export const EnquiriesView: React.FC = () => {
     !busy &&
     !jobTypesLoading &&
     !jobTypesError &&
+    Boolean(conversionSiteAddress.trim()) && conversionSiteAddress.trim().length <= 500 &&
     Boolean(selectedJobType) &&
     !selectedJobType?.missing_mandatory_forms?.length &&
     !conversionCustomerInvalid;
@@ -698,6 +734,11 @@ export const EnquiriesView: React.FC = () => {
             </div>
 
             <div className="space-y-2 text-xs">
+              {!convertTarget.site_address?.trim() && <label className="block font-bold text-(--cabms-text-secondary)">
+                Site address required
+                <input aria-label="Conversion site address" value={conversionSiteAddress} maxLength={500}
+                  onChange={e => setConversionSiteAddress(e.target.value)} className="w-full cabms-input rounded p-2 text-xs text-(--cabms-text-primary)" />
+              </label>}
               <label className="block font-bold text-(--cabms-text-secondary)">Customer Resolution</label>
               <select
                 aria-label="Customer resolution mode"

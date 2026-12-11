@@ -26,7 +26,26 @@ async function setupRemediatedDatabase(): Promise<LocalD1Database> {
   await db.exec(loadMigration('0016_compliance_visit_events.sql'));
   await db.exec(loadMigration('0017_operational_job_details.sql'));
   await db.exec(readFileSync(path.resolve(worktreeRoot, 'proposals', '0018_independent_review_remediation_candidate.sql'), 'utf8'));
+  // This historical evidence fixture does not install quotation migrations;
+  // provide the minimal base table needed for the independent 0031 evidence triggers.
+  await db.exec("CREATE TABLE quotations (acceptance_status TEXT NOT NULL DEFAULT 'DRAFT')");
+  await db.exec(loadMigration('0031_evidence_capacity_and_quotation_state.sql'));
   return db;
+}
+
+async function seedActiveStage(db: LocalD1Database, input: {
+  id: string; jobId: string; occurrenceKey: string; actorId: string; jobVersion: number;
+  answerVersion: number; mediaType: string; byteLength: number; digest: string;
+}) {
+  const { id, jobId, occurrenceKey, actorId, jobVersion, answerVersion, mediaType, byteLength, digest } = input;
+  await db.batch([
+    db.prepare('INSERT INTO compliance_uploads VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .bind(id, 'solarcell', jobId, occurrenceKey, actorId, jobVersion, answerVersion, mediaType, byteLength, digest),
+    db.prepare(`INSERT INTO compliance_upload_stage_generations(
+      generation_id,upload_id,workspace_id,job_id,occurrence_key,storage_key,state,created_at,retired_at
+    ) VALUES(?,?,?,?,?,?,'ACTIVE',unixepoch(),NULL)`)
+      .bind(`legacy-${id}`, id, 'solarcell', jobId, occurrenceKey, `stage/${id}`),
+  ]);
 }
 
 test('VERIFICATION F01: Adding a form preserves existing catalog requirements (CO-379bfa600054)', async t => {
@@ -367,7 +386,10 @@ test('VERIFICATION F04: Stale upload reservations are reclaimed and replacement 
 
   // Create 20 pending reservations on answer_version 1
   for (let i = 0; i < 20; i++) {
-    await db.prepare("INSERT INTO compliance_uploads VALUES(?, 'solarcell', ?, 'slot-photo', ?, 2, 1, 'image/jpeg', 100, ?)").bind(`stale-up-${i}`, jobId, G01_TEST_AUTH.technician.userId, 'a'.repeat(64)).run();
+    await seedActiveStage(db, {
+      id: `stale-up-${i}`, jobId, occurrenceKey: 'slot-photo', actorId: G01_TEST_AUTH.technician.userId,
+      jobVersion: 2, answerVersion: 1, mediaType: 'image/jpeg', byteLength: 100, digest: 'a'.repeat(64),
+    });
   }
 
   // Verify there are 20 unfinalized uploads
@@ -382,9 +404,19 @@ test('VERIFICATION F04: Stale upload reservations are reclaimed and replacement 
   }, { 'If-Match': '"1"', 'Idempotency-Key': 'op-save-photo-v2' });
   assert.equal(saveV2.status, 200);
 
-  // Under proposal 0018, uploading a reservation for answer_version 2 SUCCEEDS because trigger scopes count to answer_version
-  const uploadV2Id = crypto.randomUUID();
-  await db.prepare("INSERT INTO compliance_uploads VALUES(?, 'solarcell', ?, 'slot-photo', ?, 1, 2, 'image/jpeg', 100, ?)").bind(uploadV2Id, jobId, G01_TEST_AUTH.technician.userId, 'b'.repeat(64)).run();
+  // Under the current policy, a new answer-version upload first reclaims these stale reservations for this occurrence.
+  const stagedV2 = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/slot-photo/evidence`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tech}`,
+      'Content-Type': 'image/png',
+      'If-Match': '"1"',
+      'X-Answer-Version': '2',
+    },
+    body: REMEDIATION_PNG,
+  }), env);
+  assert.equal(stagedV2.status, 201, await stagedV2.clone().text());
+  const { upload_id: uploadV2Id } = await stagedV2.json() as { upload_id: string };
 
   // Verify deletion by office staff of an unfinalized upload succeeds
   const deleteRes = await req(`compliance-jobs/${jobId}/forms/slot-photo/evidence/${uploadV2Id}`, staff, 'DELETE');
@@ -693,13 +725,14 @@ function makeDistinctPng(pixelByte: number): Buffer {
   return buf;
 }
 
-test('TASK A: Upload cleanup reassignment, authorization alignment, closed-job consistency, and R2-before-DB race', async t => {
+test('TASK A: Upload cleanup reassignment, authorization alignment, and safe finalization/deletion ordering', async t => {
   const db = await setupRemediatedDatabase();
   t.after(() => db.getSqliteHandle().close());
   const fixture = await createFirebaseFixture();
   const worker = createWorker(createAuthenticationService(fixture.transport));
   const r2Storage = new Map<string, Uint8Array>();
   let onDeleteHook: ((key: string) => Promise<void>) | null = null;
+  let onGetHook: ((key: string) => Promise<void>) | null = null;
   const env = {
     DB: db,
     ENVIRONMENT: 'test',
@@ -708,6 +741,7 @@ test('TASK A: Upload cleanup reassignment, authorization alignment, closed-job c
       get: async (key: string) => {
         const b = r2Storage.get(key);
         if (!b) return null;
+        if (onGetHook) await onGetHook(key);
         return { size: b.byteLength, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) };
       },
       put: async (key: string, body: any) => {
@@ -800,40 +834,99 @@ test('TASK A: Upload cleanup reassignment, authorization alignment, closed-job c
   const up2 = await stageUpload(tech2, 2);
   assert.equal((await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${up2}`, staff, 'DELETE')).status, 204);
 
-  // 4. Cleanup racing with finalization: private/... & compliance_evidence MUST survive and DELETE returns 409 JOB_STATE_CONFLICT
+  // 4. Pause finalization after reading stage bytes. If deletion commits first,
+  // the late finalizer must fail closed and must not leave private evidence.
   const upRace = await stageUpload(tech2, 2);
-  let racedOnce = false;
-  onDeleteHook = async (key: string) => {
-    if (key === `stage/${upRace}` && !racedOnce) {
-      racedOnce = true;
-      // Restore staged bytes temporarily so concurrent finalize succeeds before DELETE's DB query runs
-      r2Storage.set(key, REMEDIATION_PNG);
-      const finRes = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upRace}/finalize`, tech2, 'POST');
-      assert.equal(finRes.status, 200);
+  const upRaceStage = await db.prepare(`SELECT storage_key FROM compliance_upload_stage_generations
+    WHERE upload_id=? AND state='ACTIVE'`).bind(upRace).first<{ storage_key: string }>();
+  assert.ok(upRaceStage?.storage_key);
+  let notifyStageRead!: () => void;
+  let releaseStageRead!: () => void;
+  const stageReadStarted = new Promise<void>(resolve => { notifyStageRead = resolve; });
+  const stageReadGate = new Promise<void>(resolve => { releaseStageRead = resolve; });
+  onGetHook = async key => {
+    if (key === upRaceStage.storage_key) {
+      onGetHook = null;
+      notifyStageRead();
+      await stageReadGate;
     }
   };
+  const finalizing = req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upRace}/finalize`, tech2, 'POST');
+  await stageReadStarted;
   const raceDelRes = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upRace}`, tech2, 'DELETE');
-  onDeleteHook = null;
-  assert.equal(raceDelRes.status, 409);
-  assert.equal(((await raceDelRes.json()) as { code: string }).code, 'JOB_STATE_CONFLICT');
-  const contentAfterRace = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upRace}/content`, tech2, 'GET');
-  assert.equal(contentAfterRace.status, 200);
-  assert.deepEqual(Buffer.from(await contentAfterRace.arrayBuffer()), REMEDIATION_PNG);
+  releaseStageRead();
+  const finalizeRace = await finalizing;
+  assert.equal(raceDelRes.status, 204);
+  assert.equal(finalizeRace.status, 403, await finalizeRace.clone().text());
+  assert.equal(((await finalizeRace.json()) as { code: string }).code, 'ACTION_DENIED');
+  assert.equal(await db.prepare('SELECT count(*) AS c FROM compliance_evidence WHERE id=?').bind(upRace).first('c'), 0);
+  assert.equal(r2Storage.has(upRaceStage.storage_key), false);
+  assert.equal([...r2Storage.keys()].some(key => key.startsWith('private/')), false);
+
+  // 4b. Pause deletion after its initial "not finalized" read, let finalization
+  // commit, then resume deletion. The verified row and private object must win.
+  const upFinalizeWins = await stageUpload(tech2, 2);
+  const finalizeWinsStage = await db.prepare(`SELECT storage_key FROM compliance_upload_stage_generations
+    WHERE upload_id=? AND state='ACTIVE'`).bind(upFinalizeWins).first<{ storage_key: string }>();
+  assert.ok(finalizeWinsStage?.storage_key);
+  let notifyDeleteBatch!: () => void;
+  let releaseDeleteBatch!: () => void;
+  const deleteBatchStarted = new Promise<void>(resolve => { notifyDeleteBatch = resolve; });
+  const deleteBatchGate = new Promise<void>(resolve => { releaseDeleteBatch = resolve; });
+  const originalBatch = db.batch.bind(db);
+  const localDb = db as LocalD1Database & { batch: LocalD1Database['batch'] };
+  localDb.batch = async statements => {
+    if (statements.some(statement => statement.query.includes('DELETE FROM compliance_uploads WHERE id=? AND NOT EXISTS(SELECT 1 FROM compliance_evidence WHERE id=?)'))) {
+      notifyDeleteBatch();
+      await deleteBatchGate;
+    }
+    return originalBatch(statements);
+  };
+  try {
+    const deletingAfterCheck = req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upFinalizeWins}`, tech2, 'DELETE');
+    await deleteBatchStarted;
+    const finalizeWinsRes = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upFinalizeWins}/finalize`, tech2, 'POST');
+    assert.equal(finalizeWinsRes.status, 200, await finalizeWinsRes.clone().text());
+    releaseDeleteBatch();
+    const deleteAfterFinalizeRes = await deletingAfterCheck;
+    assert.equal(deleteAfterFinalizeRes.status, 409, await deleteAfterFinalizeRes.clone().text());
+  } finally {
+    releaseDeleteBatch();
+    localDb.batch = originalBatch;
+  }
+  const verifiedWins = await db.prepare(`SELECT storage_key,byte_length FROM compliance_evidence
+    WHERE id=? AND job_id=? AND occurrence_key='slot-a'`).bind(upFinalizeWins, jobId).first<{ storage_key: string; byte_length: number }>();
+  assert.ok(verifiedWins);
+  assert.equal(await db.prepare('SELECT count(*) AS c FROM compliance_uploads WHERE id=?').bind(upFinalizeWins).first('c'), 1);
+  assert.equal(await db.prepare('SELECT state FROM compliance_upload_stage_generations WHERE upload_id=?').bind(upFinalizeWins).first('state'), 'RETIRED');
+  const verifiedObject = r2Storage.get(verifiedWins.storage_key);
+  assert.ok(verifiedObject, 'the finalized private photo must remain stored');
+  assert.equal(verifiedObject.byteLength, verifiedWins.byte_length);
+  assert.deepEqual(Buffer.from(verifiedObject), REMEDIATION_PNG);
+  const retrieved = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upFinalizeWins}/content`, tech2);
+  assert.equal(retrieved.status, 200, await retrieved.clone().text());
+  assert.deepEqual(Buffer.from(await retrieved.arrayBuffer()), REMEDIATION_PNG);
 
   // 5. Revoked membership does NOT bypass via original uploader status
   const upRevoked = await stageUpload(tech2, 2);
   await db.prepare("DELETE FROM workspace_memberships WHERE id='mem_tech2'").run();
   assert.equal((await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upRevoked}`, tech2, 'DELETE')).status, 403);
 
-  // Re-grant tech2 membership to test closed-job consistency + R2-before-DB failure case
+  // Re-grant tech2 membership to test a cancellation immediately after a successful staged deletion.
   await db.prepare("INSERT INTO workspace_memberships (id, workspace_id, user_id, role, created_at, updated_at) VALUES ('mem_tech2', 'solarcell', 'usr_tech2', 'technician', datetime('now'), datetime('now'))").run();
 
-  // 6. R2-before-DB failure case: concurrent CANCEL runs between store.delete(staged) and DELETE FROM compliance_uploads -> 409 JOB_STATE_CONFLICT
+  // 6. DELETE commits while the job is open; cancellation from the subsequent R2 delete hook
+  // cannot turn that completed deletion into a partial failure.
   const upBeforeClose = await stageUpload(tech2, 2);
+  const upTechBeforeClose = await stageUpload(tech2, 2);
   const upStaffBeforeClose = await stageUpload(staff, 2);
   let cancelledOnce = false;
+  let upBeforeCloseStageKey: string | null = null;
   onDeleteHook = async (key: string) => {
-    if (key === `stage/${upBeforeClose}` && !cancelledOnce) {
+    const stageKey = await db.prepare(`SELECT storage_key FROM compliance_upload_stage_generations
+      WHERE upload_id=? AND state='RETIRED'`).bind(upBeforeClose).first<string>('storage_key');
+    upBeforeCloseStageKey = stageKey;
+    if (key === stageKey && !cancelledOnce) {
       cancelledOnce = true;
       const cancelRes = await req(`compliance-jobs/${jobId}?operation=CANCEL`, staff, 'POST', {}, {
         'If-Match': '"2"', 'Idempotency-Key': 'taska-cancel-race',
@@ -843,15 +936,14 @@ test('TASK A: Upload cleanup reassignment, authorization alignment, closed-job c
   };
   const r2BeforeDbFail = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upBeforeClose}`, tech2, 'DELETE');
   onDeleteHook = null;
-  assert.equal(r2BeforeDbFail.status, 409);
-  assert.equal(((await r2BeforeDbFail.json()) as { code: string }).code, 'JOB_STATE_CONFLICT');
-  // Staged bytes in R2 were deleted prior to DB check while compliance_uploads row remains and finalized upRace remains intact in R2 & D1
-  assert.equal(r2Storage.has(`stage/${upBeforeClose}`), false);
-  assert.equal(await db.prepare("SELECT count(*) AS c FROM compliance_uploads WHERE id=?").bind(upBeforeClose).first('c'), 1);
-  assert.equal((await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upRace}/content`, staff, 'GET')).status, 200);
+  assert.equal(r2BeforeDbFail.status, 204);
+  // The upload row and staged bytes are both gone; cancellation happened after the open-job delete transaction.
+  assert.ok(upBeforeCloseStageKey);
+  assert.equal(r2Storage.has(upBeforeCloseStageKey), false);
+  assert.equal(await db.prepare("SELECT count(*) AS c FROM compliance_uploads WHERE id=?").bind(upBeforeClose).first('c'), 0);
 
   // 7. Closed job consistently returns 409 JOB_STATE_CONFLICT for both original uploader (tech2) and office (no actor_id asymmetry)
-  const closedTechDel = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upBeforeClose}`, tech2, 'DELETE');
+  const closedTechDel = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upTechBeforeClose}`, tech2, 'DELETE');
   assert.equal(closedTechDel.status, 409);
   assert.equal(((await closedTechDel.json()) as { code: string }).code, 'JOB_STATE_CONFLICT');
   const closedStaffDel = await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upStaffBeforeClose}`, staff, 'DELETE');

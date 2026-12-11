@@ -13,6 +13,7 @@ import { renderG01TestAuthSql, G01_TEST_AUTH } from '../support/g01SyntheticFixt
 
 const scenarios = [
   ...(['before_delivery','before_dispatch','during_dispatch','after_acceptance','after_delivery'] as const).map(boundary=>({boundary,mode:'send' as const})),
+  {boundary:'before_delivery' as const,mode:'resend' as const},
   {boundary:'during_dispatch' as const,mode:'resend' as const},
 ];
 for (const {boundary,mode} of scenarios) test(`actual Worker restart preserves ${mode} claim at ${boundary}`, { timeout: 120000 }, async () => {
@@ -50,7 +51,7 @@ for (const {boundary,mode} of scenarios) test(`actual Worker restart preserves $
   const base=`http://127.0.0.1:${port}`;
   const call=(path:string,method='GET',body?:unknown,admin=false)=>fetch(base+path,{method,headers:{'X-Test-Secret':secret,...(admin?{'X-Test-Admin':secret}:{}),...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
   const start=async()=>{
-    worker=spawn(process.execPath,[cli,'dev','--local','--persist-to',persist,'--config',config,'--port',String(port),'--ip','127.0.0.1'],{cwd:process.cwd(),windowsHide:true,stdio:['ignore','pipe','pipe']});
+    worker=spawn(process.execPath,[cli,'dev','--local','--persist-to',persist,'--config',config,'--port',String(port),'--ip','127.0.0.1'],{cwd:process.cwd(),windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']});
     worker.stdout?.on('data',b=>{diagnostics+=String(b)}); worker.stderr?.on('data',b=>{diagnostics+=String(b)});
     for(let i=0;i<100;i++){if(worker.exitCode!==null)throw new Error(`Worker exited: ${diagnostics}`);try{if((await call('/health')).ok)return}catch{} await new Promise(r=>setTimeout(r,200));}
     throw new Error(`Worker did not start: ${diagnostics}`);
@@ -58,7 +59,7 @@ for (const {boundary,mode} of scenarios) test(`actual Worker restart preserves $
   const stop=async()=>{
     if(!worker?.pid || worker.exitCode!==null)return;
     if(process.platform==='win32') execFileSync('taskkill',['/PID',String(worker.pid),'/T','/F'],{stdio:'ignore'});
-    else worker.kill('SIGKILL');
+    else process.kill(-worker.pid,'SIGKILL');
     if(worker.exitCode===null) await once(worker,'exit').catch(()=>undefined);
   };
   try {
@@ -78,12 +79,19 @@ for (const {boundary,mode} of scenarios) test(`actual Worker restart preserves $
     const replay=await call(`/quotes/${id}/${mode}`,'POST',payload); assert.equal(replay.status,409);
     const state=await (await call('/state')).json() as {operations:Array<{operation_id:string;phase:string;request_id:string}>;deliveries:Array<{status:string;request_id:string;body_text:string}>;quotes:Array<{id:string;acceptance_status:string}>;events:Array<{event_type:string}>;reconciliations:Array<{operation_id:string;outcome:string;evidence_reference:string}>};
     const operation=state.operations.find(o=>o.operation_id==='restart-operation'); assert.ok(operation);
-    assert.equal(providerCalls,boundary==='before_delivery'||boundary==='before_dispatch'?0:1); assert.equal(operation.phase,'DISPATCHING');
+    assert.equal(providerCalls,boundary==='before_delivery'||boundary==='before_dispatch'?0:1); assert.equal(operation.phase,boundary==='before_delivery'?'CLAIMED':'DISPATCHING');
     if(boundary==='before_delivery') assert.equal(state.deliveries.length,0);
     else { assert.equal(state.deliveries[0].status,boundary==='after_delivery'?'SENT':'QUEUED'); assert.equal(state.deliveries[0].request_id,operation.request_id); if(token) assert.equal(state.deliveries[0].body_text.includes(token),false); }
     assert.equal(state.quotes.find(q=>q.id===id)?.acceptance_status,'SENT'); assert.ok(state.events.some(e=>e.event_type==='EMAIL_DISPATCH_CLAIM'));
     if(token) assert.equal((await call(`/public/${token}`)).status,200);
     if(originalToken) assert.equal((await call(`/public/${originalToken}`)).status,200);
+    if(boundary==='before_delivery') {
+      assert.equal((await call(`/quotes/${id}/reconcile-dispatch`,'POST',{operation_id:'restart-operation',outcome:'FAILED',evidence_reference:'verified-unstarted'},true)).status,200);
+      const recovered=await (await call('/state')).json() as typeof state;
+      assert.equal(recovered.operations.find(o=>o.operation_id==='restart-operation')?.phase,'FAILED');
+      assert.equal(recovered.events.some(e=>e.event_type==='EMAIL_DISPATCH_CLAIM'),false);
+      assert.equal(providerCalls,0, 'recovery does not send automatically');
+    }
     if(boundary==='after_delivery') {
       assert.equal((await call(`/quotes/${id}/reconcile-dispatch`,'POST',{},true)).status,200);
       const resolved=await (await call('/state')).json() as typeof state;

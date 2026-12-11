@@ -82,6 +82,15 @@ export function inspectPhoto(bytes: Uint8Array, mediaType: string, maxBytes: num
   return detected && detected === mediaType ? {mediaType:detected} : {error:'EVIDENCE_INVALID'};
 }
 
+/** Infer legacy media only from fully validated bytes; never guess a missing type. */
+export function detectPhotoMediaType(bytes:Uint8Array,maxBytes:number|null):PhotoMediaType|null {
+  for(const mediaType of ['image/jpeg','image/png','image/webp'] as const){
+    const checked=inspectPhoto(bytes,mediaType,maxBytes);
+    if(!('error' in checked))return checked.mediaType;
+  }
+  return null;
+}
+
 export async function stagePhoto(store: PrivateEvidenceStore, key: string, bytes: Uint8Array,
   mediaType: string, maxBytes: number | null) {
   const checked = inspectPhoto(bytes,mediaType,maxBytes);

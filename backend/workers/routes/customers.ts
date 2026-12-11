@@ -100,19 +100,23 @@ async function loadBrandsForCustomers(
 ): Promise<Map<string, string[]>> {
   const map = new Map<string, string[]>();
   if (customerIds.length === 0) return map;
-  const placeholders = customerIds.map(() => '?').join(', ');
-  const rows = await db
-    .prepare(
-      `SELECT customer_id, brand_id FROM customer_brand_affiliations
-       WHERE workspace_id = ? AND customer_id IN (${placeholders})
-       ORDER BY created_at ASC, brand_id ASC`
-    )
-    .bind(workspaceId, ...customerIds)
-    .all<{ customer_id: string; brand_id: string }>();
-  for (const row of rows.results) {
-    const list = map.get(row.customer_id) ?? [];
-    list.push(row.brand_id);
-    map.set(row.customer_id, list);
+  // One parameter is reserved for the workspace; D1 permits 100 in total.
+  for (let offset = 0; offset < customerIds.length; offset += 99) {
+    const chunk = customerIds.slice(offset, offset + 99);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = await db
+      .prepare(
+        `SELECT customer_id, brand_id FROM customer_brand_affiliations
+         WHERE workspace_id = ? AND customer_id IN (${placeholders})
+         ORDER BY created_at ASC, brand_id ASC`
+      )
+      .bind(workspaceId, ...chunk)
+      .all<{ customer_id: string; brand_id: string }>();
+    for (const row of rows.results) {
+      const list = map.get(row.customer_id) ?? [];
+      list.push(row.brand_id);
+      map.set(row.customer_id, list);
+    }
   }
   return map;
 }
@@ -403,7 +407,16 @@ export async function handleCustomers(
       const existingOperation = await existingOperationResponse();
       if (existingOperation) return existingOperation;
 
+      let duplicateSnapshotCount: number | null = null;
+      let duplicateSnapshotVersions: number | null = null;
       if (!forceDistinct) {
+        // Snapshot before the JS-normalized duplicate review. A concurrent
+        // create invalidates it at the write boundary, including Unicode case
+        // mappings that SQLite's built-in lower() does not implement.
+        const snapshot = await env.DB.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(version),0) AS versions FROM customers WHERE workspace_id=?')
+          .bind(workspaceId).first<{ n: number; versions: number }>();
+        duplicateSnapshotCount = Number(snapshot?.n ?? 0);
+        duplicateSnapshotVersions = Number(snapshot?.versions ?? 0);
         const dup = await detectDuplicate(env.DB, workspaceId, { name, email, phone });
         if (dup.isDuplicate && dup.matchedCustomer) {
           return createProblemResponse(
@@ -428,6 +441,24 @@ export async function handleCustomers(
       const nowIso = new Date().toISOString();
       const newCustomerId = `CUST-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
       const logId = `SYNC-${crypto.randomUUID()}`;
+      const normalizedPhone = normalizePhone(phone);
+      const matchPhone = !!normalizedPhone && normalizedPhone !== '0400000000';
+      // D1 serializes the batch, so this duplicate check and the insert share one
+      // write boundary. The recursive expression applies the same digit-only
+      // phone normalization as detectDuplicate, including unusual punctuation.
+      const duplicateGuard = forceDistinct ? '' : `AND EXISTS (SELECT COUNT(*) FROM customers WHERE workspace_id=?
+        HAVING COUNT(*)=? AND COALESCE(SUM(version),0)=?) AND NOT EXISTS (
+        SELECT 1 FROM customers candidate WHERE candidate.workspace_id=? AND (
+          lower(trim(candidate.email))=? OR ${matchPhone ? `EXISTS (
+            WITH RECURSIVE phone_digits(pos,digits) AS (
+              SELECT 1, '' UNION ALL
+              SELECT pos+1, digits || CASE WHEN substr(candidate.phone,pos,1) GLOB '[0-9]'
+                THEN substr(candidate.phone,pos,1) ELSE '' END
+              FROM phone_digits WHERE pos<=length(candidate.phone)
+            ) SELECT 1 FROM phone_digits WHERE pos>length(candidate.phone) AND digits=?
+          )` : `lower(trim(candidate.name))=?`}
+        ))`;
+      const duplicateBindings = forceDistinct ? [] : [workspaceId, duplicateSnapshotCount!, duplicateSnapshotVersions!, workspaceId, email.toLowerCase(), matchPhone ? normalizedPhone : name.toLowerCase()];
       try {
         const [createdClaim] = await env.DB.batch([
           env.DB.prepare(
@@ -438,8 +469,8 @@ export async function handleCustomers(
             ) SELECT ?, ?, 'PENDING_MYOB_SYNC', ?, ?, ?, ?, ?, 'PENDING', 1, ?, 1, 1, ?, ?, ?
             WHERE EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
               JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
-              WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership})`
-          ).bind(newCustomerId, workspaceId, name, contactPerson, email, phone, billingAddress, notes, auth.userId, nowIso, nowIso,workspaceId,auth.userId,auth.providerSubjectId),
+              WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership}) ${duplicateGuard}`
+          ).bind(newCustomerId, workspaceId, name, contactPerson, email, phone, billingAddress, notes, auth.userId, nowIso, nowIso,workspaceId,auth.userId,auth.providerSubjectId,...duplicateBindings),
           ...brands.map(brandId => env.DB.prepare(
             'INSERT INTO customer_brand_affiliations (customer_id, workspace_id, brand_id, created_at) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM customers WHERE id=? AND workspace_id=?)'
           ).bind(newCustomerId, workspaceId, brandId, nowIso,newCustomerId,workspaceId)),
@@ -450,7 +481,22 @@ export async function handleCustomers(
             ) SELECT ?, ?, ?, ?, 'CREATE', 'UNCERTAIN', 1, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM customers WHERE id=? AND workspace_id=?)`
           ).bind(logId, workspaceId, newCustomerId, idempotencyKey, auth.userId, requestId, claimDetail, nowIso,newCustomerId,workspaceId),
         ]);
-        if (createdClaim.meta.changes !== 1) return accessDeniedResponse('Membership or role no longer permits customer writes',requestId);
+        if (createdClaim.meta.changes !== 1) {
+          if (!forceDistinct) {
+            const dup = await detectDuplicate(env.DB, workspaceId, { name, email, phone });
+            if (dup.isDuplicate && dup.matchedCustomer) return createProblemResponse(
+              409, 'DUPLICATE_CUSTOMER', 'duplicate-customer', 'Potential Customer Duplicate Detected',
+              `A customer matching ${dup.field} already exists (${dup.matchedCustomer.name} - ${dup.matchedCustomer.myob_customer_id}).`,
+              requestId, undefined, [{ pointer: `/${dup.field}`, code: 'DUPLICATE_DETECTED', message: `Matches existing customer ${dup.matchedCustomer.id}` }]
+            );
+            const membership = await authorizeWorkspaceAccess(env.DB, workspaceId, auth);
+            if (membership && membership.role !== 'technician') return createProblemResponse(
+              409, 'CUSTOMER_DIRECTORY_CHANGED', 'conflict', 'Conflict',
+              'The customer directory changed during duplicate review. Retry the request.', requestId
+            );
+          }
+          return accessDeniedResponse('Membership or role no longer permits customer writes',requestId);
+        }
       } catch (error) {
         const replay = await existingOperationResponse();
         if (replay) return replay;
@@ -576,56 +622,53 @@ export async function handleCustomers(
         return accessDeniedResponse('Membership or role no longer permits customer writes', requestId);
       }
 
+      if (b.expected_version === undefined) {
+        return createProblemResponse(428, 'PRECONDITION_REQUIRED', 'precondition-required', 'Precondition Required',
+          'expected_version from the loaded customer is required.', requestId);
+      }
+      const expectedVersion = b.expected_version;
+      if (!Number.isSafeInteger(expectedVersion) || Number(expectedVersion) < 1) {
+        return validationErrorResponse('expected_version must be a positive integer', [], requestId);
+      }
       const nowIso = new Date().toISOString();
+      const updateLogId = `SYNC-${crypto.randomUUID()}`;
+      const staffGuard = `EXISTS (SELECT 1 FROM workspace_memberships wm
+        JOIN users u ON u.id=wm.user_id AND u.disabled=0
+        JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+        WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=?
+          AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership})`;
+      // Record the winning version and permission check inside the same batch.
       const updateStatements = [
-        env.DB
-          .prepare(
-            `UPDATE customers
-             SET name = ?, contact_person = ?, email = ?, phone = ?, billing_address = ?,
-                 notes = ?, version = version + 1, updated_at = ?
-             WHERE workspace_id = ? AND id = ?`
-          )
-          .bind(nextName, nextContact || nextName, nextEmail, nextPhone, nextAddress, nextNotes, nowIso, workspaceId, customerId),
+        env.DB.prepare(`INSERT INTO customer_myob_sync_log
+          (id,workspace_id,customer_id,idempotency_key,operation,outcome,myob_card_id,is_sandbox,actor_user_id,request_id,detail,created_at)
+          SELECT ?,?,?,?,'UPDATE',?,?,1,?,?,?,?
+          WHERE EXISTS (SELECT 1 FROM customers WHERE workspace_id=? AND id=? AND version=? AND sync_status<>'PENDING')
+            AND ${staffGuard}`)
+          .bind(updateLogId,workspaceId,customerId,`update-${customerId}-${requestId}`,existing.sync_status,
+            existing.myob_customer_id,auth.userId,requestId,'Updated customer record and brand affiliations',nowIso,
+            workspaceId,customerId,expectedVersion,workspaceId,auth.userId,auth.providerSubjectId),
+        env.DB.prepare(`UPDATE customers
+          SET name=?,contact_person=?,email=?,phone=?,billing_address=?,notes=?,version=version+1,updated_at=?
+          WHERE workspace_id=? AND id=? AND version=? AND sync_status<>'PENDING'
+            AND EXISTS (SELECT 1 FROM customer_myob_sync_log WHERE id=?)`)
+          .bind(nextName,nextContact || nextName,nextEmail,nextPhone,nextAddress,nextNotes,nowIso,
+            workspaceId,customerId,expectedVersion,updateLogId),
       ];
 
       if (b.brand_affiliations !== undefined) {
-        updateStatements.push(
-          env.DB
-            .prepare('DELETE FROM customer_brand_affiliations WHERE workspace_id = ? AND customer_id = ?')
-            .bind(workspaceId, customerId)
-        );
+        updateStatements.push(env.DB.prepare(`DELETE FROM customer_brand_affiliations WHERE workspace_id=? AND customer_id=?
+          AND EXISTS (SELECT 1 FROM customer_myob_sync_log WHERE id=?)`).bind(workspaceId,customerId,updateLogId));
         for (const brandId of brandsValidation.brands) {
-          updateStatements.push(
-            env.DB
-              .prepare('INSERT INTO customer_brand_affiliations (customer_id, workspace_id, brand_id, created_at) VALUES (?, ?, ?, ?)')
-              .bind(customerId, workspaceId, brandId, nowIso)
-          );
+          updateStatements.push(env.DB.prepare(`INSERT INTO customer_brand_affiliations (customer_id,workspace_id,brand_id,created_at)
+            SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM customer_myob_sync_log WHERE id=?)`)
+            .bind(customerId,workspaceId,brandId,nowIso,updateLogId));
         }
       }
 
-      updateStatements.push(
-        env.DB
-          .prepare(
-            `INSERT INTO customer_myob_sync_log (
-              id, workspace_id, customer_id, idempotency_key, operation, outcome,
-              myob_card_id, is_sandbox, actor_user_id, request_id, detail, created_at
-            ) VALUES (?, ?, ?, ?, 'UPDATE', ?, ?, 1, ?, ?, ?, ?)`
-          )
-          .bind(
-            `SYNC-${crypto.randomUUID().slice(0, 8)}`,
-            workspaceId,
-            customerId,
-            `update-${customerId}-${requestId}`,
-            existing.sync_status === 'PENDING' ? 'SYNCED' : existing.sync_status,
-            existing.myob_customer_id,
-            auth.userId,
-            requestId,
-            'Updated customer record and brand affiliations',
-            nowIso
-          )
-      );
-
-      await env.DB.batch(updateStatements);
+      const updatedResults = await env.DB.batch(updateStatements);
+      if (updatedResults[0]?.meta.changes !== 1 || updatedResults[1]?.meta.changes !== 1) {
+        return createProblemResponse(409,'CUSTOMER_EDIT_CONFLICT','conflict','Conflict','Customer or permission changed; reload before editing.',requestId);
+      }
       const updated = await getCustomerWithDetails(env.DB, workspaceId, customerId);
       return reply({ customer: updated });
     }
@@ -718,13 +761,14 @@ export async function handleCustomers(
     ).catch(() => ({status:'UNCERTAIN' as const,myobCustomerId:'PENDING_MYOB_SYNC',isSandbox:true as const,sandboxLabel:'SANDBOX_SYNTHETIC' as const,idempotencyKey,message:'Synthetic customer outcome could not be confirmed.',error:'Synthetic customer outcome could not be confirmed.',syncedAt:undefined}));
 
     const isDraft = myobRes.status === 'SYNCED' ? 0 : 1;
-    await env.DB.batch([
+    const [finishedCustomer, finishedLog] = await env.DB.batch([
       env.DB
         .prepare(
           `UPDATE customers
            SET myob_customer_id = ?, sync_status = ?, is_recoverable_draft = ?,
                last_sync_error = ?, last_synced_at = ?, updated_at = ?
-           WHERE workspace_id = ? AND id = ? AND sync_status='PENDING' AND version=?`
+           WHERE workspace_id = ? AND id = ? AND sync_status='PENDING' AND version=?
+              AND EXISTS (SELECT 1 FROM customer_myob_sync_log WHERE id=? AND workspace_id=? AND outcome='UNCERTAIN')`
         )
         .bind(
           myobRes.myobCustomerId,
@@ -735,11 +779,13 @@ export async function handleCustomers(
           nowIso,
           workspaceId,
           customerId,
-          existing.version+1
+          existing.version+1,
+          logId,
+          workspaceId
         ),
       env.DB
         .prepare(
-          `UPDATE customer_myob_sync_log SET outcome=?,myob_card_id=? WHERE id=? AND workspace_id=?`
+          `UPDATE customer_myob_sync_log SET outcome=?,myob_card_id=? WHERE id=? AND workspace_id=? AND outcome='UNCERTAIN' AND changes()=1`
         )
         .bind(
           myobRes.status === 'PENDING' ? 'UNCERTAIN' : myobRes.status,
@@ -748,6 +794,10 @@ export async function handleCustomers(
           workspaceId
         ),
     ]);
+
+    if (finishedCustomer.meta.changes !== 1 || finishedLog.meta.changes !== 1) {
+      return createProblemResponse(409,'CUSTOMER_RETRY_UNCERTAIN','conflict','Conflict','Customer state changed during retry; reconcile before continuing.',requestId);
+    }
 
     const updated = await getCustomerWithDetails(env.DB, workspaceId, customerId);
     return reply({ customer: updated, myob_result: myobRes });

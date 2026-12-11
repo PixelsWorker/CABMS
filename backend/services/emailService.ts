@@ -70,6 +70,8 @@ export interface SendEmailInput {
   requestId: string;
   fromEmailOverride?: string;
   fromNameOverride?: string;
+  /** Guard the final transition before an external provider can be invoked. */
+  beforeProviderDispatch?: () => Promise<boolean>;
   /** Honored ONLY in SANDBOX_SYNTHETIC mode for deterministic failure/timeout testing */
   simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
 }
@@ -285,9 +287,12 @@ async function resolveWorkspaceTransport(
   if (await hasProviderConfigTables(db)) {
     const cfg = await db
       .prepare(
-        `SELECT smtp_host, smtp_port, smtp_username, smtp_use_tls, smtp_transport_mode
-         FROM workspace_provider_configs
-         WHERE workspace_id = ?`
+        `SELECT c.smtp_host, c.smtp_port, c.smtp_username, c.smtp_use_tls, c.smtp_transport_mode,
+                s.secret_value AS smtp_secret
+         FROM workspace_provider_configs c
+         LEFT JOIN workspace_provider_secrets s
+           ON s.workspace_id = c.workspace_id AND s.secret_key = 'smtp_secret'
+         WHERE c.workspace_id = ?`
       )
       .bind(workspaceId)
       .first<{
@@ -296,6 +301,7 @@ async function resolveWorkspaceTransport(
         smtp_username: string | null;
         smtp_use_tls: number;
         smtp_transport_mode: string;
+        smtp_secret: string | null;
       }>();
 
     if (cfg) {
@@ -331,18 +337,10 @@ async function resolveWorkspaceTransport(
         };
       }
       if (cfg.smtp_transport_mode === 'smtp_relay') {
-        const secretRow = await db
-          .prepare(
-            `SELECT secret_value FROM workspace_provider_secrets
-             WHERE workspace_id = ? AND secret_key = 'smtp_secret'`
-          )
-          .bind(workspaceId)
-          .first<{ secret_value: string }>();
-
         const host = cfg.smtp_host?.trim() ?? '';
         const port = Number(cfg.smtp_port) || 587;
         const user = cfg.smtp_username?.trim() ?? '';
-        const pass = secretRow?.secret_value?.trim() ?? '';
+        const pass = cfg.smtp_secret ?? '';
         const useTls = cfg.smtp_use_tls === 1;
 
         if (host && user && pass && useTls) {
@@ -607,7 +605,7 @@ export async function dispatchViaSmtpTcp(
   const host = (smtpOverride?.host ?? env?.SMTP_HOST ?? '').trim();
   const port = smtpOverride?.port ?? (Number.parseInt(env?.SMTP_PORT || '587', 10) || 587);
   const user = (smtpOverride?.user ?? env?.SMTP_USER ?? '').trim();
-  const pass = (smtpOverride?.pass ?? env?.SMTP_PASS ?? '').trim();
+  const pass = smtpOverride?.pass ?? env?.SMTP_PASS ?? '';
   const useTls = smtpOverride ? smtpOverride.useTls : env?.SMTP_USE_TLS !== 'false' && env?.SMTP_USE_TLS !== '0';
 
   if (!useTls) {
@@ -653,29 +651,47 @@ export async function dispatchViaSmtpTcp(
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
+  const withDeadline = async <T,>(operation: Promise<T>): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        operation,
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('SMTP socket timeout')), 10000); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  let bufferedReply = '';
   const readLine = async (): Promise<string> => {
-    let acc = '';
     const deadline = Date.now() + 10000;
+    const lines: string[] = [];
+    let replyCode: string | undefined;
     while (true) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error('SMTP socket read timeout');
+      const boundary = bufferedReply.indexOf('\r\n');
+      if (boundary >= 0) {
+        const line = bufferedReply.slice(0, boundary);
+        bufferedReply = bufferedReply.slice(boundary + 2);
+        const match = /^(\d{3})(?:([ -]).*)?$/.exec(line);
+        if (!match || (replyCode && match[1] !== replyCode)) throw new Error('Invalid SMTP reply');
+        replyCode ??= match[1];
+        lines.push(line);
+        if (match[2] !== '-') return lines.join('\r\n');
+        continue;
+      }
+      if (bufferedReply.length > 65536 || Date.now() >= deadline) throw new Error('Incomplete SMTP reply');
       let timer: ReturnType<typeof setTimeout> | undefined;
       const { value, done } = await Promise.race([
         reader.read(),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('SMTP socket read timeout')), remaining); }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('SMTP socket read timeout')), Math.max(0, deadline - Date.now())); }),
       ]).finally(() => { if (timer) clearTimeout(timer); });
-      if (done) break;
-      acc += decoder.decode(value, { stream: true });
-      const lines = acc.split(/\r?\n/);
-      for (const line of lines) {
-        if (/^\d{3} /.test(line)) return acc.trim();
-      }
+      if (done) throw new Error('SMTP connection closed before a complete reply');
+      bufferedReply += decoder.decode(value, { stream: true });
     }
-    return acc.trim();
   };
 
   const sendCmd = async (cmd: string): Promise<string> => {
-    await writer.write(encoder.encode(`${cmd}\r\n`));
+    await withDeadline(writer.write(encoder.encode(`${cmd}\r\n`)));
     return readLine();
   };
 
@@ -710,6 +726,7 @@ export async function dispatchViaSmtpTcp(
       writer.releaseLock();
       reader.releaseLock();
       activeSocket = activeSocket.startTls();
+      bufferedReply = '';
       writer = activeSocket.writable.getWriter();
       reader = activeSocket.readable.getReader();
       ehlo = await sendCmd('EHLO cabms.workers.local');
@@ -794,7 +811,7 @@ export async function dispatchViaSmtpTcp(
   } finally {
     try { writer.releaseLock(); } catch { /* ignore */ }
     try { reader.releaseLock(); } catch { /* ignore */ }
-    try { await activeSocket.close(); } catch { /* ignore */ }
+    try { await withDeadline(activeSocket.close()); } catch { /* ignore */ }
   }
 }
 
@@ -1063,6 +1080,13 @@ export async function prepareEmailDelivery(
 export async function sendEmail(db: D1Database, env: EmailEnv | undefined, input: SendEmailInput): Promise<EmailDeliveryResult> {
   const delivery = await prepareEmailDelivery(db, env, input);
   await delivery.insert.run();
+  if (input.beforeProviderDispatch && !await input.beforeProviderDispatch()) {
+    await db.prepare(`UPDATE email_deliveries SET status='FAILED',error_code='DISPATCH_NOT_STARTED',error_message='Dispatch was fenced before provider invocation',updated_at=? WHERE id=? AND workspace_id=? AND status='QUEUED'`)
+      .bind(new Date().toISOString(),delivery.deliveryId,input.workspaceId).run();
+    const error = new Error('Dispatch was fenced before provider invocation');
+    error.name = 'QuoteDispatchFenceRejected';
+    throw error;
+  }
   return delivery.dispatch();
 }
 
@@ -1230,20 +1254,35 @@ export async function retryEmailDelivery(
     }
   }
 
-  const resolvedTransport = await resolveWorkspaceTransport(db, workspaceId, env);
+  let resolvedTransport: Awaited<ReturnType<typeof resolveWorkspaceTransport>>;
+  try {
+    resolvedTransport = await resolveWorkspaceTransport(db, workspaceId, env);
+    await writeAuditEvent(db, {
+      workspaceId,
+      deliveryId,
+      eventType: 'EMAIL_RETRIED',
+      transportMode: resolvedTransport.status.mode,
+      actorUserId,
+      requestId,
+      details: { previous_attempt_count: existing.attempt_count },
+      now: new Date().toISOString(),
+    });
+  } catch (error) {
+    // No transport was invoked: restore only the claim owned by this attempt.
+    const restoredAt = new Date().toISOString();
+    const restore = [db.prepare(`UPDATE email_deliveries SET status='FAILED', updated_at=?
+      WHERE id=? AND workspace_id=? AND status='QUEUED' AND updated_at=?`)
+      .bind(restoredAt, deliveryId, workspaceId, claimNow)];
+    if (linkedReview && existing.job_id) {
+      restore.push(db.prepare(`UPDATE review_requests SET status='FAILED', uncertain_reconciliation_needed=0, updated_at=?
+        WHERE workspace_id=? AND job_id=? AND delivery_id=? AND status='PENDING' AND updated_at=?
+          AND EXISTS (SELECT 1 FROM email_deliveries WHERE id=? AND workspace_id=? AND status='FAILED' AND updated_at=?)`)
+        .bind(restoredAt, workspaceId, existing.job_id, deliveryId, claimNow, deliveryId, workspaceId, restoredAt));
+    }
+    await db.batch(restore);
+    throw error;
+  }
   const transport = resolvedTransport.status;
-  const now = new Date().toISOString();
-
-  await writeAuditEvent(db, {
-    workspaceId,
-    deliveryId,
-    eventType: 'EMAIL_RETRIED',
-    transportMode: transport.mode,
-    actorUserId,
-    requestId,
-    details: { previous_attempt_count: existing.attempt_count },
-    now,
-  });
 
   let outcome: TransportDispatchOutcome;
   try {
@@ -1266,7 +1305,7 @@ export async function retryEmailDelivery(
       db
         .prepare(
           `UPDATE email_deliveries
-           SET status = 'FAILED', error_code = 'RETRY_TRANSPORT_ERROR', error_message = ?,
+           SET status = 'UNCERTAIN', error_code = 'RETRY_TRANSPORT_ERROR', error_message = ?,
                attempt_count = attempt_count + 1, last_attempt_at = ?, updated_at = ?
            WHERE id = ? AND workspace_id = ? AND status = 'QUEUED'`
         )
@@ -1277,7 +1316,7 @@ export async function retryEmailDelivery(
         db
           .prepare(
             `UPDATE review_requests
-             SET status = 'FAILED', uncertain_reconciliation_needed = 0,
+             SET status = 'UNCERTAIN', uncertain_reconciliation_needed = 1,
                  attempt_count = attempt_count + 1, last_error = ?, updated_at = ?
              WHERE workspace_id = ? AND job_id = ? AND delivery_id = ? AND status = 'PENDING'`
           )
@@ -1513,8 +1552,12 @@ export async function dispatchReviewRequest(
 
   const claimNow = new Date().toISOString();
   const claimId = `rev_${crypto.randomUUID()}`;
-  const claimRes = await db
-    .prepare(
+  const prepared = await prepareEmailDelivery(db, env, {
+    workspaceId: input.workspaceId, category: 'REVIEW_REQUEST', jobId: input.jobId,
+    toEmail, toName: recipientName, subject, bodyText,
+    actorUserId: input.actorUserId, requestId: input.requestId, simulateOutcome: input.simulateOutcome,
+  }, true);
+  const claimStatement = db.prepare(
       `INSERT INTO review_requests (
         id, workspace_id, job_id, recipient_email, recipient_name, review_url,
         status, delivery_id, uncertain_reconciliation_needed, attempt_count,
@@ -1525,6 +1568,7 @@ export async function dispatchReviewRequest(
         recipient_name = excluded.recipient_name,
         review_url = excluded.review_url,
         status = 'PENDING',
+        delivery_id = NULL,
         uncertain_reconciliation_needed = 0,
         last_error = NULL,
         updated_at = excluded.updated_at
@@ -1539,17 +1583,43 @@ export async function dispatchReviewRequest(
       reviewUrl,
       claimNow,
       claimNow
-    )
-    .run();
+    );
+  const [claimRes, inserted, linked] = await db.batch([
+    claimStatement,
+    prepared.insert,
+    db.prepare(`UPDATE review_requests SET delivery_id=? WHERE workspace_id=? AND job_id=?
+      AND status='PENDING' AND delivery_id IS NULL AND changes()=1`)
+      .bind(prepared.deliveryId, input.workspaceId, input.jobId),
+  ]);
 
   if ((claimRes.meta?.changes ?? 0) !== 1) {
-    const existing = await db
+    let existing = await db
       .prepare(`SELECT * FROM review_requests WHERE workspace_id = ? AND job_id = ?`)
       .bind(input.workspaceId, input.jobId)
       .first<ReviewRequestRecord>();
 
     if (!existing) {
       throw new Error('Failed to claim or load review request record');
+    }
+
+    if (existing.status === 'PENDING' && existing.delivery_id) {
+      const recoveredAt = new Date().toISOString();
+      await db.batch([
+        db.prepare(`UPDATE review_requests SET status='SENT', uncertain_reconciliation_needed=0,
+          sent_at=COALESCE(sent_at,(SELECT sent_at FROM email_deliveries WHERE workspace_id=? AND id=?),?), updated_at=?
+          WHERE workspace_id=? AND job_id=? AND status='PENDING' AND delivery_id=? AND EXISTS
+          (SELECT 1 FROM email_deliveries WHERE workspace_id=? AND id=? AND category='REVIEW_REQUEST' AND job_id=? AND status='SENT')`)
+          .bind(input.workspaceId, existing.delivery_id, recoveredAt, recoveredAt, input.workspaceId, input.jobId,
+            existing.delivery_id, input.workspaceId, existing.delivery_id, input.jobId),
+        db.prepare(`INSERT INTO email_delivery_audit_events
+          (id,workspace_id,delivery_id,event_type,transport_mode,actor_user_id,request_id,details_json,created_at)
+          SELECT ?,workspace_id,id,'REVIEW_RECONCILED',transport_mode,?,?,?,? FROM email_deliveries
+          WHERE workspace_id=? AND id=? AND changes()=1`)
+          .bind(`ema_${crypto.randomUUID()}`, input.actorUserId, input.requestId,
+            JSON.stringify({job_id:input.jobId, reason:'recovered_sent_receipt'}), recoveredAt, input.workspaceId, existing.delivery_id),
+      ]);
+      existing = (await db.prepare(`SELECT * FROM review_requests WHERE workspace_id = ? AND job_id = ?`)
+        .bind(input.workspaceId, input.jobId).first<ReviewRequestRecord>()) ?? existing;
     }
 
     const now = new Date().toISOString();
@@ -1573,31 +1643,29 @@ export async function dispatchReviewRequest(
     };
   }
 
+  if (inserted.meta.changes !== 1 || linked.meta.changes !== 1) {
+    throw new Error('Failed to link claimed review delivery');
+  }
+
   let deliveryResult: EmailDeliveryResult;
   try {
-    deliveryResult = await sendEmail(db, env, {
-      workspaceId: input.workspaceId,
-      category: 'REVIEW_REQUEST',
-      jobId: input.jobId,
-      toEmail,
-      toName: recipientName,
-      subject,
-      bodyText,
-      actorUserId: input.actorUserId,
-      requestId: input.requestId,
-      simulateOutcome: input.simulateOutcome,
-    });
+    deliveryResult = await prepared.dispatch();
   } catch (err) {
     const failAt = new Date().toISOString();
     const errMsg = redactEmailText(err instanceof Error ? err.message : String(err));
+    const delivery = await db.prepare(`SELECT status FROM email_deliveries WHERE id=? AND workspace_id=?`)
+      .bind(prepared.deliveryId, input.workspaceId).first<{status: EmailDeliveryStatus}>().catch(() => null);
+    // Only a durable SENT/FAILED receipt is conclusive. A queued or missing receipt
+    // after dispatch started may have reached the provider and must not be retried.
+    const recoveredStatus = delivery?.status === 'SENT' ? 'SENT' : delivery?.status === 'FAILED' ? 'FAILED' : 'UNCERTAIN';
     await db
       .prepare(
         `UPDATE review_requests
-         SET status = 'FAILED', uncertain_reconciliation_needed = 0,
-             attempt_count = attempt_count + 1, last_error = ?, updated_at = ?
-         WHERE workspace_id = ? AND job_id = ? AND status = 'PENDING'`
+         SET status = ?, uncertain_reconciliation_needed = ?,
+             attempt_count = attempt_count + 1, last_error = ?, sent_at = CASE WHEN ?='SENT' THEN ? ELSE sent_at END, updated_at = ?
+         WHERE workspace_id = ? AND job_id = ? AND status = 'PENDING' AND delivery_id = ?`
       )
-      .bind(errMsg, failAt, input.workspaceId, input.jobId)
+      .bind(recoveredStatus, recoveredStatus === 'UNCERTAIN' ? 1 : 0, errMsg, recoveredStatus, failAt, failAt, input.workspaceId, input.jobId, prepared.deliveryId)
       .run()
       .catch(() => undefined);
     throw err;
@@ -1724,26 +1792,39 @@ export async function reconcileReviewRequestStatus(
   }
 
   const now = new Date().toISOString();
-  const reconcileRes = await db
-    .prepare(
-      `UPDATE review_requests
+  const transport = await getWorkspaceTransportStatus(db, workspaceId, env);
+  const auditId = `ema_${crypto.randomUUID()}`;
+  // Bind the exact observed delivery and commit the review, receipt and audit
+  // together. A conclusive receipt cannot be overwritten by an attestation
+  // with the opposite outcome.
+  const [auditRes, reconcileRes] = await db.batch([
+    db.prepare(`INSERT INTO email_delivery_audit_events
+      (id,workspace_id,delivery_id,event_type,transport_mode,actor_user_id,request_id,details_json,created_at)
+      SELECT ?,?,?, 'REVIEW_RECONCILED',?,?,?,?,? WHERE EXISTS
+      (SELECT 1 FROM review_requests r WHERE r.workspace_id=? AND r.job_id=? AND r.status='UNCERTAIN'
+        AND r.delivery_id IS ? AND (r.delivery_id IS NULL OR EXISTS
+          (SELECT 1 FROM email_deliveries d WHERE d.id=r.delivery_id AND d.workspace_id=r.workspace_id
+            AND d.category='REVIEW_REQUEST' AND d.job_id=r.job_id AND d.status IN ('QUEUED','UNCERTAIN', ?))))`)
+      .bind(auditId,workspaceId,existing.delivery_id,transport.mode,actorUserId,requestId,
+        JSON.stringify(redactEmailAuditDetails({job_id:jobId,reconciled_to:outcome})),now,
+        workspaceId,jobId,existing.delivery_id,outcome),
+    db.prepare(`UPDATE review_requests
        SET status = ?, uncertain_reconciliation_needed = 0,
            reconciled_by_user_id = ?, reconciled_at = ?,
            sent_at = COALESCE(?, sent_at), updated_at = ?
-       WHERE workspace_id = ? AND job_id = ? AND status = 'UNCERTAIN'`
-    )
-    .bind(
-      outcome,
-      actorUserId,
-      now,
-      outcome === 'SENT' ? now : null,
-      now,
-      workspaceId,
-      jobId
-    )
-    .run();
+       WHERE workspace_id = ? AND job_id = ? AND status = 'UNCERTAIN' AND delivery_id IS ?
+         AND EXISTS (SELECT 1 FROM email_delivery_audit_events WHERE id=?)
+         AND (delivery_id IS NULL OR EXISTS (SELECT 1 FROM email_deliveries d
+           WHERE d.id=review_requests.delivery_id AND d.workspace_id=review_requests.workspace_id
+             AND d.category='REVIEW_REQUEST' AND d.job_id=review_requests.job_id
+             AND d.status IN ('QUEUED','UNCERTAIN', ?)))`)
+      .bind(outcome,actorUserId,now,outcome === 'SENT' ? now : null,now,workspaceId,jobId,existing.delivery_id,auditId,outcome),
+    db.prepare(`UPDATE email_deliveries SET status=?, sent_at=COALESCE(?, sent_at), updated_at=?
+      WHERE id=? AND workspace_id=? AND status IN ('QUEUED','UNCERTAIN', ?) AND changes()=1`)
+      .bind(outcome,outcome === 'SENT' ? now : null,now,existing.delivery_id,workspaceId,outcome),
+  ]);
 
-  if ((reconcileRes.meta?.changes ?? 0) !== 1) {
+  if ((auditRes.meta?.changes ?? 0) !== 1 || (reconcileRes.meta?.changes ?? 0) !== 1) {
     const latest = await db
       .prepare(`SELECT status FROM review_requests WHERE workspace_id = ? AND job_id = ?`)
       .bind(workspaceId, jobId)
@@ -1754,29 +1835,6 @@ export async function reconcileReviewRequestStatus(
       message: `Only UNCERTAIN review requests can be reconciled (current: ${latest?.status ?? 'UNKNOWN'}).`,
     };
   }
-
-  if (existing.delivery_id) {
-    await db
-      .prepare(
-        `UPDATE email_deliveries
-         SET status = ?, sent_at = COALESCE(?, sent_at), updated_at = ?
-         WHERE id = ? AND workspace_id = ?`
-      )
-      .bind(outcome, outcome === 'SENT' ? now : null, now, existing.delivery_id, workspaceId)
-      .run();
-  }
-
-  const transport = await getWorkspaceTransportStatus(db, workspaceId, env);
-  await writeAuditEvent(db, {
-    workspaceId,
-    deliveryId: existing.delivery_id,
-    eventType: 'REVIEW_RECONCILED',
-    transportMode: transport.mode,
-    actorUserId,
-    requestId,
-    details: { job_id: jobId, reconciled_to: outcome },
-    now,
-  });
 
   const updated = await db
     .prepare(`SELECT * FROM review_requests WHERE workspace_id = ? AND job_id = ?`)

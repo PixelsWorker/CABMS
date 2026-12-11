@@ -41,6 +41,7 @@ import { handleCustomers } from './workers/routes/customers.ts';
 import { handleQuotations, handlePublicQuotationToken } from './workers/routes/quotations.ts';
 import { handleEnquiries, handlePublicEnquiryIntake } from './workers/routes/enquiries.ts';
 import { sendEmail, type EmailEnv } from './services/emailService.ts';
+import { cleanStagedEvidence } from './modules/compliance/stagedEvidenceCleanup.ts';
 
 export function createWorker(authentication: AuthenticationService = productionAuthenticationService, communicationClock = Date.now) {
   return {
@@ -246,6 +247,7 @@ export function createWorker(authentication: AuthenticationService = productionA
       const quotesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/quotations(?:\/([^/]+)(?:\/(send|resend|recover-link|dispatch-recovery|reconcile-dispatch|accept|refuse|revoke|revise|follow-ups\/(?:dispatch|reconcile)))?)?$/.exec(pathname);
       if (quotesMatch) {
         return addCors(await handleQuotations(request, env, quotesMatch[1], quotesMatch[2], quotesMatch[3], requestId, authentication, {
+          fencedDispatcher: true,
           emailDispatcher: async req => {
             const res = await sendEmail(env.DB, env as unknown as EmailEnv, {
               workspaceId: req.workspaceId,
@@ -255,6 +257,7 @@ export function createWorker(authentication: AuthenticationService = productionA
               bodyText: req.textBody,
               bodyHtml: req.htmlBody ?? null,
               requestId,
+              beforeProviderDispatch: req.beginDispatch,
             });
             const quoteDispatchStatus =
               res.delivery.status === 'FAILED'
@@ -305,6 +308,14 @@ export function createWorker(authentication: AuthenticationService = productionA
       });
       return addCors(internalErrorResponse('Unexpected server error', requestId), env);
     }
+  },
+  async scheduled(_controller:{scheduledTime:number;cron:string},env:Env,context:{waitUntil(promise:Promise<unknown>):void}):Promise<void> {
+    const store=env.PRIVATE_EVIDENCE;
+    if(!store?.list)return;
+    context.waitUntil(cleanStagedEvidence(env.DB,store as NonNullable<typeof store> & {list:NonNullable<typeof store.list>}).catch(error=>{
+      // Keep the scheduled invocation retryable. Do not log object keys or user data.
+      console.error('STAGED_EVIDENCE_CLEANUP_FAILED',error instanceof Error?error.message:'unknown');
+    }));
   },
   };
 }

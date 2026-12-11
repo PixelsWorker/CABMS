@@ -32,7 +32,7 @@ import {
   type EmailDeliveryStatus,
   type EmailEnv,
 } from '../../services/emailService.ts';
-import { communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
+import { communicationStorageReady, prepareCommunication, invalidCommunicationField } from '../../modules/communications/operations.ts';
 import { currentMembership } from './complianceJobs.ts';
 
 const VALID_CATEGORIES = new Set<EmailCategory>([
@@ -158,18 +158,30 @@ export async function handleCommunications(
       (version as number) < 0 || Object.keys(body ?? {}).some(key => !['kind','enabled','template_revision_id','expected_version'].includes(key))) {
       return validationErrorResponse('Invalid communications policy.', [], requestId);
     }
+    if (enabled) {
+      const selected = await env.DB.prepare(`SELECT r.content FROM template_revisions r JOIN document_templates t ON t.id=r.template_id
+        WHERE r.id=? AND r.status='PUBLISHED' AND t.status='ACTIVE' AND t.template_type='EMAIL_COVER' AND t.workspace_id=?
+          AND ${currentMembership}`).bind(template, workspaceId, ...who).first<{content:string}>();
+      if (!selected) return problem('Policy changed or the revision is unavailable in this workspace.');
+      const invalid = invalidCommunicationField(kind, selected.content);
+      if (invalid) return validationErrorResponse(`Unsupported communication template field: ${invalid}`, [{pointer:'/template_revision_id',code:'UNSUPPORTED_FIELD',message:`Unsupported field: ${invalid}`}], requestId);
+    }
     const result = await env.DB.prepare(`INSERT INTO communication_policies
       (workspace_id,kind,enabled,delay_seconds,timezone,template_revision_id,updated_by,updated_at_ms)
       SELECT ?,?,?,?,?,?,?,? WHERE ${currentMembership}
         AND ((?=0 AND NOT EXISTS(SELECT 1 FROM communication_policies WHERE workspace_id=? AND kind=?))
           OR EXISTS (SELECT 1 FROM communication_policies WHERE workspace_id=? AND kind=? AND version=?))
-        AND EXISTS (SELECT 1 FROM template_revisions r JOIN document_templates t ON t.id=r.template_id
-          WHERE r.id=? AND r.status='PUBLISHED' AND t.status='ACTIVE' AND t.template_type='EMAIL_COVER' AND t.workspace_id=?)
+        AND ((?=0 AND EXISTS (SELECT 1 FROM communication_policies p WHERE p.workspace_id=? AND p.kind=?
+          AND p.template_revision_id=? AND p.version=?)) OR EXISTS
+          (SELECT 1 FROM template_revisions r JOIN document_templates t ON t.id=r.template_id
+          WHERE r.id=? AND r.status='PUBLISHED' AND t.status='ACTIVE' AND t.template_type='EMAIL_COVER' AND t.workspace_id=?))
       ON CONFLICT(workspace_id,kind) DO UPDATE SET enabled=excluded.enabled,template_revision_id=excluded.template_revision_id,
-        updated_by=excluded.updated_by,updated_at_ms=excluded.updated_at_ms,version=communication_policies.version+1`)
+        updated_by=CASE WHEN communication_policies.enabled<>excluded.enabled OR communication_policies.template_revision_id<>excluded.template_revision_id THEN excluded.updated_by ELSE communication_policies.updated_by END,
+        updated_at_ms=CASE WHEN communication_policies.enabled<>excluded.enabled OR communication_policies.template_revision_id<>excluded.template_revision_id THEN excluded.updated_at_ms ELSE communication_policies.updated_at_ms END,
+        version=communication_policies.version+CASE WHEN communication_policies.enabled<>excluded.enabled OR communication_policies.template_revision_id<>excluded.template_revision_id THEN 1 ELSE 0 END`)
       .bind(workspaceId, kind, Number(enabled), kind === 'REVIEW' ? 3600 : kind === 'REMINDER' ? 86400 : null,
         'Australia/Brisbane', template, auth.userId, clock(), ...who,
-        version, workspaceId, kind, workspaceId, kind, version, template, workspaceId).run();
+        version, workspaceId, kind, workspaceId, kind, version, Number(enabled), workspaceId, kind, template, version, template, workspaceId).run();
     return result.meta.changes === 1 ? jsonResponse({ saved: true }, 200, requestId)
       : problem('Policy changed or the revision is unavailable in this workspace.');
   }
@@ -191,7 +203,7 @@ export async function handleCommunications(
       : problem('The certificate operation already exists or the source is no longer eligible.');
   }
 
-  if (managed && method === 'POST' && /^reviews(?:\/|$)/.test(normalizedSub)) {
+  if (managed && method === 'POST' && /^reviews(?:\/|$)/.test(normalizedSub) && !/^reviews\/[^/]+\/reconcile$/.test(normalizedSub)) {
     return problem('Reviews use the persisted completion workflow. Historical entries are available for inspection.');
   }
 
@@ -474,6 +486,39 @@ export async function handleCommunications(
         [{ pointer: '/outcome', code: 'INVALID_ENUM', message: 'outcome must be SENT or FAILED' }],
         requestId
       );
+    }
+
+    if (managed) {
+      // The legacy row may predate migration 0027. Require an administrator's
+      // evidence and keep the review, linked receipt and audit atomic.
+      if (!canConfigure) return accessDeniedResponse('Administrator permission required to reconcile a historical review.', requestId);
+      const evidence = typeof body?.evidence_reference === 'string' ? body.evidence_reference.trim() : '';
+      if (!/^[A-Za-z0-9._:/-]{1,200}$/.test(evidence) || Object.keys(body ?? {}).some(key => key !== 'outcome' && key !== 'evidence_reference')) {
+        return validationErrorResponse('A valid evidence_reference is required.', [{pointer:'/evidence_reference',code:'INVALID',message:'Provide a non-sensitive evidence reference.'}], requestId);
+      }
+      const now = new Date(clock()).toISOString();
+      const transport = await emailService.getWorkspaceTransportStatus(env.DB, workspaceId, emailEnv);
+      const auditId = `ema_${crypto.randomUUID()}`;
+      const [updated] = await env.DB.batch([
+        env.DB.prepare(`UPDATE review_requests SET status=?, uncertain_reconciliation_needed=0, reconciled_by_user_id=?, reconciled_at=?,
+          sent_at=CASE WHEN ?='SENT' THEN COALESCE(sent_at,?) ELSE sent_at END, updated_at=?
+          WHERE workspace_id=? AND job_id=? AND status='UNCERTAIN' AND ${currentMembership}
+          AND (delivery_id IS NULL OR EXISTS (SELECT 1 FROM email_deliveries d WHERE d.id=review_requests.delivery_id
+            AND d.workspace_id=review_requests.workspace_id AND d.job_id=review_requests.job_id AND d.category='REVIEW_REQUEST'
+            AND d.status IN ('QUEUED','UNCERTAIN',?)))`)
+          .bind(outcome,auth.userId,now,outcome,now,now,workspaceId,jobId,...who,outcome),
+        env.DB.prepare(`INSERT INTO email_delivery_audit_events(id,workspace_id,delivery_id,event_type,transport_mode,actor_user_id,request_id,details_json,created_at)
+          SELECT ?,workspace_id,delivery_id,'REVIEW_RECONCILED',?,?,?, ?,? FROM review_requests
+          WHERE workspace_id=? AND job_id=? AND status=? AND reconciled_by_user_id=? AND reconciled_at=? AND changes()=1`)
+          .bind(auditId,transport.mode,auth.userId,requestId,JSON.stringify({job_id:jobId,reconciled_to:outcome,evidence_reference:evidence}),now,workspaceId,jobId,outcome,auth.userId,now),
+        env.DB.prepare(`UPDATE email_deliveries SET status=?,sent_at=CASE WHEN ?='SENT' THEN COALESCE(sent_at,?) ELSE sent_at END,updated_at=?
+          WHERE workspace_id=? AND id=(SELECT delivery_id FROM review_requests WHERE workspace_id=? AND job_id=?)
+          AND EXISTS (SELECT 1 FROM email_delivery_audit_events WHERE id=?)`)
+          .bind(outcome,outcome,now,now,workspaceId,workspaceId,jobId,auditId),
+      ]);
+      if (updated.meta.changes !== 1) return problem('Historical review, receipt, or permission changed; reload before reconciling.');
+      const review = await env.DB.prepare('SELECT * FROM review_requests WHERE workspace_id=? AND job_id=?').bind(workspaceId,jobId).first();
+      return jsonResponse({ok:true,review_request:review},200,requestId);
     }
 
     const res = await emailService.reconcileReviewRequestStatus(

@@ -7,7 +7,7 @@
  * explicitly labeled as Sandbox / Synthetic.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useCabms } from '../context/CabmsContext.tsx';
 import { useG01Session } from '../context/G01Session.tsx';
 import { buildApiUrl } from '../services/g01Client.ts';
@@ -31,6 +31,7 @@ import type { BrandId, Customer } from '../types/cabms.ts';
 import { checkCustomerDuplicate } from '../utils/cabmsLogic.ts';
 
 interface ApiCustomerRecord {
+  version: number;
   id: string;
   workspace_id: string;
   myob_customer_id: string;
@@ -52,6 +53,7 @@ interface ApiCustomerRecord {
 function mapApiCustomer(row: ApiCustomerRecord): Customer {
   return {
     id: row.id,
+    version: row.version,
     myobCustomerId: row.myob_customer_id,
     name: row.name,
     contactPerson: row.contact_person,
@@ -131,10 +133,24 @@ export const CustomersView: React.FC = () => {
     field?: string;
   }>({ isOpen: false });
 
+  const customerLoadGeneration = useRef(0);
+  const customerLoadMounted = useRef(true);
+  const customerLoadScope = JSON.stringify([workspaceId, session?.profile?.user.id, searchQuery, filterBrand]);
+  const currentCustomerLoadScope = useRef(customerLoadScope);
+  currentCustomerLoadScope.current = customerLoadScope;
+  useEffect(() => {
+    customerLoadMounted.current = true;
+    return () => { customerLoadMounted.current = false; customerLoadGeneration.current++; };
+  }, []);
+
   const loadCustomersFromApi = useCallback(async () => {
     if (!isPersistentMode || !session) return;
+    if (!customerLoadMounted.current || currentCustomerLoadScope.current !== customerLoadScope) return;
+    const generation = ++customerLoadGeneration.current;
+    const isCurrent = () => customerLoadMounted.current && generation === customerLoadGeneration.current && currentCustomerLoadScope.current === customerLoadScope;
     setApiLoading(true);
     setApiError(null);
+    setApiCustomers(null);
     try {
       const token = await session.token();
       const params = new URLSearchParams();
@@ -153,13 +169,13 @@ export const CustomersView: React.FC = () => {
         throw new Error(problem.detail || `Failed to load customers (HTTP ${res.status})`);
       }
       const data = (await res.json()) as { customers: ApiCustomerRecord[] };
-      setApiCustomers(data.customers.map(mapApiCustomer));
+      if (isCurrent()) setApiCustomers(data.customers.map(mapApiCustomer));
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : 'Unable to load persisted customers');
+      if (isCurrent()) setApiError(err instanceof Error ? err.message : 'Unable to load persisted customers');
     } finally {
-      setApiLoading(false);
+      if (isCurrent()) setApiLoading(false);
     }
-  }, [isPersistentMode, session, workspaceId, searchQuery, filterBrand]);
+  }, [isPersistentMode, session, workspaceId, searchQuery, filterBrand, customerLoadScope]);
 
   useEffect(() => {
     if (isPersistentMode) {
@@ -168,7 +184,7 @@ export const CustomersView: React.FC = () => {
   }, [isPersistentMode, loadCustomersFromApi]);
 
   const customers = useMemo(() => {
-    const base = isPersistentMode && apiCustomers !== null ? apiCustomers : contextCustomers;
+    const base = isPersistentMode ? apiCustomers ?? [] : contextCustomers;
     if (isPersistentMode) return base;
     return base.map(c => (localEdits[c.id] ? { ...c, ...localEdits[c.id] } : c));
   }, [isPersistentMode, apiCustomers, contextCustomers, localEdits]);
@@ -390,6 +406,7 @@ export const CustomersView: React.FC = () => {
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({
+                expected_version: editingCustomer.version,
                 name: editName.trim(),
                 contact_person: (editContact || editName).trim(),
                 email: editEmail.trim(),

@@ -232,6 +232,7 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
         customer_name: 'Alice Nguyen',
         email: 'alice@example.com',
         phone: '0400000000',
+        site_address: '10 Solar Ave, Brisbane',
         service_requested: 'Solar battery quote',
       }),
     }),
@@ -553,7 +554,7 @@ test('enquiry writes roll back when their transition audit cannot be stored', as
     headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'atomic-audit-fixture' },
     body: JSON.stringify({
       workspace_id: 'solarcell', customer_name: 'Atomic fixture lead', email: 'atomic@example.invalid',
-      phone: '0410000111', service_requested: 'Synthetic service',
+      phone: '0410000111', site_address: '17 Audit Street', service_requested: 'Synthetic service',
     }),
   }), env, 'req_atomic_intake');
   const rejectAudit = (event: string) => db.exec(`CREATE TRIGGER reject_audit BEFORE INSERT ON website_enquiry_audit_events
@@ -978,6 +979,10 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
       const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
       btn.click();
     });
+    const addressInput = container.querySelector<HTMLInputElement>('input[aria-label="Conversion site address"]')!;
+    assert.ok(addressInput, 'a missing site address is requested before conversion');
+    assert.equal(confirmButton().disabled, true);
+    await act(async () => { setVal(addressInput, '17 Fixture Street'); });
     await waitForReact(() => {
       assert.equal(requestedUrls.filter(url => url.endsWith('/customers')).length, previousCustomerLookups + 1);
       assert.equal(confirmButton().disabled, false, 'new-customer conversion must not wait for the optional directory lookup');
@@ -1154,4 +1159,43 @@ test('public enquiry intake rejects oversized request bodies with 413', async t 
     'req_oversized'
   );
   assert.equal(res.status, 413);
+});
+
+test('enquiry deduplication preserves distinct site addresses and same-key replay', async t => {
+ const db=await setupEnquiriesDb();t.after(()=>db.getSqliteHandle().close());const env:EnquiriesEnv={DB:db,ENVIRONMENT:'test',ENQUIRY_INTAKE_TOKEN:'fixture-secret'};
+ const payload={source_website:'solarcell.com.au',customer_name:'Synthetic Person',email:'unique-enquiry@example.invalid',phone:'0411222333',service_requested:'Synthetic service'};
+ const submit=(key:string,site:string)=>handlePublicEnquiryIntake(new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','X-Enquiry-Intake-Token':'fixture-secret','Idempotency-Key':key},body:JSON.stringify({...payload,site_address:site})}),env,`req-${key}`,async()=>({status:'SENT',messageId:'synthetic'}));
+ const first=await submit('site-a','10 Solar Street'),second=await submit('site-b','20 Solar Street');assert.equal(first.status,201);assert.equal(second.status,201,'a different site must not be coalesced');
+ const a=await first.json() as {enquiry:{id:string}},b=await second.json() as {enquiry:{id:string}};assert.notEqual(a.enquiry.id,b.enquiry.id);const replay=await submit('site-b','20 Solar Street');assert.equal(replay.status,200);assert.equal((await replay.json() as {enquiry:{id:string}}).enquiry.id,b.enquiry.id);
+});
+
+test('enquiry intake does not preselect an ambiguous customer match', async t => {
+ const db=await setupEnquiriesDb();t.after(()=>db.getSqliteHandle().close());const env:EnquiriesEnv={DB:db,ENVIRONMENT:'test',ENQUIRY_INTAKE_TOKEN:'fixture-secret'};
+ for(const [id,email,phone] of [['AMB-A','match-a@example.invalid','0400111111'],['AMB-B','match-b@example.invalid','0400222222']]) await db.prepare(`INSERT INTO customers(id,workspace_id,myob_customer_id,name,contact_person,email,phone,billing_address,sync_status,created_at,updated_at) VALUES(?,'solarcell',?,'Fixture','Fixture',?,?, 'Fixture','SYNCED','2026','2026')`).bind(id,`myob-${id}`,email,phone).run();
+ const req=new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','X-Enquiry-Intake-Token':'fixture-secret'},body:JSON.stringify({source_website:'solarcell.com.au',customer_name:'Ambiguous Fixture',email:'match-a@example.invalid',phone:'0400222222',site_address:'Fixture road',service_requested:'Synthetic service'})});
+ const res=await handlePublicEnquiryIntake(req,env,'req-ambiguous',async()=>({status:'SENT',messageId:'synthetic'}));assert.equal(res.status,201);const body=await res.json() as {enquiry:{id:string}};assert.equal(await db.prepare('SELECT matched_customer_id FROM website_enquiries WHERE id=?').bind(body.enquiry.id).first('matched_customer_id'),null);
+});
+
+test('expired enquiry claim before dispatch recovers and old caller cannot send', async t => {
+ const db=await setupEnquiriesDb(); t.after(()=>db.getSqliteHandle().close());
+ let release!:()=>void, notify!:()=>void;const held=new Promise<void>(r=>release=r), claimed=new Promise<void>(r=>notify=r);let intercepted=false,calls=0;
+ const wrapper=new Proxy(db,{get(target,key,receiver){if(key==='batch')return async (statements:any[])=>{const result=await target.batch(statements);if(!intercepted && /SET state = 'CLAIMED', claim_id/.test(statements[0]?.query??'')){intercepted=true;notify();await held;}return result};const x=Reflect.get(target,key,receiver);return typeof x==='function'?x.bind(target):x;}});
+ const makeReq=()=>new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'before-dispatch'},body:JSON.stringify({workspace_id:'solarcell',customer_name:'Recovery Fixture',email:'recovery@example.invalid',phone:'0400222299',service_requested:'Recovery fixture'})});
+ const hook=async()=>{calls++;return {status:'SENT' as const,messageId:'synthetic'}};
+ const first=handlePublicEnquiryIntake(makeReq(),{DB:wrapper,ENVIRONMENT:'test'},'held-before-dispatch',hook);
+ try {await claimed;await db.prepare("UPDATE website_enquiry_acknowledgement_operations SET claimed_at='2020-01-01T00:00:00Z' WHERE state='CLAIMED'").run();
+ const second=await handlePublicEnquiryIntake(makeReq(),{DB:db,ENVIRONMENT:'test'},'recovered-before-dispatch',hook);
+ assert.equal(second.status,200); assert.equal(await db.prepare("SELECT state FROM website_enquiry_acknowledgement_operations WHERE enquiry_id=?").bind((await second.json()).enquiry.id).first('state'),'SENT');assert.equal(calls,1);
+ } finally {release();await first;}
+ assert.equal(calls,1,'the superseded request may not dispatch after the claim is reclaimed');
+});
+
+test('conversion requires a real address and snapshots a supplied address', async t=>{
+ const db=await setupEnquiriesDb();t.after(()=>db.getSqliteHandle().close());await seedActivePublishedJobType(db,{workspaceId:'solarcell',jobTypeId:'jt_address',name:'Address Test'});
+ const fixture=await createFirebaseFixture();const auth=createAuthenticationService(fixture.transport);const token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);const env:EnquiriesEnv={DB:db,ENVIRONMENT:'test',FIREBASE_PROJECT_ID:'cabms-test'};
+ const intake=await handlePublicEnquiryIntake(new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace_id:'solarcell',customer_name:'Address Fixture',email:'address-test@example.invalid',phone:'0400123000',service_requested:'Address fixture'})}),env,'address-intake',async()=>({status:'SENT'}));
+ const id=(await intake.json()).enquiry.id; const convert=(site_address?:unknown)=>handleEnquiries(new Request(`http://localhost/api/v1/workspaces/solarcell/website-enquiries/${id}/convert`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({customer_mode:'new',job_type_id:'jt_address',...(site_address===undefined?{}:{site_address})})}),env,'solarcell',id,'convert','address-convert',auth);
+ for(const value of [undefined,'  ',123]){assert.equal((await convert(value)).status,422);assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM customers WHERE email=?').bind('address-test@example.invalid').first('n'),0);}
+ const ok=await convert('  17 Sample Street, Brisbane  ');assert.equal(ok.status,201);const result=await ok.json();
+ assert.equal(await db.prepare('SELECT site_address FROM compliance_jobs WHERE id=?').bind(result.job_id).first('site_address'),'17 Sample Street, Brisbane');
 });

@@ -312,7 +312,7 @@ export async function handleTemplatesRoute(
       return validationErrorResponse('Name, templateType, and content are required', [], requestId);
     }
     const opts = parseDraftOptions(input);
-    if (opts.rawMappingStatus !== undefined && !VALID_MAPPING_STATUSES.includes(String(opts.rawMappingStatus) as MappingStatusValue)) {
+    if (opts.rawMappingStatus !== undefined && (typeof opts.rawMappingStatus !== 'string' || !VALID_MAPPING_STATUSES.includes(opts.rawMappingStatus as MappingStatusValue))) {
       return validationErrorResponse('Invalid mappingStatus', [], requestId);
     }
     if (opts.output !== undefined) {
@@ -357,7 +357,7 @@ export async function handleTemplatesRoute(
     if (input.content !== undefined && (typeof input.content !== 'string' || !input.content.trim() || input.content.length > 100000)) {
       return validationErrorResponse('Content must be a non-empty string of at most 100000 characters', [], requestId);
     }
-    if (opts.rawMappingStatus !== undefined && !VALID_MAPPING_STATUSES.includes(String(opts.rawMappingStatus) as MappingStatusValue)) {
+    if (opts.rawMappingStatus !== undefined && (typeof opts.rawMappingStatus !== 'string' || !VALID_MAPPING_STATUSES.includes(opts.rawMappingStatus as MappingStatusValue))) {
       return validationErrorResponse('Invalid mappingStatus', [], requestId);
     }
     if (opts.output !== undefined) {
@@ -425,6 +425,7 @@ export async function handleTemplatesRoute(
       return validationErrorResponse('Content is required and must be at most 100000 characters', [], requestId);
     }
     const created = await createTemplateRevisionDraft(env.DB, workspace, auth, templateId, draftContent, {
+      firstSaveBaseRevisionId: tpl.current_revision_id ?? null,
       sampleFileName: opts.sampleFileName,
       mappingStatus: opts.mappingStatus,
       output: opts.output,
@@ -456,7 +457,7 @@ export async function handleTemplatesRoute(
       return validationErrorResponse('Content must not exceed 100000 characters', [], requestId);
     }
     const opts = parseDraftOptions(input);
-    if (opts.rawMappingStatus !== undefined && !VALID_MAPPING_STATUSES.includes(String(opts.rawMappingStatus) as MappingStatusValue)) {
+    if (opts.rawMappingStatus !== undefined && (typeof opts.rawMappingStatus !== 'string' || !VALID_MAPPING_STATUSES.includes(opts.rawMappingStatus as MappingStatusValue))) {
       return validationErrorResponse('Invalid mappingStatus', [], requestId);
     }
     if (opts.output !== undefined) {
@@ -483,7 +484,7 @@ export async function handleTemplatesRoute(
     const body = input as Record<string, any>;
     if (!input || typeof input !== 'object' || Array.isArray(input) || typeof body.content !== 'string' || !body.content.trim() || body.content.length > 100000) return validationErrorResponse('Content is required and must be at most 100000 characters',[],requestId);
     const opts = parseDraftOptions(body);
-    if (opts.rawMappingStatus !== undefined && !VALID_MAPPING_STATUSES.includes(String(opts.rawMappingStatus) as MappingStatusValue)) {
+    if (opts.rawMappingStatus !== undefined && (typeof opts.rawMappingStatus !== 'string' || !VALID_MAPPING_STATUSES.includes(opts.rawMappingStatus as MappingStatusValue))) {
       return validationErrorResponse('Invalid mappingStatus', [], requestId);
     }
     if (opts.output !== undefined) {

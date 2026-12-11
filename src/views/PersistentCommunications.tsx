@@ -133,7 +133,7 @@ function CommunicationsPanel({ session, workspace, history, historyError, histor
         event.preventDefault();
         if (draftIsStale) return;
         void save('policy', { kind: tab, enabled, template_revision_id: template, expected_version: version },
-          { kind: tab, enabled: Number(enabled), template_revision_id: template, version: version + 1,
+          { kind: tab, enabled: Number(enabled), template_revision_id: template, version: version + (policy && policy.enabled === Number(enabled) && policy.template_revision_id === template ? 0 : 1),
             timezone: policy?.timezone ?? 'Australia/Brisbane' });
       }}>
         <label className="text-sm">Published template <select className="cabms-input ml-1" value={template} disabled={busy} onChange={e => edit(tab, { template: e.target.value })}>

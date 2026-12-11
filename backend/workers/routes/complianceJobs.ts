@@ -5,6 +5,7 @@ import { applicableFormAnswers } from '../../../contracts/applicableFormAnswers.
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
 import { approvedMembership } from '../privilegedApproval.ts';
 import { complianceProblem, complianceStorageProblem } from '../../modules/compliance/problems.ts';
+import { detectPhotoMediaType, photoDigest } from '../../modules/compliance/photoEvidence.ts';
 import { cancelQueuedReminders, communicationStorageReady } from '../../modules/communications/operations.ts';
 
 export const currentMembership = `EXISTS (
@@ -271,20 +272,30 @@ export async function handleComplianceJobs(
           "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='compliance_evidence_guard'"
         ).first<{ sql: string | null }>();
         if (carryForwardTrigger?.sql?.includes('DISTINCT')) {
-          const priorEv = await env.DB.prepare(`SELECT e.id,e.byte_length,e.digest,e.storage_key,coalesce(u.media_type,'image/jpeg') AS media_type
+          const priorEv = await env.DB.prepare(`SELECT e.id,e.byte_length,e.digest,e.storage_key,u.media_type
             FROM compliance_evidence e
             LEFT JOIN compliance_uploads u ON u.id=e.id AND u.workspace_id=e.workspace_id AND u.job_id=e.job_id AND u.occurrence_key=e.occurrence_key
             JOIN compliance_receipts r ON r.operation_id=e.operation_id
             WHERE e.workspace_id=? AND e.job_id=? AND e.occurrence_key=? AND e.answer_version=?`)
-            .bind(workspace,id,occurrence_key,expected_answer_version).all<{id:string;byte_length:number;digest:string;storage_key:string;media_type:string}>();
+            .bind(workspace,id,occurrence_key,expected_answer_version).all<{id:string;byte_length:number;digest:string;storage_key:string;media_type:string|null}>();
           for (const pe of priorEv.results) {
             const newEvId = crypto.randomUUID();
+            let mediaType=pe.media_type;
+            if(!mediaType){
+              const limit=await env.DB.prepare('SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id=?').bind(workspace).first<{max_bytes:number}>();
+              const object=await env.PRIVATE_EVIDENCE?.get(pe.storage_key);
+              if(!limit||!object)throw new Error('Legacy evidence media could not be verified');
+              const bytes=new Uint8Array(await object.arrayBuffer());
+              if(bytes.byteLength!==pe.byte_length||await photoDigest(bytes)!==pe.digest)throw new Error('Legacy evidence integrity check failed');
+              mediaType=detectPhotoMediaType(bytes,limit.max_bytes);
+              if(!mediaType)throw new Error('Legacy evidence media is not a supported validated image');
+            }
             carryWrites.push(
-              env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
-                VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(newEvId,workspace,id,occurrence_key,auth.userId,version,next,pe.media_type,pe.byte_length,pe.digest),
               env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
                 VALUES(?,?,?,'EVIDENCE',?,?,?)`).bind(newEvId,workspace,auth.userId,id,version,pe.digest),
-              env.DB.prepare('INSERT INTO compliance_evidence VALUES(?,?,?,?,?,?,?,?,?)').bind(newEvId,workspace,id,occurrence_key,next,pe.byte_length,pe.digest,pe.storage_key,newEvId)
+              env.DB.prepare('INSERT INTO compliance_evidence VALUES(?,?,?,?,?,?,?,?,?)').bind(newEvId,workspace,id,occurrence_key,next,pe.byte_length,pe.digest,pe.storage_key,newEvId),
+              env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
+                VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(newEvId,workspace,id,occurrence_key,auth.userId,version,next,mediaType,pe.byte_length,pe.digest)
             );
           }
         }

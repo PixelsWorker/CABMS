@@ -4,6 +4,32 @@ import { isValidEmailAddress, prepareEmailDelivery } from '../../services/emailS
 import { approvedMembership } from '../../workers/privilegedApproval.ts';
 
 export type CommunicationKind = 'REVIEW' | 'REMINDER' | 'CERTIFICATE';
+
+// Validate the template before substitution so literal braces in customer data
+// are never mistaken for unresolved template syntax.
+const availableCommunicationFields: Record<CommunicationKind, readonly string[]> = {
+  REVIEW: ['customer_name', 'job_title', 'review_url'],
+  REMINDER: ['customer_name', 'job_title', 'review_url', 'visit_start'],
+  CERTIFICATE: ['customer_name', 'job_title', 'review_url', 'artifact_reference'],
+};
+export function invalidCommunicationField(kind: CommunicationKind, content: string): string | null {
+  if (!content.trim()) return 'content';
+  let cursor = 0;
+  const tokens = /\{\{([^{}]*)\}\}/g;
+  for (const match of content.matchAll(tokens)) {
+    const preceding = content.slice(cursor, match.index);
+    if (preceding.includes('{{') || preceding.includes('}}')) return 'template syntax';
+    const field = match[1].trim();
+    if (!availableCommunicationFields[kind].includes(field)) return field || 'template syntax';
+    cursor = match.index! + match[0].length;
+  }
+  const rest = content.slice(cursor);
+  return rest.includes('{{') || rest.includes('}}') ? 'template syntax' : null;
+}
+export function renderCommunicationTemplate(kind: CommunicationKind, content: string, values: Record<string, string>): string | null {
+  if (invalidCommunicationField(kind, content)) return null;
+  return content.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (_token, key: string) => values[key] ?? '');
+}
 type Outcome = 'SENT' | 'FAILED' | 'UNCERTAIN';
 export interface SyntheticCommunications {
   now(): number;
@@ -114,8 +140,8 @@ export async function prepareCommunication(
     customer_name: contact.name, job_title: contact.title, visit_start: visit?.startsAt ?? '',
     review_url: 'https://cabms-fixture.invalid/review', artifact_reference: artifact?.artifact_id ?? '',
   };
-  const body = policy.content.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (token, key: string) => values[key] ?? token);
-  if (/\{\{|\}\}/.test(body) || !body.trim()) return null;
+  const body = renderCommunicationTemplate(kind, policy.content, values);
+  if (body === null || !body.trim()) return null;
   const escape = (text: string) => text.replace(/[&<>"']/g, char =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
   const frozen = JSON.stringify({

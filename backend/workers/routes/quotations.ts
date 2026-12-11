@@ -36,6 +36,7 @@ import {
 } from '../problem.ts';
 import { StructuredLogger } from '../logger.ts';
 import { approvedMembership } from '../privilegedApproval.ts';
+import { isValidEmailAddress } from '../../services/emailService.ts';
 
 const currentQuotePrivilege = `EXISTS (SELECT 1 FROM workspace_memberships wm
   JOIN users u ON u.id=wm.user_id AND u.disabled=0
@@ -59,6 +60,8 @@ export interface QuoteEmailDispatchRequest {
     | 'QUOTE_REVOKED';
   referenceId: string;
   requestId: string;
+  /** Atomically fences the last step before provider invocation. */
+  beginDispatch?: () => Promise<boolean>;
 }
 
 export interface QuoteEmailDispatchResult {
@@ -72,6 +75,8 @@ export type QuoteEmailDispatcher = (req: QuoteEmailDispatchRequest) => Promise<Q
 
 export interface QuotationsHandlerOptions {
   emailDispatcher?: QuoteEmailDispatcher;
+  /** The dispatcher must invoke beginDispatch after preparation and before transport. */
+  fencedDispatcher?: boolean;
   now?: () => Date;
 }
 
@@ -154,7 +159,6 @@ export interface QuotationResponse {
 
 const BUSINESS_OFFSET_MS = 10 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const QLD_STATEWIDE_HOLIDAYS = new Set<string>([
   // 2026
@@ -377,7 +381,8 @@ async function dispatchQuoteEmail(params: {
   actorName: string;
   requestId: string;
   nowIso: string;
-}): Promise<QuoteEmailDispatchResult> {
+  beginDispatch?: () => Promise<boolean>;
+}): Promise<QuoteEmailDispatchResult | null> {
   const portalUrl = `${params.reqOrigin}/?quote_token=${encodeURIComponent(params.rawToken)}`;
   const apiUrl = `${params.reqOrigin}/api/v1/public/quotations/${encodeURIComponent(params.rawToken)}`;
 
@@ -395,8 +400,10 @@ async function dispatchQuoteEmail(params: {
       category: 'QUOTE_SENT',
       referenceId: params.quoteId,
       requestId: params.requestId,
+      ...(params.beginDispatch ? {beginDispatch: params.beginDispatch} : {}),
     });
   } catch (err) {
+    if (err instanceof Error && err.name === 'QuoteDispatchFenceRejected') return null;
     const classified = classifyDispatchFailure(err);
     dispatch = {
       deliveryId: '',
@@ -700,6 +707,13 @@ async function parseJsonObject(request: Request): Promise<Record<string, unknown
   return raw as Record<string, unknown>;
 }
 
+async function parseOptionalJsonObject(request: Request): Promise<Record<string, unknown> | null> {
+  let raw: string;
+  try { raw = await request.clone().text(); } catch { return null; }
+  if (!raw.trim()) return {};
+  return parseJsonObject(request);
+}
+
 function replyJson(value: unknown, requestId: string, status = 200): Response {
   return Response.json(value, { status, headers: { 'X-Request-Id': requestId } });
 }
@@ -960,62 +974,45 @@ export async function handleQuotations(
           return accessDeniedResponse('Permission changed', requestId);
         }
 
+        const expectedVersion = Number(currentRow.version);
+        const editEventId = `qevt_${crypto.randomUUID()}`;
+        // The event acts as a transaction-local guard for every dependent write.
         const stmts = [
-          env.DB.prepare(
-            `UPDATE quotations
-             SET title = ?, customer_id = ?, external_myob_ref = ?,
-                 subtotal_cents = COALESCE(?, subtotal_cents),
-                 gst_cents = COALESCE(?, gst_cents),
-                 total_cents = COALESCE(?, total_cents),
-                 version = version + 1, updated_by = ?, updated_at = ?
-             WHERE id = ? AND workspace_id = ? AND acceptance_status = 'DRAFT'`
-          ).bind(
-            nextTitle,
-            nextCustomerId,
-            nextMyobRef,
-            calc ? calc.subtotalCents! : null,
-            calc ? calc.gstCents! : null,
-            calc ? calc.totalCents! : null,
-            auth.userId,
-            nowIso,
-            quoteId,
-            workspaceId
-          ),
+          env.DB.prepare(`INSERT INTO quotation_events
+            (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
+            SELECT ?, ?, ?, 'EDITED', ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM quotations WHERE id=? AND workspace_id=? AND acceptance_status='DRAFT' AND version=?)
+              AND ${currentQuotePrivilege}`)
+            .bind(editEventId, workspaceId, quoteId, auth.userId, actorName, requestId,
+              JSON.stringify({ updated_line_items: Boolean(calc?.items) }), nowIso,
+              quoteId, workspaceId, expectedVersion, workspaceId, auth.userId, auth.providerSubjectId),
+          env.DB.prepare(`UPDATE quotations
+            SET title=?, customer_id=?, external_myob_ref=?, subtotal_cents=COALESCE(?,subtotal_cents),
+                gst_cents=COALESCE(?,gst_cents), total_cents=COALESCE(?,total_cents),
+                version=version+1, updated_by=?, updated_at=?
+            WHERE id=? AND workspace_id=? AND acceptance_status='DRAFT' AND version=?
+              AND EXISTS (SELECT 1 FROM quotation_events WHERE id=?)`)
+            .bind(nextTitle, nextCustomerId, nextMyobRef, calc ? calc.subtotalCents! : null,
+              calc ? calc.gstCents! : null, calc ? calc.totalCents! : null, auth.userId, nowIso,
+              quoteId, workspaceId, expectedVersion, editEventId),
         ];
 
         if (calc?.items) {
-          stmts.push(
-            env.DB.prepare(`DELETE FROM quotation_line_items WHERE quote_id = ? AND workspace_id = ?`).bind(quoteId, workspaceId)
-          );
+          stmts.push(env.DB.prepare(`DELETE FROM quotation_line_items WHERE quote_id=? AND workspace_id=?
+            AND EXISTS (SELECT 1 FROM quotation_events WHERE id=?)`).bind(quoteId, workspaceId, editEventId));
           for (let idx = 0; idx < calc.items.length; idx++) {
             const item = calc.items[idx];
-            stmts.push(
-              env.DB.prepare(
-                `INSERT INTO quotation_line_items (
-                  id, workspace_id, quote_id, line_order, description, quantity, unit_price_cents, total_cents
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-              ).bind(`${quoteId}:${item.id}:${idx}`, workspaceId, quoteId, idx, item.description, item.quantity, item.unitPriceCents, item.totalCents)
-            );
+            stmts.push(env.DB.prepare(`INSERT INTO quotation_line_items
+              (id, workspace_id, quote_id, line_order, description, quantity, unit_price_cents, total_cents)
+              SELECT ?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE id=?)`)
+              .bind(`${quoteId}:${item.id}:${idx}`, workspaceId, quoteId, idx, item.description, item.quantity, item.unitPriceCents, item.totalCents, editEventId));
           }
         }
 
-        stmts.push(
-          env.DB.prepare(
-            `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
-             VALUES (?, ?, ?, 'EDITED', ?, ?, ?, ?, ?)`
-          ).bind(
-            `qevt_${crypto.randomUUID()}`,
-            workspaceId,
-            quoteId,
-            auth.userId,
-            actorName,
-            requestId,
-            JSON.stringify({ updated_line_items: Boolean(calc?.items) }),
-            nowIso
-          )
-        );
-
-        await env.DB.batch(stmts);
+        const editResults = await env.DB.batch(stmts);
+        if (editResults[0]?.meta.changes !== 1 || editResults[1]?.meta.changes !== 1) {
+          return createProblemResponse(409, 'QUOTE_EDIT_CONFLICT', 'conflict', 'Conflict', 'Quotation or permission changed; reload before editing.', requestId);
+        }
         const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
         return replyJson({ quotation: await hydrateQuotation(env.DB, refreshed!) }, requestId);
       }
@@ -1051,7 +1048,13 @@ export async function handleQuotations(
       return createProblemResponse(405, 'METHOD_NOT_ALLOWED', 'method-not-allowed', 'Method Not Allowed', 'Only POST is supported for quotation actions', requestId, undefined, undefined, { Allow: 'POST' });
     }
 
-    const body = (await parseJsonObject(request)) ?? {};
+    const body = await parseOptionalJsonObject(request);
+    if (!body) return validationErrorResponse('Invalid JSON payload', [], requestId);
+    const decisionNow = serializeBusinessInstant(nowFn());
+    if (action === 'accept' || action === 'refuse') {
+      const latest = await expireQuoteIfNeeded(env.DB, currentRow, decisionNow, requestId);
+      if (latest.acceptance_status !== 'SENT') return quoteTerminalConflict(String(latest.acceptance_status), requestId);
+    }
 
     if (action === 'recover-link') {
       if (membership.role !== 'owner_admin' && membership.role !== 'super_admin') return accessDeniedResponse('Administrator permission required', requestId);
@@ -1090,11 +1093,18 @@ export async function handleQuotations(
         const [audit, updated] = await env.DB.batch([
           env.DB.prepare(`INSERT INTO quotation_dispatch_reconciliations(id,workspace_id,quote_id,operation_id,actor_user_id,outcome,evidence_reference,request_id,created_at)
             SELECT ?,workspace_id,quote_id,operation_id,?,?,?,?,? FROM quotation_dispatch_operations
-            WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED' AND ?='FAILED' AND ${currentQuoteAdmin}`)
+            WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED' AND ?='FAILED' AND ${currentQuoteAdmin}
+              AND EXISTS (SELECT 1 FROM quotation_events e WHERE e.workspace_id=quotation_dispatch_operations.workspace_id AND e.quote_id=quotation_dispatch_operations.quote_id
+                AND e.request_id=quotation_dispatch_operations.request_id AND e.event_type='EMAIL_DISPATCH_FENCE_V1')`)
             .bind(auditId,auth.userId,outcome,evidence,requestId,nowIso,workspaceId,quoteId,operation,outcome,workspaceId,auth.userId,auth.providerSubjectId),
           env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase=?,updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=?
             AND phase IN ('CLAIMED','UNCERTAIN') AND EXISTS (SELECT 1 FROM quotation_dispatch_reconciliations WHERE id=?)`)
             .bind(outcome,nowIso,workspaceId,quoteId,operation,auditId),
+          env.DB.prepare(`UPDATE email_deliveries SET status='FAILED',error_code='DISPATCH_NOT_STARTED',
+            error_message='Cancelled before provider invocation',updated_at=? WHERE workspace_id=? AND category='QUOTE' AND status='QUEUED'
+            AND request_id=(SELECT request_id FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND operation_id=?)
+            AND EXISTS (SELECT 1 FROM quotation_dispatch_reconciliations WHERE id=?)`)
+            .bind(nowIso,workspaceId,workspaceId,quoteId,operation,auditId),
           env.DB.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_user_id,actor_name,request_id,details_json,created_at)
             SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM quotation_dispatch_reconciliations WHERE id=?)`)
             .bind(eventId,workspaceId,quoteId,outcome === 'SENT' ? 'EMAIL_DISPATCHED' : 'EMAIL_DISPATCH_FAILED',auth.userId,actorName,requestId,
@@ -1163,7 +1173,7 @@ export async function handleQuotations(
     if (action === 'send' || action === 'resend') {
       const hasRecipientField = Object.prototype.hasOwnProperty.call(body, 'recipient_email');
       const recipientEmailInput = typeof body.recipient_email === 'string' ? body.recipient_email.trim() : '';
-      if (hasRecipientField && (!recipientEmailInput || !EMAIL_REGEX.test(recipientEmailInput))) {
+      if (hasRecipientField && (!recipientEmailInput || !isValidEmailAddress(recipientEmailInput))) {
         return validationErrorResponse('Invalid recipient_email', [{ pointer: '/recipient_email', code: 'INVALID', message: 'Invalid email address' }], requestId);
       }
 
@@ -1329,6 +1339,9 @@ export async function handleQuotations(
              SELECT ?, ?, ?, 'EMAIL_DISPATCH_CLAIM', ?, ?, ?, ?
              WHERE ? <> '' AND EXISTS (SELECT 1 FROM quotation_events WHERE quote_id = ? AND workspace_id = ? AND event_type = 'SENT' AND request_id = ?)`
           ).bind(`qclaim:${quoteId}`, workspaceId, quoteId, auth.userId, actorName, requestId, nowIso, recipientEmailInput, quoteId, workspaceId, requestId),
+          ...(options.fencedDispatcher && recipientEmailInput ? [env.DB.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_user_id,actor_name,request_id,created_at)
+            SELECT ?,?,?, 'EMAIL_DISPATCH_FENCE_V1',?,?,?,? WHERE EXISTS (SELECT 1 FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED')`)
+            .bind(`qfence:${quoteId}:${operationId}`,workspaceId,quoteId,auth.userId,actorName,requestId,nowIso,workspaceId,quoteId,operationId)] : []),
         ]);
 
         if (batchRes[0].meta.changes !== 1) {
@@ -1337,10 +1350,13 @@ export async function handleQuotations(
 
         let emailDispatch: QuoteEmailDispatchResult | null = null;
         if (recipientEmailInput) {
-          const start = await env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase='DISPATCHING',updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED'
-            AND EXISTS (SELECT 1 FROM quotations q WHERE q.id=? AND q.workspace_id=? AND q.acceptance_status='SENT' AND julianday(q.expires_at)>julianday(?)) AND ${currentQuotePrivilege}`)
-            .bind(nowIso, workspaceId, quoteId, operationId,quoteId,workspaceId,serializeBusinessInstant(nowFn()),workspaceId,auth.userId,auth.providerSubjectId).run();
-          if (start.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Dispatch was not initiated; reconciliation is required', requestId);
+          const beginDispatch = async () => {
+            const start = await env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase='DISPATCHING',updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED'
+              AND EXISTS (SELECT 1 FROM quotations q WHERE q.id=? AND q.workspace_id=? AND q.acceptance_status='SENT' AND julianday(q.expires_at)>julianday(?)) AND ${currentQuotePrivilege}`)
+              .bind(nowIso, workspaceId, quoteId, operationId,quoteId,workspaceId,serializeBusinessInstant(nowFn()),workspaceId,auth.userId,auth.providerSubjectId).run();
+            return start.meta.changes === 1;
+          };
+          if (!options.fencedDispatcher && !await beginDispatch()) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Dispatch was not initiated; reconciliation is required', requestId);
           emailDispatch = await dispatchQuoteEmail({
             db: env.DB,
             emailDispatcher,
@@ -1356,7 +1372,9 @@ export async function handleQuotations(
             actorName,
             requestId,
             nowIso,
+            ...(options.fencedDispatcher ? {beginDispatch} : {}),
           });
+          if (!emailDispatch) return createProblemResponse(409, 'DISPATCH_FENCED', 'conflict', 'Conflict', 'Dispatch was cancelled before provider invocation', requestId);
           const phase = emailDispatch.status === 'SENT' || emailDispatch.status === 'SANDBOX_LOGGED' ? 'SENT' : emailDispatch.status === 'FAILED' ? 'FAILED' : 'UNCERTAIN';
           await env.DB.batch([
             env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase=?,transport=?,delivery_id=(SELECT id FROM email_deliveries WHERE id=? AND workspace_id=? AND request_id=? AND category='QUOTE'),updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='DISPATCHING'`)
@@ -1392,7 +1410,7 @@ export async function handleQuotations(
         }
 
         const targetRecipient = recipientEmailInput || emailHistory.lastFailedOrUncertainRecipient || '';
-        if (!targetRecipient || !EMAIL_REGEX.test(targetRecipient)) {
+        if (!targetRecipient || !isValidEmailAddress(targetRecipient)) {
           return validationErrorResponse(
             'A valid recipient_email is required to resend this quotation',
             [{ pointer: '/recipient_email', code: 'INVALID', message: 'Valid recipient_email is required' }],
@@ -1426,8 +1444,11 @@ export async function handleQuotations(
              SELECT ?, ?, ?, 'EMAIL_DISPATCH_CLAIM', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE id = ? AND workspace_id = ?)`
           ).bind(`qclaim:${quoteId}`, workspaceId, quoteId, auth.userId, actorName, requestId, nowIso, linkId, workspaceId),
           env.DB.prepare(`INSERT INTO quotation_dispatch_operations(workspace_id,quote_id,operation_id,action,payload_hash,actor_user_id,request_id,phase,created_at,updated_at)
-            SELECT ?,?,?,'RESEND',?,?,?,'CLAIMED',?,? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE id=? AND workspace_id=? AND request_id=?)`)
-            .bind(workspaceId,quoteId,operationId,payloadHash,auth.userId,requestId,nowIso,nowIso,`qclaim:${quoteId}`,workspaceId,requestId),
+            SELECT ?,?,?,?,?,?,?,'CLAIMED',?,? WHERE EXISTS (SELECT 1 FROM quotation_events WHERE id=? AND workspace_id=? AND request_id=?)`)
+            .bind(workspaceId,quoteId,operationId,action.toUpperCase(),payloadHash,auth.userId,requestId,nowIso,nowIso,`qclaim:${quoteId}`,workspaceId,requestId),
+          ...(options.fencedDispatcher ? [env.DB.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_user_id,actor_name,request_id,created_at)
+            SELECT ?,?,?, 'EMAIL_DISPATCH_FENCE_V1',?,?,?,? WHERE EXISTS (SELECT 1 FROM quotation_dispatch_operations WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED')`)
+            .bind(`qfence:${quoteId}:${operationId}`,workspaceId,quoteId,auth.userId,actorName,requestId,nowIso,workspaceId,quoteId,operationId)] : []),
         ]);
 
         if (claim.meta.changes !== 1) {
@@ -1435,10 +1456,13 @@ export async function handleQuotations(
           return quoteTerminalConflict(String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
         }
 
-        const start = await env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase='DISPATCHING',updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED'
-          AND EXISTS (SELECT 1 FROM quotations q WHERE q.id=? AND q.workspace_id=? AND q.acceptance_status='SENT' AND julianday(q.expires_at)>julianday(?)) AND ${currentQuotePrivilege}`)
-          .bind(nowIso,workspaceId,quoteId,operationId,quoteId,workspaceId,serializeBusinessInstant(nowFn()),workspaceId,auth.userId,auth.providerSubjectId).run();
-        if (start.meta.changes !== 1) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Dispatch was not initiated; reconciliation is required', requestId);
+        const beginDispatch = async () => {
+          const start = await env.DB.prepare(`UPDATE quotation_dispatch_operations SET phase='DISPATCHING',updated_at=? WHERE workspace_id=? AND quote_id=? AND operation_id=? AND phase='CLAIMED'
+            AND EXISTS (SELECT 1 FROM quotations q WHERE q.id=? AND q.workspace_id=? AND q.acceptance_status='SENT' AND julianday(q.expires_at)>julianday(?)) AND ${currentQuotePrivilege}`)
+            .bind(nowIso,workspaceId,quoteId,operationId,quoteId,workspaceId,serializeBusinessInstant(nowFn()),workspaceId,auth.userId,auth.providerSubjectId).run();
+          return start.meta.changes === 1;
+        };
+        if (!options.fencedDispatcher && !await beginDispatch()) return createProblemResponse(409, 'DISPATCH_UNCERTAIN', 'conflict', 'Conflict', 'Dispatch was not initiated; reconciliation is required', requestId);
         const emailDispatch = await dispatchQuoteEmail({
           db: env.DB,
           emailDispatcher,
@@ -1454,7 +1478,9 @@ export async function handleQuotations(
           actorName,
           requestId,
           nowIso,
+          ...(options.fencedDispatcher ? {beginDispatch} : {}),
         });
+        if (!emailDispatch) return createProblemResponse(409, 'DISPATCH_FENCED', 'conflict', 'Conflict', 'Dispatch was cancelled before provider invocation', requestId);
 
         const phase = emailDispatch.status === 'SENT' || emailDispatch.status === 'SANDBOX_LOGGED' ? 'SENT' : emailDispatch.status === 'FAILED' ? 'FAILED' : 'UNCERTAIN';
         await env.DB.batch([
@@ -1502,15 +1528,16 @@ export async function handleQuotations(
       const update = env.DB.prepare(
         `UPDATE quotations
          SET acceptance_status = 'ACCEPTED', accepted_at = ?, accepted_by_name = ?, version = version + 1, updated_by = ?, updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-      ).bind(nowIso, acceptedByName, auth.userId, nowIso, quoteId, workspaceId, expectedVersion);
+         WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ? AND (expires_at IS NULL OR julianday(expires_at) > julianday(COALESCE(?, 'now'))) AND ${currentQuotePrivilege}`
+      ).bind(decisionNow, acceptedByName, auth.userId, decisionNow, quoteId, workspaceId, expectedVersion, options.now ? decisionNow : null, workspaceId, auth.userId, auth.providerSubjectId);
       const changed = await commitQuotationTerminalTransition(env.DB, update, {
         workspaceId, quoteId, type: 'ACCEPTED', actorId: auth.userId, actorName: acceptedByName,
-        requestId, details: { accepted_by_name: acceptedByName }, now: nowIso,
+        requestId, details: { accepted_by_name: acceptedByName }, now: decisionNow,
       });
       if (!changed) {
-        const latest = await env.DB.prepare(`SELECT acceptance_status FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<{ acceptance_status: string }>();
-        return quoteTerminalConflict(latest?.acceptance_status === 'SENT' ? 'CONFLICT' : String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
+        const latest = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
+        const effective = latest ? await expireQuoteIfNeeded(env.DB, latest, serializeBusinessInstant(nowFn()), requestId) : null;
+        return quoteTerminalConflict(effective?.acceptance_status === 'SENT' ? 'CONFLICT' : String(effective?.acceptance_status ?? 'CONFLICT'), requestId);
       }
 
       const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
@@ -1537,24 +1564,25 @@ export async function handleQuotations(
         env.DB.prepare(
           `UPDATE quotations
            SET acceptance_status = 'REFUSED', refused_at = ?, refusal_reason = ?, version = version + 1, updated_by = ?, updated_at = ?
-           WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-        ).bind(nowIso, reason, auth.userId, nowIso, quoteId, workspaceId, expectedVersion),
+           WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ? AND (expires_at IS NULL OR julianday(expires_at) > julianday(COALESCE(?, 'now'))) AND ${currentQuotePrivilege}`
+        ).bind(decisionNow, reason, auth.userId, decisionNow, quoteId, workspaceId, expectedVersion, options.now ? decisionNow : null, workspaceId, auth.userId, auth.providerSubjectId),
         env.DB.prepare(
           `UPDATE quotation_follow_ups SET status = 'CANCELLED', updated_at = ?
            WHERE quote_id = ? AND workspace_id = ? AND status = 'SCHEDULED'
              AND EXISTS (SELECT 1 FROM quotations WHERE id = ? AND workspace_id = ? AND version = ? AND acceptance_status = 'REFUSED')`
-        ).bind(nowIso, quoteId, workspaceId, quoteId, workspaceId, nextVersion),
+        ).bind(decisionNow, quoteId, workspaceId, quoteId, workspaceId, nextVersion),
         env.DB.prepare(
           `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
            SELECT ?, ?, ?, 'REFUSED', ?, ?, ?, ?, ?
            WHERE EXISTS (SELECT 1 FROM quotations WHERE id = ? AND workspace_id = ? AND version = ? AND acceptance_status = 'REFUSED')
              AND NOT EXISTS (SELECT 1 FROM quotation_events WHERE quote_id = ? AND workspace_id = ? AND event_type = 'REFUSED')`
-        ).bind(`qevt_${crypto.randomUUID()}`, workspaceId, quoteId, auth.userId, actorName, requestId, JSON.stringify({ reason }), nowIso, quoteId, workspaceId, nextVersion, quoteId, workspaceId),
+        ).bind(`qevt_${crypto.randomUUID()}`, workspaceId, quoteId, auth.userId, actorName, requestId, JSON.stringify({ reason }), decisionNow, quoteId, workspaceId, nextVersion, quoteId, workspaceId),
       ]);
 
       if (batchRes[0].meta.changes !== 1) {
-        const latest = await env.DB.prepare(`SELECT acceptance_status FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<{ acceptance_status: string }>();
-        return quoteTerminalConflict(String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
+        const latest = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
+        const effective = latest ? await expireQuoteIfNeeded(env.DB, latest, serializeBusinessInstant(nowFn()), requestId) : null;
+        return quoteTerminalConflict(String(effective?.acceptance_status ?? 'CONFLICT'), requestId);
       }
 
       const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
@@ -1807,7 +1835,7 @@ export async function handleQuotations(
       }
       const stage = body.stage === 'STAGE_2_EXPIRY' ? 'STAGE_2_EXPIRY' : 'STAGE_1_COURTESY';
       const recipientEmail = typeof body.recipient_email === 'string' ? body.recipient_email.trim() : '';
-      if (!recipientEmail || !EMAIL_REGEX.test(recipientEmail)) {
+      if (!recipientEmail || !isValidEmailAddress(recipientEmail)) {
         return validationErrorResponse('A valid recipient_email is required to dispatch a follow-up', [{ pointer: '/recipient_email', code: 'INVALID', message: 'Valid email required' }], requestId);
       }
 
@@ -2048,7 +2076,11 @@ export async function handlePublicQuotationToken(
     return quoteTerminalConflict(String(current.acceptance_status), requestId);
   }
 
-  const body = (await parseJsonObject(request)) ?? {};
+  const body = await parseOptionalJsonObject(request);
+  if (!body) return validationErrorResponse('Invalid JSON payload', [], requestId);
+  const decisionNow = serializeBusinessInstant(nowFn());
+  const latest = await expireQuoteIfNeeded(env.DB, current, decisionNow, requestId);
+  if (latest.acceptance_status !== 'SENT') return quoteTerminalConflict(String(latest.acceptance_status), requestId);
 
   if (action === 'accept') {
     if (body.confirmed !== true) {
@@ -2062,15 +2094,16 @@ export async function handlePublicQuotationToken(
     const update = env.DB.prepare(
       `UPDATE quotations
        SET acceptance_status = 'ACCEPTED', accepted_at = ?, accepted_by_name = ?, version = version + 1, updated_at = ?
-       WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-    ).bind(nowIso, acceptedByName, nowIso, quoteId, workspaceId, expectedVersion);
+       WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ? AND (expires_at IS NULL OR julianday(expires_at) > julianday(COALESCE(?, 'now')))`
+    ).bind(decisionNow, acceptedByName, decisionNow, quoteId, workspaceId, expectedVersion, options.now ? decisionNow : null);
     const changed = await commitQuotationTerminalTransition(env.DB, update, {
       workspaceId, quoteId, type: 'ACCEPTED', actorId: null, actorName: acceptedByName,
-      requestId, details: { via: 'public_token' }, now: nowIso,
+      requestId, details: { via: 'public_token' }, now: decisionNow,
     });
     if (!changed) {
-      const latest = await env.DB.prepare(`SELECT acceptance_status FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<{ acceptance_status: string }>();
-      return quoteTerminalConflict(latest?.acceptance_status === 'SENT' ? 'CONFLICT' : String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
+      const latest = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
+      const effective = latest ? await expireQuoteIfNeeded(env.DB, latest, serializeBusinessInstant(nowFn()), requestId) : null;
+      return quoteTerminalConflict(effective?.acceptance_status === 'SENT' ? 'CONFLICT' : String(effective?.acceptance_status ?? 'CONFLICT'), requestId);
     }
 
     const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
@@ -2089,24 +2122,25 @@ export async function handlePublicQuotationToken(
       env.DB.prepare(
         `UPDATE quotations
          SET acceptance_status = 'REFUSED', refused_at = ?, refusal_reason = ?, version = version + 1, updated_at = ?
-         WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ?`
-      ).bind(nowIso, reason, nowIso, quoteId, workspaceId, expectedVersion),
+         WHERE id = ? AND workspace_id = ? AND acceptance_status = 'SENT' AND version = ? AND (expires_at IS NULL OR julianday(expires_at) > julianday(COALESCE(?, 'now')))`
+      ).bind(decisionNow, reason, decisionNow, quoteId, workspaceId, expectedVersion, options.now ? decisionNow : null),
       env.DB.prepare(
         `UPDATE quotation_follow_ups SET status = 'CANCELLED', updated_at = ?
          WHERE quote_id = ? AND workspace_id = ? AND status = 'SCHEDULED'
            AND EXISTS (SELECT 1 FROM quotations WHERE id = ? AND workspace_id = ? AND version = ? AND acceptance_status = 'REFUSED')`
-      ).bind(nowIso, quoteId, workspaceId, quoteId, workspaceId, nextVersion),
+      ).bind(decisionNow, quoteId, workspaceId, quoteId, workspaceId, nextVersion),
       env.DB.prepare(
         `INSERT INTO quotation_events (id, workspace_id, quote_id, event_type, actor_user_id, actor_name, request_id, details_json, created_at)
          SELECT ?, ?, ?, 'REFUSED', NULL, 'Customer (Recipient Portal)', ?, ?, ?
          WHERE EXISTS (SELECT 1 FROM quotations WHERE id = ? AND workspace_id = ? AND version = ? AND acceptance_status = 'REFUSED')
            AND NOT EXISTS (SELECT 1 FROM quotation_events WHERE quote_id = ? AND workspace_id = ? AND event_type = 'REFUSED')`
-      ).bind(`qevt_${crypto.randomUUID()}`, workspaceId, quoteId, requestId, JSON.stringify({ via: 'public_token', reason }), nowIso, quoteId, workspaceId, nextVersion, quoteId, workspaceId),
+      ).bind(`qevt_${crypto.randomUUID()}`, workspaceId, quoteId, requestId, JSON.stringify({ via: 'public_token', reason }), decisionNow, quoteId, workspaceId, nextVersion, quoteId, workspaceId),
     ]);
 
     if (batchRes[0].meta.changes !== 1) {
-      const latest = await env.DB.prepare(`SELECT acceptance_status FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<{ acceptance_status: string }>();
-      return quoteTerminalConflict(String(latest?.acceptance_status ?? 'CONFLICT'), requestId);
+      const latest = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();
+      const effective = latest ? await expireQuoteIfNeeded(env.DB, latest, serializeBusinessInstant(nowFn()), requestId) : null;
+      return quoteTerminalConflict(String(effective?.acceptance_status ?? 'CONFLICT'), requestId);
     }
 
     const refreshed = await env.DB.prepare(`SELECT * FROM quotations WHERE id = ? AND workspace_id = ?`).bind(quoteId, workspaceId).first<Record<string, unknown>>();

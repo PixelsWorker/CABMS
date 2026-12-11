@@ -1,4 +1,3 @@
--- DRAFT FOR REVIEW ONLY. Do not run as a migration.
 -- Staging ledger fences retries and lets the scheduled cleaner distinguish active
 -- uploads from expired generations. Historical keys stay active through upgrade.
 CREATE TABLE compliance_upload_stage_generations (

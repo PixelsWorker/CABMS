@@ -511,6 +511,28 @@ test('proposed correction preserves valid pending reservations and verified carr
     assert.ok(await bucket.get(String(aStageKey)),'active A generation remains protected despite age');
     assert.ok(await bucket.get(carried.results[0].storage_key),'verified evidence remains outside stage cleanup');
     console.log('RETENTION_VERIFIED',JSON.stringify({deleted:cleaner.deleted,retained:cleaner.retained,active_generation_preserved:true,verified_object_preserved:true}));
+
+    // A retry after the finalize response and the follow-up status read are lost
+    // must find the committed receipt even though finalization retired staging.
+    const finalizedReplayKey='finalized-upload-replay';
+    const stageReplay=()=>worker.fetch('http://localhost'+apath,{method:'POST',headers:{Authorization:`Bearer ${techToken}`,'Content-Type':'image/png','If-Match':`"${version}"`,'X-Answer-Version':'2','Idempotency-Key':finalizedReplayKey},body:new Uint8Array(png)});
+    const beforeFinalizeReplay=await stageReplay();
+    assert.equal(beforeFinalizeReplay.status,201,await beforeFinalizeReplay.clone().text());
+    const finalizedUploadId=(await beforeFinalizeReplay.json() as {upload_id:string}).upload_id;
+    const finalizedStageKey=await db.prepare("SELECT storage_key FROM compliance_upload_stage_generations WHERE upload_id=? AND state='ACTIVE'").bind(finalizedUploadId).first<string>('storage_key');
+    assert.ok(finalizedStageKey);
+    const finalized=await call(techToken,`${prefix}/forms/${occKey}/evidence/${finalizedUploadId}/finalize`,'POST',{}, {'Idempotency-Key':randomUUID()});
+    assert.equal(finalized.status,200,JSON.stringify(finalized.json));
+    assert.equal(await bucket.get(finalizedStageKey),null,'finalization retires and deletes the staged object');
+    const replayedUpload=await stageReplay();
+    assert.equal(replayedUpload.status,201,await replayedUpload.clone().text());
+    assert.deepEqual(await replayedUpload.json(),{upload_id:finalizedUploadId,status:'verified'});
+    assert.equal(await bucket.get(finalizedStageKey),null,'verified replay must not recreate staging bytes');
+    const replayedContent=await worker.fetch(`http://localhost${prefix}/forms/${occKey}/evidence/${finalizedUploadId}/content`,{headers:{Authorization:`Bearer ${techToken}`}});
+    assert.equal(replayedContent.status,200,await replayedContent.clone().text());
+    assert.deepEqual(Buffer.from(await replayedContent.arrayBuffer()),png);
+    console.log('VERIFIED_UPLOAD_REPLAY',JSON.stringify({upload_id:finalizedUploadId,status:'verified',stage_recreated:false,content_preserved:true}));
+
     const failKey='stage/orphan-d1-failure';await bucket.put(failKey,new Uint8Array(png));
     await db.prepare('DROP TABLE compliance_upload_stage_generations').run();
     const failBucket={list:async()=>({objects:[{key:failKey,uploaded:new Date()}],truncated:false}),delete:(key:string)=>bucket.delete(key)};

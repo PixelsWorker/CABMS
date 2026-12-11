@@ -113,10 +113,10 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
     const savedUpload=()=>db.prepare(`SELECT u.digest,u.media_type,u.job_version,u.answer_version,
       g.storage_key AS stage_key,
       EXISTS(SELECT 1 FROM compliance_evidence e JOIN compliance_receipts r ON r.operation_id=e.operation_id WHERE e.id=u.id) AS verified
-      FROM compliance_uploads u JOIN compliance_upload_stage_generations g ON g.upload_id=u.id AND g.state='ACTIVE'
+      FROM compliance_uploads u LEFT JOIN compliance_upload_stage_generations g ON g.upload_id=u.id AND g.state='ACTIVE'
       WHERE u.id=? AND u.workspace_id=? AND u.job_id=? AND u.occurrence_key=? AND u.actor_id=?
       AND EXISTS(SELECT 1 ${access})`).bind(upload,...scope,auth.userId,...args)
-      .first<{digest:string;media_type:string;job_version:number;answer_version:number;verified:number;stage_key:string}>();
+      .first<{digest:string;media_type:string;job_version:number;answer_version:number;verified:number;stage_key:string|null}>();
     try {
       let reservation=await savedUpload();
       if(!reservation){
@@ -162,6 +162,7 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
       if(!reservation.verified){
         if(state.status!=='OPEN')return fail('JOB_STATE_CONFLICT');
         if(state.version!==expectedVersion||state.answer_version!==expectedAnswer)return fail('VERSION_CONFLICT');
+        if(!reservation.stage_key)return fail('TEMPORARILY_UNAVAILABLE');
         await store.put(reservation.stage_key,bytes);
       }
       return respond({upload_id:upload,status:reservation.verified?'verified':'staged'},201);

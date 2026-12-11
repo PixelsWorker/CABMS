@@ -14,7 +14,7 @@ import {SessionContext,type Session} from '../src/context/G01Session.tsx';
 import {setApiBase,resetApiBase,setApiFetchHandler,resetApiFetchHandler} from '../src/services/g01Client.ts';
 import {TemplatesSettingsView} from '../src/views/TemplatesSettingsView.tsx';
 
-test('newly created template remains selected after delayed detail loads',async t=>{
+for (const mode of ['auto-select', 'preserve-edit'] as const) test(`created template detail resolution: ${mode}`,async t=>{
  const db=createLocalD1Database() as LocalD1Database;t.after(()=>db.getSqliteHandle().close());await runLocalMigrations(db,{disposableTest:true});await installG01TestAuthFixtures(db);
  const fixture=await createFirebaseFixture(),worker=createWorker(createAuthenticationService(fixture.transport)),token=await fixture.token(G01_TEST_AUTH.ownerAdmin.uid,G01_TEST_AUTH.ownerAdmin.email),env={DB:db,ENVIRONMENT:'test',FIREBASE_PROJECT_ID:'cabms-test'};
  const base='http://localhost/api/v1/workspaces/solarcell/templates';const ids:string[]=[];
@@ -30,7 +30,10 @@ test('newly created template remains selected after delayed detail loads',async 
   const button=(label:string)=>Array.from(el.querySelectorAll('button')).find(x=>x.textContent?.trim()===label) as HTMLButtonElement;await act(async()=>{button('Add Template').click()});
   const name=el.querySelector('input[placeholder="e.g. Master CCTV Maintenance SLA"]')!,content=el.querySelector('textarea[placeholder="Standard regulatory terms and conditions text..."]')!;
   await act(async()=>{props(name).onChange({target:{value:'Newly created B'}});props(content).onChange({target:{value:'New B content'}})});await act(async()=>{props(name.closest('form')!).onSubmit({preventDefault(){}})});await wait(()=>held,'created detail held');
-  await act(async()=>{release();await new Promise(r=>setTimeout(r,100))});await wait(()=>!!card('Newly created B'),'created template visible');assert.equal(area().value,'New B content','new template should remain selected');
+  if(mode==='preserve-edit') await act(async()=>{props(area()).onChange({target:{value:'Unsaved A edit'}})});
+  await act(async()=>{release();await new Promise(r=>setTimeout(r,100))});await wait(()=>!!card('Newly created B'),'created template visible');
+  if(mode==='auto-select') assert.equal(area().value,'New B content','new template should remain selected when no other edits occur');
+  else assert.equal(area().value,'Unsaved A edit','delayed detail load must not discard edits made to selected template A');
 
  }finally{release();await act(async()=>root.unmount());resetApiFetchHandler();resetApiBase();dom.window.close();for(const [k,d]of old){if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k]}}
 });

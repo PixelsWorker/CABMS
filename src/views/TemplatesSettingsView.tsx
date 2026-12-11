@@ -1018,6 +1018,8 @@ export const TemplatesSettingsView: React.FC = () => {
     const expectedScope = templateScope;
     const expectedGeneration = templateScopeGenerationRef.current;
     const selectionGeneration = templateSelectionRef.current.generation;
+    const editVersionAtCreate = draftEditVersion.current;
+    const preserveCurrentDraft = isTemplateDirty;
     const res = await addTemplate({
       name: newTplName,
       code: newTplCode,
@@ -1067,7 +1069,8 @@ export const TemplatesSettingsView: React.FC = () => {
           return;
         }
       }
-      if (templateSelectionRef.current.generation === selectionGeneration) {
+      if (templateSelectionRef.current.generation === selectionGeneration &&
+          draftEditVersion.current === editVersionAtCreate && !preserveCurrentDraft) {
         setSelectedTemplateId(createdId);
         setHasEditedTemplate(false);
         setEditingContent(newTplContent);

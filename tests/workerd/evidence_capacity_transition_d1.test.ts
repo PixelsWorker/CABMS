@@ -531,7 +531,50 @@ test('proposed correction preserves valid pending reservations and verified carr
     const replayedContent=await worker.fetch(`http://localhost${prefix}/forms/${occKey}/evidence/${finalizedUploadId}/content`,{headers:{Authorization:`Bearer ${techToken}`}});
     assert.equal(replayedContent.status,200,await replayedContent.clone().text());
     assert.deepEqual(Buffer.from(await replayedContent.arrayBuffer()),png);
+    const deleteAfterFinalize=await worker.fetch(`http://localhost${apath}/${finalizedUploadId}`,{method:'DELETE',headers:{Authorization:`Bearer ${techToken}`}});
+    assert.equal(deleteAfterFinalize.status,405,'deletion cannot remove an already finalized evidence receipt');
+    assert.equal(await db.prepare('SELECT COUNT(*) n FROM compliance_evidence WHERE id=?').bind(finalizedUploadId).first('n'),1,'finalized evidence record remains immutable');
+    const contentAfterDelete=await worker.fetch(`http://localhost${prefix}/forms/${occKey}/evidence/${finalizedUploadId}/content`,{headers:{Authorization:`Bearer ${techToken}`}});
+    assert.equal(contentAfterDelete.status,200,await contentAfterDelete.clone().text());
+    assert.deepEqual(Buffer.from(await contentAfterDelete.arrayBuffer()),png,'finalized evidence bytes remain retrievable unchanged after deletion attempt');
     console.log('VERIFIED_UPLOAD_REPLAY',JSON.stringify({upload_id:finalizedUploadId,status:'verified',stage_recreated:false,content_preserved:true}));
+
+    // Pause finalization after it has read G1 from R2. Delete G1, retry the same
+    // idempotency key to create G2, then let the stale finalizer reach D1.
+    const raceKey='finalization-generation-fence';
+    const raceStage=()=>worker.fetch('http://localhost'+apath,{method:'POST',headers:{Authorization:`Bearer ${techToken}`,'Content-Type':'image/png','If-Match':`"${version}"`,'X-Answer-Version':'2','Idempotency-Key':raceKey},body:new Uint8Array(png)});
+    const raceCreated=await raceStage();assert.equal(raceCreated.status,201,await raceCreated.clone().text());
+    const raceUploadId=(await raceCreated.json() as {upload_id:string}).upload_id;
+    const racePath=`${prefix}/forms/${occKey}/evidence/${raceUploadId}`;
+    const raceG1=await db.prepare("SELECT storage_key FROM compliance_upload_stage_generations WHERE upload_id=? AND state='ACTIVE'").bind(raceUploadId).first<string>('storage_key');assert.ok(raceG1);
+    const barrierId='finalize-g1-delete-restage';
+    const setupSecret=(env as Env & {TEST_SETUP_SECRET:string}).TEST_SETUP_SECRET;
+    const barrierHeaders={'X-G01-Test-Setup-Secret':setupSecret};
+    assert.equal((await worker.fetch(`http://localhost/__g01_test/evidence-read-barrier/create/${barrierId}`,{method:'POST',headers:barrierHeaders})).status,200);
+    const staleFinalizer=worker.fetch(`http://localhost${racePath}/finalize`,{method:'POST',headers:{Authorization:`Bearer ${techToken}`,'Content-Type':'application/json','Idempotency-Key':randomUUID(),'X-G01-Test-Evidence-Read-Barrier':barrierId},body:'{}'});
+    let barrierEntered=false;
+    for(let i=0;i<100;i++){
+      const status=await worker.fetch(`http://localhost/__g01_test/evidence-read-barrier/status/${barrierId}`,{headers:barrierHeaders});
+      barrierEntered=((await status.json() as {entered:boolean}).entered);
+      if(barrierEntered)break;
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.ok(barrierEntered,'finalizer must pause after reading the original stage object');
+    const removed=await worker.fetch(`http://localhost${racePath}`,{method:'DELETE',headers:{Authorization:`Bearer ${techToken}`}});assert.equal(removed.status,204,await removed.clone().text());
+    assert.equal(await bucket.get(raceG1),null,'deletion retires and removes G1 bytes');
+    const raceRestage=await raceStage();assert.equal(raceRestage.status,201,await raceRestage.clone().text());
+    assert.deepEqual(await raceRestage.json(),{upload_id:raceUploadId,status:'staged'},'same keyed retry creates a fresh generation under its stable upload ID');
+    const raceG2=await db.prepare("SELECT storage_key FROM compliance_upload_stage_generations WHERE upload_id=? AND state='ACTIVE'").bind(raceUploadId).first<string>('storage_key');assert.ok(raceG2);assert.notEqual(raceG1,raceG2);
+    assert.equal((await worker.fetch(`http://localhost/__g01_test/evidence-read-barrier/release/${barrierId}`,{method:'POST',headers:barrierHeaders})).status,200);
+    const staleFinalizeResponse=await staleFinalizer;
+    assert.ok([409,503].includes(staleFinalizeResponse.status),await staleFinalizeResponse.clone().text());
+    assert.equal(await db.prepare('SELECT COUNT(*) n FROM compliance_evidence WHERE id=?').bind(raceUploadId).first('n'),0,'stale G1 finalizer cannot create verified evidence');
+    assert.equal(await db.prepare("SELECT COUNT(*) n FROM compliance_upload_stage_generations WHERE upload_id=? AND storage_key=? AND state='ACTIVE'").bind(raceUploadId,raceG2).first('n'),1,'G2 remains the sole active generation');
+    assert.ok(await bucket.get(raceG2),'stale finalizer must not delete G2 bytes');
+    const currentFinalizer=await call(techToken,`${racePath}/finalize`,'POST',{}, {'Idempotency-Key':randomUUID()});assert.equal(currentFinalizer.status,200,JSON.stringify(currentFinalizer.json));
+    const raceContent=await worker.fetch(`http://localhost${racePath}/content`,{headers:{Authorization:`Bearer ${techToken}`}});assert.equal(raceContent.status,200,await raceContent.clone().text());
+    assert.deepEqual(Buffer.from(await raceContent.arrayBuffer()),png,'the replacement generation is finalized and retrievable unchanged');
+    console.log('FINALIZATION_GENERATION_FENCE',JSON.stringify({stale_status:staleFinalizeResponse.status,g1_retired:true,g2_active_after_stale:true,verified_content_unchanged:true}));
 
     const failKey='stage/orphan-d1-failure';await bucket.put(failKey,new Uint8Array(png));
     await db.prepare('DROP TABLE compliance_upload_stage_generations').run();

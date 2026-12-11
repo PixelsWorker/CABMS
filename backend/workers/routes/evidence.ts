@@ -231,19 +231,37 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
     const result=await finalizePhoto(store,staged,candidate,upload.media_type,state.cap,upload.digest);
     if('error' in result){
       const raced=await committed();
-      return raced?receipt(raced):fail(result.error!);
+      if(raced)return receipt(raced);
+      const generation=await db.prepare(`SELECT 1 FROM compliance_upload_stage_generations
+        WHERE upload_id=? AND workspace_id=? AND job_id=? AND occurrence_key=? AND storage_key=? AND state='ACTIVE'`)
+        .bind(id,...scope,staged).first();
+      return generation?fail(result.error!):fail('VERSION_CONFLICT');
     }
     if(result.byteLength!==upload.byte_length){await store.delete(candidate);return fail('EVIDENCE_INVALID');}
     submitted=true;
     await db.batch([
       db.prepare(`INSERT INTO compliance_operations SELECT ?,?,?,'EVIDENCE',?,?,? WHERE ${open}
-        AND EXISTS(SELECT 1 FROM compliance_uploads WHERE id=?)`).bind(id,workspace,auth.userId,job,state.version,upload.digest,...args,state.version,state.answer_version,id),
-      db.prepare('INSERT INTO compliance_evidence VALUES(?,?,?,?,?,?,?,?,?)').bind(id,...scope,state.answer_version,result.byteLength,result.sha256,candidate,id),
+        AND EXISTS(SELECT 1 FROM compliance_uploads u
+          JOIN compliance_upload_stage_generations g ON g.upload_id=u.id AND g.state='ACTIVE'
+          WHERE u.id=? AND u.workspace_id=? AND u.job_id=? AND u.occurrence_key=? AND u.actor_id=?
+            AND u.job_version=? AND u.answer_version=? AND u.digest=? AND u.media_type=? AND u.byte_length=?
+            AND g.storage_key=?)`).bind(id,workspace,auth.userId,job,state.version,upload.digest,...args,state.version,state.answer_version,
+              id,...scope,auth.userId,upload.job_version,upload.answer_version,upload.digest,upload.media_type,upload.byte_length,staged),
+      db.prepare(`INSERT INTO compliance_evidence SELECT ?,?,?,?,?,?,?,?,?
+        WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=? AND action='EVIDENCE' AND target_id=? AND fingerprint=?)`)
+        .bind(id,...scope,state.answer_version,result.byteLength,result.sha256,candidate,id,id,workspace,auth.userId,job,upload.digest),
       db.prepare(`UPDATE compliance_upload_stage_generations SET state='RETIRED',retired_at=unixepoch()
-        WHERE upload_id=? AND storage_key=? AND state='ACTIVE'`).bind(id,staged)
+        WHERE upload_id=? AND storage_key=? AND state='ACTIVE'
+          AND EXISTS(SELECT 1 FROM compliance_evidence WHERE id=? AND operation_id=?)`).bind(id,staged,id,id)
     ]);
     const row=await committed();
-    if(!row)return fail('OPERATION_UNCONFIRMED');
+    if(!row){
+      const generation=await db.prepare(`SELECT 1 FROM compliance_upload_stage_generations
+        WHERE upload_id=? AND workspace_id=? AND job_id=? AND occurrence_key=? AND storage_key=? AND state='ACTIVE'`)
+        .bind(id,...scope,staged).first();
+      if(!generation){await store.delete(candidate).catch(()=>{});return fail('VERSION_CONFLICT');}
+      return fail('OPERATION_UNCONFIRMED');
+    }
     await store.delete(staged);
     return receipt(row);
   } catch(error){
@@ -253,6 +271,10 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
       await store.delete(staged);
       return receipt(row);
     }
+    const generation=await db.prepare(`SELECT 1 FROM compliance_upload_stage_generations
+      WHERE upload_id=? AND workspace_id=? AND job_id=? AND occurrence_key=? AND storage_key=? AND state='ACTIVE'`)
+      .bind(id,...scope,staged).first();
+    if(!generation){await store.delete(candidate).catch(()=>{});return fail('VERSION_CONFLICT');}
     const code=complianceStorageProblem(error);
     if(!submitted || code!=='OPERATION_UNCONFIRMED')await store.delete(candidate);
     return fail(submitted?code:'TEMPORARILY_UNAVAILABLE');

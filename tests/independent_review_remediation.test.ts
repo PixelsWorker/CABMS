@@ -857,8 +857,8 @@ test('TASK A: Upload cleanup reassignment, authorization alignment, and safe fin
   releaseStageRead();
   const finalizeRace = await finalizing;
   assert.equal(raceDelRes.status, 204);
-  assert.equal(finalizeRace.status, 403, await finalizeRace.clone().text());
-  assert.equal(((await finalizeRace.json()) as { code: string }).code, 'ACTION_DENIED');
+  assert.equal(finalizeRace.status, 412, await finalizeRace.clone().text());
+  assert.equal(((await finalizeRace.json()) as { code: string }).code, 'VERSION_CONFLICT');
   assert.equal(await db.prepare('SELECT count(*) AS c FROM compliance_evidence WHERE id=?').bind(upRace).first('c'), 0);
   assert.equal(r2Storage.has(upRaceStage.storage_key), false);
   assert.equal([...r2Storage.keys()].some(key => key.startsWith('private/')), false);

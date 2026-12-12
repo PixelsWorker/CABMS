@@ -493,7 +493,7 @@ test('integrated client journey: website enquiry -> customer -> job -> quote -> 
       blockedJobs.push(...await Promise.all(Array.from({ length: 15 }, async () => {
         const blocked = await call(officeToken, '/api/v1/workspaces/solarcell/compliance-jobs', 'POST', {
           job_type_id: jtId, expected_policy_id: jobDetail.json.job.policy_id, title: 'Blocked review fixture',
-          customer_name: 'Synthetic fixture', site_address: 'Synthetic site',
+          customer_name: 'Synthetic fixture', site_address: 'Synthetic site', billing_customer_id: customerId,
         }, { 'Idempotency-Key': randomUUID() });
         assert.equal(blocked.status, 201, JSON.stringify(blocked.json));
         return blocked.json.job_id as string;

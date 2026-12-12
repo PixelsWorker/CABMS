@@ -33,7 +33,6 @@ import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
 import { PublicQuotationPortal } from './components/PublicQuotationPortal.tsx';
-import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
 
 function isMyobCallback(): boolean {
   return typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
@@ -102,7 +101,7 @@ export const AppContent: React.FC = () => {
 
   return (
     <div className="cabms-app-shell font-sans selection:bg-(--cabms-brand-primary) selection:text-(--cabms-brand-text)" data-company-panel={activeBrandId}>
-      <DemoBanner operational={isLiveOperationalTab}/>
+      <DemoBanner operational={isLiveOperationalTab} authenticated={operational}/>
       {session?.error && <p role="alert" className="cabms-card p-3">{session.error}</p>}
 
       {/* 2. Interactive Demo Controls & Virtual Clock Bar */}

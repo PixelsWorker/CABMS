@@ -13,6 +13,7 @@ const settings = {
   clientId: 'fixture-client',
   clientSecret: 'fixture-secret',
   redirectUri: 'https://cabms.test/oauth/myob',
+  enableSalesScope: false,
   allowSandboxWrites: true,
   approvedCustomerIds: new Set(['CUST-FIXTURE']),
 };

@@ -19,14 +19,16 @@ function InvoicePanel({workspaceId, jobId, api, canManage, offline}: {workspaceI
   const [recoveryReason, setRecoveryReason] = useState('');
   const revision = useRef(0);
   const running = useRef(false);
+  const apiRef = useRef(api);
+  apiRef.current = api;
 
-  function load(action?: 'draft' | 'issue' | 'refresh' | 'recover') {
+  function load(action?: 'draft' | 'issue' | 'refresh' | 'recover', clearError = true) {
     if (running.current || (action && offline)) return;
     const sequence = ++revision.current;
     running.current = true;
     setBusy(true);
-    setError('');
-    void api(workspaceId, jobId, action, action && action !== 'draft' ? invoice?.version : undefined, recoveryReason)
+    if (clearError) setError('');
+    void apiRef.current(workspaceId, jobId, action, action && action !== 'draft' ? invoice?.version : undefined, recoveryReason)
       .then(result => {
         if (sequence !== revision.current) return;
         setInvoice(result);
@@ -36,9 +38,9 @@ function InvoicePanel({workspaceId, jobId, api, canManage, offline}: {workspaceI
       .finally(() => { if (sequence === revision.current) {running.current = false; setBusy(false);} });
   }
   useEffect(() => {
-    load();
+    load(undefined, false);
     return () => {revision.current++; running.current = false;};
-  }, [workspaceId, jobId, api]);
+  }, [workspaceId, jobId]);
 
   return <section className="cabms-card cw-panel" aria-label="Job invoice">
     <h2>Invoice</h2>

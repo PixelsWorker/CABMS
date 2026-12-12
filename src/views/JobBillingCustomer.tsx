@@ -6,7 +6,11 @@ type Choice = {id: string; name: string};
 type PickerProps = {api: JobsClient; workspace: string; brand: string; value: string; select(id: string): void; disabled: boolean};
 
 export function BillingCustomerPicker({api, workspace, brand, value, select, disabled}: PickerProps) {
-  const [customers, setCustomers] = useState<Choice[] | null>(null);
+  const scope = `${workspace}\u001f${brand}`;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const [loaded, setLoaded] = useState<{scope: string; customers: Choice[]} | null>(null);
+  const customers = loaded?.scope === scope ? loaded.customers : null;
   const [creating, setCreating] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -17,13 +21,14 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
   useEffect(() => {
     mounted.current = true;
     let live = true;
+    setError('');
     api.billingCustomers(workspace, brand).then(result => {
-      if (live) setCustomers(result.customers);
+      if (live) setLoaded({scope, customers: result.customers});
     }).catch(() => {
       if (live) setError('Billing customers could not be loaded.');
     });
     return () => { live = false; mounted.current = false; };
-  }, [api, workspace, brand]);
+  }, [api, workspace, brand, scope]);
 
   async function create() {
     if (pending || disabled || !name.trim() || !email.trim()) return;
@@ -33,8 +38,8 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
       const input = JSON.stringify([name.trim(), email.trim()]);
       if (operation.current?.input !== input) operation.current = {input, key: generateUuid()};
       const {customer} = await api.createBillingCustomer(workspace,brand,name.trim(),email.trim(),operation.current.key);
-      if (!mounted.current) return;
-      setCustomers(items => [...(items ?? []).filter(item => item.id!==customer.id),customer]);
+      if (!mounted.current || scopeRef.current !== scope) return;
+      setLoaded(current => ({scope, customers: [...(current?.scope === scope ? current.customers : []).filter(item => item.id!==customer.id),customer]}));
       select(customer.id);
       setCreating(false);
     } catch (e) {

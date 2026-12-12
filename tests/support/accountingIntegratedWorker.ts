@@ -1,5 +1,5 @@
 import { createWorker } from '../../backend/index.ts';
-import { routeAccounting } from '../../backend/modules/accounting/routeAccounting.ts';
+import { createWorkspaceMyobConnection } from '../../backend/modules/accounting/myob/routes.ts';
 import type { MyobSandboxEnvironment } from '../../backend/modules/accounting/myob/routes.ts';
 import { createAuthenticationService } from '../../backend/workers/auth.ts';
 
@@ -67,8 +67,7 @@ export default {
       }
       return Response.json(JSON.parse(env.TEST_PUBLIC_JWKS));
     });
-    const response = await createWorker(auth, Date.now, (req, path, scope, id, service) =>
-      routeAccounting(req, path, scope, id, service, providerFetch)).fetch(request, env);
+    const response = await createWorker(auth, Date.now, (scope, workspace) => createWorkspaceMyobConnection(scope, workspace, providerFetch)).fetch(request, env);
     const result = new Response(response.body, response);
     result.headers.set('X-Test-Worker-Instance', workerInstance ??= crypto.randomUUID());
     return result;

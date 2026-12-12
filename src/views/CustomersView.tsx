@@ -11,6 +11,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useCabms } from '../context/CabmsContext.tsx';
 import { useG01Session } from '../context/G01Session.tsx';
 import { buildApiUrl } from '../services/g01Client.ts';
+import { MyobCustomerSync } from './MyobSandbox.tsx';
 import { AccessDeniedView } from '../components/AccessDeniedView.tsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
@@ -31,7 +32,6 @@ import type { BrandId, Customer } from '../types/cabms.ts';
 import { checkCustomerDuplicate } from '../utils/cabmsLogic.ts';
 
 interface ApiCustomerRecord {
-  version: number;
   id: string;
   workspace_id: string;
   myob_customer_id: string;
@@ -46,16 +46,20 @@ interface ApiCustomerRecord {
   notes: string | null;
   myob_sandbox_mode: boolean;
   sandbox_label: string;
+  version: number;
   created_at: string;
   activity_history?: Array<{ timestamp: string; action: string; actor: string; notes?: string }>;
 }
 
-function mapApiCustomer(row: ApiCustomerRecord): Customer {
+type CustomerRecord = Customer & { version?: number; genuineSandbox?: boolean };
+
+function mapApiCustomer(row: ApiCustomerRecord): CustomerRecord {
   return {
     id: row.id,
-    version: row.version,
     myobCustomerId: row.myob_customer_id,
     name: row.name,
+    version: row.version,
+    genuineSandbox: row.sandbox_label === 'MYOB_SHARED_SANDBOX_04',
     contactPerson: row.contact_person,
     email: row.email,
     phone: row.phone,
@@ -91,7 +95,7 @@ export const CustomersView: React.FC = () => {
   const sessionRole = session?.profile?.memberships.find(m => m.workspace_id === workspaceId)?.role;
   const isPersistentMode = Boolean(session && workspaceId && session.profile && sessionRole && sessionRole !== 'technician');
 
-  const [apiCustomers, setApiCustomers] = useState<Customer[] | null>(null);
+  const [apiCustomers, setApiCustomers] = useState<CustomerRecord[] | null>(null);
   const [apiLoading, setApiLoading] = useState(false);
   const [apiBusy, setApiBusy] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -101,7 +105,7 @@ export const CustomersView: React.FC = () => {
   const [filterBrand, setFilterBrand] = useState<string>('all');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [pendingForceDistinct, setPendingForceDistinct] = useState(false);
-  const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [editingCustomer, setEditingCustomer] = useState<CustomerRecord | null>(null);
   const [reconcileCustomerTarget, setReconcileCustomerTarget] = useState<Customer | null>(null);
   const [investigationTarget, setInvestigationTarget] = useState<Customer | null>(null);
   const [customerInvestigations, setCustomerInvestigations] = useState<{customer_status:string;operations:Array<{id:string;operation:string;outcome:string;created_at:string}>;investigations:Array<{id:string;sync_log_id:string;outcome:string;evidence_reference:string;created_at:string}>}|null>(null);
@@ -744,7 +748,8 @@ export const CustomersView: React.FC = () => {
                         <FontAwesomeIcon icon={faPenToSquare} className="w-3 h-3 mr-1" />
                         Edit
                       </button>
-                      {customer.syncStatus === 'FAILED' && (
+                      {'genuineSandbox' in customer && customer.genuineSandbox === true && <span className="text-xs">Shared Sandbox 04</span>}
+                      {customer.syncStatus === 'FAILED' && !('genuineSandbox' in customer && customer.genuineSandbox) && (
                         <button
                           type="button"
                           disabled={apiBusy}
@@ -754,7 +759,7 @@ export const CustomersView: React.FC = () => {
                           Retry MYOB Sync
                         </button>
                       )}
-                      {customer.syncStatus === 'UNCERTAIN' && (
+                      {customer.syncStatus === 'UNCERTAIN' && !('genuineSandbox' in customer && customer.genuineSandbox) && (
                         <button
                           type="button"
                           disabled={apiBusy}
@@ -939,6 +944,11 @@ export const CustomersView: React.FC = () => {
               <span>Edit Customer & Brand Affiliations</span>
             </h3>
 
+            {isPersistentMode && session && editingCustomer.version !== undefined && (
+              <MyobCustomerSync workspace={workspaceId} key={`${workspaceId}:${editingCustomer.id}`}
+                customer={{ id: editingCustomer.id, name: editingCustomer.name, version: editingCustomer.version }}
+                token={session.token} onStatus={() => void loadCustomersFromApi()} />
+            )}
             <form onSubmit={handleEditSubmit} className="space-y-3 text-xs">
               <div>
                 <label className="text-(--cabms-text-secondary) block font-semibold mb-1">Customer / Business Name</label>

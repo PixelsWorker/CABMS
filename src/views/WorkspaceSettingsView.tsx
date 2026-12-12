@@ -9,6 +9,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useG01Session } from '../context/G01Session.tsx';
 import { buildApiUrl } from '../services/g01Client.ts';
 import { useSettingsResource } from '../services/useSettingsResource.ts';
+import { MyobSandboxSettings } from './MyobSandbox.tsx';
 import { SettingsFeedback } from '../components/SettingsFeedback.tsx';
 import type { WorkspaceSettingsRow } from '../../contracts/settings.ts';
 import type {
@@ -848,10 +849,11 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                 </div>
               </div>
 
-              {/* 2. MYOB Sandbox Configuration */}
+              {session?.workspaceId && <MyobSandboxSettings key={session.workspaceId} workspace={session.workspaceId} token={session.token} />}
+              {/* Synthetic MYOB configuration */}
               <div className="space-y-3 border-b border-(--cabms-border-base) pb-5">
                 <div className="flex items-center justify-between">
-                  <h4 className="text-sm font-semibold text-(--cabms-text-primary)">MYOB Sandbox Configuration</h4>
+                  <h4 className="text-sm font-semibold text-(--cabms-text-primary)">Synthetic MYOB Configuration</h4>
                   <button
                     type="button"
                     data-testid="test-myob-btn"
@@ -859,7 +861,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                     onClick={() => void handleTestProvider('myob')}
                     className="px-3 py-1.5 text-xs font-semibold rounded border border-(--cabms-border-base) cabms-surface-subtle hover:border-(--cabms-border-focus)"
                   >
-                    {providerTesting === 'myob' ? 'Testing...' : 'Test MYOB (Sandbox)'}
+                    {providerTesting === 'myob' ? 'Testing...' : 'Test Synthetic MYOB'}
                   </button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
@@ -870,7 +872,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                       checked={effectiveProvider.myob_enabled}
                       onChange={e => setProviderField('myob_enabled', e.target.checked)}
                     />
-                    <span>Enable MYOB Sandbox Sync</span>
+                    <span>Enable Synthetic MYOB Sync</span>
                   </label>
                   <label className="block">
                     <span className="text-(--cabms-text-secondary) block mb-1">MYOB Company File Name</span>
@@ -908,7 +910,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                   <div className="block sm:col-span-2">
                     <div className="flex items-center justify-between mb-1">
                       <label htmlFor="provider-myob-secret" className="text-(--cabms-text-secondary)">
-                        MYOB Client Secret (Write-Only)
+                        Synthetic MYOB Client Secret (Write-Only)
                       </label>
                       {providerConfig?.has_myob_secret && !clearMyobSecret && (
                         <span className="text-[10px] font-mono text-emerald-400">
@@ -921,7 +923,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                         id="provider-myob-secret"
                         type="password"
                         autoComplete="new-password"
-                        placeholder={providerConfig?.has_myob_secret ? '•••••••• (enter new value to rotate)' : 'Enter MYOB sandbox client secret'}
+                        placeholder={providerConfig?.has_myob_secret ? '•••••••• (enter new value to rotate)' : 'Enter disposable fixture value'}
                         value={myobSecretInput}
                         onChange={e => { setMyobSecretInput(e.target.value); setClearMyobSecret(false); }}
                         className="w-full px-3 py-2 rounded bg-(--cabms-surface-subtle) border border-(--cabms-border-base)"

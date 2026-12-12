@@ -24,6 +24,31 @@ import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
 import { INITIAL_JOBS } from '../src/data/seedData.ts';
 
+test('App routes the configured MYOB OAuth callback path to its authenticated callback view', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://cabms.test/oauth/myob?code=fixture&state=fixture' });
+  const keys = ['window', 'document', 'navigator', 'HTMLElement', 'sessionStorage', 'IS_REACT_ACT_ENVIRONMENT'];
+  const saved = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) Object.defineProperty(globalThis, key, {
+    configurable: true, writable: true,
+    value: key === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[key],
+  });
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async () => root.render(React.createElement(SessionContext.Provider, { value: null },
+      React.createElement(CabmsProvider, null, React.createElement(AppContent)))));
+    assert.match(dom.window.document.body.textContent ?? '', /MYOB Sandbox connection/);
+    assert.match(dom.window.document.body.textContent ?? '', /Open Workspace Settings in the same signed-in tab/);
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of keys) {
+      const descriptor = saved.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as any)[key];
+    }
+    dom.window.close();
+  }
+});
+
 test('AccessDeniedView keeps persona controls only in G00 simulation and dashboard navigation works', async () => {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost:3000' });
   const keys = ['window', 'document', 'navigator', 'HTMLElement', 'IS_REACT_ACT_ENVIRONMENT'];

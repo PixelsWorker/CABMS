@@ -42,6 +42,7 @@ interface CustomerRow {
   is_recoverable_draft: number;
   notes: string | null;
   myob_sandbox_mode: number;
+  myob_provider_kind?: 'SYNTHETIC' | 'SANDBOX';
   last_sync_error: string | null;
   last_synced_at: string | null;
   version: number;
@@ -75,7 +76,7 @@ export interface CustomerApiRecord {
   is_recoverable_draft: boolean;
   notes: string | null;
   myob_sandbox_mode: boolean;
-  sandbox_label: 'SANDBOX_SYNTHETIC';
+  sandbox_label: 'SANDBOX_SYNTHETIC' | 'MYOB_SHARED_SANDBOX_04';
   last_sync_error: string | null;
   last_synced_at: string | null;
   version: number;
@@ -140,7 +141,7 @@ function formatCustomer(
     is_recoverable_draft: row.is_recoverable_draft === 1,
     notes: row.notes,
     myob_sandbox_mode: row.myob_sandbox_mode === 1,
-    sandbox_label: 'SANDBOX_SYNTHETIC',
+    sandbox_label: row.myob_provider_kind === 'SANDBOX' ? 'MYOB_SHARED_SANDBOX_04' : 'SANDBOX_SYNTHETIC',
     last_sync_error: row.last_sync_error,
     last_synced_at: row.last_synced_at,
     version: row.version,
@@ -574,6 +575,11 @@ export async function handleCustomers(
       .bind(id,workspaceId,customerId,logId,auth.userId,requestId,evidence,now,workspaceId,customerId,logId,...who).run();
     if (saved.meta.changes !== 1) return createProblemResponse(409,'INVESTIGATION_STATE_CHANGED','conflict','Conflict','Customer state, operation, or permission changed',requestId);
     return reply({investigation:{id,sync_log_id:logId,outcome:'UNRESOLVED',evidence_reference:evidence,created_at:now}},201);
+  }
+
+  if ((action === 'retry-sync' || action === 'reconcile') && existing.sandbox_label === 'MYOB_SHARED_SANDBOX_04') {
+    return createProblemResponse(409, 'MYOB_OPERATION_MANAGED', 'conflict', 'Conflict',
+      'Use the Shared Sandbox 04 operation controls for this customer.', requestId);
   }
 
   if (existing.sync_status === 'PENDING' && method !== 'GET') {

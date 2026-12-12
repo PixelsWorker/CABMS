@@ -28,6 +28,7 @@ import { WebsiteInboxView } from './views/WebsiteInboxView.tsx';
 import { EnquiriesView } from './views/EnquiriesView.tsx';
 import { TemplatesSettingsView } from './views/TemplatesSettingsView.tsx';
 import { SystemWorkspaceSettingsView } from './views/SystemWorkspaceSettingsView.tsx';
+import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
 
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
@@ -59,10 +60,12 @@ export const AppContent: React.FC = () => {
   const destination = CORE_DESTINATIONS.find(item => item.id === activeTab);
   const permitted = canAccessDestination(persona, activeTab);
   const publicQuoteToken = getQuoteTokenFromLocation();
+  const isMyobOAuthCallback = typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
 
   if (publicQuoteToken !== null) {
     return <PublicQuotationPortal token={publicQuoteToken} />;
   }
+  if (isMyobOAuthCallback) return <MyobOAuthCallback />;
 
   if (session ? session.loading || !session.profile : !isSimulatedSignedIn) {
     return (

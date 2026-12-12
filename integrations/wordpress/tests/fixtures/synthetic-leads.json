@@ -1,0 +1,41 @@
+{
+  "solarcell": {
+    "workspace_id": "solarcell",
+    "customer_name": "Jane Solar Customer",
+    "email": "jane.solar@example.invalid",
+    "phone": "0400111111",
+    "site_address": "123 Solar Street, Brisbane QLD 4000",
+    "service_requested": "Solar Inverter Repair",
+    "notes": "Fronius inverter showing Error 417 after storm.",
+    "source_type": "shortcode",
+    "source_form_name": "CABMS Standard Contact Shortcode",
+    "source_page_url": "https://solarcell.au/contact",
+    "submitted_at": "2026-12-12T10:00:00Z"
+  },
+  "smart_home": {
+    "workspace_id": "smart_home",
+    "customer_name": "Bob Smart Home Customer",
+    "email": "bob.smarthome@example.invalid",
+    "phone": "0400222222",
+    "site_address": "456 Smart Home Avenue, Gold Coast QLD 4217",
+    "service_requested": "Smart Home Automation",
+    "notes": "Install smart lighting and security system.",
+    "source_type": "shortcode",
+    "source_form_name": "CABMS Standard Contact Shortcode",
+    "source_page_url": "https://goldcoastsmarthomesolutions.com.au/contact",
+    "submitted_at": "2026-12-12T10:00:00Z"
+  },
+  "cctv": {
+    "workspace_id": "cctv",
+    "customer_name": "Carol CCTV Customer",
+    "email": "carol.cctv@example.invalid",
+    "phone": "0400333333",
+    "site_address": "789 CCTV Road, Surfers Paradise QLD 4217",
+    "service_requested": "CCTV Camera Installation",
+    "notes": "Install 4-camera security system for residential home.",
+    "source_type": "shortcode",
+    "source_form_name": "CABMS CCTV Quote Shortcode",
+    "source_page_url": "https://goldcoastcctvsecurity.com.au/quote",
+    "submitted_at": "2026-12-12T10:00:00Z"
+  }
+}

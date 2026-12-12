@@ -8,9 +8,11 @@ type TestEnv = Env & {
   TEST_PUBLIC_JWKS: string;
   TEST_RUN_ID: string;
   TEST_SETUP_SECRET: string;
+  TEST_COMMUNICATION_TIME?: string;
 };
 // One immutable service per local workerd isolate. A new run requires a new isolate.
 let service: { runId: string; jwks: string; worker: ReturnType<typeof createWorker> } | undefined;
+const evidenceReadBarriers = new Map<string, { entered: boolean; wait: Promise<void>; release: () => void }>();
 
 export default {
   async fetch(request: Request, env: TestEnv): Promise<Response> {
@@ -30,13 +32,33 @@ export default {
         }
         throw new Error('Unexpected test identity transport request');
       };
-      current = { runId: env.TEST_RUN_ID, jwks, worker: createWorker(createAuthenticationService(transport)) };
+      const clock = env.TEST_COMMUNICATION_TIME ? () => Date.parse(env.TEST_COMMUNICATION_TIME!) : Date.now;
+      current = { runId: env.TEST_RUN_ID, jwks, worker: createWorker(createAuthenticationService(transport), clock) };
       service = current;
     }
 
     const url = new URL(request.url);
     let response: Response;
-    if (url.pathname === '/__g01_test/install-auth-fixtures') {
+    const barrierMatch = /^\/__g01_test\/evidence-read-barrier\/(create|status|release)\/([A-Za-z0-9-]{1,80})$/.exec(url.pathname);
+    if (barrierMatch) {
+      if (request.headers.get('X-G01-Test-Setup-Secret') !== env.TEST_SETUP_SECRET) {
+        response = new Response('Forbidden', { status: 403 });
+      } else if (barrierMatch[1] === 'create' && request.method === 'POST') {
+        let release!: () => void;
+        const wait = new Promise<void>(resolve => { release = resolve; });
+        evidenceReadBarriers.set(barrierMatch[2], { entered: false, wait, release });
+        response = Response.json({ created: true });
+      } else if (barrierMatch[1] === 'status' && request.method === 'GET') {
+        const barrier = evidenceReadBarriers.get(barrierMatch[2]);
+        response = barrier ? Response.json({ entered: barrier.entered }) : new Response('Not found', { status: 404 });
+      } else if (barrierMatch[1] === 'release' && request.method === 'POST') {
+        const barrier = evidenceReadBarriers.get(barrierMatch[2]);
+        if (!barrier) response = new Response('Not found', { status: 404 });
+        else { barrier.release(); evidenceReadBarriers.delete(barrierMatch[2]); response = Response.json({ released: true }); }
+      } else {
+        response = new Response(null, { status: 405 });
+      }
+    } else if (url.pathname === '/__g01_test/install-auth-fixtures') {
       const allowed = request.method === 'POST'
         && request.headers.get('X-G01-Test-Setup-Secret') === env.TEST_SETUP_SECRET;
       if (!allowed) {
@@ -48,7 +70,25 @@ export default {
         response = Response.json({ installed: true, counts: [4, 4, 6], foreign_keys_ok: true });
       }
     } else {
-      response = await current.worker.fetch(request, env);
+      const barrierId = request.headers.get('X-G01-Test-Evidence-Read-Barrier');
+      const barrier = barrierId ? evidenceReadBarriers.get(barrierId) : undefined;
+      const store = env.PRIVATE_EVIDENCE;
+      if (barrier && store) {
+        const gatedStore = new Proxy(store, {
+          get(target, property) {
+            if (property === 'get') return async (key: string) => {
+              const object = await target.get(key);
+              if (key.startsWith('stage/')) { barrier.entered = true; await barrier.wait; }
+              return object;
+            };
+            const value = Reflect.get(target, property, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        response = await current.worker.fetch(request, { ...env, PRIVATE_EVIDENCE: gatedStore });
+      } else {
+        response = await current.worker.fetch(request, env);
+      }
     }
     const headers = new Headers(response.headers);
     headers.set('X-G01-Test-Run', env.TEST_RUN_ID);

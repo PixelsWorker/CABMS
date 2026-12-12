@@ -1,5 +1,6 @@
 # Migration manifest hashes use checkout bytes. Preserve 0005's approved mixed bytes.
 migrations/*.sql text eol=lf
+migrations/0024_quotation_dispatch_operations.sql -text -eol
 migrations/0016_compliance_visit_events.sql -text -eol whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 migrations/0005_g01_retire_synthetic_access.sql -text -eol
 backend/db/migrate.ts text eol=lf

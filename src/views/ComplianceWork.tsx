@@ -346,7 +346,7 @@ function JobManagement({job,api,disabled,run}:{job:Job;api:JobsClient;disabled:b
  {error&&<p role="alert">{error}</p>}{!ready&&!error&&<p role="status">Loading available staff and forms...</p>}
  <label className="cw-field">Assigned technician<select value={assignee} onChange={e=>assign(e.target.value)}><option value="">Unassigned</option>{staff.map(t=><option key={t.id} value={t.id}>{t.display_name}</option>)}</select></label>
  <button disabled={!ready||assignee===(job.assignee_id??'')} onClick={()=>void run(()=>api.updateJob(job,'ASSIGN',{assignee_id:assignee||null},generateUuid()),'Assignment saved.')}>Save assignment</button>
- <label className="cw-field">Additional form<select value={revision} onChange={e=>setRevision(e.target.value)}>{forms.map(f=><option key={f.id} value={f.id}>{f.title} ({f.version})</option>)}</select></label>
+ <label className="cw-field">Additional form<select value={revision} onChange={e=>setRevision(e.target.value)}>{forms.map(f=><option key={f.id} value={f.id}>{f.title} ({f.display_version || 'Revision'})</option>)}</select></label>
  <label className="cw-field">Reason for addition<input maxLength={1000} value={reason} onChange={e=>setReason(e.target.value)}/></label>
  <label className="cw-check"><input type="checkbox" checked={required} onChange={e=>setRequired(e.target.checked)}/>Required for completion</label>
  <button disabled={!ready||!revision||!reason.trim()} onClick={async()=>{if(await run(()=>api.updateJob(job,'ADD',{revision_id:revision,occurrence_key:generateUuid(),reason:reason.trim(),required},generateUuid()),'Form added.'))setReason('');}}>Add form occurrence</button>

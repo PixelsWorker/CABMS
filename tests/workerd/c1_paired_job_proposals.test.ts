@@ -210,6 +210,29 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
     await db.batch(complianceStatements.map(statement => db.prepare(statement)));
   });
 
+  // This historical fixture intentionally stops after 0015 while exercising
+  // current Worker routes. Supply the 0031 staging relation they now query;
+  // migration constraints and the complete upgrade path are verified by the
+  // dedicated evidence-capacity D1 migration test.
+  await db.batch([
+    db.prepare(`CREATE TABLE compliance_upload_stage_generations (
+    generation_id TEXT PRIMARY KEY NOT NULL,
+    upload_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    occurrence_key TEXT NOT NULL,
+    storage_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN ('ACTIVE','RETIRED')),
+    created_at INTEGER NOT NULL,
+    retired_at INTEGER,
+    CHECK((state='ACTIVE' AND retired_at IS NULL) OR (state='RETIRED' AND retired_at IS NOT NULL))
+  )`),
+    db.prepare(`CREATE UNIQUE INDEX compliance_upload_stage_one_active
+      ON compliance_upload_stage_generations(upload_id) WHERE state='ACTIVE'`),
+    db.prepare(`CREATE INDEX compliance_upload_stage_state_time
+      ON compliance_upload_stage_generations(state,created_at)`),
+  ]);
+
   await t.test('authenticated compliance create, read, replay and workspace restrictions', async authTest => {
     await installG01TestAuthFixtures(db);
     const root = '/api/v1/workspaces/';

@@ -7,7 +7,10 @@ export * from '../contracts/settings.ts';
 
 export interface Env {
   DB: D1Database;
-  PRIVATE_EVIDENCE?: import('./modules/compliance/photoEvidence.ts').PrivateEvidenceStore & {delete(key:string):Promise<void>};
+  PRIVATE_EVIDENCE?: import('./modules/compliance/photoEvidence.ts').PrivateEvidenceStore & {
+    delete(key:string):Promise<void>;
+    list?(options:{prefix:string;cursor?:string;limit:number}):Promise<{objects:Array<{key:string;uploaded:Date}>;truncated:boolean;cursor?:string}>;
+  };
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_API_KEY?: string;
   ENVIRONMENT?: string;

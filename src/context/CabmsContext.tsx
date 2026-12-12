@@ -284,7 +284,7 @@ interface CabmsContextType {
   }) => Promise<{ success: boolean; id?: string; error?: string }> & { success: boolean; id?: string; error?: string };
   archiveTemplate: (id: string) => void;
   restoreTemplate: (id: string) => void;
-  deleteTemplateDraft: (id: string) => { success: boolean; error?: string };
+  deleteTemplateDraft: (id: string) => Promise<{ success: boolean; error?: string }>;
 
   // Website Handoff Queue (G00-011)
   websiteEnquiries: WebsiteEnquiry[];
@@ -496,6 +496,19 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  // Template writes are scoped to the authenticated principal and workspace,
+  // independently of appearance preset refreshes for the same identity.
+  const templateIdentityRef = React.useRef({
+    workspace: session?.workspaceId ?? null,
+    user: session?.profile?.user.id ?? null,
+    generation: 0,
+  });
+  const templateWorkspace = session?.workspaceId ?? null;
+  const templateUser = session?.profile?.user.id ?? null;
+  if (templateIdentityRef.current.workspace !== templateWorkspace || templateIdentityRef.current.user !== templateUser) {
+    templateIdentityRef.current = { workspace: templateWorkspace, user: templateUser, generation: templateIdentityRef.current.generation + 1 };
+  }
+
   const presetSyncGenRef = React.useRef(0);
   const latestWorkspaceRef = React.useRef<string | null>(activeBrandId);
   latestWorkspaceRef.current = activeBrandId;
@@ -581,11 +594,12 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [sampleAttachments] = useState<SampleAttachment[]>(INITIAL_SAMPLE_ATTACHMENTS);
 
   useEffect(() => {
-    if (!session?.workspaceId || !session?.profile || activeTab !== 'templates') return;
+    if (!session?.workspaceId || !session?.profile) return;
     let active = true;
     setTemplates([]);
-    setJobTypes([]);
+    if (activeTab === 'templates') setJobTypes([]);
     void session.token().then(token => {
+      if (activeTab === 'templates') {
       apiListJobTypes(session.workspaceId!, token).then(async res => {
         if (!active) return;
         if (!res.ok) {
@@ -621,6 +635,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }).catch(err => {
         if (active) showDemoNotification(`Failed to load job types: ${err?.message || 'Network error'}`, 'error');
       });
+      }
 
       apiListTemplates(session.workspaceId!, token).then(async res => {
         if (!active) return;
@@ -4180,10 +4195,15 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     if (session?.workspaceId && session?.profile) {
+      const targetWorkspace = session.workspaceId;
+      const targetGen = templateIdentityRef.current.generation;
       const execute = async () => {
         try {
           const token = await session.token();
-          const apiRes = await apiCreateTemplate(session.workspaceId!, token, {
+          if (templateIdentityRef.current.generation !== targetGen) {
+            return { success: false, error: 'Workspace or user changed before template creation completed' };
+          }
+          const apiRes = await apiCreateTemplate(targetWorkspace, token, {
             name: tpl.name.trim(),
             code: tpl.code?.trim(),
             templateType: tpl.type === 'TERMS' ? 'QUOTE_TERMS' : 'COMPLIANCE_DISCLAIMER',
@@ -4193,6 +4213,9 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             output: tpl.output,
             status: tpl.status,
           });
+          if (templateIdentityRef.current.generation !== targetGen) {
+            return { success: false, error: 'Workspace or user changed before template creation completed' };
+          }
           if (!apiRes.ok || !apiRes.data?.id || !apiRes.data.revisionId || !apiRes.data.updated_at) {
             const errMsg = apiRes.problem?.detail || 'Could not create template';
             showDemoNotification(errMsg, 'error');
@@ -4228,6 +4251,9 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           showDemoNotification(`Template '${newTpl.name}' added as draft (pending review and approval).`, 'success');
           return { success: true, id: serverId };
         } catch (err: any) {
+          if (templateIdentityRef.current.generation !== targetGen) {
+            return { success: false, error: 'Workspace or user changed before template creation completed' };
+          }
           const errMsg = err?.message || 'Network error creating template';
           showDemoNotification(errMsg, 'error');
           return { success: false, error: errMsg };
@@ -4319,11 +4345,33 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showDemoNotification('Template restored to active catalog.', 'success');
   };
 
-  const deleteTemplateDraft = (id: string) => {
+  const deleteTemplateDraft = async (id: string) => {
     const access = verifyPersonaAccess(persona, 'template_editing');
     if (!access.allowed) {
       showDemoNotification(`DENIED: ${access.reason}`, 'error');
       return { success: false, error: access.reason };
+    }
+    if (session?.workspaceId && session?.profile) {
+      const workspace = session.workspaceId;
+      const generation = templateIdentityRef.current.generation;
+      try {
+        const token = await session.token();
+        if (templateIdentityRef.current.generation !== generation) return { success: false, error: 'Workspace or user changed' };
+        const res = await apiDeleteTemplate(workspace, id, token);
+        if (templateIdentityRef.current.generation !== generation) return { success: false, error: 'Workspace or user changed' };
+        if (!res.ok) {
+          const error = res.problem?.detail || 'Failed to delete template draft on server';
+          showDemoNotification(error, 'error');
+          return { success: false, error };
+        }
+        setTemplates(prev => prev.filter(t => t.id !== id));
+        showDemoNotification('Draft template deleted.', 'info');
+        return { success: true };
+      } catch {
+        const error = 'Failed to delete template draft on server';
+        if (templateIdentityRef.current.generation === generation) showDemoNotification(error, 'error');
+        return { success: false, error };
+      }
     }
     const target = templates.find(t => t.id === id);
     if (!target) return { success: false, error: 'Template not found' };
@@ -4351,15 +4399,6 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
       showDemoNotification('Cannot delete published or archived templates; archive them instead.', 'error');
       return { success: false, error: 'Cannot delete published templates' };
-    }
-    if (session?.workspaceId && session?.profile) {
-      void session.token().then(token => {
-        apiDeleteTemplate(session.workspaceId!, id, token).then(res => {
-          if (!res.ok) {
-            showDemoNotification(res.problem?.detail || 'Failed to delete template draft on server', 'error');
-          }
-        }).catch(() => {});
-      }).catch(() => {});
     }
     setTemplates(prev => prev.filter(t => t.id !== id));
     showDemoNotification(`Draft template '${target.name}' deleted.`, 'info');

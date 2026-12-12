@@ -1,9 +1,12 @@
+import { computeDisplayVersions } from '../../modules/forms/formRevisionLabels.ts';
 import { validateFormAnswers } from '../../modules/forms/formAnswers.ts';
 import { applicableFormAnswers } from '../../../contracts/applicableFormAnswers.ts';
 ﻿import type { Env } from '../../types.ts';
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
 import { approvedMembership } from '../privilegedApproval.ts';
 import { complianceProblem, complianceStorageProblem } from '../../modules/compliance/problems.ts';
+import { detectPhotoMediaType, photoDigest } from '../../modules/compliance/photoEvidence.ts';
+import { cancelQueuedReminders, communicationStorageReady } from '../../modules/communications/operations.ts';
 
 export const currentMembership = `EXISTS (
  SELECT 1 FROM workspace_memberships wm
@@ -37,7 +40,7 @@ export async function fingerprint(value: unknown) {
 /** Separate operational namespace, to preserve the existing demo /jobs route. */
 export async function handleComplianceJobs(
   request: Request, env: Env, workspace: string, id: string | undefined,
-  requestId: string, authentication: AuthenticationService,
+  requestId: string, authentication: AuthenticationService, communicationClock = Date.now,
 ): Promise<Response> {
   const respond = (data: unknown,status = 200) => Response.json(data,{status,headers:{'X-Request-Id':requestId}});
   const auth = await authentication.authenticateRequest(env.DB,request,env);
@@ -71,12 +74,19 @@ export async function handleComplianceJobs(
 
   if (id && request.method==='GET' && view==='form-options') {
     if (member.role==='technician') return complianceProblem('ACTION_DENIED',requestId);
-    const rows=await env.DB.prepare(`SELECT r.id,d.title,r.version FROM compliance_jobs j
+    const rows=await env.DB.prepare(`SELECT r.id,d.title,r.version,r.status,r.form_definition_id,r.approved_at,r.created_at FROM compliance_jobs j
       JOIN job_types t ON t.id=j.job_type_id AND t.workspace_id=j.workspace_id
       JOIN form_definitions d ON d.workspace_id=j.workspace_id AND d.brand_id=t.brand_id AND d.status='ACTIVE'
       JOIN form_revisions r ON r.workspace_id=d.workspace_id AND r.form_definition_id=d.id AND r.status='PUBLISHED'
-      WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN' AND ${currentMembership} ORDER BY d.title,r.id`).bind(workspace,id,...who).all();
-    return respond(rows.results);
+      WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN' AND ${currentMembership} ORDER BY d.title,d.id,COALESCE(r.approved_at,''),r.created_at,r.id`).bind(workspace,id,...who).all<Record<string, unknown>>();
+    const revisionsByForm = new Map<unknown, Record<string, unknown>[]>();
+    for (const row of rows.results) {
+      const revisions = revisionsByForm.get(row.form_definition_id) ?? [];
+      revisions.push(row);
+      revisionsByForm.set(row.form_definition_id, revisions);
+    }
+    for (const revisions of revisionsByForm.values()) computeDisplayVersions(revisions);
+    return respond(rows.results.map(({id,title,version,display_version}) => ({id,title,version,display_version})));
   }
 
   const action=new URL(request.url).searchParams.get('operation');
@@ -127,6 +137,11 @@ export async function handleComplianceJobs(
         SELECT ?,?,?,?,?,?,? WHERE ${currentMembership} ${assignmentGuard}`)
         .bind(op,workspace,auth.userId,action,id,version,digest,...who,...(hasVisitEvents?[workspace,id,input.assignee_id]:[])),write];
       if(action==='CANCEL'){
+        if (await communicationStorageReady(env.DB)) {
+          batchWrites.push(...cancelQueuedReminders(env.DB, workspace, id, communicationClock(),
+            "EXISTS (SELECT 1 FROM compliance_jobs WHERE workspace_id=? AND id=? AND operation_id=? AND status='CANCELLED')",
+            [workspace, id, op]));
+        }
         const hasVisits=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_visit_events'").first();
         if(hasVisits){
           batchWrites.push(env.DB.prepare(`INSERT INTO compliance_visit_events(workspace_id,visit_id,version,job_id,technician_id,starts_at,duration_minutes,status,reason,actor_id,operation_key)
@@ -211,7 +226,8 @@ export async function handleComplianceJobs(
         return complianceProblem('INVALID_FIELD',requestId);
       }
 
-      const autofillFields = fields.filter(f => f.type === 'READONLY_AUTOFILL' && f.autofill_source);
+      const { answers: visibleSupplied, applicable } = applicableFormAnswers(fields, supplied);
+      const autofillFields = applicable.filter(f => f.type === 'READONLY_AUTOFILL' && f.autofill_source);
       const trustedAutofill: Record<string, string> = {};
       if (autofillFields.length > 0) {
         const jobRecord = await env.DB.prepare(`
@@ -248,28 +264,41 @@ export async function handleComplianceJobs(
           }
         }
       }
-      const resolvedAnswers = { ...applicableFormAnswers(fields, supplied).answers, ...trustedAutofill };
+      const resolvedAnswers = { ...visibleSupplied, ...trustedAutofill };
 
       let carryWrites: any[] = [];
       if (expected_answer_version > 0) {
-        try {
-          const priorEv = await env.DB.prepare(`SELECT e.id,e.byte_length,e.digest,e.storage_key,coalesce(u.media_type,'image/jpeg') AS media_type
+        const carryForwardTrigger = await env.DB.prepare(
+          "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='compliance_evidence_guard'"
+        ).first<{ sql: string | null }>();
+        if (carryForwardTrigger?.sql?.includes('DISTINCT')) {
+          const priorEv = await env.DB.prepare(`SELECT e.id,e.byte_length,e.digest,e.storage_key,u.media_type
             FROM compliance_evidence e
             LEFT JOIN compliance_uploads u ON u.id=e.id AND u.workspace_id=e.workspace_id AND u.job_id=e.job_id AND u.occurrence_key=e.occurrence_key
             JOIN compliance_receipts r ON r.operation_id=e.operation_id
             WHERE e.workspace_id=? AND e.job_id=? AND e.occurrence_key=? AND e.answer_version=?`)
-            .bind(workspace,id,occurrence_key,expected_answer_version).all<{id:string;byte_length:number;digest:string;storage_key:string;media_type:string}>();
+            .bind(workspace,id,occurrence_key,expected_answer_version).all<{id:string;byte_length:number;digest:string;storage_key:string;media_type:string|null}>();
           for (const pe of priorEv.results) {
             const newEvId = crypto.randomUUID();
+            let mediaType=pe.media_type;
+            if(!mediaType){
+              const limit=await env.DB.prepare('SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id=?').bind(workspace).first<{max_bytes:number}>();
+              const object=await env.PRIVATE_EVIDENCE?.get(pe.storage_key);
+              if(!limit||!object)throw new Error('Legacy evidence media could not be verified');
+              const bytes=new Uint8Array(await object.arrayBuffer());
+              if(bytes.byteLength!==pe.byte_length||await photoDigest(bytes)!==pe.digest)throw new Error('Legacy evidence integrity check failed');
+              mediaType=detectPhotoMediaType(bytes,limit.max_bytes);
+              if(!mediaType)throw new Error('Legacy evidence media is not a supported validated image');
+            }
             carryWrites.push(
-              env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
-                VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(newEvId,workspace,id,occurrence_key,auth.userId,version,next,pe.media_type,pe.byte_length,pe.digest),
               env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
                 VALUES(?,?,?,'EVIDENCE',?,?,?)`).bind(newEvId,workspace,auth.userId,id,version,pe.digest),
-              env.DB.prepare('INSERT INTO compliance_evidence VALUES(?,?,?,?,?,?,?,?,?)').bind(newEvId,workspace,id,occurrence_key,next,pe.byte_length,pe.digest,pe.storage_key,newEvId)
+              env.DB.prepare('INSERT INTO compliance_evidence VALUES(?,?,?,?,?,?,?,?,?)').bind(newEvId,workspace,id,occurrence_key,next,pe.byte_length,pe.digest,pe.storage_key,newEvId),
+              env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
+                VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(newEvId,workspace,id,occurrence_key,auth.userId,version,next,mediaType,pe.byte_length,pe.digest)
             );
           }
-        } catch { /* best-effort carry forward */ }
+        }
       }
 
       const saveBatch = [
@@ -278,18 +307,10 @@ export async function handleComplianceJobs(
         env.DB.prepare('INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id) VALUES(?,?,?,?,?,?)')
           .bind(workspace,id,occurrence_key,next,JSON.stringify(resolvedAnswers),operationId),
       ];
-      try {
-        if (carryWrites.length > 0) {
-          await env.DB.batch([...saveBatch, ...carryWrites]);
-        } else {
-          await env.DB.batch(saveBatch);
-        }
-      } catch (batchError) {
-        if (carryWrites.length > 0) {
-          await env.DB.batch(saveBatch);
-        } else {
-          throw batchError;
-        }
+      if (carryWrites.length > 0) {
+        await env.DB.batch([...saveBatch, ...carryWrites]);
+      } else {
+        await env.DB.batch(saveBatch);
       }
       return await reconcile() ?? complianceProblem('OPERATION_UNCONFIRMED',requestId);
     } catch (error) {

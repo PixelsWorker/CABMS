@@ -80,6 +80,7 @@ export interface ActivityLogEntry {
 }
 
 export interface Customer {
+  version?: number;
   id: string; // e.g. CUSTOMER-DEMO-001
   myobCustomerId: string; // e.g. MYOB-DEMO-001
   name: string;

@@ -6,8 +6,10 @@
  * and explicitly DEFERRED detailed electronic signature notice.
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useCabms } from '../context/CabmsContext.tsx';
+import { useG01Session } from '../context/G01Session.tsx';
+import { buildApiUrl } from '../services/g01Client.ts';
 import { AccessDeniedView } from '../components/AccessDeniedView.tsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
@@ -16,6 +18,7 @@ import {
   faCircleCheck,
   faCircleQuestion,
   faClock,
+  faCopy,
   faDollarSign,
   faFileLines,
   faPaperPlane,
@@ -25,7 +28,91 @@ import {
   faTriangleExclamation,
   faUserCheck,
 } from '@fortawesome/free-solid-svg-icons';
-import { Quote } from '../types/cabms.ts';
+import { BrandId, Quote } from '../types/cabms.ts';
+
+interface ApiQuotationLineItem {
+  id: string;
+  description: string;
+  quantity: number;
+  unit_price: number;
+  total: number;
+}
+
+interface ApiQuotationFollowUp {
+  id: string;
+  quote_id: string;
+  stage: 'STAGE_1_COURTESY' | 'STAGE_2_EXPIRY';
+  scheduled_date: string;
+  status: 'SCHEDULED' | 'SENT' | 'CANCELLED';
+  sent_at: string | null;
+  channel: string;
+  email_delivery_id?: string | null;
+}
+
+interface ApiQuotationEvent {
+  id: string;
+  quote_id: string;
+  event_type: string;
+  actor_name: string;
+  details: Record<string, unknown> | null;
+  created_at: string;
+}
+
+interface ApiEmailDispatch {
+  deliveryId: string;
+  status: 'SENT' | 'QUEUED' | 'SANDBOX_LOGGED' | 'FAILED' | 'UNCERTAIN';
+  transport: string;
+  error?: string;
+}
+
+interface ApiQuotationRecord {
+  id: string;
+  workspace_id: string;
+  job_id: string;
+  customer_id: string | null;
+  brand_id: string;
+  external_myob_ref: string | null;
+  title: string;
+  subtotal: number;
+  gst: number;
+  total: number;
+  terms_version: string | null;
+  terms_content_snapshot: string | null;
+  frozen_issuer_snapshot: string | null;
+  acceptance_status: 'DRAFT' | 'SENT' | 'ACCEPTED' | 'REFUSED' | 'EXPIRED' | 'REVOKED' | 'SUPERSEDED';
+  issued_at: string | null;
+  expires_at: string | null;
+  accepted_at: string | null;
+  accepted_by_name: string | null;
+  refusal_reason: string | null;
+  revocation_reason: string | null;
+  line_items: ApiQuotationLineItem[];
+  follow_ups: ApiQuotationFollowUp[];
+  events?: ApiQuotationEvent[];
+}
+
+interface PersistedComplianceJob {
+  id: string;
+  workspace_id: string;
+  job_type_id: string;
+  policy_id: string;
+  title: string;
+  status: string;
+  version: number;
+  assignee_id: string | null;
+  customer_name?: string | null;
+  site_address?: string | null;
+}
+
+interface TargetJobSummary {
+  id: string;
+  brandId: BrandId;
+  customerId: string;
+  title: string;
+  siteContact: string;
+  siteAddress: string;
+  quote?: Quote;
+}
 
 export const QuotesAcceptanceView: React.FC = () => {
   // Hooks called unconditionally at top (G00-008)
@@ -37,34 +124,354 @@ export const QuotesAcceptanceView: React.FC = () => {
     persona,
     simulateQuoteAcceptance,
     prepareQuoteForJob,
-    demoClock,
   } = useCabms();
+
+  const session = useG01Session();
+  const isAuthenticatedWorkspace = Boolean(session?.profile && session?.workspaceId);
+  const activeWorkspaceId = session?.workspaceId ?? null;
+  const sessionRole = activeWorkspaceId
+    ? session?.profile?.memberships.find(m => m.workspace_id === activeWorkspaceId)?.role ?? null
+    : null;
 
   const [viewMode, setViewMode] = useState<'office' | 'recipient'>('office');
   const [activeLinkScenario, setActiveLinkScenario] = useState<
     'valid' | 'invalid' | 'expired' | 'revoked' | 'superseded' | 'already_accepted'
   >('valid');
-  const [customerAcceptedCheck, setCustomerAcceptedCheck] = useState(false);
+  const [customerAcceptedKey, setCustomerAcceptedKey] = useState<string | null>(null);
   const [acceptanceFeedback, setAcceptanceFeedback] = useState<{ success: boolean; message: string } | null>(null);
   const [showReferralModal, setShowReferralModal] = useState(false);
   const [isPrepareModalOpen, setIsPrepareModalOpen] = useState(false);
+
+  // Persisted D1 compliance jobs (replaces demo CabmsContext.jobs when authenticated)
+  const [d1Jobs, setD1Jobs] = useState<PersistedComplianceJob[]>([]);
+  const [d1JobsLoading, setD1JobsLoading] = useState(false);
+  const [d1JobsError, setD1JobsError] = useState<string | null>(null);
+  const [d1SelectedJobId, setD1SelectedJobId] = useState<string>('');
+
+  // D1-backed quotation state (active when authenticated G01 session is present)
+  const [d1Quote, setD1Quote] = useState<ApiQuotationRecord | null>(null);
+  const [d1Loading, setD1Loading] = useState(false);
+  const quoteCreateInFlight = useRef(false);
+  const [d1Error, setD1Error] = useState<string | null>(null);
+  const [d1ActionNotice, setD1ActionNotice] = useState<string | null>(null);
+  const [recipientEmail, setRecipientEmail] = useState('');
+  const [pendingSendPayload, setPendingSendPayload] = useState<Record<string, unknown> | null>(null);
+  const [dispatchRecovery, setDispatchRecovery] = useState<{operations:Array<{operation_id:string;action:string;phase:string}>;historical:Array<{request_id:string;event_type:string}>;follow_ups:Array<{stage:string;status:string}>;investigations:Array<{operation_id:string|null;historical_reference:string|null;outcome:string;evidence_reference:string;created_at:string}>}|null>(null);
+  const [investigationReference, setInvestigationReference] = useState('');
+  const [actionReason, setActionReason] = useState('');
+  const [tokensByQuoteId, setTokensByQuoteId] = useState<Record<string, string>>({});
+  const [dispatchByQuoteId, setDispatchByQuoteId] = useState<Record<string, ApiEmailDispatch>>({});
+  const [copyNotice, setCopyNotice] = useState<string | null>(null);
 
   // New Quote Form State for unquoted jobs (G00-016)
   const [quoteTitle, setQuoteTitle] = useState('Standard Service Quotation');
   const [quoteAmount, setQuoteAmount] = useState('1450');
 
-  // Find selected job or default
-  const currentJob = jobs.find(j => j.id === selectedJobId) || jobs[0];
-  const quote = currentJob?.quote; // Truthful: no fallback to jobs[0].quote! (G00-006)
+  const jobsRequestSeqRef = useRef(0);
+  const jobsAbortRef = useRef<AbortController | null>(null);
+  const quoteRequestSeqRef = useRef(0);
+  const quoteAbortRef = useRef<AbortController | null>(null);
+  // Identity changes, selection changes and newer actions invalidate old completions.
+  const actionRequestSeqRef = useRef(0);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const d1SelectedJobIdRef = useRef(d1SelectedJobId);
+  d1SelectedJobIdRef.current = d1SelectedJobId;
 
-  // Reset simulator state when job or quote changes (G00-017)
+  const selectableJobs: TargetJobSummary[] = isAuthenticatedWorkspace
+    ? d1Jobs.map(j => ({
+        id: j.id,
+        brandId: (j.workspace_id as BrandId) || (activeWorkspaceId as BrandId),
+        customerId: '',
+        title: j.title,
+        siteContact: j.customer_name || 'Customer',
+        siteAddress: j.site_address || 'Site address on file',
+      }))
+    : jobs.map(j => ({
+        id: j.id,
+        brandId: j.brandId,
+        customerId: j.customerId,
+        title: j.title,
+        siteContact: j.siteContact,
+        siteAddress: j.siteAddress,
+        quote: j.quote,
+      }));
+
+  const effectiveSelectedId = isAuthenticatedWorkspace ? d1SelectedJobId : selectedJobId;
+  // In authenticated mode, select strictly from D1 compliance jobs (never CabmsContext.jobs)
+  const currentJob: TargetJobSummary | undefined = selectableJobs.find(j => j.id === effectiveSelectedId) || selectableJobs[0];
+
+  const latestSelectionRef = useRef<{ workspaceId: string | null; jobId: string | null }>({
+    workspaceId: activeWorkspaceId,
+    jobId: currentJob?.id ?? null,
+  });
+  latestSelectionRef.current = {
+    workspaceId: activeWorkspaceId,
+    jobId: currentJob?.id ?? null,
+  };
+
+  const loadPersistedJobs = useCallback(async () => {
+    const activeSession = sessionRef.current;
+    const targetWorkspaceId = activeSession?.workspaceId ?? null;
+    if (!activeSession?.profile || !targetWorkspaceId) return;
+    jobsAbortRef.current?.abort();
+    const controller = new AbortController();
+    jobsAbortRef.current = controller;
+    const reqSeq = ++jobsRequestSeqRef.current;
+
+    setD1JobsLoading(true);
+    setD1JobsError(null);
+    try {
+      const token = await activeSession.token();
+      if (controller.signal.aborted || reqSeq !== jobsRequestSeqRef.current || latestSelectionRef.current.workspaceId !== targetWorkspaceId) {
+        return;
+      }
+
+      const loaded: PersistedComplianceJob[] = [];
+      let after: string | null = null;
+      do {
+        const query = after ? `?after=${encodeURIComponent(after)}` : '';
+        const res = await fetch(
+          buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(targetWorkspaceId)}/compliance-jobs${query}`),
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
+          }
+        );
+        if (controller.signal.aborted || reqSeq !== jobsRequestSeqRef.current || latestSelectionRef.current.workspaceId !== targetWorkspaceId) {
+          return;
+        }
+        if (!res.ok) {
+          const problem = (await res.json().catch(() => ({}))) as { detail?: string };
+          if (controller.signal.aborted || reqSeq !== jobsRequestSeqRef.current) return;
+          setD1Jobs([]);
+          setD1JobsError(problem.detail || `Failed to load compliance jobs (${res.status})`);
+          return;
+        }
+        const page = (await res.json()) as { jobs?: PersistedComplianceJob[]; after?: string | null };
+        if (controller.signal.aborted || reqSeq !== jobsRequestSeqRef.current || latestSelectionRef.current.workspaceId !== targetWorkspaceId) {
+          return;
+        }
+        loaded.push(...(page.jobs ?? []));
+        after = page.after ?? null;
+      } while (after);
+
+      setD1Jobs(loaded);
+      setD1SelectedJobId(prev => {
+        if (prev && loaded.some(j => j.id === prev)) return prev;
+        return loaded[0]?.id ?? '';
+      });
+    } catch (err) {
+      if (controller.signal.aborted || reqSeq !== jobsRequestSeqRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setD1Jobs([]);
+      setD1JobsError(err instanceof Error ? err.message : 'Unable to reach compliance jobs API');
+    } finally {
+      if (!controller.signal.aborted && reqSeq === jobsRequestSeqRef.current) {
+        setD1JobsLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
-    setCustomerAcceptedCheck(false);
+    jobsAbortRef.current?.abort();
+    quoteAbortRef.current?.abort();
+    jobsRequestSeqRef.current += 1;
+    quoteRequestSeqRef.current += 1;
+
+    setD1Jobs([]);
+    setD1SelectedJobId('');
+    setD1JobsError(null);
+    setD1Quote(null);
+    setD1Error(null);
+    setD1ActionNotice(null);
+    setCopyNotice(null);
+
+    if (isAuthenticatedWorkspace && activeWorkspaceId) {
+      void loadPersistedJobs();
+    } else {
+      setD1JobsLoading(false);
+    }
+
+    return () => {
+      jobsAbortRef.current?.abort();
+    };
+  }, [isAuthenticatedWorkspace, activeWorkspaceId, loadPersistedJobs]);
+
+  const loadD1Quotation = useCallback(async (targetWorkspaceId: string, targetJobId: string) => {
+    const activeSession = sessionRef.current;
+    if (!activeSession?.profile) return;
+    quoteAbortRef.current?.abort();
+    const controller = new AbortController();
+    quoteAbortRef.current = controller;
+    const reqSeq = ++quoteRequestSeqRef.current;
+
+    setD1Loading(true);
+    setD1Error(null);
+    try {
+      const token = await activeSession.token();
+      if (
+        controller.signal.aborted ||
+        reqSeq !== quoteRequestSeqRef.current ||
+        latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
+        latestSelectionRef.current.jobId !== targetJobId
+      ) {
+        return;
+      }
+      const res = await fetch(
+        buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(targetWorkspaceId)}/quotations?job_id=${encodeURIComponent(targetJobId)}`),
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        }
+      );
+      if (
+        controller.signal.aborted ||
+        reqSeq !== quoteRequestSeqRef.current ||
+        latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
+        latestSelectionRef.current.jobId !== targetJobId
+      ) {
+        return;
+      }
+      if (!res.ok) {
+        const problem = (await res.json().catch(() => ({}))) as { detail?: string };
+        if (controller.signal.aborted || reqSeq !== quoteRequestSeqRef.current) return;
+        setD1Quote(null);
+        setD1Error(problem.detail || `Failed to load quotation (${res.status})`);
+        return;
+      }
+      const data = (await res.json()) as { quotations?: ApiQuotationRecord[] };
+      if (
+        controller.signal.aborted ||
+        reqSeq !== quoteRequestSeqRef.current ||
+        latestSelectionRef.current.workspaceId !== targetWorkspaceId ||
+        latestSelectionRef.current.jobId !== targetJobId
+      ) {
+        return;
+      }
+      const list = (data.quotations ?? []).filter(
+        q => q.job_id === targetJobId && q.workspace_id === targetWorkspaceId
+      );
+      const activeQuote = list.find(q => q.acceptance_status !== 'SUPERSEDED') ?? list[0] ?? null;
+      setD1Quote(activeQuote);
+      setPendingSendPayload(null);
+      if (activeQuote) {
+        const saved = window.sessionStorage.getItem(`cabms:quote-operation:${targetWorkspaceId}:${activeQuote.id}:/send`);
+        if (saved) {
+          try {
+            const pending = JSON.parse(saved) as { payload?: Record<string, unknown> };
+            if (pending.payload) setPendingSendPayload(pending.payload);
+            if (typeof pending.payload?.recipient_email === 'string') setRecipientEmail(pending.payload.recipient_email);
+          } catch { /* An older pending identifier requires reconciliation before retry. */ }
+        }
+      }
+    } catch (err) {
+      if (controller.signal.aborted || reqSeq !== quoteRequestSeqRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      setD1Quote(null);
+      setD1Error(err instanceof Error ? err.message : 'Unable to reach quotation API');
+    } finally {
+      if (!controller.signal.aborted && reqSeq === quoteRequestSeqRef.current) {
+        setD1Loading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    // Immediately clear stale quote state whenever selectedJobId or workspace changes
+    actionRequestSeqRef.current += 1;
+    quoteAbortRef.current?.abort();
+    quoteRequestSeqRef.current += 1;
+    setD1Quote(null);
+    setPendingSendPayload(null);
+    setDispatchRecovery(null);
+    setD1Error(null);
+    setD1ActionNotice(null);
+    setRecipientEmail('');
+    setCopyNotice(null);
+
+    if (
+      isAuthenticatedWorkspace &&
+      activeWorkspaceId &&
+      currentJob?.id &&
+      currentJob.brandId === activeWorkspaceId
+    ) {
+      void loadD1Quotation(activeWorkspaceId, currentJob.id);
+    } else {
+      setD1Loading(false);
+    }
+
+    return () => {
+      actionRequestSeqRef.current += 1;
+      quoteAbortRef.current?.abort();
+    };
+  }, [isAuthenticatedWorkspace, activeWorkspaceId, currentJob?.id, currentJob?.brandId, loadD1Quotation]);
+
+  const isActiveD1QuoteValid = Boolean(
+    isAuthenticatedWorkspace &&
+    activeWorkspaceId &&
+    currentJob?.id &&
+    d1Quote &&
+    d1Quote.job_id === currentJob.id &&
+    d1Quote.workspace_id === activeWorkspaceId
+  );
+
+  const quote: Quote | undefined = isAuthenticatedWorkspace
+    ? isActiveD1QuoteValid && d1Quote
+      ? {
+          id: d1Quote.id,
+          jobId: d1Quote.job_id,
+          customerId: d1Quote.customer_id || currentJob?.customerId || '',
+          brandId: (d1Quote.brand_id as Quote['brandId']) || currentJob?.brandId || 'solarcell',
+          externalMyobRef: d1Quote.external_myob_ref || d1Quote.id,
+          title: d1Quote.title,
+          subtotal: d1Quote.subtotal,
+          gst: d1Quote.gst,
+          total: d1Quote.total,
+          lineItems: d1Quote.line_items.map(li => ({
+            id: li.id,
+            description: li.description,
+            quantity: li.quantity,
+            unitPrice: li.unit_price,
+            total: li.total,
+          })),
+          termsVersion: d1Quote.terms_version || 'DRAFT (Pending Send)',
+          termsContentSnapshot:
+            d1Quote.terms_content_snapshot ||
+            'Terms snapshot will be frozen from the published QUOTE_TERMS template when sent.',
+          frozenIssuerSnapshot: d1Quote.frozen_issuer_snapshot || 'Issuer details frozen on send',
+          acceptanceStatus: d1Quote.acceptance_status === 'REFUSED' ? 'REVOKED' : d1Quote.acceptance_status,
+          linkScenario: 'valid',
+          issuedAt: d1Quote.issued_at || undefined,
+          expiresAt: d1Quote.expires_at || undefined,
+          acceptedAt: d1Quote.accepted_at || undefined,
+          acceptedByName: d1Quote.accepted_by_name || undefined,
+          refusalReason: d1Quote.refusal_reason || d1Quote.revocation_reason || undefined,
+          followUps: d1Quote.follow_ups.map(fu => ({
+            id: fu.id,
+            quoteId: fu.quote_id,
+            stage: fu.stage,
+            scheduledDate: fu.scheduled_date,
+            status: fu.status,
+            sentAt: fu.sent_at || undefined,
+            channel: 'EMAIL_SIMULATED',
+          })),
+          acceptanceHistory: [],
+        }
+      : undefined
+    : currentJob?.quote; // Truthful: no fallback to jobs[0].quote! (G00-006)
+
+  const confirmationKey = quote ? JSON.stringify([activeWorkspaceId, currentJob?.id, quote.id]) : null;
+  const customerAcceptedCheck = confirmationKey !== null && customerAcceptedKey === confirmationKey;
+
+  // Reset simulator state when job or workspace changes (G00-017)
+  useEffect(() => {
+    setCustomerAcceptedKey(null);
     setAcceptanceFeedback(null);
-  }, [currentJob?.id]);
+  }, [currentJob?.id, activeWorkspaceId]);
 
   // Persona boundary: Technician is read-only or restricted
-  if (persona === 'technician') {
+  if (persona === 'technician' || sessionRole === 'technician') {
     return (
       <AccessDeniedView
         resourceName="MYOB Quotations & Customer Acceptance Portal"
@@ -74,8 +481,182 @@ export const QuotesAcceptanceView: React.FC = () => {
     );
   }
 
+  const runD1Action = async (
+    pathSuffix: string,
+    method: 'POST' | 'PATCH' = 'POST',
+    payload?: Record<string, unknown>,
+    successMessage?: string
+  ) => {
+    if (!isActiveD1QuoteValid || !activeWorkspaceId || !d1Quote || !currentJob) return;
+    const targetWorkspaceId = d1Quote.workspace_id;
+    const targetJobId = d1Quote.job_id;
+    const targetQuoteId = d1Quote.id;
+    const actionSeq = ++actionRequestSeqRef.current;
+    const isCurrentAction = () => actionRequestSeqRef.current === actionSeq &&
+      latestSelectionRef.current.workspaceId === targetWorkspaceId && latestSelectionRef.current.jobId === targetJobId;
+    const isDispatch = pathSuffix === '/send' || pathSuffix === '/resend';
+    const operationKey = `cabms:quote-operation:${targetWorkspaceId}:${targetQuoteId}:${pathSuffix}`;
+    let requestPayload = payload;
+    if (isDispatch) {
+      const saved = window.sessionStorage.getItem(operationKey);
+      let pending: { id: string; payload: Record<string, unknown> };
+      if (saved) {
+        try {
+          pending = JSON.parse(saved) as typeof pending;
+          if (!pending.id || !pending.payload || JSON.stringify(pending.payload) !== JSON.stringify(payload ?? {})) {
+            setD1Error('A different quotation operation is pending. Restore its original recipient or reconcile it before starting another.');
+            return;
+          }
+        } catch {
+          setD1Error('A previous quotation operation needs reconciliation before another dispatch.');
+          return;
+        }
+      } else {
+        pending = { id: crypto.randomUUID(), payload: payload ?? {} };
+        window.sessionStorage.setItem(operationKey, JSON.stringify(pending));
+        if (pathSuffix === '/send') setPendingSendPayload(pending.payload);
+      }
+      requestPayload = { ...pending.payload, operation_id: pending.id };
+    }
+
+    setD1Loading(true);
+    setD1Error(null);
+    setD1ActionNotice(null);
+    try {
+      const token = await session!.token();
+      if (
+        !isCurrentAction()
+      ) {
+        return;
+      }
+      const res = await fetch(
+        buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(targetWorkspaceId)}/quotations/${encodeURIComponent(targetQuoteId)}${pathSuffix}`),
+        {
+          method,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: requestPayload ? JSON.stringify(requestPayload) : undefined,
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        quotation?: ApiQuotationRecord;
+        acceptance_token?: string;
+        email_dispatch?: ApiEmailDispatch | null;
+        detail?: string;
+      };
+      if (res.status === 422 && isDispatch) {
+        // Quotation validation rejects before a dispatch operation is claimed.
+        window.sessionStorage.removeItem(operationKey);
+        if (pathSuffix === '/send' && isCurrentAction()) setPendingSendPayload(null);
+      }
+      if (res.ok && isDispatch && (!data.email_dispatch || ['SENT', 'SANDBOX_LOGGED', 'FAILED'].includes(data.email_dispatch.status))) {
+        window.sessionStorage.removeItem(operationKey);
+        if (pathSuffix === '/send' && isCurrentAction()) setPendingSendPayload(null);
+      }
+      if (
+        !isCurrentAction()
+      ) {
+        return;
+      }
+      if (!res.ok) {
+        setD1Error(data.detail || `Quotation action failed (${res.status})`);
+        return;
+      }
+      if (data.quotation && data.quotation.job_id === targetJobId && data.quotation.workspace_id === targetWorkspaceId) {
+        setD1Quote(data.quotation);
+        if (data.acceptance_token) {
+          const quoteKey = data.quotation.id;
+          const nextToken = data.acceptance_token;
+          setTokensByQuoteId(prev => ({ ...prev, [quoteKey]: nextToken }));
+        }
+        if (data.email_dispatch) {
+          const quoteKey = data.quotation.id;
+          const dispatch = data.email_dispatch;
+          setDispatchByQuoteId(prev => ({ ...prev, [quoteKey]: dispatch }));
+        }
+      }
+      if (data.email_dispatch?.status === 'FAILED') {
+        setD1Error(
+          `Email dispatch FAILED${data.email_dispatch.error ? `: ${data.email_dispatch.error}` : ''}. Use Retry / Resend Quote Email below to recover.`
+        );
+      } else if (data.email_dispatch?.status === 'UNCERTAIN') {
+        setD1Error(
+          `Email dispatch outcome is UNCERTAIN${data.email_dispatch.error ? `: ${data.email_dispatch.error}` : ''}. Reconcile the delivery before attempting another dispatch.`
+        );
+      } else if (successMessage) {
+        setD1ActionNotice(successMessage);
+      }
+    } catch (err) {
+      if (
+        isCurrentAction()
+      ) {
+        setD1Error(err instanceof Error ? err.message : 'Quotation action failed');
+      }
+    } finally {
+      if (
+        isCurrentAction()
+      ) {
+        setD1Loading(false);
+      }
+    }
+  };
+
+  const inspectDispatchRecovery = async (action?: {path:string;body:Record<string,unknown>}) => {
+    if (!session || !d1Quote || !activeWorkspaceId || !isActiveD1QuoteValid) return;
+    const workspace=d1Quote.workspace_id, quote=d1Quote.id;
+    const job=d1Quote.job_id, actionSeq=++actionRequestSeqRef.current;
+    const isCurrentAction=()=>actionRequestSeqRef.current===actionSeq && latestSelectionRef.current.workspaceId===workspace && latestSelectionRef.current.jobId===job;
+    const base=buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/quotations/${encodeURIComponent(quote)}`);
+    setD1Loading(true); setD1Error(null);
+    try {
+      const token=await session.token();
+      if(!isCurrentAction()) return;
+      if (action) {
+        const result=await fetch(base+action.path,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(action.body)});
+        if (!result.ok) { const problem=await result.json().catch(()=>({})) as {detail?:string}; throw new Error(problem.detail || 'Unable to update the investigation'); }
+        const outcome=await result.json().catch(()=>({})) as {reconciled?:boolean;operation_id?:string};
+        if (!isCurrentAction()) return;
+        if (action.path==='/reconcile-dispatch' && outcome.reconciled===true) {
+          // A resend's stable operation ID is retained until the server confirms
+          // reconciliation. Clear only the matching operation for this quote.
+          const resendKey=`cabms:quote-operation:${workspace}:${quote}:/resend`;
+          const savedResend=window.sessionStorage.getItem(resendKey);
+          const reconciledOperation=outcome.operation_id ?? (typeof action.body.operation_id==='string'?action.body.operation_id:undefined);
+          if(savedResend&&reconciledOperation){
+            try { if((JSON.parse(savedResend) as {id?:string}).id===reconciledOperation) window.sessionStorage.removeItem(resendKey); }
+            catch { /* Keep malformed recovery state for explicit inspection. */ }
+          }
+          // The durable event is authoritative once reconciliation succeeds.
+          await loadD1Quotation(workspace,job);
+          if (!isCurrentAction()) return;
+          setDispatchByQuoteId(previous=>{const next={...previous};delete next[quote];return next});
+        }
+      }
+      const response=await fetch(base+'/dispatch-recovery',{headers:{Authorization:`Bearer ${token}`}});
+      if (!response.ok) throw new Error('Unable to load dispatch investigations');
+      const result=await response.json() as NonNullable<typeof dispatchRecovery>;
+      if(isCurrentAction()) setDispatchRecovery(result);
+    } catch(error) { if(isCurrentAction()) setD1Error(error instanceof Error ? error.message : 'Unable to load dispatch investigations'); }
+    finally { if(isCurrentAction()) setD1Loading(false); }
+  };
+
   const handleSimulateAcceptance = () => {
-    if (!quote) return;
+    if (!quote || !currentJob) return;
+    if (isAuthenticatedWorkspace) {
+      if (!isActiveD1QuoteValid || !d1Quote) return;
+      if (!customerAcceptedCheck) {
+        setAcceptanceFeedback({
+          success: false,
+          message: 'Customer must check the acceptance confirmation box before submitting.',
+        });
+        return;
+      }
+      void runD1Action('/accept', 'POST', { accepted_by_name: currentJob.siteContact }, 'Quotation accepted and persisted to D1.');
+      return;
+    }
+
     if (!customerAcceptedCheck && activeLinkScenario === 'valid') {
       setAcceptanceFeedback({
         success: false,
@@ -88,11 +669,98 @@ export const QuotesAcceptanceView: React.FC = () => {
     setAcceptanceFeedback(outcome);
   };
 
+  const createD1Quote = async (exSubtotal: number) => {
+    if (!isAuthenticatedWorkspace || !activeWorkspaceId || !currentJob || currentJob.brandId !== activeWorkspaceId || quoteCreateInFlight.current) return;
+    quoteCreateInFlight.current = true;
+    const targetWorkspaceId = activeWorkspaceId;
+    const targetJobId = currentJob.id;
+    const actionSeq=++actionRequestSeqRef.current;
+    const isCurrentAction=()=>actionRequestSeqRef.current===actionSeq && latestSelectionRef.current.workspaceId===targetWorkspaceId && latestSelectionRef.current.jobId===targetJobId;
+    setD1Loading(true);
+    setD1Error(null);
+    try {
+      const token = await session!.token();
+      if (
+        !isCurrentAction()
+      ) {
+        return;
+      }
+      const res = await fetch(
+        buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(targetWorkspaceId)}/quotations`),
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            job_id: targetJobId,
+            customer_id: currentJob.customerId || undefined,
+            brand_id: currentJob.brandId,
+            title: quoteTitle,
+            line_items: [
+              {
+                id: 'ITEM-01',
+                description: quoteTitle,
+                quantity: 1,
+                unit_price: exSubtotal,
+              },
+            ],
+          }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { quotation?: ApiQuotationRecord; detail?: string };
+      if(!isCurrentAction()) {
+        // A successful create belongs to its original job even if the user
+        // navigated away and back while the POST was pending. Refresh that
+        // job's list instead of dropping the committed draft or inserting it
+        // directly into a potentially newer view.
+        if(res.ok && data.quotation?.job_id===targetJobId && data.quotation.workspace_id===targetWorkspaceId &&
+          latestSelectionRef.current.workspaceId===targetWorkspaceId && latestSelectionRef.current.jobId===targetJobId){
+          await loadD1Quotation(targetWorkspaceId,targetJobId);
+        }
+        return;
+      }
+      if (!res.ok) {
+        setD1Error(data.detail || `Failed to create quotation (${res.status})`);
+        return;
+      }
+      if (data.quotation && data.quotation.job_id === targetJobId && data.quotation.workspace_id === targetWorkspaceId) {
+        setD1Quote(data.quotation);
+      }
+      setD1ActionNotice('Draft quotation saved to D1.');
+      setIsPrepareModalOpen(false);
+    } catch (err) {
+      if(isCurrentAction()) setD1Error(err instanceof Error ? err.message : 'Failed to create quotation');
+    } finally {
+      quoteCreateInFlight.current = false;
+      if(isCurrentAction()) setD1Loading(false);
+    }
+  };
+
   const handlePrepareQuoteSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const grossTotal = parseFloat(quoteAmount) || 1450;
-    // GST convention: Gross total / 1.1 = Subtotal ex-GST
-    const exSubtotal = Math.round((grossTotal / 1.1) * 100) / 100;
+    if (!currentJob) return;
+    const amount = quoteAmount.trim();
+    if (amount.length > 18 || !/^\d+(?:\.\d{1,2})?$/.test(amount)) {
+      setD1Error('Enter a non-negative amount with at most two decimal places.');
+      return;
+    }
+    const [whole, fraction = ''] = amount.split('.');
+    const grossCents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+    const exCents = (grossCents * 10n + 5n) / 11n;
+    const calculatedGross = exCents + (exCents + 5n) / 10n;
+    if (calculatedGross !== grossCents || grossCents > BigInt(Number.MAX_SAFE_INTEGER)) {
+      setD1Error('This total cannot be represented exactly with the current GST calculation. Enter a different amount.');
+      return;
+    }
+    const exSubtotal = Number(exCents) / 100;
+    setD1Error(null);
+
+    if (isAuthenticatedWorkspace) {
+      void createD1Quote(exSubtotal);
+      return;
+    }
 
     try {
       prepareQuoteForJob(currentJob.id, quoteTitle, [
@@ -114,6 +782,53 @@ export const QuotesAcceptanceView: React.FC = () => {
 
   const jobBrand = currentJob ? brands[currentJob.brandId] : undefined;
 
+  if (isAuthenticatedWorkspace && d1JobsLoading) {
+    return (
+      <div className="cabms-card p-8 text-center space-y-2" data-testid="d1-jobs-loading">
+        <FontAwesomeIcon icon={faClock} className="w-6 h-6 text-sky-400 animate-pulse" />
+        <p className="text-sm font-semibold text-(--cabms-text-primary)">Loading persisted compliance jobs...</p>
+      </div>
+    );
+  }
+
+  if (isAuthenticatedWorkspace && d1JobsError) {
+    return (
+      <div className="cabms-card p-8 text-center space-y-4 border border-red-800/80" data-testid="d1-jobs-error">
+        <FontAwesomeIcon icon={faTriangleExclamation} className="w-6 h-6 text-red-400" />
+        <div className="space-y-1">
+          <h2 className="text-base font-bold text-(--cabms-text-primary)">Unable to Load Workspace Compliance Jobs</h2>
+          <p className="text-xs text-red-300">{d1JobsError}</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadPersistedJobs()}
+          className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold rounded-lg transition cursor-pointer"
+        >
+          Retry Loading Jobs
+        </button>
+      </div>
+    );
+  }
+
+  if (isAuthenticatedWorkspace && !currentJob) {
+    return (
+      <div className="cabms-card p-8 text-center space-y-3" data-testid="d1-jobs-empty">
+        <FontAwesomeIcon icon={faFileLines} className="w-6 h-6 text-(--cabms-text-secondary)" />
+        <h2 className="text-base font-bold text-(--cabms-text-primary)">No Persisted Compliance Jobs Found</h2>
+        <p className="text-xs text-(--cabms-text-secondary) max-w-md mx-auto">
+          Create or convert a compliance job in Jobs &amp; Operations for this workspace before preparing a quotation.
+        </p>
+        <button
+          type="button"
+          onClick={() => void loadPersistedJobs()}
+          className="px-4 py-2 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) text-xs font-bold rounded-lg transition cursor-pointer"
+        >
+          Refresh Workspace Jobs
+        </button>
+      </div>
+    );
+  }
+
   if (!currentJob || !jobBrand) {
     return (
       <AccessDeniedView
@@ -123,6 +838,48 @@ export const QuotesAcceptanceView: React.FC = () => {
       />
     );
   }
+
+  const latestDispatchEvent = (() => {
+    const events = isActiveD1QuoteValid && d1Quote?.events ? d1Quote.events : [];
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (['EMAIL_DISPATCHED', 'EMAIL_DISPATCH_FAILED', 'EMAIL_DISPATCH_UNCERTAIN'].includes(ev.event_type)) {
+        return {
+          eventType: ev.event_type,
+          status: typeof ev.details?.status === 'string' ? ev.details.status : '',
+          recipientEmail: typeof ev.details?.recipient_email === 'string' ? ev.details.recipient_email : '',
+          error: typeof ev.details?.error === 'string' ? ev.details.error : '',
+        };
+      }
+    }
+    return null;
+  })();
+
+  const recordedDispatch = isActiveD1QuoteValid && d1Quote ? dispatchByQuoteId[d1Quote.id] : undefined;
+  const effectiveDispatchStatus = recordedDispatch?.status || latestDispatchEvent?.status || null;
+  const needsDispatchRecovery = Boolean(
+    isActiveD1QuoteValid &&
+      d1Quote?.acceptance_status === 'SENT' &&
+      (effectiveDispatchStatus === 'FAILED' ||
+        effectiveDispatchStatus === 'UNCERTAIN' ||
+        latestDispatchEvent?.eventType === 'EMAIL_DISPATCH_FAILED' ||
+        latestDispatchEvent?.eventType === 'EMAIL_DISPATCH_UNCERTAIN')
+  );
+  const recoveryRecipient = (recipientEmail || latestDispatchEvent?.recipientEmail || '').trim();
+  const activePortalToken = isActiveD1QuoteValid && d1Quote ? tokensByQuoteId[d1Quote.id] || null : null;
+  const activePortalUrl = activePortalToken
+    ? `${typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''}/?quote_token=${encodeURIComponent(activePortalToken)}`
+    : null;
+
+  const copyPortalUrl = async () => {
+    if (!activePortalUrl) return;
+    try {
+      await navigator.clipboard?.writeText(activePortalUrl);
+      setCopyNotice('Customer portal URL copied to clipboard.');
+    } catch {
+      setCopyNotice(`Customer portal URL: ${activePortalUrl}`);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -137,7 +894,9 @@ export const QuotesAcceptanceView: React.FC = () => {
               </h1>
             </div>
             <p className="text-xs text-(--cabms-text-secondary) mt-1">
-              MYOB quote preparation, frozen Terms snapshots, and customer online acceptance testing (Preview Mode).
+              {isAuthenticatedWorkspace
+                ? 'Persistent D1 quotation preparation, frozen Terms snapshots, and customer portal acceptance links.'
+                : 'MYOB quote preparation, frozen Terms snapshots, and customer online acceptance testing (Preview Mode).'}
             </p>
           </div>
 
@@ -171,13 +930,29 @@ export const QuotesAcceptanceView: React.FC = () => {
               <select
                 id="quote-work-order"
                 title={`${currentJob.id} — ${currentJob.title}`}
-                value={selectedJobId || ''}
-                onChange={e => setSelectedJobId(e.target.value)}
+                value={currentJob.id}
+                onChange={e => {
+                  const nextId = e.target.value;
+                  if (nextId === currentJob.id) return;
+                  actionRequestSeqRef.current += 1;
+                  quoteAbortRef.current?.abort();
+                  quoteRequestSeqRef.current += 1;
+                  latestSelectionRef.current = { workspaceId: activeWorkspaceId, jobId: nextId || null };
+                  setD1Quote(null);
+                  setD1Error(null);
+                  setD1ActionNotice(null);
+                  setCopyNotice(null);
+                  if (isAuthenticatedWorkspace) {
+                    setD1SelectedJobId(nextId);
+                  } else {
+                    setSelectedJobId(nextId);
+                  }
+                }}
                 className="w-full min-w-0 max-w-full cabms-card-subtle rounded px-2.5 py-1 text-(--cabms-text-primary) font-mono text-xs font-bold cursor-pointer"
               >
-                {jobs.map(j => (
+                {selectableJobs.map(j => (
                   <option key={j.id} value={j.id}>
-                    {j.id} — {j.title} {j.quote ? `($${j.quote.total.toLocaleString()})` : '(Unquoted)'}
+                    {j.id} — {j.title} {!isAuthenticatedWorkspace ? (j.quote ? `($${j.quote.total.toLocaleString()})` : '(Unquoted)') : ''}
                   </option>
                 ))}
               </select>
@@ -209,7 +984,12 @@ export const QuotesAcceptanceView: React.FC = () => {
       </div>
 
       {/* Main View: Quote Details OR Empty State */}
-      {!quote ? (
+      {isAuthenticatedWorkspace && d1Loading && !quote ? (
+        <div className="cabms-card p-8 text-center space-y-2" data-testid="d1-quote-loading">
+          <FontAwesomeIcon icon={faClock} className="w-6 h-6 text-sky-400 animate-pulse" />
+          <p className="text-sm font-semibold text-(--cabms-text-primary)">Loading quotation for {currentJob.id}...</p>
+        </div>
+      ) : !quote ? (
         /* Empty State with Prepare Quote Action */
         <div className="cabms-card p-8 text-center space-y-4">
           <div className="w-12 h-12 bg-slate-800 rounded-full flex items-center justify-center mx-auto text-(--cabms-text-secondary)">
@@ -221,9 +1001,16 @@ export const QuotesAcceptanceView: React.FC = () => {
               This work order has not yet had a quotation prepared or synchronized from the shared MYOB company file.
             </p>
           </div>
+          {isAuthenticatedWorkspace && d1Error && (
+            <div className="max-w-md mx-auto p-2.5 rounded bg-red-950/70 border border-red-800 text-red-200 text-xs">
+              {d1Error}
+            </div>
+          )}
           <button
+            type="button"
+            disabled={isAuthenticatedWorkspace && (d1Loading || d1JobsLoading)}
             onClick={() => setIsPrepareModalOpen(true)}
-            className="inline-flex items-center space-x-2 px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold rounded-lg transition shadow-md cursor-pointer"
+            className="inline-flex items-center space-x-2 px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold rounded-lg transition shadow-md cursor-pointer disabled:opacity-50"
           >
             <FontAwesomeIcon icon={faPlus} className="w-4 h-4" />
             <span>Prepare / Link MYOB Quote</span>
@@ -234,26 +1021,63 @@ export const QuotesAcceptanceView: React.FC = () => {
         <div className="space-y-6">
           {/* Simulated Link Control Toolbar */}
           <div className="cabms-card p-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
-            <div className="flex items-center space-x-2 text-(--cabms-text-secondary)">
-              <span className="font-mono text-[11px] text-emerald-400 bg-emerald-950/80 px-2.5 py-1 rounded border border-emerald-800">
-                https://portal.cabms.example.invalid/quotes/accept?token=tok_{currentJob.id.toLowerCase()}
-              </span>
+            <div className="flex flex-wrap items-center gap-2 text-(--cabms-text-secondary)">
+              {isAuthenticatedWorkspace ? (
+                activePortalUrl ? (
+                  <>
+                    <span className="font-mono text-[11px] text-emerald-400 bg-emerald-950/80 px-2.5 py-1 rounded border border-emerald-800 break-all" data-testid="recipient-portal-url">
+                      {activePortalUrl}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyPortalUrl()}
+                      className="px-2.5 py-1 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) rounded font-semibold transition cursor-pointer inline-flex items-center gap-1"
+                    >
+                      <FontAwesomeIcon icon={faCopy} className="w-3 h-3" />
+                      <span>Copy Link</span>
+                    </button>
+                    <a
+                      href={activePortalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-slate-950 rounded font-bold transition inline-flex items-center gap-1"
+                    >
+                      <FontAwesomeIcon icon={faArrowUpRightFromSquare} className="w-3 h-3" />
+                      <span>Open Customer Portal</span>
+                    </a>
+                  </>
+                ) : (
+                  <span className="text-[11px] text-(--cabms-text-secondary)">
+                    {quote.acceptanceStatus === 'DRAFT'
+                      ? 'Send & freeze this quotation in Office Administration to issue a customer ?quote_token= portal link.'
+                      : 'Acceptance token is hashed at rest. Send or resend the quotation to generate a fresh ?quote_token= portal link.'}
+                  </span>
+                )
+              ) : (
+                <span className="font-mono text-[11px] text-emerald-400 bg-emerald-950/80 px-2.5 py-1 rounded border border-emerald-800">
+                  https://portal.cabms.example.invalid/quotes/accept?token=tok_{currentJob.id.toLowerCase()}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center space-x-2">
-              <span className="text-(--cabms-text-secondary) font-semibold">Customer Acceptance Link Preview:</span>
-              <select
-                value={activeLinkScenario}
-                onChange={e => setActiveLinkScenario(e.target.value as any)}
-                className="cabms-input rounded px-2.5 py-1 text-(--cabms-text-primary) font-medium cursor-pointer"
-              >
-                <option value="valid">Valid Acceptance Token (Normal)</option>
-                <option value="invalid">Invalid / Corrupted Token</option>
-                <option value="expired">Expired Token (&gt; 14 Days Old)</option>
-                <option value="revoked">Revoked Link (Cancelled by Office)</option>
-                <option value="superseded">Superseded by Revised Quote</option>
-                <option value="already_accepted">Already Accepted Token</option>
-              </select>
+              {!isAuthenticatedWorkspace && (
+                <>
+                  <span className="text-(--cabms-text-secondary) font-semibold">Customer Acceptance Link Preview:</span>
+                  <select
+                    value={activeLinkScenario}
+                    onChange={e => setActiveLinkScenario(e.target.value as any)}
+                    className="cabms-input rounded px-2.5 py-1 text-(--cabms-text-primary) font-medium cursor-pointer"
+                  >
+                    <option value="valid">Valid Acceptance Token (Normal)</option>
+                    <option value="invalid">Invalid / Corrupted Token</option>
+                    <option value="expired">Expired Token (&gt; 14 Days Old)</option>
+                    <option value="revoked">Revoked Link (Cancelled by Office)</option>
+                    <option value="superseded">Superseded by Revised Quote</option>
+                    <option value="already_accepted">Already Accepted Token</option>
+                  </select>
+                </>
+              )}
               <button
                 onClick={() => setViewMode('office')}
                 className="px-3 py-1 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) rounded font-semibold transition cursor-pointer"
@@ -262,6 +1086,11 @@ export const QuotesAcceptanceView: React.FC = () => {
               </button>
             </div>
           </div>
+          {copyNotice && (
+            <div className="p-2.5 rounded bg-sky-950/70 border border-sky-800 text-sky-200 text-xs">
+              {copyNotice}
+            </div>
+          )}
 
           {/* Minimal Standalone Customer Card */}
           <div className="max-w-3xl mx-auto cabms-card rounded-2xl p-6 sm:p-8 space-y-6 shadow-2xl">
@@ -403,11 +1232,17 @@ export const QuotesAcceptanceView: React.FC = () => {
 
             {/* Acceptance Confirmation & Submit Action */}
             <div className="space-y-4 pt-2 border-t border-slate-800">
+              {isAuthenticatedWorkspace && d1Error && (
+                <div className="p-3 rounded-lg bg-red-950/70 border border-red-800 text-red-200 text-xs">{d1Error}</div>
+              )}
+              {isAuthenticatedWorkspace && d1ActionNotice && (
+                <div className="p-3 rounded-lg bg-emerald-950/70 border border-emerald-800 text-emerald-200 text-xs">{d1ActionNotice}</div>
+              )}
               <label className="flex items-start space-x-3 cursor-pointer text-(--cabms-text-secondary) text-xs">
                 <input
                   type="checkbox"
                   checked={customerAcceptedCheck}
-                  onChange={e => setCustomerAcceptedCheck(e.target.checked)}
+                  onChange={e => setCustomerAcceptedKey(e.target.checked ? confirmationKey : null)}
                   className="mt-0.5 rounded bg-slate-900 border-slate-700 text-emerald-600 focus:ring-0"
                 />
                 <span>
@@ -416,8 +1251,10 @@ export const QuotesAcceptanceView: React.FC = () => {
               </label>
 
               <button
+                type="button"
+                disabled={isAuthenticatedWorkspace && (d1Loading || !isActiveD1QuoteValid || quote.acceptanceStatus !== 'SENT')}
                 onClick={handleSimulateAcceptance}
-                className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-extrabold text-sm rounded-xl transition shadow-lg cursor-pointer flex items-center justify-center space-x-2"
+                className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-extrabold text-sm rounded-xl transition shadow-lg cursor-pointer disabled:opacity-50 flex items-center justify-center space-x-2"
               >
                 <FontAwesomeIcon icon={faCircleCheck} className="w-5 h-5" />
                 <span>Accept & Authorize Quotation</span>
@@ -567,8 +1404,37 @@ export const QuotesAcceptanceView: React.FC = () => {
 
               <div className="space-y-3 text-xs">
                 <p className="text-(--cabms-text-secondary) leading-relaxed">
-                  Test the standalone customer acceptance portal link generated for {currentJob.siteContact}.
+                  {isAuthenticatedWorkspace
+                    ? `Manage customer acceptance portal links and D1 quotation lifecycle for ${currentJob.siteContact}.`
+                    : `Test the standalone customer acceptance portal link generated for ${currentJob.siteContact}.`}
                 </p>
+
+                {isAuthenticatedWorkspace && activePortalUrl && (
+                  <div className="cabms-card-subtle p-3 space-y-2 border border-emerald-800/60" data-testid="office-portal-link-box">
+                    <div className="text-[11px] font-bold text-emerald-300">Customer Portal Link (?quote_token=)</div>
+                    <div className="font-mono text-[10px] text-emerald-400 break-all">{activePortalUrl}</div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void copyPortalUrl()}
+                        className="px-2.5 py-1 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) font-semibold rounded transition cursor-pointer inline-flex items-center gap-1"
+                      >
+                        <FontAwesomeIcon icon={faCopy} className="w-3 h-3" />
+                        <span>Copy Customer Link</span>
+                      </button>
+                      <a
+                        href={activePortalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold rounded transition inline-flex items-center gap-1"
+                      >
+                        <FontAwesomeIcon icon={faArrowUpRightFromSquare} className="w-3 h-3" />
+                        <span>Open Portal</span>
+                      </a>
+                    </div>
+                    {copyNotice && <div className="text-[11px] text-sky-300">{copyNotice}</div>}
+                  </div>
+                )}
 
                 <button
                   onClick={() => setViewMode('recipient')}
@@ -578,30 +1444,32 @@ export const QuotesAcceptanceView: React.FC = () => {
                   <span>Open Standalone Recipient Portal</span>
                 </button>
 
-                <div className="pt-3 border-t border-slate-800">
-                  <label className="text-(--cabms-text-secondary) block font-semibold mb-1">
-                    Test Link Condition (Preview)
-                  </label>
-                  <select
-                    value={activeLinkScenario}
-                    onChange={e => setActiveLinkScenario(e.target.value as any)}
-                    className="w-full cabms-input rounded px-2.5 py-1.5 text-(--cabms-text-primary) font-medium cursor-pointer"
-                  >
-                    <option value="valid">Valid Acceptance Token (Normal)</option>
-                    <option value="invalid">Invalid / Corrupted Token</option>
-                    <option value="expired">Expired Token (&gt; 14 Days Old)</option>
-                    <option value="revoked">Revoked Link (Cancelled by Office)</option>
-                    <option value="superseded">Superseded by Revised Quote</option>
-                    <option value="already_accepted">Already Accepted Token</option>
-                  </select>
-                </div>
+                {!isAuthenticatedWorkspace && (
+                  <div className="pt-3 border-t border-slate-800">
+                    <label className="text-(--cabms-text-secondary) block font-semibold mb-1">
+                      Test Link Condition (Preview)
+                    </label>
+                    <select
+                      value={activeLinkScenario}
+                      onChange={e => setActiveLinkScenario(e.target.value as any)}
+                      className="w-full cabms-input rounded px-2.5 py-1.5 text-(--cabms-text-primary) font-medium cursor-pointer"
+                    >
+                      <option value="valid">Valid Acceptance Token (Normal)</option>
+                      <option value="invalid">Invalid / Corrupted Token</option>
+                      <option value="expired">Expired Token (&gt; 14 Days Old)</option>
+                      <option value="revoked">Revoked Link (Cancelled by Office)</option>
+                      <option value="superseded">Superseded by Revised Quote</option>
+                      <option value="already_accepted">Already Accepted Token</option>
+                    </select>
+                  </div>
+                )}
 
                 <div className="cabms-card-subtle p-3 space-y-2">
                   <label className="flex items-start space-x-2 cursor-pointer text-(--cabms-text-secondary)">
                     <input
                       type="checkbox"
                       checked={customerAcceptedCheck}
-                      onChange={e => setCustomerAcceptedCheck(e.target.checked)}
+                      onChange={e => setCustomerAcceptedKey(e.target.checked ? confirmationKey : null)}
                       className="mt-0.5 rounded bg-slate-900 border-slate-700 text-sky-600 focus:ring-0"
                     />
                     <span className="text-[11px]">
@@ -611,8 +1479,10 @@ export const QuotesAcceptanceView: React.FC = () => {
                 </div>
 
                 <button
+                  type="button"
+                  disabled={isAuthenticatedWorkspace && (d1Loading || !isActiveD1QuoteValid || quote.acceptanceStatus !== 'SENT')}
                   onClick={handleSimulateAcceptance}
-                  className="w-full py-2 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) font-bold text-xs rounded-lg transition cursor-pointer flex items-center justify-center space-x-1.5"
+                  className="w-full py-2 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) font-bold text-xs rounded-lg transition cursor-pointer disabled:opacity-50 flex items-center justify-center space-x-1.5"
                 >
                   <FontAwesomeIcon icon={faPaperPlane} className="w-4 h-4" />
                   <span>Execute Acceptance in Office</span>
@@ -638,6 +1508,159 @@ export const QuotesAcceptanceView: React.FC = () => {
                     <p className="text-[11px] leading-relaxed">{acceptanceFeedback.message}</p>
                   </div>
                 )}
+
+                {isAuthenticatedWorkspace && isActiveD1QuoteValid && d1Quote && (
+                  <div className="pt-3 border-t border-slate-800 space-y-2" data-testid="d1-quote-lifecycle-controls">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-sky-400">
+                      D1 Quotation Lifecycle ({d1Quote.acceptance_status})
+                    </div>
+                    {d1Error && (
+                      <div className="p-2 rounded bg-red-950/70 border border-red-800 text-red-200 text-[11px]">
+                        {d1Error}
+                      </div>
+                    )}
+                    {d1ActionNotice && (
+                      <div className="p-2 rounded bg-emerald-950/70 border border-emerald-800 text-emerald-200 text-[11px]">
+                        {d1ActionNotice}
+                      </div>
+                    )}
+                    {(sessionRole === 'owner_admin' || sessionRole === 'super_admin') && (
+                      <div className="rounded border border-slate-700 p-2 space-y-2 text-xs" data-testid="dispatch-investigations">
+                        <button type="button" disabled={d1Loading} onClick={() => void inspectDispatchRecovery()} className="text-sky-300 underline disabled:opacity-50">Inspect dispatch investigations</button>
+                        {dispatchRecovery && <>
+                          <p className="text-slate-300">Unresolved outcomes stay locked until delivery evidence is conclusive.</p>
+                          <input value={investigationReference} onChange={e=>setInvestigationReference(e.target.value)} placeholder="Investigation reference" className="w-full cabms-input rounded px-2 py-1" />
+                          {dispatchRecovery.operations.map(op=><div key={op.operation_id} className="space-y-1">
+                            <div>{op.action === 'RESEND' ? 'Resend' : 'Send'} {op.operation_id}: {op.phase === 'CLAIMED' ? 'Not yet dispatched' : 'Delivery outcome unknown'}</div>
+                            <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{operation_id:op.operation_id,outcome:'UNRESOLVED',evidence_reference:investigationReference.trim()}})} className="text-sky-300 underline disabled:opacity-50">Record investigation</button>
+                            {op.phase==='CLAIMED' && <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{operation_id:op.operation_id,outcome:'FAILED',evidence_reference:investigationReference.trim()}})} className="ml-3 text-sky-300 underline disabled:opacity-50">Cancel unstarted dispatch</button>}
+                          </div>)}
+                          {dispatchRecovery.historical.map(item=><div key={`${item.request_id}-${item.event_type}`} className="space-y-1">
+                            <div>Historical dispatch {item.request_id}: {item.event_type}</div>
+                            <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{historical_reference:item.request_id,outcome:'UNRESOLVED',evidence_reference:investigationReference.trim()}})} className="text-sky-300 underline disabled:opacity-50">Record historical investigation</button>
+                          </div>)}
+                          {dispatchRecovery.follow_ups.map(fu=><div key={fu.stage} className="space-y-1"><div>{fu.stage === 'STAGE_1_COURTESY' ? 'Courtesy follow-up' : 'Expiry follow-up'}: {fu.status.toLowerCase()}, delivery outcome needs review</div>
+                            <button type="button" disabled={d1Loading || !investigationReference.trim()} onClick={()=>void inspectDispatchRecovery({path:'/follow-ups/reconcile',body:{stage:fu.stage,outcome:'UNRESOLVED',evidence_reference:investigationReference.trim()}})} className="text-sky-300 underline disabled:opacity-50">Record follow-up investigation</button>
+                            <button type="button" disabled={d1Loading} onClick={()=>void inspectDispatchRecovery({path:'/follow-ups/reconcile',body:{stage:fu.stage}})} className="ml-3 text-sky-300 underline disabled:opacity-50">Check follow-up delivery</button></div>)}
+                          <button type="button" disabled={d1Loading} onClick={()=>void inspectDispatchRecovery({path:'/reconcile-dispatch',body:{}})} className="text-sky-300 underline disabled:opacity-50">Check for a recorded delivery outcome</button>
+                          {dispatchRecovery.investigations.map((item,index)=><div key={`${item.created_at}-${index}`} className="text-slate-400">{item.created_at}: {item.outcome} — {item.evidence_reference}</div>)}
+                        </>}
+                      </div>
+                    )}
+                    {d1Quote.acceptance_status === 'DRAFT' && (
+                      <div className="space-y-2">
+                        <input
+                          type="email"
+                          placeholder="Optional recipient email for dispatch"
+                          value={recipientEmail}
+                          onChange={e => setRecipientEmail(e.target.value)}
+                          className="w-full cabms-input rounded px-2.5 py-1.5 text-(--cabms-text-primary) text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={d1Loading || !isActiveD1QuoteValid}
+                          onClick={() => void runD1Action('/send', 'POST', recipientEmail ? { recipient_email: recipientEmail } : {}, 'Quotation sent and Terms snapshot frozen.')}
+                          className="w-full py-2 bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs rounded-lg transition cursor-pointer disabled:opacity-50"
+                        >
+                          Send &amp; Freeze Terms Snapshot
+                        </button>
+                      </div>
+                    )}
+                    {d1Quote.acceptance_status === 'SENT' && needsDispatchRecovery && (
+                      <div className="p-3 rounded-lg bg-amber-950/50 border border-amber-800/80 space-y-2" data-testid="d1-send-recovery-panel">
+                        <div className="text-[11px] font-bold text-amber-300">
+                          Email Dispatch Recovery ({effectiveDispatchStatus || 'FAILED'})
+                        </div>
+                        {latestDispatchEvent?.error && (
+                          <div className="text-[11px] text-amber-200">{latestDispatchEvent.error}</div>
+                        )}
+                        <input
+                          type="email"
+                          placeholder="Recipient email for retry dispatch"
+                          value={recipientEmail || latestDispatchEvent?.recipientEmail || ''}
+                          onChange={e => setRecipientEmail(e.target.value)}
+                          className="w-full cabms-input rounded px-2.5 py-1.5 text-(--cabms-text-primary) text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={d1Loading || !isActiveD1QuoteValid || !recoveryRecipient || effectiveDispatchStatus === 'UNCERTAIN' || effectiveDispatchStatus === 'QUEUED'}
+                          onClick={() =>
+                            void runD1Action(
+                              '/resend',
+                              'POST',
+                              { recipient_email: recoveryRecipient },
+                              'Quotation email re-dispatched.'
+                            )
+                          }
+                          className="w-full py-1.5 bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-xs rounded transition cursor-pointer disabled:opacity-50"
+                        >
+                          Retry / Resend Quote Email
+                        </button>
+                      </div>
+                    )}
+                    {d1Quote.acceptance_status === 'SENT' && !needsDispatchRecovery && (
+                      <div className="space-y-2">
+                        <input type="email" placeholder="Recipient email for resend" value={recipientEmail} onChange={e=>setRecipientEmail(e.target.value)} className="w-full cabms-input rounded px-2.5 py-1.5 text-xs" />
+                        <button type="button" disabled={d1Loading || !recipientEmail.trim()} onClick={()=>void runD1Action('/resend','POST',{recipient_email:recipientEmail.trim()},'Quotation email resent.')} className="w-full py-1.5 bg-sky-700 text-white font-bold text-xs rounded disabled:opacity-50">Resend quotation email</button>
+                      </div>
+                    )}
+                    {d1Quote.acceptance_status === 'SENT' && (sessionRole === 'owner_admin' || sessionRole === 'super_admin') && (
+                      <button type="button" disabled={d1Loading || !isActiveD1QuoteValid}
+                        onClick={() => void runD1Action('/recover-link', 'POST', {}, 'A new acceptance link is ready to copy.')}
+                        className="w-full py-1.5 bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs rounded transition cursor-pointer disabled:opacity-50">
+                        Recover Acceptance Link
+                      </button>
+                    )}
+                    {d1Quote.acceptance_status === 'SENT' && pendingSendPayload && (
+                      <button type="button" disabled={d1Loading || !isActiveD1QuoteValid}
+                        onClick={() => void runD1Action('/send', 'POST', pendingSendPayload, 'Previous quotation operation checked.')}
+                        className="w-full py-1.5 bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs rounded transition cursor-pointer disabled:opacity-50">
+                        Check Previous Send
+                      </button>
+                    )}
+                    {(d1Quote.acceptance_status === 'DRAFT' || d1Quote.acceptance_status === 'SENT') && (
+                      <div className="space-y-2">
+                        <input
+                          type="text"
+                          placeholder="Reason for refusal or revocation"
+                          value={actionReason}
+                          onChange={e => setActionReason(e.target.value)}
+                          className="w-full cabms-input rounded px-2.5 py-1.5 text-(--cabms-text-primary) text-xs"
+                        />
+                        <div className="grid grid-cols-2 gap-2">
+                          {d1Quote.acceptance_status === 'SENT' && (
+                            <button
+                              type="button"
+                              disabled={d1Loading || !isActiveD1QuoteValid || !actionReason.trim()}
+                              onClick={() => void runD1Action('/refuse', 'POST', { reason: actionReason.trim() }, 'Quotation marked as refused.')}
+                              className="py-1.5 bg-amber-700 hover:bg-amber-600 text-white font-bold text-xs rounded transition cursor-pointer disabled:opacity-50"
+                            >
+                              Record Refusal
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={d1Loading || !isActiveD1QuoteValid}
+                            onClick={() => void runD1Action('/revoke', 'POST', { reason: actionReason.trim() || 'Revoked by office' }, 'Quotation revoked.')}
+                            className="py-1.5 bg-red-700 hover:bg-red-600 text-white font-bold text-xs rounded transition cursor-pointer disabled:opacity-50"
+                          >
+                            Revoke Quote
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {['SENT', 'EXPIRED', 'REFUSED'].includes(d1Quote.acceptance_status) && (
+                      <button
+                        type="button"
+                        disabled={d1Loading || !isActiveD1QuoteValid}
+                        onClick={() => void runD1Action('/revise', 'POST', {}, 'Superseded quote and created new draft revision.')}
+                        className="w-full py-1.5 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) font-bold text-xs rounded transition cursor-pointer disabled:opacity-50"
+                      >
+                        Supersede &amp; Create Revision Draft
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -657,6 +1680,7 @@ export const QuotesAcceptanceView: React.FC = () => {
             </p>
 
             <form onSubmit={handlePrepareQuoteSubmit} className="space-y-3 text-xs">
+              {d1Error && <p role="alert" className="text-rose-300">{d1Error}</p>}
               <div>
                 <label className="text-(--cabms-text-secondary) block font-semibold mb-1">Quote Title / Scope</label>
                 <input
@@ -689,6 +1713,7 @@ export const QuotesAcceptanceView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
+                  disabled={isAuthenticatedWorkspace && d1Loading}
                   className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white font-bold rounded transition cursor-pointer"
                 >
                   Create & Link Quote

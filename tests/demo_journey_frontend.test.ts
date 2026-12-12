@@ -1,4 +1,5 @@
 import { test, mock } from 'node:test';
+import { waitForReact } from './support/waitForReact.ts';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -47,7 +48,12 @@ test('authenticated UI saves enquiry, converts it, and reloads persisted records
  const session:Session={profile:{user:{id:actor.userId,email:actor.email,display_name:actor.name},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>token,login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
  const container=dom.window.document.getElementById('root')!;
  let root=createRoot(container);
- const render=async (view:React.ReactNode)=>act(async()=>{root.render(React.createElement(SessionContext.Provider, {value:session}, React.createElement(CabmsProvider, null, view)));await new Promise(r=>setTimeout(r,20));});
+ const render=async (view:React.ReactNode)=>act(async()=>{root.render(React.createElement(SessionContext.Provider, {value:session}, React.createElement(CabmsProvider, null, view)));});
+ const waitForText = (text: RegExp) => waitForReact(() => assert.match(container.textContent!, text));
+ const button = (label: string) => Array.from(container.querySelectorAll('button')).find(item => item.textContent === label)!;
+ const submit = () => act(async () => {
+   container.querySelector('form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+ });
  const input=(node:HTMLInputElement,value:string)=>{const k=Object.keys(node).find(k=>k.startsWith('__reactProps$'))!;(node as any)[k].onChange({target:{value}});};
  await render(React.createElement(Navigation));
  const inboxButton=Array.from(container.querySelectorAll('button')).find(button=>button.title==='Website Enquiries');
@@ -55,42 +61,45 @@ test('authenticated UI saves enquiry, converts it, and reloads persisted records
  assert.equal(inboxButton.getAttribute('aria-label'),'Website Enquiries');
  assert.equal(inboxButton.querySelector('.cabms-nav-badge'),null);
  await render(React.createElement(WebsiteInboxView));
+ await waitForReact(() => assert.equal(button('Refresh saved enquiries').disabled, false));
  const inputs=container.querySelectorAll('input');
  await act(async()=>{input(inputs[0],'Synthetic customer');input(inputs[1],'Synthetic installation');});
  rejectNext=true;
- await act(async()=>{container.querySelector('form')!.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true}));await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Demo service unavailable/);
+ await submit();
+ await waitForText(/Demo service unavailable/);
+ await waitForReact(() => assert.equal(button('Save enquiry').disabled, false));
  assert.equal((await db.prepare('SELECT COUNT(*) AS count FROM demo_enquiries').first<{count:number}>())?.count,0);
- await act(async()=>{container.querySelector('form')!.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true}));await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Synthetic customer/);
+ await submit();
+ await waitForText(/Synthetic customer/);
  await act(async()=>{Array.from(container.querySelectorAll('button')).find(x=>x.textContent?.includes('Convert to job'))!.click();});
- for (let i=0; i<100 && !container.textContent?.includes('Converted to job'); i++) await act(async()=>{await new Promise(r=>setTimeout(r,20));});
- assert.match(container.textContent!,/Converted to job/);
+ await waitForText(/Converted to job/);
  await act(async()=>root.unmount()); root=createRoot(container);
- await render(React.createElement(WebsiteInboxView)); await act(async()=>{await new Promise(r=>setTimeout(r,30));});
+ await render(React.createElement(WebsiteInboxView)); await waitForText(/Converted to job/);
  assert.match(container.textContent!,/Synthetic customer/);assert.match(container.textContent!,/Converted to job/);
- await render(React.createElement(JobsView));await act(async()=>{await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Synthetic installation/);
- await act(async()=>{Array.from(container.querySelectorAll('button')).find(x=>x.textContent==='Open job')!.click(); await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Review job details/);
+ await render(React.createElement(JobsView));
+ await waitForText(/Synthetic installation/);
+ await act(async()=>{button('Open job').click();});
+ await waitForText(/Review job details/);
  rejectStep=true;
- await act(async()=>{Array.from(container.querySelectorAll('button')).find(x=>x.textContent==='Mark step complete')!.click(); await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Step conflict/); assert.doesNotMatch(container.textContent!,/could not be confirmed/);
- await act(async()=>{Array.from(container.querySelectorAll('button')).find(x=>x.textContent==='Open job')!.click();});
- await act(async()=>{Array.from(container.querySelectorAll('button')).find(x=>x.textContent==='Open job')!.click(); await new Promise(r=>setTimeout(r,30));});
- await act(async()=>{Array.from(container.querySelectorAll('button')).find(x=>x.textContent==='Mark step complete')!.click(); await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Completed/);
+ await act(async()=>{button('Mark step complete').click();});
+ await waitForText(/Step conflict/); assert.doesNotMatch(container.textContent!,/could not be confirmed/);
+ await act(async()=>{button('Open job').click();});
+ await act(async()=>{button('Open job').click();});
+ await waitForReact(() => assert.equal(button('Mark step complete').disabled, false));
+ await act(async()=>{button('Mark step complete').click();});
+ await waitForText(/Completed/);
  session.profile!.memberships[0].role='technician';
  await render(React.createElement(JobsView));
  assert.doesNotMatch(container.textContent!,/Review job details/);
  session.profile!.memberships[0].role='office_staff';
- await act(async()=>root.unmount()); root=createRoot(container); await render(React.createElement(JobsView)); await act(async()=>{await new Promise(r=>setTimeout(r,30));});
- await act(async()=>{Array.from(container.querySelectorAll('button')).find(x=>x.textContent==='Open job')!.click(); await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Completed/);
- await render(React.createElement(DashboardView)); await act(async()=>{await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Saved enquiries:\s*1/); assert.match(container.textContent!,/Saved jobs:\s*1/);
- await render(React.createElement(JobsView)); await act(async()=>{await new Promise(r=>setTimeout(r,30));});
- assert.match(container.textContent!,/Synthetic installation/);
+ await act(async()=>root.unmount()); root=createRoot(container); await render(React.createElement(JobsView));
+ await waitForReact(() => assert.ok(button('Open job')));
+ await act(async()=>{button('Open job').click();});
+ await waitForText(/Completed/);
+ await render(React.createElement(DashboardView));
+ await waitForText(/Saved enquiries:\s*1/); await waitForText(/Saved jobs:\s*1/);
+ await render(React.createElement(JobsView));
+ await waitForText(/Synthetic installation/);
  await act(async()=>root.unmount());
 });
 
@@ -241,6 +250,9 @@ async function recoveryHarness(t: import('node:test').TestContext, postStatus: n
  setApiBase('http://localhost');let posts=0,gets=0;let rows:any[]=[];let failGet=false;let pendingGet:Promise<Response>|null=null;
  mock.method(globalThis,'fetch',async(_input:RequestInfo|URL,init?:RequestInit)=>{
   if(init?.method==='POST'){posts++;if(postStatus==='lost')throw Error('connection lost');return Response.json({detail:'Request failed'},{status:postStatus});}
+  const url = _input instanceof Request ? _input.url : String(_input);
+  // Other provider requests must not count as enquiry reconciliation reads.
+  if (!new URL(url, 'http://localhost').pathname.endsWith('/enquiries')) return Response.json([]);
   gets++;if(pendingGet){const value=pendingGet;pendingGet=null;return value;}if(failGet)return Response.json({detail:'List unavailable'},{status:503});return Response.json(rows);
  });
  const actor=G01_TEST_AUTH.officeStaff;const session:Session={profile:{user:{id:actor.userId,email:actor.email,display_name:actor.name},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'},{workspace_id:'cctv',name:'CCTV',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=> 'token',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
@@ -255,7 +267,7 @@ async function recoveryHarness(t: import('node:test').TestContext, postStatus: n
 
 test('uncertain save refreshes GET only and never unlocks on empty or matching results',async t=>{
  const h=await recoveryHarness(t,'lost');await h.input();await h.submit();
- assert.equal(h.posts,1);assert.equal(h.gets,3);assert.equal(h.button('Save enquiry').disabled,true);
+ assert.equal(h.posts,1);assert.equal(h.gets,2);assert.equal(h.button('Save enquiry').disabled,true);
  assert.match(h.doc.body.textContent!,/may have succeeded/);assert.match(h.doc.body.textContent!,/does not resubmit/);assert.match(h.doc.body.textContent!,/connection lost/);
  assert.equal(h.doc.querySelectorAll('input')[0].value,'Synthetic');assert.equal(h.doc.querySelectorAll('input')[1].value,'Demo');
  h.setFail(true);await h.click('Refresh saved enquiries');assert.match(h.doc.body.textContent!,/save outcome is unknown.*could not be reloaded/i);assert.equal(h.button('Save enquiry').disabled,true);
@@ -267,7 +279,7 @@ test('uncertain save refreshes GET only and never unlocks on empty or matching r
  delayedCommit();await h.click('Refresh saved enquiries');assert.match(h.doc.body.textContent!,/Synthetic — Demo/);assert.equal(h.button('Save enquiry').disabled,true);assert.equal(h.posts,1);
 });
 for(const status of [408,503,422] as const) test(`save HTTP ${status} ${status===422?'remains correctable':'remains uncertain'}`,async t=>{
- const h=await recoveryHarness(t,status);await h.input();await h.submit();assert.equal(h.posts,1);assert.equal(h.button('Save enquiry').disabled,status!==422);assert.equal(h.doc.querySelectorAll('input')[0].value,'Synthetic');assert.equal(h.gets,3, 'refreshes the authorized list without repeating the write');if(status===422)assert.match(h.doc.body.textContent!,/Request failed/);else {assert.match(h.doc.body.textContent!,/outcome is unknown/);assert.match(h.doc.body.textContent!,/Request failed/);}
+ const h=await recoveryHarness(t,status);await h.input();await h.submit();assert.equal(h.posts,1);assert.equal(h.button('Save enquiry').disabled,status!==422);assert.equal(h.doc.querySelectorAll('input')[0].value,'Synthetic');assert.equal(h.gets,2, 'loads and refreshes the authorized enquiry list without repeating the write');if(status===422)assert.match(h.doc.body.textContent!,/Request failed/);else {assert.match(h.doc.body.textContent!,/outcome is unknown/);assert.match(h.doc.body.textContent!,/Request failed/);}
 });
 
 test('late refresh from previous workspace and user does not replace current data',async t=>{

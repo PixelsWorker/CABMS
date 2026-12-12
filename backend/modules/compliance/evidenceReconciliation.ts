@@ -19,8 +19,12 @@ export async function reconcileEvidenceInventory(db: D1Database, bucket: Evidenc
         WHEN EXISTS(SELECT 1 FROM compliance_evidence e JOIN compliance_receipts r ON r.operation_id=e.operation_id
           WHERE e.storage_key=?) THEN 'verified'
         WHEN EXISTS(SELECT 1 FROM compliance_uploads u JOIN compliance_evidence e ON e.id=u.id
-          JOIN compliance_receipts r ON r.operation_id=e.operation_id WHERE ('stage/' || u.id)=?) THEN 'retained_stage'
-        WHEN EXISTS(SELECT 1 FROM compliance_uploads u WHERE ('stage/' || u.id)=?) THEN 'pending_upload'
+          JOIN compliance_receipts r ON r.operation_id=e.operation_id
+          JOIN compliance_upload_stage_generations g ON g.upload_id=u.id
+          WHERE g.storage_key=?) THEN 'retained_stage'
+        WHEN EXISTS(SELECT 1 FROM compliance_uploads u
+          JOIN compliance_upload_stage_generations g ON g.upload_id=u.id AND g.state='ACTIVE'
+          WHERE g.storage_key=? AND NOT EXISTS(SELECT 1 FROM compliance_evidence e WHERE e.id=u.id)) THEN 'pending_upload'
         ELSE 'unreferenced'
       END AS state`).bind(key,key,key)));
     for (const [index, { key }] of page.objects.entries()) {

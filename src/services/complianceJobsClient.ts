@@ -64,7 +64,7 @@ export function jobsClient(token:()=>Promise<string>){
     const url=path(job.workspace_id,job.id)+'?operation='+action;
     return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'});
   },
-  formOptions:(job:Job)=>request<{id:string;title:string;version:string}[]>(path(job.workspace_id,job.id)+'?view=form-options'),
+  formOptions:(job:Job)=>request<{id:string;title:string;version:string;display_version:string}[]>(path(job.workspace_id,job.id)+'?view=form-options'),
   technicians:(w:string)=>request<{id:string;display_name:string}[]>(path(w)+'?view=technicians'),
   create:(w:string,title:string,type:string,policy:string,key:string,assignee:string|null,customer_name:string,site_address:string)=>request<{job_id:string}>(path(w),'POST',
    {title,job_type_id:type,expected_policy_id:policy,assignee_id:assignee,customer_name,site_address},{'Idempotency-Key':key}),

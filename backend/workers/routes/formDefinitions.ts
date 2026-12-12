@@ -1,3 +1,4 @@
+import { computeDisplayVersions } from '../../modules/forms/formRevisionLabels.ts';
 import type { Env } from '../../types.ts';
 import type { D1PreparedStatement } from '../../db/d1.ts';
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
@@ -10,33 +11,6 @@ const staff = allowed("'super_admin','owner_admin','office_staff'");
 const approver = allowed("'super_admin','owner_admin'");
 type Field = { key:string; label:string; type:string; required?:boolean; instructions?:string; choices?:string[]; validation?:object; visible_when?:object; autofill_source?:string };
 type Section = { title:string; description?:string; repeatable?:boolean; fields:Field[] };
-
-function comparePublishedRevisions(a: Record<string, unknown>, b: Record<string, unknown>): number {
-  const approvedA = String(a.approved_at || '');
-  const approvedB = String(b.approved_at || '');
-  if (approvedA !== approvedB) return approvedA.localeCompare(approvedB);
-  const createdA = String(a.created_at || '');
-  const createdB = String(b.created_at || '');
-  if (createdA !== createdB) return createdA.localeCompare(createdB);
-  return String(a.id || '').localeCompare(String(b.id || ''));
-}
-
-function computeDisplayVersions(revisions: Array<Record<string, unknown>>): void {
-  const published = revisions.filter(rev => rev.status === 'PUBLISHED').sort(comparePublishedRevisions);
-  published.forEach((rev, index) => {
-    rev.display_version = `Revision ${index + 1}`;
-  });
-  for (const rev of revisions) {
-    if (rev.status === 'PUBLISHED') continue;
-    if (rev.status === 'REVIEW') {
-      rev.display_version = 'Awaiting approval';
-    } else if (rev.status === 'DRAFT') {
-      rev.display_version = 'Draft revision';
-    } else {
-      rev.display_version = typeof rev.version === 'string' && !rev.version.startsWith('draft-') ? rev.version : 'Revision';
-    }
-  }
-}
 
 export async function handleFormDefinitions(request: Request, env: Env, workspace: string, id: string | undefined, revision: string | undefined, action: string | undefined, requestId: string, authentication: AuthenticationService): Promise<Response> {
  const auth = await authentication.authenticateRequest(env.DB,request,env);
@@ -103,8 +77,35 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
    return result.meta.changes === 1 ? reply({success:true}) : fail();
   }
   if ((input as {action?:unknown}).action !== 'archive') return validationErrorResponse('Unsupported action',[],requestId);
-  const result = await env.DB.prepare(`UPDATE form_definitions SET status='ARCHIVED',updated_at=? WHERE id=? AND workspace_id=? AND status<>'ARCHIVED' AND NOT EXISTS (SELECT 1 FROM policy_catalog_form_rules p JOIN form_revisions r ON r.workspace_id=p.workspace_id AND r.id=p.form_revision_id WHERE r.workspace_id=form_definitions.workspace_id AND r.form_definition_id=form_definitions.id) AND NOT EXISTS (SELECT 1 FROM template_revision_output o JOIN form_revisions r ON r.workspace_id=o.workspace_id AND r.id=o.linked_form_revision_id WHERE r.workspace_id=form_definitions.workspace_id AND r.form_definition_id=form_definitions.id) AND ${staff}`).bind(new Date().toISOString(),id,workspace,...who).run();
+  const result = await env.DB.prepare(`UPDATE form_definitions SET status='ARCHIVED',updated_at=? WHERE id=? AND workspace_id=? AND status<>'ARCHIVED' AND NOT EXISTS (SELECT 1 FROM form_revisions r WHERE r.workspace_id=form_definitions.workspace_id AND r.form_definition_id=form_definitions.id AND (EXISTS (SELECT 1 FROM policy_catalog_form_rules cr JOIN job_types t ON t.workspace_id=cr.workspace_id AND t.id=(SELECT p.job_type_id FROM job_type_compliance_policies p WHERE p.id=cr.policy_version_id) WHERE t.status<>'ARCHIVED' AND cr.workspace_id=r.workspace_id AND cr.form_revision_id=r.id) OR EXISTS (SELECT 1 FROM template_revision_output o JOIN template_revisions v ON v.id=o.revision_id JOIN document_templates t ON t.id=v.template_id WHERE t.status<>'ARCHIVED' AND o.workspace_id=r.workspace_id AND t.workspace_id=r.workspace_id AND o.linked_form_revision_id=r.id))) AND ${staff}`).bind(new Date().toISOString(),id,workspace,...who).run();
   return result.meta.changes === 1 ? reply({success:true}) : fail();
+ }
+ if (request.method === 'POST' && id && revision && action === 'signer-grants') {
+  if (member.role !== 'owner_admin' && member.role !== 'super_admin') return accessDeniedResponse('Admin required to grant signing access',requestId);
+  let input: unknown; try { input = await request.json(); } catch { return validationErrorResponse('Invalid JSON',[],requestId); }
+  const userId = input && typeof input === 'object' && typeof (input as {user_id?:unknown}).user_id === 'string' ? (input as {user_id:string}).user_id.trim() : '';
+  if (!userId) return validationErrorResponse('user_id is required',[],requestId);
+  const eligibleSigner = `EXISTS (
+   SELECT 1 FROM form_revisions r
+   JOIN workspace_memberships wm ON wm.workspace_id=r.workspace_id AND wm.user_id=?
+   JOIN users u ON u.id=wm.user_id AND u.disabled=0
+   JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+   WHERE r.id=? AND r.workspace_id=? AND r.form_definition_id=? AND ${approvedMembership}
+  )`;
+  const target = [userId, revision, workspace, id];
+  const result = await env.DB.prepare(`
+   INSERT OR IGNORE INTO compliance_signer_grants (workspace_id, revision_id, user_id)
+   SELECT ?, ?, ? WHERE ${approver} AND ${eligibleSigner}
+  `).bind(workspace,revision,userId,...who,...target).run();
+  if (result.meta.changes === 0) {
+   const stillAllowed = await env.DB.prepare(`SELECT 1 WHERE ${approver}`).bind(...who).first();
+   if (!stillAllowed) return accessDeniedResponse('Admin required to grant signing access',requestId);
+   const existing = await env.DB.prepare(`
+    SELECT 1 FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=? AND ${eligibleSigner}
+   `).bind(workspace,revision,userId,...target).first();
+   if (!existing) return fail();
+  }
+  return reply({granted:true, workspace_id:workspace, revision_id:revision, user_id:userId}, 201);
  }
  if (request.method === 'POST' && !id) {
   let input: any; try { input = await request.json(); } catch { return validationErrorResponse('Invalid JSON',[],requestId); }

@@ -10,15 +10,39 @@ url, directory = sys.argv[1:]
 out = Path(directory)
 photo = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC')
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path=os.environ.get('CABMS_CHROME_PATH', r'C:\Program Files\Google\Chrome\Application\chrome.exe'), headless=True)
+    browser = pw.chromium.launch(executable_path=os.environ.get('CABMS_CHROME_PATH'), headless=True)
     def page_for(actor,width,height):
         ctx=browser.new_context(viewport={'width':width,'height':height})
+        # Chromium reports the isolated loopback namespace as offline. Model the
+        # application's connectivity signal while still testing real network loss.
+        ctx.add_init_script("""
+            let fixtureOnline = true;
+            Object.defineProperty(navigator, 'onLine', {get: () => fixtureOnline});
+            window.setFixtureOnline = (online) => {
+                fixtureOnline = online;
+                window.dispatchEvent(new Event(online ? 'online' : 'offline'));
+            };
+        """)
         page=ctx.new_page()
         page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(url+'/') else route.abort())
         page.goto(url+'/?actor='+actor)
         expect(page.get_by_role('heading',name='Operations dashboard')).to_be_visible()
         expect(page.get_by_role('button',name='Switchboard inspection',exact=False).first).to_be_visible()
         return page
+    def check_loopback(page, expected):
+        reachable = page.evaluate("""async () => {
+            try {
+                return (await fetch('/fixture-dashboard-counts', {cache: 'no-store'})).ok;
+            } catch {
+                return false;
+            }
+        }""")
+        assert reachable is expected, f'Unexpected fixture network state: {reachable}'
+    def set_fixture_online(page, online):
+        page.context.set_offline(not online)
+        page.evaluate('(online) => window.setFixtureOnline(online)', online)
+        assert page.evaluate('navigator.onLine') is online
+        check_loopback(page, online)
     def open_job(page):
         page.get_by_role('button',name='View Jobs & Operations').click()
         page.get_by_role('button',name='Switchboard inspection',exact=False).click()
@@ -204,10 +228,11 @@ with sync_playwright() as pw:
     tech.get_by_label('Explain failure (required)').fill('Do not restore this hidden value')
     tech.get_by_label('Result (required)').select_option('PASS')
     expect(tech.get_by_label('Explain failure (required)')).to_have_count(0)
-    tech.context.set_offline(True)
+    check_loopback(tech, True)
+    set_fixture_online(tech, False)
     expect(tech.get_by_text('Offline.',exact=False)).to_be_visible()
     expect(tech.get_by_role('button',name='Save answers')).to_be_disabled()
-    tech.context.set_offline(False)
+    set_fixture_online(tech, True)
     tech.get_by_role('button',name='Back to job',exact=False).click()
     tech.get_by_role('button',name='Inherited',exact=False).click()
     expect(tech.get_by_label('Result (required)')).to_have_value('PASS')

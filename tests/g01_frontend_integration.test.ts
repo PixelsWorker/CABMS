@@ -235,7 +235,7 @@ test('G01 mounted dashboard for CCTV-only member renders without crash and filte
 
     const work = container.querySelector('[aria-label="Compliance operations"]')!;
     assert.ok(work, 'Authenticated compliance dashboard is the default');
-    const filter = work.querySelector('select')!;
+    const filter = work.querySelector('select[aria-label="Business"]') as HTMLSelectElement;
     assert.deepEqual(Array.from(filter.options, option => option.value), ['all', 'cctv']);
     assert.ok(!container.textContent!.includes('Open legacy preview'));
     // Mount the isolated legacy dashboard explicitly for the original fixture scoping checks.
@@ -347,7 +347,7 @@ test('G01 mounted dashboard for Smart-Home-only member renders without crash and
 
     const work = container.querySelector('[aria-label="Compliance operations"]')!;
     assert.ok(work, 'Authenticated compliance dashboard is the default');
-    const filter = work.querySelector('select')!;
+    const filter = work.querySelector('select[aria-label="Business"]') as HTMLSelectElement;
     assert.deepEqual(Array.from(filter.options, option => option.value), ['all', 'smart_home']);
     assert.ok(!container.textContent!.includes('Open legacy preview'));
     // Mount the isolated legacy dashboard explicitly for the original fixture scoping checks.
@@ -1274,6 +1274,19 @@ test('G01 CabmsContext: financial writes enforce job-owning workspace roles rath
       error: '',
     };
 
+    // The authenticated provider loads authoritative template details, so seed
+    // the published Solarcell terms used by this role-boundary test explicitly.
+    setApiFetchHandler(async request => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('/solarcell/templates')) return Response.json([{ id: 'published-solar-terms' }]);
+      if (path.endsWith('/solarcell/templates/published-solar-terms')) return Response.json({
+        id: 'published-solar-terms', workspace_id: 'solarcell', name: 'Synthetic Solarcell terms',
+        template_type: 'QUOTE_TERMS', status: 'ACTIVE', current_revision_id: 'published-solar-revision',
+        revision_status: 'PUBLISHED', revisions: [{ id: 'published-solar-revision', version: 'v1.0', status: 'PUBLISHED', content: 'Synthetic Solarcell published terms' }],
+      });
+      throw new Error(`Unexpected API request in financial role test: ${path}`);
+    });
+
     function Harness() {
       return React.createElement(SessionContext.Provider, { value: session },
         React.createElement(CabmsProvider, null, React.createElement(Capture))
@@ -1284,6 +1297,7 @@ test('G01 CabmsContext: financial writes enforce job-owning workspace roles rath
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
 
     // 1. Verify roles in respective workspaces
+    assert.ok(context.templates.some(template => template.id === 'published-solar-terms' && template.revisions.some(revision => revision.status === 'PUBLISHED')));
     assert.equal(context.persona, 'owner_admin');
     assert.equal(context.getRoleForWorkspace('solarcell'), 'owner_admin');
     assert.equal(context.getRoleForWorkspace('cctv'), 'technician');
@@ -1355,6 +1369,7 @@ test('G01 CabmsContext: financial writes enforce job-owning workspace roles rath
     assert.ok(newQuote, 'Quote prepared successfully on authorized Solarcell job');
     assert.equal(newQuote.acceptanceStatus, 'SENT');
     assert.equal(newQuote.brandId, 'solarcell');
+    assert.equal(newQuote.termsContentSnapshot, 'Synthetic Solarcell published terms');
     assert.equal(newQuote.acceptanceHistory[0].actor, 'owner_admin');
 
     // e) revokeQuote on Solarcell job succeeds with owner_admin role
@@ -1380,6 +1395,7 @@ test('G01 CabmsContext: financial writes enforce job-owning workspace roles rath
 
     await act(async () => root.unmount());
   } finally {
+    resetApiFetchHandler();
     for (const [key, descriptor] of previous) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete (globalThis as any)[key];

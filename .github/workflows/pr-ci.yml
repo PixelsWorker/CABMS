@@ -31,20 +31,35 @@ jobs:
           sparse-checkout: .ci/trusted-qa
           persist-credentials: false
 
-      - name: Verify and extract trusted Gate 1 v2 bundle
+      - name: Verify and extract trusted Gate 1 base bundle
+        env:
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
         run: |
-          EXPECTED="0c9254d17f5f5ae21b12f1015fc06e66df3323ceca85742eaf16a419515c30a8"
-          PREV_BASE="31c2eb3ccbd6d53190c5ae3e17bb3aa84fa8354dc08120ac9e1f8b7fb99c8dbd"
-          BASE_BUNDLE=".trusted-ref/.ci/trusted-qa/cabms-trusted-ci-gate1-v2.tar.gz"
-          if [ -f "${BASE_BUNDLE}" ] && echo "${EXPECTED}  ${BASE_BUNDLE}" | sha256sum -c - >/dev/null 2>&1; then
-            BUNDLE="${BASE_BUNDLE}"
-          elif [ -f "${BASE_BUNDLE}" ] && echo "${PREV_BASE}  ${BASE_BUNDLE}" | sha256sum -c - >/dev/null 2>&1; then
-            BUNDLE=".ci/trusted-qa/cabms-trusted-ci-gate1-v2.tar.gz"
-          else
-            echo "Trusted base bundle missing or unexpected digest."
-            exit 1
+          set -euo pipefail
+          TRUSTED_DIR=".trusted-ref/.ci/trusted-qa"
+          case "${BASE_BRANCH}" in
+            dev)
+              BUNDLE="${TRUSTED_DIR}/cabms-trusted-ci-gate1-v3.tar.gz"
+              EXPECTED="edeefa0007401688ff489ad77c361334f25fee3c5b7d6abae78118d177d63d6d"
+              ;;
+            main)
+              BUNDLE="${TRUSTED_DIR}/cabms-trusted-ci-gate1-v2.tar.gz"
+              EXPECTED="0c9254d17f5f5ae21b12f1015fc06e66df3323ceca85742eaf16a419515c30a8"
+              ALTERNATE="31c2eb3ccbd6d53190c5ae3e17bb3aa84fa8354dc08120ac9e1f8b7fb99c8dbd"
+              ;;
+            *)
+              echo "Unsupported PR base branch: ${BASE_BRANCH}"
+              exit 1
+              ;;
+          esac
+          test -f "${BUNDLE}"
+          if ! echo "${EXPECTED}  ${BUNDLE}" | sha256sum -c - >/dev/null 2>&1; then
+            if [ "${BASE_BRANCH}" != "main" ] || ! echo "${ALTERNATE}  ${BUNDLE}" | sha256sum -c - >/dev/null 2>&1; then
+              echo "Trusted base bundle missing or digest mismatch."
+              exit 1
+            fi
           fi
-          echo "${EXPECTED}  ${BUNDLE}" | sha256sum -c -
+          sha256sum "${BUNDLE}"
           mkdir -p /tmp/cabms-trusted-qa
           tar -xzf "${BUNDLE}" -C /tmp/cabms-trusted-qa
           rm -rf .trusted-ref

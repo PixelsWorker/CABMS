@@ -1,0 +1,412 @@
+/**
+ * CABMS Lead Relay — Shortcode Form Styling
+ */
+
+.cabms-form-container {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 24px 28px;
+    max-width: 680px;
+    margin: 20px auto;
+    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #1e293b;
+    box-sizing: border-box;
+}
+
+.cabms-form-container * {
+    box-sizing: border-box;
+}
+
+.cabms-form-title {
+    font-size: 1.35rem;
+    font-weight: 700;
+    color: #0f172a;
+    margin-top: 0;
+    margin-bottom: 18px;
+    border-bottom: 2px solid #f1f5f9;
+    padding-bottom: 10px;
+}
+
+.cabms-form-group {
+    margin-bottom: 16px;
+}
+
+.cabms-form-row {
+    display: flex;
+    gap: 16px;
+}
+
+.cabms-form-row .cabms-form-group {
+    flex: 1;
+    margin-bottom: 16px;
+}
+
+@media (max-width: 600px) {
+    .cabms-form-row {
+        flex-direction: column;
+        gap: 0;
+    }
+}
+
+.cabms-form-container label {
+    display: block;
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: #334155;
+    margin-bottom: 6px;
+}
+
+.cabms-form-container label .required {
+    color: #ef4444;
+}
+
+.cabms-form-container input[type="text"],
+.cabms-form-container input[type="email"],
+.cabms-form-container input[type="tel"],
+.cabms-form-container select,
+.cabms-form-container textarea {
+    width: 100%;
+    padding: 10px 14px;
+    font-size: 0.95rem;
+    color: #0f172a;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    outline: none;
+    transition: border-color 0.15s ease-in-out, box-shadow 0.15s ease-in-out;
+}
+
+.cabms-form-container input[type="text"]:focus,
+.cabms-form-container input[type="email"]:focus,
+.cabms-form-container input[type="tel"]:focus,
+.cabms-form-container select:focus,
+.cabms-form-container textarea:focus {
+    border-color: #3b82f6;
+    background: #ffffff;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+}
+
+.cabms-submit-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: #2563eb;
+    color: #ffffff;
+    font-size: 1rem;
+    font-weight: 600;
+    padding: 12px 24px;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    width: 100%;
+    transition: background-color 0.15s ease-in-out, transform 0.05s ease-in-out;
+    margin-top: 8px;
+}
+
+.cabms-submit-btn:hover {
+    background: #1d4ed8;
+}
+
+.cabms-submit-btn:active {
+    transform: scale(0.99);
+}
+
+.cabms-submit-btn:disabled {
+    background: #94a3b8;
+    cursor: not-allowed;
+}
+
+.cabms-form-response {
+    padding: 12px 16px;
+    border-radius: 6px;
+    margin-bottom: 18px;
+    font-size: 0.9rem;
+    line-height: 1.4;
+}
+
+.cabms-form-response.cabms-success {
+    background: #ecfdf5;
+    border: 1px solid #a7f3d0;
+    color: #065f46;
+}
+
+.cabms-form-response.cabms-error {
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    color: #991b1b;
+}
+
+.cabms-google-form-wrapper {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 12px;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.04);
+}
+
+/* ==========================================================================
+   CCTV 2-Column Quote Request Hero Component (Matching Screenshot)
+   ========================================================================== */
+.cabms-quote-hero-wrapper {
+    width: 100%;
+    margin: 30px auto;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #1e293b;
+    box-sizing: border-box;
+}
+
+.cabms-quote-hero-wrapper * {
+    box-sizing: border-box;
+}
+
+.cabms-quote-container {
+    display: flex;
+    gap: 32px;
+    max-width: 1160px;
+    margin: 0 auto;
+    align-items: stretch;
+}
+
+.cabms-quote-form-card {
+    flex: 1 1 65%;
+    background: #ffffff;
+    border-radius: 16px;
+    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.08), 0 8px 10px -6px rgba(0, 0, 0, 0.04);
+    padding: 36px 40px;
+    border: 1px solid #f1f5f9;
+}
+
+.cabms-badge-kicker {
+    color: #00b4d8;
+    font-weight: 800;
+    font-size: 0.8rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    margin-bottom: 8px;
+}
+
+.cabms-quote-headline {
+    font-size: 2rem;
+    font-weight: 800;
+    color: #0f172a;
+    margin-top: 0;
+    margin-bottom: 10px;
+    line-height: 1.25;
+}
+
+.cabms-quote-lead {
+    font-size: 0.95rem;
+    color: #64748b;
+    margin-top: 0;
+    margin-bottom: 24px;
+    line-height: 1.55;
+}
+
+/* Interactive Pill Selector */
+.cabms-pill-selector {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 8px;
+    margin-bottom: 8px;
+}
+
+.cabms-pill-item {
+    position: relative;
+    cursor: pointer;
+    user-select: none;
+    margin: 0 !important;
+}
+
+.cabms-pill-item input[type="radio"] {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+    width: 0;
+    height: 0;
+    margin: 0;
+}
+
+.cabms-pill-btn {
+    display: inline-block;
+    padding: 9px 20px;
+    border-radius: 9999px;
+    background: #f1f5f9;
+    color: #334155;
+    font-size: 0.9rem;
+    font-weight: 500;
+    transition: all 0.18s ease;
+    border: 1px solid transparent;
+}
+
+.cabms-pill-item:hover .cabms-pill-btn {
+    background: #e2e8f0;
+}
+
+.cabms-pill-item input[type="radio"]:checked + .cabms-pill-btn {
+    background: #009cb2;
+    color: #ffffff;
+    font-weight: 600;
+    box-shadow: 0 4px 10px rgba(0, 156, 178, 0.35);
+}
+
+/* Submit button matching cyan theme */
+.cabms-cctv-submit-btn {
+    width: 100%;
+    background: #00c0ce !important;
+    color: #042f2e !important;
+    font-size: 1.05rem !important;
+    font-weight: 700 !important;
+    border-radius: 9999px !important;
+    padding: 15px 28px !important;
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    border: none !important;
+    transition: background 0.2s ease, transform 0.1s ease !important;
+    margin-top: 14px;
+}
+
+.cabms-cctv-submit-btn:hover {
+    background: #00a8b5 !important;
+    color: #042f2e !important;
+    transform: translateY(-1px);
+}
+
+.cabms-cctv-submit-btn .cabms-btn-check {
+    font-weight: 900;
+    font-size: 1.2rem;
+}
+
+/* Right Column: Visual Sidebar */
+.cabms-quote-sidebar {
+    flex: 1 1 35%;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    max-width: 420px;
+}
+
+.cabms-image-card {
+    position: relative;
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1);
+    height: 320px;
+    background: #0f172a;
+}
+
+.cabms-image-card img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.cabms-image-overlay-badge {
+    position: absolute;
+    bottom: 12px;
+    left: 12px;
+    right: 12px;
+    background: rgba(15, 23, 42, 0.92);
+    backdrop-filter: blur(4px);
+    border: 1px solid rgba(0, 210, 211, 0.25);
+    border-radius: 10px;
+    padding: 10px 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.8rem;
+}
+
+.cabms-badge-title {
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.cabms-badge-licence {
+    color: #00d2d3;
+    font-weight: 700;
+}
+
+/* Operating hours card */
+.cabms-hours-card {
+    background: #0c1e28;
+    border-radius: 16px;
+    padding: 24px 26px;
+    color: #e2e8f0;
+    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.15);
+    border: 1px solid rgba(0, 210, 211, 0.2);
+}
+
+.cabms-hours-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 18px;
+}
+
+.cabms-hours-header h4 {
+    margin: 0;
+    color: #00d2d3;
+    font-size: 1.05rem;
+    font-weight: 700;
+}
+
+.cabms-hours-table {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.cabms-hours-table li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 0.9rem;
+}
+
+.cabms-hours-table li:last-child {
+    border-bottom: none;
+    padding-top: 14px;
+}
+
+.cabms-hours-table .cabms-day {
+    color: #94a3b8;
+}
+
+.cabms-hours-table .cabms-time {
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.cabms-hours-table .cabms-time.cabms-appt {
+    color: #00d2d3;
+}
+
+.cabms-hours-table .cabms-time.cabms-emergency {
+    color: #ffffff;
+    font-weight: 700;
+}
+
+@media (max-width: 900px) {
+    .cabms-quote-container {
+        flex-direction: column;
+    }
+    .cabms-quote-sidebar {
+        max-width: 100%;
+        width: 100%;
+    }
+    .cabms-image-card {
+        height: 240px;
+    }
+    .cabms-quote-form-card {
+        padding: 24px 20px;
+    }
+}

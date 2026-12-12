@@ -6,9 +6,12 @@ import React,{useEffect,useRef,useState} from 'react';
 import {applicableFormAnswers} from '../../contracts/applicableFormAnswers.ts';
 import {isConfirmedRejection,JobError,resizePhoto,signIntent,type Detail,type Field,type Job,type JobsClient,type Membership,type Requirement} from '../services/complianceJobsClient.ts';
 import {generateUuid} from '../utils/uuid.ts';
+import {JobInvoicePanel} from './JobInvoicePanel.tsx';
+import {BillingCustomerPicker,JobBillingCustomer} from './JobBillingCustomer.tsx';
+import type {invoicesClient} from '../services/invoicesClient.ts';
 
 type Screen='dashboard'|'jobs'|'compliance';
-type Props={actorId:string;initialJob?:Pick<Job,'workspace_id'|'id'>;onForm?:()=>void;activeWorkspace?:string;onWorkspace?:(id:string)=>void;api:JobsClient;memberships:Membership[];screen:Screen;onJobs:()=>void;onLogin:()=>Promise<void>};
+type Props={actorId:string;initialJob?:Pick<Job,'workspace_id'|'id'>;onForm?:()=>void;activeWorkspace?:string;onWorkspace?:(id:string)=>void;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;memberships:Membership[];screen:Screen;onJobs:()=>void;onLogin:()=>Promise<void>};
 const statusLabel={OPEN:'Open',SCHEDULED:'Scheduled',IN_PROGRESS:'In progress',COMPLETED:'Completed',CANCELLED:'Cancelled'};
 function jobStatuses(job:Job):string[]{
  if(job.status!=='OPEN')return [job.status];
@@ -47,7 +50,7 @@ function Control({field,value,onChange}:{field:Field;value:unknown;onChange:(v:u
  </label>;
 }
 function toLocalDateTime(value:string){const d=new Date(value);return Number.isNaN(d.getTime())?'':new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
-export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,activeWorkspace,onWorkspace,onForm,initialJob}:Props){
+export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,activeWorkspace,onWorkspace,onForm,initialJob,invoiceApi}:Props){
  const [business,setBusiness]=useState('all'),[filter,setFilter]=useState('OPEN'),[jobs,setJobs]=useState<Job[]>([]),[selected,select]=useState<Pick<Job,'workspace_id'|'id'>|null>(initialJob??null);
  const [detail,setDetail]=useState<Detail|null>(null),[slot,setSlot]=useState(''),[loading,setLoading]=useState(true),[error,setError]=useState(''),[tick,reload]=useState(0);
  const [offline,setOffline]=useState(!navigator.onLine);
@@ -102,10 +105,10 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
  {screen==='jobs'&&list&&!loading&&!error&&<p className="lg:col-span-7 cabms-card p-6">Select a work order to view job details.</p>}
  {screen==='compliance'&&list&&!loading&&!error&&(jobs.length>0?<p className="cabms-card p-6 text-sm text-(--cabms-text-secondary)">Select a work order above to view its compliance forms and documents.</p>:<p className="cabms-card p-6 text-sm text-(--cabms-text-secondary)">No accessible work orders in this workspace.</p>)}
  <div className={screen==='jobs'&&!list?'lg:col-span-7 cabms-card p-6 space-y-6':''}>
- {!list&&detail&&!error&&<JobWork key={detail.job.id} {...{actorId,detail,slot,role,api,onLogin,offline,back}} setSlot={s=>{setSlot(s);if(s)onForm?.();else onJobs();}} refresh={async()=>{const d=await api.detail(detail.job.workspace_id,detail.job.id);if(activeJob.current?.id===d.job.id&&activeJob.current.workspace_id===d.job.workspace_id){setDetail(d);setJobs(items=>items.map(item=>item.workspace_id===d.job.workspace_id&&item.id===d.job.id?d.job:item));}}}/>}
+ {!list&&detail&&!error&&<JobWork key={detail.job.id} {...{actorId,detail,slot,role,api,onLogin,offline,back,invoiceApi}} setSlot={s=>{setSlot(s);if(s)onForm?.();else onJobs();}} refresh={async()=>{const d=await api.detail(detail.job.workspace_id,detail.job.id);if(activeJob.current?.id===d.job.id&&activeJob.current.workspace_id===d.job.workspace_id){setDetail(d);setJobs(items=>items.map(item=>item.workspace_id===d.job.workspace_id&&item.id===d.job.id?d.job:item));}}}/>}
  </div></div></section>;
 }
-type WorkProps={actorId:string;detail:Detail;slot:string;setSlot:(s:string)=>void;role?:string;api:JobsClient;onLogin:()=>Promise<void>;offline:boolean;back:()=>void;refresh:()=>Promise<void>};
+type WorkProps={actorId:string;detail:Detail;slot:string;setSlot:(s:string)=>void;role?:string;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;onLogin:()=>Promise<void>;offline:boolean;back:()=>void;refresh:()=>Promise<void>};
 function JobWork(p:WorkProps){
  const {detail,slot,setSlot,role,api,offline,refresh}=p,{job,requirements}=detail;
  const [busy,setBusy]=useState(false),[notice,message]=useState(''),[problem,setProblem]=useState<JobError|null>(null);
@@ -143,6 +146,9 @@ function JobWork(p:WorkProps){
  {!requirements.length&&<p>No forms assigned. Completion checks the pinned policy.</p>}
  {requirements.map(f=><button key={f.occurrence_key} className="cw-row" onClick={()=>pick(f.occurrence_key)}><span><strong>{formName(f)}</strong><small>{f.origin==='ADDITIONAL'?'Additional':'Inherited'} · {f.required?'Required':'Optional'}</small></span><span className="cw-pill">{f.needs_answer_review?'Review required':f.signed_digest?'Signed':f.withdrawal_reason?'Withdrawal requested':f.answer_version?'In progress':'Not started'}</span><span>›</span></button>)}</section>
  {job.status==='OPEN'&&role&&role!=='technician'&&<JobManagement job={job} api={api} disabled={frozen} run={run}/>}
+ {detail.billing_customer&&role&&role!=='technician'&&<JobBillingCustomer key={detail.billing_customer.version}
+  job={job} billing={detail.billing_customer} api={api} refresh={refresh} disabled={frozen}
+  canEdit={job.status!=='CANCELLED'&&(detail.billing_customer.version===0||role==='owner_admin'||role==='super_admin')}/>}
  <details className="cabms-card cw-panel"><summary className="cursor-pointer font-semibold">Activity history</summary><ol className="mt-3 space-y-2 border-l-2 cabms-border pl-3 text-xs">{detail.history?.map((event,i)=><li key={i} className="space-y-0.5"><div className="font-semibold text-(--cabms-text-primary)"><span className="capitalize">{event.action.toLowerCase().replaceAll('_',' ')}</span> &middot; {event.actor}</div><div className="text-(--cabms-text-secondary)"><time dateTime={event.occurred_at}>{new Date(event.occurred_at).toLocaleString('en-AU',{timeZone:'Australia/Brisbane'})} AEST</time></div></li>)}</ol></details>
  {!!detail.visit_history?.length&&<details className="cabms-card cw-panel"><summary className="cursor-pointer font-semibold">Visit history</summary><ol className="mt-3 space-y-2 border-l-2 cabms-border pl-3 text-xs">{detail.visit_history.map(event=>
   <li key={event.visit_id+'-'+event.version} className="space-y-0.5"><div className="font-semibold text-(--cabms-text-primary)">{event.status==='CANCELLED'?'Visit cancelled':event.version===1?'Visit scheduled':'Visit rescheduled'}</div><div className="text-(--cabms-text-secondary)">{event.technician} &middot; <time dateTime={event.starts_at}>{new Date(event.starts_at).toLocaleString('en-AU',{timeZone:'Australia/Brisbane'})} AEST</time> &middot; {event.duration_minutes} min &middot; {event.actor}{event.reason&&' · Reason: '+event.reason}</div></li>
@@ -157,6 +163,8 @@ function JobWork(p:WorkProps){
      <button className="cw-primary" disabled={frozen||role==='technician'} onClick={()=>void run(()=>api.complete(job,generateUuid()),'Job completed.')}>Complete job</button>
     </>}
  </section>
+ {job.status==='COMPLETED'&&p.invoiceApi&&role&&role!=='technician'&&<JobInvoicePanel workspaceId={job.workspace_id} jobId={job.id}
+  api={p.invoiceApi} canManage={role==='owner_admin'||role==='super_admin'} offline={offline}/>}
  <button className="cw-back" onClick={p.back}>← Back to jobs</button></>}
  {r&&<Findings key={r.occurrence_key} {...{job,r,api,run,role}} disabled={frozen||job.status!=='OPEN'}/>}
  {r&&job.status==='OPEN'&&r.origin==='ADDITIONAL'&&role&&role!=='technician'&&
@@ -283,11 +291,14 @@ function CreateJob({workspace,businessName,canSubmit,api,close,created}:{workspa
  const [techs,setTechs]=useState<{id:string;display_name:string}[]>([]),[assignee,setAssignee]=useState('');
  const [type,setType]=useState(''),[title,setTitle]=useState(''),[error,setError]=useState('');
  const [customerName,setCustomerName]=useState(''),[siteAddress,setSiteAddress]=useState('');
+ const [billingCustomer,setBillingCustomer]=useState('');
  const [busy,setBusy]=useState(false),[uncertain,setUncertain]=useState(false);
  const pending=useRef(false),key=useRef<string|null>(null);
  const request=useRef<Parameters<JobsClient['create']>|null>(null);
  useEffect(()=>{let live=true;Promise.all([api.publishedTypes(workspace),api.technicians(workspace)]).then(([rows,staff])=>{if(live){setTechs(staff);setTypes(rows);setType(rows.find(row=>!row.missing_mandatory_forms.length)?.id??'');}}).catch(e=>{if(live)setError(describe(e));});return()=>{live=false;};},[api,workspace]);
  const selected=types?.find(t=>t.id===type);
+ const requiresBilling=selected?.billing_customer_required===true;
+ const hasCustomer=requiresBilling?Boolean(billingCustomer):Boolean(customerName.trim());
  const ready=!!selected&&!selected.missing_mandatory_forms.length;
  const editable=canSubmit&&ready&&!busy&&!uncertain;
  const dialog=useRef<HTMLDialogElement>(null);
@@ -298,9 +309,10 @@ function CreateJob({workspace,businessName,canSubmit,api,close,created}:{workspa
   e.preventDefault();
   if(pending.current)return;
   if(!request.current){
-   if(!canSubmit||!ready||!selected||!title.trim()||!customerName.trim()||!siteAddress.trim())return;
+   if(!canSubmit||!ready||!selected||!title.trim()||!hasCustomer||!siteAddress.trim())return;
    if(!key.current){try{key.current=generateUuid();}catch(err){setError(describe(err));return;}}
-   request.current=[workspace,title.trim(),type,selected.current_policy_version_id,key.current,assignee||null,customerName.trim(),siteAddress.trim()];
+   request.current=[workspace,title.trim(),type,selected.current_policy_version_id,key.current,assignee||null,customerName.trim(),siteAddress.trim(),
+    requiresBilling?billingCustomer:undefined];
   }
   pending.current=true;setBusy(true);setError('');
   try{await api.create(...request.current);created();}
@@ -313,17 +325,19 @@ function CreateJob({workspace,businessName,canSubmit,api,close,created}:{workspa
  }}>
  <h2 id="create-work-order-title">Create New Work Order</h2><p>Destination business: <strong>{businessName}</strong></p>
  {!canSubmit&&<p role="alert">The business context changed. Close and reopen this dialog to create in the selected business.</p>}
- <label className="cw-field">Published job type<select value={type} disabled={!canSubmit||busy||uncertain||!types} onChange={e=>setType(e.target.value)}>
+ <label className="cw-field">Published job type<select value={type} disabled={!canSubmit||busy||uncertain||!types} onChange={e=>{setType(e.target.value);setBillingCustomer('');}}>
   <option value="">Choose a job type</option>{types?.map(t=><option key={t.id} value={t.id} disabled={!!t.missing_mandatory_forms.length}>{t.name}{t.missing_mandatory_forms.length?' — unavailable':''}</option>)}</select></label>
  {!!types?.some(t=>t.missing_mandatory_forms.length)&&<ul aria-label="Unavailable job types">{types.filter(t=>t.missing_mandatory_forms.length).map(t=><li key={t.id}>{t.name} needs form mappings for {t.missing_mandatory_forms.join(', ')}.</li>)}</ul>}
  <label className="cw-field">Job title<input required maxLength={500} value={title} disabled={!editable} onChange={e=>setTitle(e.target.value)}/></label>
- <label className="cw-field">Customer name<input required maxLength={200} value={customerName} disabled={!editable} onChange={e=>setCustomerName(e.target.value)}/></label>
+ {requiresBilling ? selected?.brand_id&&<BillingCustomerPicker key={selected.brand_id} api={api} workspace={workspace}
+  brand={selected.brand_id} value={billingCustomer} select={setBillingCustomer} disabled={!editable}/>
+  : <label className="cw-field">Customer name<input required maxLength={200} value={customerName} disabled={!editable} onChange={e=>setCustomerName(e.target.value)}/></label>}
  <label className="cw-field">Service site address<input required maxLength={500} value={siteAddress} disabled={!editable} onChange={e=>setSiteAddress(e.target.value)}/></label>
  <label className="cw-field">Assigned technician<select value={assignee} disabled={!editable} onChange={e=>setAssignee(e.target.value)}><option value="">Unassigned</option>{techs.map(t=><option key={t.id} value={t.id}>{t.display_name}</option>)}</select></label>
  {error&&<p role="alert">{error}</p>}
  {!error&&!types&&<p role="status">Loading published job types...</p>}
  {types?.length===0&&<p>No published job policy is available for this business.</p>}
- <button type="submit" disabled={busy||(!uncertain&&(!canSubmit||!ready||!title.trim()||!customerName.trim()||!siteAddress.trim()))}>{uncertain?'Recover creation':'Create job'}</button>
+ <button type="submit" disabled={busy||(!uncertain&&(!canSubmit||!ready||!title.trim()||!hasCustomer||!siteAddress.trim()))}>{uncertain?'Recover creation':'Create job'}</button>
  <button type="button" disabled={busy||uncertain} onClick={close}>Cancel</button></form></dialog>;
 }
 

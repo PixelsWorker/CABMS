@@ -14,6 +14,7 @@ export interface MyobSandboxEnvironment extends Env {
   MYOB_CALLBACK_URI?: string;
   MYOB_TOKEN_ENCRYPTION_KEY?: string;
   MYOB_COMPANY_FILE_TOKEN?: string;
+  MYOB_SANDBOX_APPROVED_SALES_SCOPE?: string;
   MYOB_SANDBOX_APPROVED_WRITES?: string;
   MYOB_SANDBOX_TEST_CUSTOMER_IDS?: string;
 }
@@ -26,6 +27,7 @@ export function createWorkspaceMyobConnection(env: MyobSandboxEnvironment, works
     workspaceId: workspace, companyGuid: env.MYOB_SANDBOX_COMPANY_GUID, forbiddenGuid: env.MYOB_FORBIDDEN_PRODUCTION_GUID,
     clientId: env.MYOB_CLIENT_ID, clientSecret: env.MYOB_CLIENT_SECRET, redirectUri: env.MYOB_CALLBACK_URI,
     companyFileToken: env.MYOB_COMPANY_FILE_TOKEN,
+    enableSalesScope: env.MYOB_SANDBOX_APPROVED_SALES_SCOPE === 'true',
     approvedCustomerIds: new Set((env.MYOB_SANDBOX_TEST_CUSTOMER_IDS ?? '').split(',').map(id => id.trim()).filter(id => /^CUST-[A-Z0-9-]{1,64}$/.test(id))),
     allowSandboxWrites: env.MYOB_SANDBOX_APPROVED_WRITES === 'true',
   };

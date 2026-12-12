@@ -1,0 +1,2 @@
+import test from 'node:test';import assert from 'node:assert/strict';import React from 'react';import {renderToString} from 'react-dom/server';import {DemoBanner} from '../src/components/DemoBanner.tsx';
+test('authenticated preview content identifies the session without labeling it sample mode',()=>{const html=renderToString(React.createElement(DemoBanner,{operational:false,authenticated:true} as any));assert.match(html,/Authenticated session/);assert.match(html,/Preview content/);assert.doesNotMatch(html,/Sample Data · Preview Mode/);assert.match(html,/Staff session/)});

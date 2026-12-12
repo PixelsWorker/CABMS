@@ -20,6 +20,7 @@
  */
 
 import type { D1Database, D1PreparedStatement } from '../../db/d1.ts';
+import { billingStorageReady } from '../../modules/accounting/billingCustomer.ts';
 import type { Env, WorkspaceAuthContext } from '../../types.ts';
 import {
   authorizeWorkspaceAccess,
@@ -719,6 +720,11 @@ function replyJson(value: unknown, requestId: string, status = 200): Response {
 }
 
 async function quotationJob(db: D1Database, workspaceId: string, jobId: string) {
+  if (await billingStorageReady(db)) {
+    return db.prepare(`SELECT brand_id,customer_id,customer_id AS matched_customer_id
+      FROM accounting_job_billing_customer WHERE workspace_id=? AND job_id=? AND state IN ('UNLINKED','LINKED')`)
+      .bind(workspaceId,jobId).first<{brand_id:string;customer_id:string|null;matched_customer_id:string|null}>();
+  }
   const { results } = await db.prepare(`
     SELECT t.brand_id, c.id AS customer_id, e.matched_customer_id
     FROM compliance_jobs j

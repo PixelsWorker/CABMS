@@ -34,6 +34,10 @@ import { SignInScreen } from './components/SignInScreen.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
 import { PublicQuotationPortal } from './components/PublicQuotationPortal.tsx';
 
+function isMyobCallback(): boolean {
+  return typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
+}
+
 function getQuoteTokenFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
@@ -61,6 +65,10 @@ export const AppContent: React.FC = () => {
   const permitted = canAccessDestination(persona, activeTab);
   const publicQuoteToken = getQuoteTokenFromLocation();
   const isMyobOAuthCallback = typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
+
+  if (session && isMyobCallback()) {
+    return <MyobOAuthCallback />;
+  }
 
   if (publicQuoteToken !== null) {
     return <PublicQuotationPortal token={publicQuoteToken} />;
@@ -93,7 +101,7 @@ export const AppContent: React.FC = () => {
 
   return (
     <div className="cabms-app-shell font-sans selection:bg-(--cabms-brand-primary) selection:text-(--cabms-brand-text)" data-company-panel={activeBrandId}>
-      <DemoBanner operational={isLiveOperationalTab}/>
+      <DemoBanner operational={isLiveOperationalTab} authenticated={operational}/>
       {session?.error && <p role="alert" className="cabms-card p-3">{session.error}</p>}
 
       {/* 2. Interactive Demo Controls & Virtual Clock Bar */}
@@ -135,7 +143,7 @@ export const AppContent: React.FC = () => {
 
 export default function App({ demoMode = false }: { demoMode?: boolean }) {
   const publicQuoteToken = getQuoteTokenFromLocation();
-  if (publicQuoteToken !== null) {
+  if (publicQuoteToken !== null && !isMyobCallback()) {
     return <PublicQuotationPortal token={publicQuoteToken} />;
   }
   const content = (

@@ -33,25 +33,25 @@ import { assignStaffRole } from './workers/routes/staffRoles.ts';
 import { handleSignComplete } from './workers/routes/signComplete.ts';
 import { handleFormOperation } from './workers/routes/formOperation.ts';
 import { handleEvidence } from './workers/routes/evidence.ts';
-import { handleComplianceJobs } from './workers/routes/complianceJobs.ts';
+import { handleComplianceJobs, handleJobBillingCustomer } from './workers/routes/complianceJobs.ts';
 import { handleDocumentTypes } from './workers/routes/documentTypes.ts';
 import { handleSettingsProviders } from './workers/routes/settingsProviders.ts';
 import { handleCommunications } from './workers/routes/communications.ts';
 import { handleCustomers } from './workers/routes/customers.ts';
 import {
   createWorkspaceMyobConnection,
-  handleMyobSandbox,
-  type MyobSandboxEnvironment,
 } from './modules/accounting/myob/routes.ts';
 import { handleQuotations, handlePublicQuotationToken } from './workers/routes/quotations.ts';
 import { handleEnquiries, handlePublicEnquiryIntake } from './workers/routes/enquiries.ts';
 import { sendEmail, type EmailEnv } from './services/emailService.ts';
 import { cleanStagedEvidence } from './modules/compliance/stagedEvidenceCleanup.ts';
+import { routeAccounting } from './modules/accounting/routeAccounting.ts';
 
 export function createWorker(
   authentication: AuthenticationService = productionAuthenticationService,
   communicationClock = Date.now,
   myobConnectionFactory: typeof createWorkspaceMyobConnection = createWorkspaceMyobConnection,
+  accountingRouter: typeof routeAccounting = routeAccounting,
 ) {
   return {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -181,6 +181,11 @@ export function createWorker(
         return addCors(resp, env);
       }
 
+      const accounting = accountingRouter(request, pathname, env, requestId, authentication, myobConnectionFactory);
+      if (accounting) return addCors(await accounting, env);
+      const billingCustomer = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/billing-customer$/.exec(pathname);
+      if (billingCustomer) return addCors(await handleJobBillingCustomer(request, env, billingCustomer[1], billingCustomer[2], requestId, authentication), env);
+
       const formOperation = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/forms\/([^/]+)\/(answer-receipt|withdrawal-request|withdrawal-decision|finding|finding-resolution)$/.exec(pathname);
       if (formOperation) return addCors(await handleFormOperation(request,env,authentication,requestId,formOperation),env);
       const signComplete = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/(?:(?:forms\/([^/]+)\/sign)|complete)$/.exec(pathname);
@@ -231,20 +236,6 @@ export function createWorker(
       const providerSettingsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/provider-settings(?:\/(test|audit))?$/.exec(pathname);
       if (providerSettingsMatch) {
         return addCors(await handleSettingsProviders(request, env, providerSettingsMatch[1], providerSettingsMatch[2], requestId, authentication), env);
-      }
-
-      // MYOB Shared Sandbox OAuth and customer operations
-      const myobSettingsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/myob\/(status|authorize|callback)$/.exec(pathname);
-      const myobCustomerMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customers\/([^/]+)\/myob\/(status|sync|reconcile|reference|reference-grant)$/.exec(pathname);
-      if (myobSettingsMatch) {
-        const route = myobSettingsMatch[2] as Parameters<typeof handleMyobSandbox>[3];
-        return addCors(await handleMyobSandbox(request, env as MyobSandboxEnvironment, myobSettingsMatch[1],
-          route, requestId, undefined, authentication, myobConnectionFactory), env);
-      }
-      if (myobCustomerMatch) {
-        const route = `customer-${myobCustomerMatch[3]}` as Parameters<typeof handleMyobSandbox>[3];
-        return addCors(await handleMyobSandbox(request, env as MyobSandboxEnvironment, myobCustomerMatch[1],
-          route, requestId, myobCustomerMatch[2], authentication, myobConnectionFactory), env);
       }
 
       // Communications & Shared Email Service

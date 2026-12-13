@@ -148,7 +148,13 @@ const CONFIG = {
 };
 ```
 
-The example is valid JavaScript as shown. Attach this script to the Google Form and create a **From form → On form submit** trigger. Do not attach a spreadsheet trigger: row events do not carry the immutable `FormResponse.getId()` required for safe replay handling. The handler rejects spreadsheet-row events and saves a reconciliation record without sending them.
+The example is valid JavaScript as shown. Attach this script to the Google Form and create a **From form → On form submit** trigger. Do not attach a spreadsheet trigger: row events do not carry the immutable `FormResponse.getId()` required for safe replay handling. Spreadsheet-row events fail closed before relay persistence: no ScriptProperties reconciliation record is saved, the row remains in the source sheet, and no request is sent. Use the Form trigger and recover from the original Google Form response.
+
+Before enabling the trigger, an authorized operator must provision the Script Property `cabms_relay_digest_secret` in **Project Settings → Script Properties**. Use a protected high-entropy value of at least 32 characters; never print or log it, commit it, place it in source, or share it with an endpoint token. Keep it unchanged while any pending payload or 90-day receipt exists. Secret loss or rotation requires manual reconciliation; do not silently regenerate it. The relay fails closed when this property is absent or too short. It is used only to create identity-bound payload digests and is never sent to CABMS.
+
+The relay stores pending payloads in a maximum of 100 bounded records (240 KiB combined) and compact, PII-free version-2 receipts (100 KiB combined, 90-day expiry). Each serialized pending record is admitted only when its maximum claim token and both aging timestamps still fit the 8 KiB property-value limit. Admission reserves one eventual receipt slot for every pending payload: `completed receipts + pending records` cannot exceed 500. At full pending capacity (100), no more than 400 completed receipts can coexist; settlement replaces a pending slot with its receipt and does not consume extra reserved capacity. New submissions fail closed when either count or byte reservation is full. Legacy version-1 receipts remain readable through their original expiry and are not interpreted as version 2.
+
+For recovery after an ambiguous delivery, use the explicit `retryStoredRelayAttempt(idempotencyKey, 'I_RETRY_STORED_PAYLOAD')` function from the Apps Script editor after confirming the exact response. It sends the immutable stored payload with the original idempotency key, and refuses if the configured workspace or endpoint no longer matches the original. Do not reconstruct a retry by resubmitting a changed Form response.
 
 `testFormRelay(confirmation)` is disabled by default and sends a real disposable enquiry when enabled. Only run it after the owner approves the exact endpoint/workspace and disposable record. Set `ALLOW_DISPOSABLE_TEST_ENQUIRY` to `true` for that approved run and pass the exact confirmation string `I_APPROVE_DISPOSABLE_TEST`; restore the flag to `false` afterward. Unit tests use synthetic transports and never invoke the live test function.
 
@@ -158,7 +164,7 @@ The example is valid JavaScript as shown. Attach this script to the Google Form 
 
 `source_website` records the published Google Form URL. Set `SOURCE_WEBSITE` only as a fallback when the direct Form trigger cannot resolve its active form URL. For an embedded form, an optional `source_page_url` in the WordPress webhook payload takes precedence and records the host page; the direct Worker API has only `source_website`, so it records the published form URL. The WordPress webhook preserves either value in the local queue and Worker payload.
 
-Google Forms delivery uses a direct Form trigger and `FormResponse.getId()` for stable response-level idempotency. Spreadsheet-row triggers are unsupported and rejected; do not install one.
+Google Forms delivery uses a direct Form trigger and `FormResponse.getId()` for stable response-level idempotency. Spreadsheet-row triggers are unsupported; do not install one. To recover a rejected row event, use the original Google Form response with the **From form → On form submit** trigger.
 
 ---
 

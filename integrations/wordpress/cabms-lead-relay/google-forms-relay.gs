@@ -10,14 +10,18 @@
  * 1. Open your Google Form.
  * 2. Click Extensions -> Apps Script.
  * 3. Replace any placeholder code with the contents of this file.
- * 4. Update the CONFIG object below with your Workspace ID, API Base URL, and Intake Token.
- * 5. In Apps Script, click the "Triggers" (clock icon) on the left sidebar.
- * 6. Click "+ Add Trigger":
+ * 4. Update CONFIG with the approved Workspace ID, API URL, and Intake Token.
+ * 5. In Project Settings, provision the stable Script Property
+ *    cabms_relay_digest_secret with at least 32 random characters. Keep it
+ *    protected and unchanged until pending items and 90-day receipts expire.
+ *    Do not use an endpoint token or place the secret in this source file.
+ * 6. In Apps Script, click the "Triggers" (clock icon) on the left sidebar.
+ * 7. Click "+ Add Trigger":
  *    - Function to run: onFormSubmit
  *    - Event source: From form
  *    - Event type: On form submit
- * 7. Save and authorize permissions.
- * 8. Do not run the test function without written owner approval for the exact
+ * 8. Save and authorize permissions.
+ * 9. Do not run the test function without written owner approval for the exact
  *    destination/workspace. After approval only, set the disposable flag to
  *    true and call testFormRelay('I_APPROVE_DISPOSABLE_TEST'); then turn it off.
  *
@@ -66,7 +70,7 @@ const RELAY_STATE = {
   MAX_PENDING_BYTES: 240 * 1024,
   MAX_TOMBSTONE_COUNT: 500,
   MAX_TOMBSTONE_BYTES: 100 * 1024,
-  TOMBSTONE_RESERVATION_BYTES: 768,
+  TOMBSTONE_RESERVATION_BYTES: 200,
   MAX_TOTAL_BYTES: 350 * 1024,
   TOMBSTONE_TTL_MS: 90 * 24 * 60 * 60 * 1000,
   REVIEW_AFTER_MS: 7 * 24 * 60 * 60 * 1000,
@@ -82,14 +86,25 @@ function onFormSubmit(e) {
   let idempotencyKey = 'unknown';
   let pendingPropertyKey = '';
   let attemptToken = '';
+  let requestDispatchStarted = false;
+  let spreadsheetRowEvent = false;
   try {
     let formResponse;
     let responseId = '';
     let formId = '';
     let timestampIso = new Date().toISOString();
     let formTitle = 'Google Form';
+    let storedRetryPayload = null;
 
-    if (e && e.response) {
+    if (e && e.cabmsStoredRelayRetry === true) {
+      idempotencyKey = String(e.idempotencyKey || '').trim();
+      if (!/^gform_[a-z0-9_]+_[A-Za-z0-9_-]{43}$/i.test(idempotencyKey)) throw new Error('Stored retry identity is malformed; no request was sent.');
+      pendingPropertyKey = relayPendingKey(idempotencyKey);
+      const savedRetry = readStoredRelayRetry(idempotencyKey, pendingPropertyKey);
+      if (savedRetry.action === 'already_received' || savedRetry.action === 'busy') return;
+      storedRetryPayload = savedRetry.payload;
+      timestampIso = savedRetry.response_timestamp;
+    } else if (e && e.response) {
       // Direct Form Trigger (FormApp)
       formResponse = e.response;
       responseId = String(formResponse.getId() || '').trim();
@@ -101,25 +116,23 @@ function onFormSubmit(e) {
       }
       if (!formId || !responseId) throw new Error('Direct Form event has no stable Form ID or FormResponse ID; request was not sent. Reconcile from the original Google Form response.');
     } else if (e && e.namedValues) {
+      spreadsheetRowEvent = true;
       throw new Error('Spreadsheet-row events do not provide an approved immutable response ID; request was not sent. Reconcile from the original Google Form response or sheet.');
     } else {
       throw new Error('Invalid trigger event: Neither e.response nor e.namedValues was provided.');
     }
 
     // 1. Normalize form items into canonical fields
-    const normalizedData = extractAndNormalizeFields(e);
+    const normalizedData = storedRetryPayload === null ? extractAndNormalizeFields(e) : null;
 
     // 2. Generate deterministic Idempotency-Key
     // Format: gform_{workspace}_{sha256(formId + responseId)}
-    idempotencyKey = 'gform_' + CONFIG.WORKSPACE_ID + '_' + relayIdentityHash(formId + ':' + responseId);
+    if (storedRetryPayload === null) idempotencyKey = 'gform_' + CONFIG.WORKSPACE_ID + '_' + relayIdentityHash(formId + ':' + responseId);
     const responseTimeMs = Date.parse(timestampIso);
     if (!Number.isFinite(responseTimeMs)) throw new Error('Form response timestamp is invalid; no request was sent. Reconcile from the original Google Form response.');
-    if (Date.now() - responseTimeMs >= RELAY_STATE.TOMBSTONE_TTL_MS) {
-      throw new Error('This Form response is outside the 90-day replay window; no request was sent. Reconcile manually from the original Google Form response.');
-    }
 
     // 3. Assemble canonical CABMS payload (snake_case) matching Worker contract
-    let payload = {
+    let payload = storedRetryPayload || {
       workspace_id: CONFIG.WORKSPACE_ID,
       customer_name: normalizedData.customer_name || '',
       email: normalizedData.email || '',
@@ -128,20 +141,22 @@ function onFormSubmit(e) {
     };
 
     // Optional fields
-    if (normalizedData.address) {
+    if (storedRetryPayload === null && normalizedData.address) {
       payload.site_address = normalizedData.address;
     }
-    if (normalizedData.notes) {
+    if (storedRetryPayload === null && normalizedData.notes) {
       payload.notes = normalizedData.notes;
     }
-    const activeForm = FormApp.getActiveForm();
-    const sourceWebsite = activeForm && typeof activeForm.getPublishedUrl === 'function'
-      ? activeForm.getPublishedUrl()
-      : CONFIG.SOURCE_WEBSITE;
-    if (sourceWebsite) payload.source_website = String(sourceWebsite).trim().slice(0, 200);
+    if (storedRetryPayload === null) {
+      const activeForm = FormApp.getActiveForm();
+      const sourceWebsite = activeForm && typeof activeForm.getPublishedUrl === 'function'
+        ? activeForm.getPublishedUrl()
+        : CONFIG.SOURCE_WEBSITE;
+      if (sourceWebsite) payload.source_website = String(sourceWebsite).trim().slice(0, 200);
+    }
 
-    pendingPropertyKey = relayPendingKey(idempotencyKey);
-    const state = beginRelayAttempt(idempotencyKey, pendingPropertyKey, payload, timestampIso);
+    if (!pendingPropertyKey) pendingPropertyKey = relayPendingKey(idempotencyKey);
+    const state = beginRelayAttempt(idempotencyKey, pendingPropertyKey, payload, timestampIso, relayIdentityHash(CONFIG.ENDPOINT_URL));
     if (state.action === 'already_received') {
       Logger.log('CABMS already has a durable receipt for this submission. Idempotency-Key: ' + idempotencyKey);
       return;
@@ -160,7 +175,8 @@ function onFormSubmit(e) {
         ? 'An uncertain CABMS relay is at least 30 days old and needs owner escalation.'
         : 'An uncertain CABMS relay is at least 7 days old and needs review.';
       Logger.log(agingMessage + ' Idempotency-Key: ' + idempotencyKey);
-      notifyFailure(agingMessage, null, idempotencyKey);
+      const sent = notifyFailure(agingMessage, null, idempotencyKey);
+      completeRelayNotice(pendingPropertyKey, attemptToken, state.reviewAlert, sent);
     }
     payload = state.payload;
     const payloadJson = JSON.stringify(payload);
@@ -204,6 +220,7 @@ function onFormSubmit(e) {
       followRedirects: isWpWebhook
     };
 
+    requestDispatchStarted = true;
     const response = UrlFetchApp.fetch(CONFIG.ENDPOINT_URL, options);
     const statusCode = response.getResponseCode();
     const responseBody = response.getContentText();
@@ -251,13 +268,16 @@ function onFormSubmit(e) {
       notifyFailure(errorMsg, null, idempotencyKey);
     }
   } catch (err) {
-    Logger.log('Critical error in onFormSubmit. Idempotency-Key: ' + idempotencyKey);
-    // A timeout can happen after the receiver persisted the request. Keep the
-    // original key visible so recovery retries the exact same logical event.
-    if (pendingPropertyKey) {
-        try { markRelayUncertain(pendingPropertyKey, attemptToken, 'uncertain'); } catch (stateError) { Logger.log('Relay state update failed; reconcile from the original Form response.'); }
+    const reason = spreadsheetRowEvent
+      ? 'Spreadsheet row trigger is unsupported; no request was sent and no ScriptProperties reconciliation record was saved. Use the Google Form From form trigger and original Google Form response; the row remains in the source sheet.'
+      : requestDispatchStarted
+        ? 'Request dispatch was attempted but completion is unconfirmed; CABMS may have persisted it. Retry only with the original idempotency key and stored payload.'
+        : 'Relay stopped before request dispatch; no request was sent. Reconcile or retry from the original Google Form response using its original idempotency key.';
+    Logger.log(reason + ' Idempotency-Key: ' + idempotencyKey);
+    if (pendingPropertyKey && attemptToken) {
+      try { markRelayUncertain(pendingPropertyKey, attemptToken, requestDispatchStarted ? 'uncertain' : 'pending'); } catch (stateError) { Logger.log('Relay state update failed; reconcile from the original Google Form response.'); }
     }
-    notifyFailure('Relay could not confirm completion. Reconcile or retry using the original idempotency key.', null, idempotencyKey);
+    notifyFailure(reason, null, idempotencyKey);
   }
 }
 
@@ -268,11 +288,28 @@ function relayIdentityHash(value) {
 function relayPendingKey(idempotencyKey) { return RELAY_STATE.PENDING_PREFIX + relayIdentityHash(idempotencyKey); }
 function relayTombstoneKey(idempotencyKey) { return RELAY_STATE.TOMBSTONE_PREFIX + relayIdentityHash(idempotencyKey); }
 function relayUtf8Bytes(value) { return Utilities.newBlob(String(value), 'text/plain').getBytes().length; }
-function relayPayloadDigest(idempotencyKey, payload) {
+function relayDigestBytes(message) {
   const digestKey = PropertiesService.getScriptProperties().getProperty(RELAY_STATE.DIGEST_SECRET_PROPERTY);
   if (typeof digestKey !== 'string' || digestKey.length < 32) throw new Error('A protected stable relay digest secret is required in ScriptProperties; no request was sent.');
-  const signature = Utilities.computeHmacSha256Signature(JSON.stringify(payload), digestKey);
-  return signature.map(byte => ('0' + (byte & 255).toString(16)).slice(-2)).join('');
+  return Utilities.computeHmacSha256Signature(message, digestKey);
+}
+function relayPayloadDigest(idempotencyKey, payload) {
+  return Utilities.base64EncodeWebSafe(relayDigestBytes('cabms-google-forms-relay-v2\n' + idempotencyKey + '\n' + JSON.stringify(payload))).replace(/=+$/, '');
+}
+function relayLegacyPayloadDigest(payload) {
+  return relayDigestBytes(JSON.stringify(payload)).map(byte => ('0' + (byte & 255).toString(16)).slice(-2)).join('');
+}
+function relayReceiptExpiry(receipt) {
+  return Number(receipt && receipt.v === 2 ? receipt.x : receipt && receipt.expires_at_ms);
+}
+function relayReceiptMatches(receipt, idempotencyKey, digest, allowLegacy) {
+  if (!receipt || typeof receipt !== 'object') return false;
+  if (receipt.v === 2) return receipt.d === digest;
+  return allowLegacy === true && receipt.submission_id === idempotencyKey && receipt.payload_digest === digest;
+}
+function relayMakeReceipt(digest, receiptId, status, expiresAt) {
+  const statusCode = status === 'confirmed_by_worker' ? 'w' : status === 'accepted_by_wordpress' ? 'p' : 'm';
+  return { v: 2, d: digest, r: String(receiptId || '').slice(0, 40), s: statusCode, x: expiresAt };
 }
 
 function withRelayLock(callback) {
@@ -301,16 +338,110 @@ function purgeExpiredRelayTombstones(properties, nowMs) {
     if (key.indexOf(RELAY_STATE.TOMBSTONE_PREFIX) !== 0) return;
     try {
       const tombstone = JSON.parse(all[key]);
-      if (Number(tombstone.expires_at_ms) <= nowMs) properties.deleteProperty(key);
+      const expiry = relayReceiptExpiry(tombstone);
+      if (Number.isFinite(expiry) && expiry <= nowMs) properties.deleteProperty(key);
     } catch (error) {
       // Malformed state is retained for manual reconciliation, never dispatched over.
     }
   });
 }
 
+function reconcileSettledRelayPending(properties, nowMs) {
+  const all = properties.getProperties();
+  let removed = 0;
+  Object.keys(all).forEach(pendingKey => {
+    if (pendingKey.indexOf(RELAY_STATE.PENDING_PREFIX) !== 0) return;
+    try {
+      const pending = JSON.parse(all[pendingKey]);
+      const identity = String(pending.submission_id || '');
+      if (!identity || pendingKey !== relayPendingKey(identity) || !pending.payload) return;
+      const actualDigest = pending.digest_version === 2
+        ? relayPayloadDigest(identity, pending.payload)
+        : relayLegacyPayloadDigest(pending.payload);
+      if (!pending.payload_digest || actualDigest !== pending.payload_digest) return;
+      const receipt = JSON.parse(properties.getProperty(relayTombstoneKey(identity)) || 'null');
+      if (!receipt || !relayReceiptMatches(receipt, identity, pending.payload_digest, true)) return;
+      // Matching receipt protects against redelivery even if expiry has passed.
+      // A failed property delete leaves the PII untouched for another pass.
+      properties.deleteProperty(pendingKey);
+      removed++;
+    } catch (error) {
+      // Malformed/unmatched data remains for manual reconciliation.
+    }
+  });
+  return removed;
+}
+
+function relayPendingHasReceipt(properties, pendingKey, record) {
+  try {
+    if (!record || !record.submission_id || !record.payload) return false;
+    const digest = record.digest_version === 2
+      ? relayPayloadDigest(record.submission_id, record.payload)
+      : relayLegacyPayloadDigest(record.payload);
+    if (digest !== record.payload_digest) return false;
+    const receipt = JSON.parse(properties.getProperty(relayTombstoneKey(record.submission_id)) || 'null');
+    return relayReceiptMatches(receipt, record.submission_id, record.payload_digest, true);
+  } catch (error) { return false; }
+}
+
+function relayReservedPendingBytes(record) {
+  const finalShape = Object.assign({}, record, {
+    attempt_token: 'x'.repeat(128),
+    review_flagged_at_ms: 9999999999999,
+    escalated_at_ms: 9999999999999,
+    review_notice_sent_at_ms: 9999999999999,
+    escalation_notice_sent_at_ms: 9999999999999,
+    review_notice_claimed_at_ms: 9999999999999,
+    escalation_notice_claimed_at_ms: 9999999999999,
+    review_notice_claim_token: 'x'.repeat(128),
+    escalation_notice_claim_token: 'x'.repeat(128)
+  });
+  return relayUtf8Bytes(JSON.stringify(finalShape));
+}
+
+function relayNoticeField(kind, suffix) {
+  return (kind === 'escalated' ? 'escalation' : 'review') + '_notice_' + suffix;
+}
+
+function claimRelayNotice(record, kind, token, nowMs) {
+  const sentField = relayNoticeField(kind, 'sent_at_ms');
+  const claimedField = relayNoticeField(kind, 'claimed_at_ms');
+  const tokenField = relayNoticeField(kind, 'claim_token');
+  if (record[sentField]) return false;
+  if (record[tokenField] && nowMs - Number(record[claimedField] || nowMs) < RELAY_STATE.DISPATCH_STALE_MS) return false;
+  record[claimedField] = nowMs;
+  record[tokenField] = token;
+  return true;
+}
+
+function completeRelayNotice(pendingKey, token, kind, delivered) {
+  try {
+    return withRelayLock(() => {
+      const properties = PropertiesService.getScriptProperties();
+      const raw = properties.getProperty(pendingKey);
+      if (raw === null) return false;
+      const record = JSON.parse(raw);
+      const tokenField = relayNoticeField(kind, 'claim_token');
+      if (record[tokenField] !== token) return false;
+      if (delivered) {
+        const sentAt = Date.now();
+        record[relayNoticeField(kind, 'sent_at_ms')] = sentAt;
+        // Escalation contains the prior review notice and supersedes it.
+        if (kind === 'escalated') record.review_notice_sent_at_ms = sentAt;
+      }
+      delete record[relayNoticeField(kind, 'claim_token')];
+      delete record[relayNoticeField(kind, 'claimed_at_ms')];
+      if (relayReservedPendingBytes(record) > RELAY_STATE.MAX_VALUE_BYTES) return false;
+      properties.setProperty(pendingKey, JSON.stringify(record));
+      return delivered;
+    });
+  } catch (error) { return false; }
+}
+
 function ensureRelayAdmission(properties, key, value) {
   const pairBytes = relayUtf8Bytes(key) + relayUtf8Bytes(value);
-  if (relayUtf8Bytes(value) > RELAY_STATE.MAX_VALUE_BYTES) throw new Error('Submission exceeds the Apps Script relay record size limit; no request was sent.');
+  const record = JSON.parse(value);
+  if (relayUtf8Bytes(value) > RELAY_STATE.MAX_VALUE_BYTES || relayReservedPendingBytes(record) > RELAY_STATE.MAX_VALUE_BYTES) throw new Error('Submission exceeds the Apps Script relay record size limit, including claim and aging metadata; no request was sent.');
   const snapshot = relayStoreSnapshot(properties);
   if (snapshot.oversizedValues > 0) throw new Error('ScriptProperties contains a value above the relay safety limit; no new request was sent.');
   const isReplacement = properties.getProperty(key) !== null;
@@ -318,55 +449,94 @@ function ensureRelayAdmission(properties, key, value) {
   const pendingBytes = snapshot.pendingBytes - (isReplacement ? relayUtf8Bytes(key) + relayUtf8Bytes(properties.getProperty(key)) : 0);
   if (pendingCount >= RELAY_STATE.MAX_PENDING_COUNT || pendingBytes + pairBytes > RELAY_STATE.MAX_PENDING_BYTES) throw new Error('Pending relay capacity is full; no request was sent. The original Form response remains available for reconciliation.');
   if (!isReplacement && snapshot.tombstoneCount + snapshot.pendingCount >= RELAY_STATE.MAX_TOMBSTONE_COUNT) throw new Error('Relay receipt capacity is reserved for existing submissions; no request was sent.');
-  if (!isReplacement && snapshot.tombstoneBytes + (snapshot.pendingCount + 1) * RELAY_STATE.TOMBSTONE_RESERVATION_BYTES > RELAY_STATE.MAX_TOMBSTONE_BYTES) throw new Error('Relay receipt storage is full; no request was sent. The original Form response remains available for reconciliation.');
-  const availableTombstoneReserve = Math.max(0, RELAY_STATE.MAX_TOMBSTONE_BYTES - snapshot.tombstoneBytes);
-  if (snapshot.allBytes - (isReplacement ? relayUtf8Bytes(key) + relayUtf8Bytes(properties.getProperty(key)) : 0) + pairBytes + availableTombstoneReserve > RELAY_STATE.MAX_TOTAL_BYTES) throw new Error('Combined relay storage capacity is full; no request was sent. The original Form response remains available for reconciliation.');
+  const projectedPendingCount = pendingCount + (isReplacement ? 0 : 1);
+  if (snapshot.tombstoneBytes + projectedPendingCount * RELAY_STATE.TOMBSTONE_RESERVATION_BYTES > RELAY_STATE.MAX_TOMBSTONE_BYTES) throw new Error('Relay receipt storage is full; no request was sent. The original Form response remains available for reconciliation.');
+  const replacedBytes = isReplacement ? relayUtf8Bytes(key) + relayUtf8Bytes(properties.getProperty(key)) : 0;
+  if (snapshot.allBytes - replacedBytes + pairBytes + projectedPendingCount * RELAY_STATE.TOMBSTONE_RESERVATION_BYTES > RELAY_STATE.MAX_TOTAL_BYTES) throw new Error('Combined relay storage capacity is full; no request was sent. The original Form response remains available for reconciliation.');
 }
 
 function beginRelayAttempt(idempotencyKey, pendingKey, submittedPayload, responseTimestamp) {
   return withRelayLock(() => {
     const properties = PropertiesService.getScriptProperties();
+    const responseTimeMs = Date.parse(responseTimestamp);
+    const admissionNow = Date.now();
+    if (!Number.isFinite(responseTimeMs) || admissionNow - responseTimeMs >= RELAY_STATE.TOMBSTONE_TTL_MS) throw new Error('This Form response is outside the 90-day replay window; no request was sent. Reconcile manually from the original Google Form response.');
+    reconcileSettledRelayPending(properties, Date.now());
+    purgeExpiredRelayTombstones(properties, Date.now());
+    // Recheck the age after lock acquisition and maintenance work, immediately
+    // before the admission/claim write can occur.
     const now = Date.now();
-    purgeExpiredRelayTombstones(properties, now);
     const tombstoneKey = relayTombstoneKey(idempotencyKey);
     const tombstoneJson = properties.getProperty(tombstoneKey);
     const currentDigest = relayPayloadDigest(idempotencyKey, submittedPayload);
     if (tombstoneJson !== null) {
       const tombstone = JSON.parse(tombstoneJson);
-      if (tombstone.submission_id !== idempotencyKey || tombstone.payload_digest !== currentDigest) return { action: 'conflict' };
+      const receiptDigest = tombstone.v === 2 ? currentDigest : relayLegacyPayloadDigest(submittedPayload);
+      if (!relayReceiptMatches(tombstone, idempotencyKey, receiptDigest, true)) return { action: 'conflict' };
       const stalePending = properties.getProperty(pendingKey);
-      if (stalePending !== null) properties.deleteProperty(pendingKey);
+      if (stalePending !== null) { try { properties.deleteProperty(pendingKey); } catch (error) { /* receipt still suppresses dispatch */ } }
       return { action: 'already_received' };
     }
+    if (now - responseTimeMs >= RELAY_STATE.TOMBSTONE_TTL_MS) throw new Error('This Form response is outside the 90-day replay window; no request was sent. Reconcile manually from the original Google Form response.');
 
     const existingJson = properties.getProperty(pendingKey);
     let record;
     const attemptToken = Utilities.getUuid();
     if (existingJson !== null) {
       record = JSON.parse(existingJson);
-      if (record.submission_id !== idempotencyKey || relayPayloadDigest(idempotencyKey, record.payload) !== currentDigest) return { action: 'conflict' };
+      if (record.submission_id !== idempotencyKey || record.digest_version !== 2
+          || relayPayloadDigest(idempotencyKey, record.payload) !== currentDigest
+          || record.destination_digest !== relayIdentityHash(CONFIG.ENDPOINT_URL)
+          || record.payload.workspace_id !== CONFIG.WORKSPACE_ID) return { action: 'conflict' };
       if (record.status === 'dispatching' && now - Number(record.attempt_started_at_ms || now) < RELAY_STATE.DISPATCH_STALE_MS) return { action: 'busy' };
       record.status = 'dispatching';
       record.updated_at_ms = now;
       record.attempt_started_at_ms = now;
     } else {
-      record = { submission_id: idempotencyKey, payload_digest: currentDigest, payload: submittedPayload, status: 'dispatching', created_at_ms: now, updated_at_ms: now, response_timestamp: responseTimestamp, attempt_started_at_ms: now, review_flagged_at_ms: null, escalated_at_ms: null };
-      ensureRelayAdmission(properties, pendingKey, JSON.stringify(record));
+      record = { submission_id: idempotencyKey, digest_version: 2, payload_digest: currentDigest, destination_digest: relayIdentityHash(CONFIG.ENDPOINT_URL), payload: submittedPayload, status: 'dispatching', created_at_ms: now, updated_at_ms: now, response_timestamp: responseTimestamp, attempt_started_at_ms: now, review_flagged_at_ms: null, escalated_at_ms: null };
     }
     record.attempt_token = attemptToken;
-    const json = JSON.stringify(record);
-    if (relayUtf8Bytes(json) > RELAY_STATE.MAX_VALUE_BYTES) throw new Error('Submission exceeds the Apps Script relay record size limit; no request was sent.');
-    properties.setProperty(pendingKey, json);
     const age = now - Number(record.created_at_ms || now);
     let reviewAlert = '';
-    if (age >= RELAY_STATE.ESCALATE_AFTER_MS && !record.escalated_at_ms) {
-      record.escalated_at_ms = now; reviewAlert = 'escalated';
-    } else if (age >= RELAY_STATE.REVIEW_AFTER_MS && !record.review_flagged_at_ms) {
-      record.review_flagged_at_ms = now; reviewAlert = 'review';
+    if (age >= RELAY_STATE.ESCALATE_AFTER_MS) {
+      if (!record.escalated_at_ms) record.escalated_at_ms = now;
+      if (claimRelayNotice(record, 'escalated', attemptToken, now)) reviewAlert = 'escalated';
+    } else if (age >= RELAY_STATE.REVIEW_AFTER_MS) {
+      if (!record.review_flagged_at_ms) record.review_flagged_at_ms = now;
+      if (claimRelayNotice(record, 'review', attemptToken, now)) reviewAlert = 'review';
     }
-    if (reviewAlert) properties.setProperty(pendingKey, JSON.stringify(record));
+    const json = JSON.stringify(record);
+    if (relayReservedPendingBytes(record) > RELAY_STATE.MAX_VALUE_BYTES) throw new Error('Submission exceeds the Apps Script relay record size limit, including claim and aging metadata; no request was sent.');
+    if (existingJson === null) ensureRelayAdmission(properties, pendingKey, json);
+    properties.setProperty(pendingKey, json);
     return { action: 'dispatch', payload: record.payload, reviewAlert: reviewAlert, attemptToken: attemptToken };
   });
+}
+
+function readStoredRelayRetry(idempotencyKey, pendingKey) {
+  return withRelayLock(() => {
+    const properties = PropertiesService.getScriptProperties();
+    const receipt = JSON.parse(properties.getProperty(relayTombstoneKey(idempotencyKey)) || 'null');
+    if (receipt && relayReceiptExpiry(receipt) > Date.now()) return { action: 'already_received' };
+    const raw = properties.getProperty(pendingKey);
+    if (raw === null) throw new Error('No stored retry payload exists for that key; no request was sent.');
+    const record = JSON.parse(raw);
+    const payload = record.payload;
+    if (!payload || record.submission_id !== idempotencyKey || record.digest_version !== 2
+        || relayPayloadDigest(idempotencyKey, payload) !== record.payload_digest
+        || record.destination_digest !== relayIdentityHash(CONFIG.ENDPOINT_URL)
+        || payload.workspace_id !== CONFIG.WORKSPACE_ID) throw new Error('Stored retry identity, payload, workspace, or approved destination does not match; no request was sent.');
+    const responseTimeMs = Date.parse(record.response_timestamp);
+    if (!Number.isFinite(responseTimeMs) || Date.now() - responseTimeMs >= RELAY_STATE.TOMBSTONE_TTL_MS) throw new Error('Stored Form response is outside the 90-day retry window; reconcile manually.');
+    if (record.status === 'dispatching' && Date.now() - Number(record.attempt_started_at_ms || Date.now()) < RELAY_STATE.DISPATCH_STALE_MS) return { action: 'busy' };
+    return { action: 'retry', payload: payload, response_timestamp: record.response_timestamp };
+  });
+}
+
+/** Explicit owner recovery path. Sends the immutable stored payload and event key. */
+function retryStoredRelayAttempt(idempotencyKey, confirmation) {
+  if (confirmation !== 'I_RETRY_STORED_PAYLOAD') throw new Error('Stored-payload retry requires the exact owner-approved confirmation.');
+  return onFormSubmit({ cabmsStoredRelayRetry: true, idempotencyKey: String(idempotencyKey || '') });
 }
 
 function markRelayUncertain(pendingKey, attemptToken, targetStatus) {
@@ -380,6 +550,7 @@ function markRelayUncertain(pendingKey, attemptToken, targetStatus) {
       if (record.status === 'dispatching' && record.attempt_token === attemptToken) {
         record.status = targetStatus === 'pending' ? 'pending' : 'uncertain';
         record.updated_at_ms = Date.now();
+        if (relayReservedPendingBytes(record) > RELAY_STATE.MAX_VALUE_BYTES) return false;
         properties.setProperty(pendingKey, JSON.stringify(record));
         return true;
       }
@@ -402,20 +573,13 @@ function settleRelayReceipt(idempotencyKey, pendingKey, payload, receiptId, stat
     const existingReceipt = properties.getProperty(existingReceiptKey);
     const payloadDigest = relayPayloadDigest(idempotencyKey, payload);
     const receivedAt = Date.now();
-    const tombstone = {
-      submission_id: idempotencyKey,
-      payload_digest: payloadDigest,
-      receipt_id: String(receiptId).slice(0, 200),
-      status: status,
-      created_at_ms: existingReceipt ? JSON.parse(existingReceipt).created_at_ms : receivedAt,
-      received_at_ms: receivedAt,
-      expires_at_ms: receivedAt + RELAY_STATE.TOMBSTONE_TTL_MS
-    };
+    const tombstone = relayMakeReceipt(payloadDigest, receiptId, status, receivedAt + RELAY_STATE.TOMBSTONE_TTL_MS);
     const value = JSON.stringify(tombstone);
     if (relayUtf8Bytes(value) > RELAY_STATE.MAX_VALUE_BYTES) throw new Error('Relay receipt record exceeds the Apps Script property limit; pending submission retained for reconciliation.');
     if (existingReceipt !== null) {
       const previous = JSON.parse(existingReceipt);
-      if (previous.submission_id !== idempotencyKey || previous.payload_digest !== payloadDigest) throw new Error('Conflicting receipt state; pending submission retained for reconciliation.');
+      const previousDigest = previous.v === 2 ? payloadDigest : relayLegacyPayloadDigest(payload);
+      if (!relayReceiptMatches(previous, idempotencyKey, previousDigest, true)) throw new Error('Conflicting receipt state; pending submission retained for reconciliation.');
     } else {
       const snapshot = relayStoreSnapshot(properties);
       const tombstoneBytes = relayUtf8Bytes(existingReceiptKey) + relayUtf8Bytes(value);
@@ -440,19 +604,14 @@ function manuallyReconcileRelayReceipt(formId, responseId, receiptId, confirmati
     const raw = properties.getProperty(pendingKey);
     if (raw === null) throw new Error('No unresolved relay record exists for this Form response.');
     const record = JSON.parse(raw);
-    if (record.submission_id !== idempotencyKey || !record.payload_digest || !record.payload) throw new Error('Relay record cannot be reconciled automatically; inspect the original Form response and receiver manually.');
+    const legacyPending = record.digest_version !== 2;
+    const expectedDigest = record.payload && (legacyPending ? relayLegacyPayloadDigest(record.payload) : relayPayloadDigest(idempotencyKey, record.payload));
+    if (record.submission_id !== idempotencyKey || !record.payload_digest || !record.payload
+        || expectedDigest !== record.payload_digest) throw new Error('Relay record cannot be reconciled automatically; inspect the original Form response and receiver manually.');
     const receiptKey = relayTombstoneKey(idempotencyKey);
     const receivedAt = Date.now();
-    const tombstone = {
-      submission_id: idempotencyKey,
-      payload_digest: record.payload_digest,
-      receipt_id: String(receiptId || '').slice(0, 200),
-      status: 'manually_reconciled',
-      created_at_ms: record.created_at_ms,
-      received_at_ms: receivedAt,
-      expires_at_ms: receivedAt + RELAY_STATE.TOMBSTONE_TTL_MS
-    };
-    if (!tombstone.receipt_id) throw new Error('A verified minimal receipt ID is required.');
+    if (!String(receiptId || '').trim()) throw new Error('A verified minimal receipt ID is required.');
+    const tombstone = relayMakeReceipt(relayPayloadDigest(idempotencyKey, record.payload), receiptId, 'manually_reconciled', receivedAt + RELAY_STATE.TOMBSTONE_TTL_MS);
     const value = JSON.stringify(tombstone);
     const snapshot = relayStoreSnapshot(properties);
     const pairBytes = relayUtf8Bytes(receiptKey) + relayUtf8Bytes(value);
@@ -472,23 +631,36 @@ function manuallyReconcileRelayReceipt(formId, responseId, receiptId, confirmati
 function reviewAgingRelayRecords() {
   const notices = withRelayLock(() => {
     const properties = PropertiesService.getScriptProperties();
+    reconcileSettledRelayPending(properties, Date.now());
+    purgeExpiredRelayTombstones(properties, Date.now());
+    // Recheck age after maintenance, while still holding the lock and before writes.
     const now = Date.now();
     const all = properties.getProperties();
     const due = [];
     Object.keys(all).forEach(key => {
       if (key.indexOf(RELAY_STATE.PENDING_PREFIX) !== 0) return;
       const record = JSON.parse(all[key]);
+      if (relayPendingHasReceipt(properties, key, record)) return;
       const age = now - Number(record.created_at_ms || now);
       let kind = '';
-      if (age >= RELAY_STATE.ESCALATE_AFTER_MS && !record.escalated_at_ms) {
-        record.escalated_at_ms = now; kind = 'escalated';
-      } else if (age >= RELAY_STATE.REVIEW_AFTER_MS && !record.review_flagged_at_ms) {
-        record.review_flagged_at_ms = now; kind = 'review';
+      let changed = false;
+      if (age >= RELAY_STATE.ESCALATE_AFTER_MS) {
+        if (!record.escalated_at_ms) { record.escalated_at_ms = now; changed = true; }
+        if (claimRelayNotice(record, 'escalated', Utilities.getUuid(), now)) kind = 'escalated';
+      } else if (age >= RELAY_STATE.REVIEW_AFTER_MS) {
+        if (!record.review_flagged_at_ms) { record.review_flagged_at_ms = now; changed = true; }
+        if (claimRelayNotice(record, 'review', Utilities.getUuid(), now)) kind = 'review';
       }
-      if (kind) {
+      if (kind || changed) {
         record.updated_at_ms = now;
-        properties.setProperty(key, JSON.stringify(record));
-        due.push({ submission_id: record.submission_id, kind: kind });
+        const nextValue = JSON.stringify(record);
+        if (relayReservedPendingBytes(record) <= RELAY_STATE.MAX_VALUE_BYTES) {
+          properties.setProperty(key, nextValue);
+          if (kind) due.push({ submission_id: record.submission_id, pending_key: key, kind: kind, notice_token: record[relayNoticeField(kind, 'claim_token')] });
+        } else {
+          delete record[relayNoticeField(kind, 'claim_token')];
+          delete record[relayNoticeField(kind, 'claimed_at_ms')];
+        }
       }
     });
     return due;
@@ -498,7 +670,8 @@ function reviewAgingRelayRecords() {
       ? 'An unresolved CABMS relay is at least 30 days old and needs owner escalation.'
       : 'An unresolved CABMS relay is at least 7 days old and needs review.';
     Logger.log(message + ' Idempotency-Key: ' + notice.submission_id);
-    notifyFailure(message, null, notice.submission_id);
+    const delivered = notifyFailure(message, null, notice.submission_id);
+    completeRelayNotice(notice.pending_key, notice.notice_token, notice.kind, delivered);
   });
   return notices.length;
 }
@@ -617,9 +790,12 @@ function notifyFailure(errorMessage, unusedPayload, idempotencyKey) {
 
     body += 'Please manually enter this lead into CABMS or review your webhook connection.\n';
 
-    if (CONFIG.ALERT_EMAIL) MailApp.sendEmail(CONFIG.ALERT_EMAIL, subject, body);
+    if (!CONFIG.ALERT_EMAIL) return false;
+    MailApp.sendEmail(CONFIG.ALERT_EMAIL, subject, body);
+    return true;
   } catch (mailErr) {
     Logger.log('Failure notification email could not be sent.');
+    return false;
   }
 }
 

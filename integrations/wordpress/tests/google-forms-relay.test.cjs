@@ -68,7 +68,14 @@ test('README Google Forms CONFIG example parses and setup documents the gated di
   assert.doesNotThrow(() => new vm.Script(configBlock[1]), 'README CONFIG example is valid JavaScript');
   assert.match(readme, /From form.*On form submit/);
   assert.match(readme, /Do not attach a spreadsheet trigger/);
+  assert.match(readme, /no ScriptProperties reconciliation record is saved/i);
+  assert.match(readme, /Use the Form trigger and recover from the original Google Form response/i);
   assert.match(readme, /I_APPROVE_DISPOSABLE_TEST/);
+  assert.match(readme, /cabms_relay_digest_secret/);
+  assert.match(readme, /completed receipts \+ pending records` cannot exceed 500/);
+  assert.match(readme, /retryStoredRelayAttempt/);
+  assert.match(readme, /high-entropy value of at least 32 characters/);
+  assert.match(readme, /Secret loss or rotation requires manual reconciliation/);
   assert.match(source, /ALLOW_DISPOSABLE_TEST_ENQUIRY !== true/);
   assert.match(source, /confirmation !== 'I_APPROVE_DISPOSABLE_TEST'/);
 });
@@ -83,9 +90,10 @@ test('Payload digest uses protected stable secret, is deterministic, and is not 
   const changed = context.relayPayloadDigest('submission-A', { ...payload, email: 'other@example.invalid' });
   assert.equal(identityA, retryA, 'same canonical payload has stable digest across retries');
   assert.notEqual(identityA, changed, 'different canonical payload has a different keyed digest');
+  assert.notEqual(identityA, context.relayPayloadDigest('submission-B', payload), 'digest is bound to the event identity');
   const identityKeyDigest = crypto.createHmac('sha256', 'submission-A').update(JSON.stringify(payload)).digest('hex');
   assert.notEqual(identityA, identityKeyDigest, 'submission identity is never used as the HMAC key');
-  assert.equal(identityA, crypto.createHmac('sha256', TEST_RELAY_DIGEST_SECRET).update(JSON.stringify(payload)).digest('hex'));
+  assert.equal(identityA, crypto.createHmac('sha256', TEST_RELAY_DIGEST_SECRET).update('cabms-google-forms-relay-v2\nsubmission-A\n' + JSON.stringify(payload)).digest('base64url'));
   assert.doesNotMatch(identityA + JSON.stringify(payload), new RegExp(TEST_RELAY_DIGEST_SECRET));
 });
 
@@ -109,6 +117,8 @@ test('Google Forms does not send Worker-invalid data directly', () => {
   const alerts = [];
   const properties = makeProperties();
   let items = [];
+  let responseId = 'blank-service-response';
+  const logs = [];
   const context = {
     FormApp: { getActiveForm: () => ({ getId: () => 'form-1', getTitle: () => 'Test' }) },
     Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
@@ -118,7 +128,7 @@ test('Google Forms does not send Worker-invalid data directly', () => {
         return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ success: true, enquiry: { id: 'ENQ-SYNTHETIC' } }) };
       },
     },
-    Logger: { log: () => {} },
+    Logger: { log: value => logs.push(String(value)) },
     MailApp: { sendEmail: (_to, _subject, body) => alerts.push(body) },
   };
   vm.createContext(context);
@@ -126,7 +136,7 @@ test('Google Forms does not send Worker-invalid data directly', () => {
   vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token'; CONFIG.ALERT_EMAIL='qa@example.invalid';", context);
   const event = {
     response: {
-      getId: () => 'response-1',
+      getId: () => responseId,
       getTimestamp: () => new Date('2026-12-13T00:00:00Z'),
       getItemResponses: () => items,
     },
@@ -148,6 +158,11 @@ test('Google Forms does not send Worker-invalid data directly', () => {
   assert.equal(sentPayloads.length, 0, 'blank name is not sent directly to the strict Worker contract');
   assert.equal(alerts.length, 2, 'incomplete direct submissions are reported for manual recovery');
   assert.match(alerts[0], /gform_solarcell_[A-Za-z0-9_-]{43}/);
+  responseId = 'missing-name-response';
+  context.onFormSubmit(event);
+  assert.equal(Object.keys(properties.getProperties()).filter(key => key.startsWith('cabms_pending_')).length, 2, 'missing-name fixture has a distinct immutable response identity');
+  assert.match(logs.join('\n'), /no request was sent/i);
+  assert.doesNotMatch(logs.join('\n'), /may have reached|could have persisted/i, 'pre-send validation is not reported as ambiguous dispatch');
 });
 
 test('Google Forms keeps telephone classification precise, normalizes email, and preserves form URL', () => {
@@ -184,12 +199,13 @@ test('Google Forms keeps telephone classification precise, normalizes email, and
 
 test('Google Forms ambiguous fetch failure reports the original idempotency key', () => {
   const alerts = [];
+  const logs = [];
   const properties = makeProperties();
   const context = {
     FormApp: { getActiveForm: () => ({ getId: () => 'form-1', getTitle: () => 'Test' }) },
     Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
     UrlFetchApp: { fetch: () => { throw new Error('synthetic timeout after send'); } },
-    Logger: { log: () => {} },
+    Logger: { log: value => logs.push(String(value)) },
     MailApp: { sendEmail: (_to, _subject, body) => alerts.push(body) },
   };
   vm.createContext(context);
@@ -207,20 +223,23 @@ test('Google Forms ambiguous fetch failure reports the original idempotency key'
   assert.equal(alerts.length, 1);
   assert.match(alerts[0], /gform_solarcell_[A-Za-z0-9_-]{43}/);
   assert.doesNotMatch(alerts[0], /Idempotency Key: unknown/);
+  assert.match(logs.join('\n'), /dispatch was attempted.*may have persisted/i);
 });
 
 test('Spreadsheet row events fail closed without storing raw answers', () => {
   const sentKeys = [];
-  const properties = makeProperties(false);
+  const properties = makeProperties();
+  const logs = [];
+  let activeForm = null;
   const context = {
-    FormApp: { getActiveForm: () => null }, Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    FormApp: { getActiveForm: () => activeForm }, Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
     UrlFetchApp: {
       fetch: (_url, options) => {
         sentKeys.push(options.headers['Idempotency-Key']);
         return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-SYNTHETIC' } }) };
       },
     },
-    Logger: { log: () => {} },
+    Logger: { log: value => logs.push(String(value)) },
     MailApp: { sendEmail: () => {} },
   };
   vm.createContext(context);
@@ -238,7 +257,11 @@ test('Spreadsheet row events fail closed without storing raw answers', () => {
   };
   context.onFormSubmit(event);
   assert.equal(sentKeys.length, 0);
-  assert.deepEqual(properties.getProperties(), {}, 'spreadsheet PII remains in the source sheet for manual reconciliation');
+  assert.deepEqual(properties.getProperties(), { cabms_relay_digest_secret: TEST_RELAY_DIGEST_SECRET }, 'spreadsheet event stores no pending reconciliation record');
+  assert.match(logs.join('\n'), /spreadsheet row trigger.*unsupported.*no request was sent/i);
+  activeForm = { getId: () => 'sheet-control-form', getTitle: () => 'Synthetic' };
+  context.onFormSubmit(makeFormEvent('sheet-control-response'));
+  assert.equal(sentKeys.length, 1, 'valid secret and a valid Form event prove dispatch works');
 });
 
 test('Direct Form identity is bounded; uncertain retries preserve payload and conflicts fail closed', () => {
@@ -277,7 +300,7 @@ test('Direct Form identity is bounded; uncertain retries preserve payload and co
   assert.notEqual(requests[0].key, requests[3].key, 'different Form IDs get distinct keys for same response ID');
   const receipts = getRelayRecords(properties);
   assert.equal(receipts.length, 3, 'each accepted Form/response event has one receipt tombstone');
-  assert.ok(receipts.every(record => record.status === 'confirmed_by_worker'));
+  assert.ok(receipts.every(record => record.v === 2 && record.s === 'w'));
   assert.ok(receipts.every(record => !JSON.stringify(record).match(/Synthetic Person|first@example|0412345678|site_address|notes|"payload":/)), 'tombstones contain no submission PII or raw payload');
   for (const { key } of requests) {
     assert.ok(key.length <= 128);
@@ -325,7 +348,7 @@ test('Worker 200 replay confirms the same event key and separate responses creat
   assert.notEqual(requests[0].key, requests[1].key, 'a separate response receives a distinct key');
   const records = getRelayRecords(properties);
   assert.equal(records.length, 2, 'same response produces one tombstone; distinct response produces one more');
-  assert.ok(records.every(record => record.status === 'confirmed_by_worker'));
+  assert.ok(records.every(record => record.v === 2 && record.s === 'w'));
 });
 
 test('WordPress webhook retries preserve the same deterministic identity and payload', () => {
@@ -349,7 +372,7 @@ test('WordPress webhook retries preserve the same deterministic identity and pay
       { getItem: () => ({ getTitle: () => 'Phone' }), getResponse: () => '0412345678' },
     ],
   } };
-  context.onFormSubmit(event); context.onFormSubmit(event);
+  context.onFormSubmit(event); context.onFormSubmit(event); context.onFormSubmit(event);
   assert.equal(requests.length, 2);
   assert.equal(requests[0].key, requests[1].key);
   assert.equal(requests[0].payload, requests[1].payload);
@@ -357,7 +380,8 @@ test('WordPress webhook retries preserve the same deterministic identity and pay
   assert.match(requests[1].signature, /^[A-Za-z0-9_-]+$/);
   const receipts = getRelayRecords(properties);
   assert.equal(receipts.length, 1);
-  assert.equal(receipts[0].status, 'accepted_by_wordpress');
+  assert.equal(receipts[0].v, 2);
+  assert.equal(receipts[0].s, 'p');
   assert.ok(!JSON.stringify(receipts[0]).match(/Synthetic Person|person@example|0412345678|"payload":/));
 });
 
@@ -378,7 +402,8 @@ test('Concurrent duplicate Form events claim once while the first network reques
   assert.equal(fetches, 1, 'second invocation sees dispatching state and does not send');
   const records = getRelayRecords(properties);
   assert.equal(records.length, 1);
-  assert.equal(records[0].status, 'confirmed_by_worker');
+  assert.equal(records[0].v, 2);
+  assert.equal(records[0].s, 'w');
 });
 
 test('Lock acquisition failures cannot mutate another attempt or settle a receipt', () => {
@@ -485,7 +510,7 @@ test('Pending record count cap blocks new submissions but permits existing retry
   assert.equal(fetches, 101, 'existing identity retries at cap');
   const finalRecords = getRelayRecords(properties);
   assert.equal(finalRecords.length, 100);
-  assert.equal(finalRecords.filter(record => record.status === 'confirmed_by_worker').length, 1);
+  assert.equal(finalRecords.filter(record => record.v === 2).length, 1);
 });
 
 test('Oversized UTF-8 pending values fail closed before any network request', () => {
@@ -521,7 +546,7 @@ test('Pending byte budget and combined ScriptProperties budget reject new identi
   assert.equal(fetches, 0, 'incomplete oversized notes remain local for review');
 
   const totalProperties = makeProperties();
-  for (let i = 0; i < 32; i++) totalProperties.setProperty('config_' + i, 'm'.repeat(8 * 1024 - 10));
+  for (let i = 0; i < 43; i++) totalProperties.setProperty('config_' + i, 'm'.repeat(8 * 1024 - 10));
   const totalContext = {
     FormApp: { getActiveForm: () => ({ getId: () => 'total-form', getTitle: () => 'Synthetic' }) },
     Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => totalProperties },
@@ -529,9 +554,9 @@ test('Pending byte budget and combined ScriptProperties budget reject new identi
   };
   vm.createContext(totalContext); vm.runInContext(source, totalContext, { filename: sourcePath });
   vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", totalContext);
-  totalContext.onFormSubmit(makeFormEvent('total-blocked'));
+  totalContext.onFormSubmit(makeFormEvent('total-blocked', { notes: 'x'.repeat(6000) }));
   assert.equal(fetches, 0, 'combined 350 KB budget includes unrelated config/meta properties');
-  assert.equal(Object.keys(totalProperties.getProperties()).length, 33);
+  assert.equal(Object.keys(totalProperties.getProperties()).length, 44);
 });
 
 test('Receipt tombstone expires after 90 days and an old Form response cannot redispatch', () => {
@@ -548,8 +573,8 @@ test('Receipt tombstone expires after 90 days and an old Form response cannot re
   context.onFormSubmit(original);
   const tombstoneKey = context.relayTombstoneKey('gform_solarcell_' + context.relayIdentityHash('expiry-form:expired-response'));
   const tombstone = JSON.parse(properties.getProperty(tombstoneKey));
-  assert.equal(tombstone.expires_at_ms - tombstone.received_at_ms, 90 * 24 * 60 * 60 * 1000);
-  tombstone.expires_at_ms = 1;
+  assert.ok(Math.abs((tombstone.x - Date.now()) - 90 * 24 * 60 * 60 * 1000) < 100);
+  tombstone.x = 1;
   properties.setProperty(tombstoneKey, JSON.stringify(tombstone));
   context.onFormSubmit(makeFormEvent('fresh-response'));
   assert.equal(properties.getProperty(tombstoneKey), null, 'expired PII-free tombstone is removed on the next valid event');
@@ -582,15 +607,18 @@ test('Authorized manual receipt settlement replaces PII payload near total capac
   assert.equal(Object.keys(savedProperties).filter(name => name.startsWith('cabms_pending_')).length, 0);
   const receiptKey = 'cabms_receipt_' + context.relayIdentityHash(key);
   const tombstone = JSON.parse(savedProperties[receiptKey]);
-  assert.equal(tombstone.submission_id, key);
-  assert.equal(tombstone.status, 'manually_reconciled');
+  assert.equal(tombstone.v, 2);
+  assert.equal(tombstone.s, 'm');
+  assert.ok(tombstone.r.startsWith('ENQ-MANUAL'));
   assert.ok(!JSON.stringify(tombstone).match(/Synthetic Person|person@example|0412345678|"payload":/));
   assert.ok(totalBytes() <= 350 * 1024, 'settlement succeeds within reserved combined capacity');
 });
 
-test('Unresolved records are flagged after 7 days and escalated after 30 days without PII logs', () => {
-  const properties = makeProperties(); const alerts = [];
+test('Unresolved records are flagged at 7 days and escalated at 30 days without PII logs', () => {
+  const properties = makeProperties(); const alerts = []; let clock = Date.now();
+  class TestDate extends Date { static now() { return clock; } }
   const context = {
+    Date: TestDate,
     FormApp: { getActiveForm: () => ({ getId: () => 'aging-form', getTitle: () => 'Synthetic' }) },
     Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
     UrlFetchApp: { fetch: () => { throw new Error('timeout'); } }, Logger: { log: message => alerts.push(String(message)) },
@@ -602,12 +630,12 @@ test('Unresolved records are flagged after 7 days and escalated after 30 days wi
   context.onFormSubmit(event);
   const pendingKey = 'cabms_pending_' + context.relayIdentityHash('gform_solarcell_' + context.relayIdentityHash('aging-form:aging-response'));
   const record = JSON.parse(properties.getProperty(pendingKey));
-  record.created_at_ms = Date.now() - 8 * 24 * 60 * 60 * 1000;
+  record.created_at_ms = clock - 7 * 24 * 60 * 60 * 1000;
   properties.setProperty(pendingKey, JSON.stringify(record));
   assert.equal(context.reviewAgingRelayRecords(), 1);
   const reviewed = JSON.parse(properties.getProperty(pendingKey));
   assert.ok(reviewed.review_flagged_at_ms > 0);
-  reviewed.created_at_ms = Date.now() - 31 * 24 * 60 * 60 * 1000;
+  reviewed.created_at_ms = clock - 30 * 24 * 60 * 60 * 1000;
   delete reviewed.escalated_at_ms;
   properties.setProperty(pendingKey, JSON.stringify(reviewed));
   assert.equal(context.reviewAgingRelayRecords(), 1);
@@ -617,6 +645,281 @@ test('Unresolved records are flagged after 7 days and escalated after 30 days wi
   assert.doesNotMatch(logText, /Synthetic Person|person@example\.invalid|0412345678/);
   assert.match(logText, /7 days old/);
   assert.match(logText, /30 days old/);
+  assert.ok(Buffer.byteLength(properties.getProperty(pendingKey)) <= 8 * 1024, 'aging metadata stays within the Apps Script value limit');
+});
+
+test('Aging notice retries after MailApp failure and never resends a notice that succeeded', () => {
+  const properties = makeProperties(); let clock = Date.now(); let failFirstAgingEmail = true; let agingEmails = 0;
+  class TestDate extends Date { static now() { return clock; } }
+  const context = {
+    Date: TestDate,
+    FormApp: { getActiveForm: () => ({ getId: () => 'notice-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: () => { throw new Error('synthetic ambiguous request'); } }, Logger: { log: () => {} },
+    MailApp: { sendEmail: (_to, _subject, body) => { if (/at least 7 days old/.test(body)) { agingEmails++; if (failFirstAgingEmail) { failFirstAgingEmail = false; throw new Error('synthetic mail failure'); } } } },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token'; CONFIG.ALERT_EMAIL='qa@example.invalid';", context);
+  context.onFormSubmit(makeFormEvent('notice-response', { timestamp: new Date(clock).toISOString() }));
+  const key = 'gform_solarcell_' + context.relayIdentityHash('notice-form:notice-response');
+  const pendingKey = context.relayPendingKey(key);
+  const pending = JSON.parse(properties.getProperty(pendingKey));
+  pending.created_at_ms = clock - 8 * 24 * 60 * 60 * 1000;
+  properties.setProperty(pendingKey, JSON.stringify(pending));
+  context.reviewAgingRelayRecords();
+  context.reviewAgingRelayRecords();
+  context.reviewAgingRelayRecords();
+  assert.equal(agingEmails, 2, 'failed notice retries once; successful notice is recorded and not resent');
+  assert.ok(JSON.parse(properties.getProperty(pendingKey)).review_notice_sent_at_ms);
+});
+
+test('Retry-triggered aging alert retries failed mail without resending a delivered alert after receipt', () => {
+  const properties = makeProperties(); let clock = Date.now(); let failFirstAgingEmail = true; let agingEmails = 0; let fetches = 0;
+  class TestDate extends Date { static now() { return clock; } }
+  const context = {
+    Date: TestDate,
+    FormApp: { getActiveForm: () => ({ getId: () => 'retry-notice-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: () => { fetches++; if (fetches === 1) throw new Error('ambiguous first request'); if (fetches === 2) return { getResponseCode: () => 503, getContentText: () => '{"code":"TEMPORARY"}' }; return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-NOTICE' } }) }; } },
+    Logger: { log: () => {} }, MailApp: { sendEmail: (_to, _subject, body) => { if (/at least 7 days old/.test(body)) { agingEmails++; if (failFirstAgingEmail) { failFirstAgingEmail = false; throw new Error('synthetic aging mail failure'); } } } },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token'; CONFIG.ALERT_EMAIL='qa@example.invalid';", context);
+  const event = makeFormEvent('retry-notice-response', { timestamp: new Date(clock).toISOString() });
+  context.onFormSubmit(event);
+  const key = 'gform_solarcell_' + context.relayIdentityHash('retry-notice-form:retry-notice-response');
+  const pendingKey = context.relayPendingKey(key);
+  const pending = JSON.parse(properties.getProperty(pendingKey));
+  pending.created_at_ms = clock - 8 * 24 * 60 * 60 * 1000;
+  properties.setProperty(pendingKey, JSON.stringify(pending));
+  context.onFormSubmit(event); context.onFormSubmit(event); context.onFormSubmit(event);
+  assert.equal(fetches, 3, 'two retry attempts precede one confirmed receipt; final replay is suppressed');
+  assert.equal(agingEmails, 2, 'failed retry-triggered notice is retried once and delivered notice is not resent');
+  assert.equal(properties.getProperty(pendingKey), null);
+});
+
+test('Receipt v2 compacts to a bounded pair and repeated receipt churn stays within configured storage caps', () => {
+  const properties = makeProperties(); let clock = Date.now();
+  class TestDate extends Date { static now() { return clock; } }
+  const context = {
+    Date: TestDate,
+    FormApp: { getActiveForm: () => ({ getId: () => 'churn-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: () => ({ getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-' + 'x'.repeat(38) } }) }) },
+    Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  for (let i = 0; i < 500; i++) {
+    context.onFormSubmit(makeFormEvent('churn-' + i, { timestamp: new Date(clock).toISOString() }));
+    clock += 1;
+  }
+  const entries = Object.entries(properties.getProperties()).filter(([key]) => key.startsWith('cabms_receipt_'));
+  assert.equal(entries.length, 500);
+  assert.ok(entries.every(([key, value]) => Buffer.byteLength(key) + Buffer.byteLength(value) <= 200));
+  assert.ok(entries.reduce((sum, [key, value]) => sum + Buffer.byteLength(key) + Buffer.byteLength(value), 0) <= 100 * 1024);
+  assert.ok(Object.values(properties.getProperties()).every(value => Buffer.byteLength(value) <= 8 * 1024));
+  assert.ok(entries.every(([, value]) => { const receipt = JSON.parse(value); return receipt.v === 2 && /^[A-Za-z0-9_-]{43}$/.test(receipt.d) && receipt.r.length <= 40 && receipt.s.length === 1 && Number.isFinite(receipt.x); }));
+});
+
+test('Stored retry uses original idempotency key and exact payload and refuses changed workspace or endpoint', () => {
+  const properties = makeProperties(); const requests = []; let fail = true;
+  let endpoint = 'https://worker.invalid/api/v1/public/enquiries';
+  const context = {
+    FormApp: { getActiveForm: () => ({ getId: () => 'stored-retry-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: (url, options) => { requests.push({ url, key: options.headers['Idempotency-Key'], payload: options.payload }); if (fail) { fail = false; throw new Error('synthetic interruption'); } return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-STORED' } }) }; } },
+    Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  const event = makeFormEvent('stored-response', { notes: 'original note' });
+  context.onFormSubmit(event);
+  const key = 'gform_solarcell_' + context.relayIdentityHash('stored-retry-form:stored-response');
+  const original = JSON.parse(properties.getProperty(context.relayPendingKey(key))).payload;
+  endpoint = 'https://other.invalid/api/v1/public/enquiries';
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://other.invalid/api/v1/public/enquiries';", context);
+  context.retryStoredRelayAttempt(key, 'I_RETRY_STORED_PAYLOAD');
+  assert.equal(requests.length, 1, 'destination mismatch sends nothing');
+  endpoint = 'https://worker.invalid/api/v1/public/enquiries';
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries';", context);
+  vm.runInContext("CONFIG.WORKSPACE_ID='smart_home';", context);
+  context.retryStoredRelayAttempt(key, 'I_RETRY_STORED_PAYLOAD');
+  vm.runInContext("CONFIG.WORKSPACE_ID='solarcell';", context);
+  context.retryStoredRelayAttempt(key, 'I_RETRY_STORED_PAYLOAD');
+  assert.equal(requests[1].key, requests[0].key);
+  assert.deepEqual(JSON.parse(requests[1].payload), original);
+});
+
+test('Maintenance reconciles only exact digest receipts before aging and expiry; interrupted pending deletion preserves safe retry behavior', () => {
+  let clock = Date.now(); let failDelete = false; let sends = 0;
+  class TestDate extends Date { static now() { return clock; } }
+  const base = makeProperties();
+  const wrapped = {
+    getProperty: key => base.getProperty(key),
+    setProperty: (key, value) => base.setProperty(key, value),
+    deleteProperty: key => { if (failDelete && key.startsWith('cabms_pending_')) throw new Error('synthetic delete interruption'); return base.deleteProperty(key); },
+    getProperties: () => base.getProperties(),
+  };
+  const context = {
+    Date: TestDate,
+    FormApp: { getActiveForm: () => ({ getId: () => 'reconcile-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => wrapped },
+    UrlFetchApp: { fetch: () => { sends++; return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-RECON' } }) }; } },
+    Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  failDelete = true; context.onFormSubmit(makeFormEvent('reconcile-response', { timestamp: new Date(clock).toISOString() }));
+  const key = 'gform_solarcell_' + context.relayIdentityHash('reconcile-form:reconcile-response');
+  const pendingKey = context.relayPendingKey(key);
+  assert.ok(base.getProperty(pendingKey), 'failed delete leaves original payload for safe recovery');
+  const receiptKey = context.relayTombstoneKey(key);
+  const exactReceipt = JSON.parse(base.getProperty(receiptKey));
+  exactReceipt.d = 'x'.repeat(43);
+  base.setProperty(receiptKey, JSON.stringify(exactReceipt));
+  context.reviewAgingRelayRecords();
+  assert.ok(base.getProperty(pendingKey), 'mismatched digest cannot authorize PII deletion');
+  exactReceipt.d = JSON.parse(base.getProperty(pendingKey)).payload_digest;
+  base.setProperty(receiptKey, JSON.stringify(exactReceipt));
+  assert.equal(context.reviewAgingRelayRecords(), 0, 'receipt matched pending record is not aged or alerted');
+  assert.equal(sends, 1);
+  failDelete = false;
+  assert.equal(context.reviewAgingRelayRecords(), 0);
+  assert.equal(base.getProperty(pendingKey), null, 'maintenance removes PII only after exact receipt digest match');
+  assert.ok(base.getProperty(context.relayTombstoneKey(key)));
+});
+
+test('Admission reserves receipt outcomes across churn and settlement replaces one reserved pending slot', () => {
+  const properties = makeProperties(); let mode = 'success'; let fetches = 0;
+  const context = {
+    FormApp: { getActiveForm: () => ({ getId: () => 'reserve-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: () => { fetches++; if (mode === 'interrupt') throw new Error('synthetic ambiguous transport'); return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-RESERVE' } }) }; } },
+    Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  for (let i = 0; i < 400; i++) context.onFormSubmit(makeFormEvent('reserve-done-' + i));
+  mode = 'interrupt';
+  for (let i = 0; i < 100; i++) context.onFormSubmit(makeFormEvent('reserve-pending-' + i));
+  const keyFor = i => 'gform_solarcell_' + context.relayIdentityHash('reserve-form:reserve-pending-' + i);
+  let all = Object.entries(properties.getProperties());
+  assert.equal(all.filter(([key]) => key.startsWith('cabms_receipt_')).length, 400);
+  assert.equal(all.filter(([key]) => key.startsWith('cabms_pending_')).length, 100);
+  const rejectedKey = keyFor(101);
+  context.onFormSubmit(makeFormEvent('reserve-pending-101'));
+  assert.equal(fetches, 500, 'new admission fails closed at 400 completed plus 100 reserved slots');
+  assert.equal(properties.getProperty(context.relayPendingKey(rejectedKey)), null);
+  mode = 'success'; context.onFormSubmit(makeFormEvent('reserve-pending-0'));
+  all = Object.entries(properties.getProperties());
+  assert.equal(all.filter(([key]) => key.startsWith('cabms_receipt_')).length, 401);
+  assert.equal(all.filter(([key]) => key.startsWith('cabms_pending_')).length, 99);
+  assert.equal(fetches, 501, 'settlement remains available and replaces its reserved pending slot');
+  assert.ok(all.filter(([key]) => key.startsWith('cabms_receipt_')).reduce((sum, [key, value]) => sum + Buffer.byteLength(key) + Buffer.byteLength(value), 0) <= 100 * 1024);
+});
+
+test('Pending admission rejects values whose claim token and two future aging timestamps exceed 8 KiB', () => {
+  const properties = makeProperties(); const context = {
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  const identity = 'gform_solarcell_' + 'a'.repeat(43);
+  let record = { submission_id: identity, digest_version: 2, payload_digest: 'b'.repeat(43), destination_digest: 'c'.repeat(43), payload: { workspace_id: 'solarcell', customer_name: 'Synthetic', email: '', phone: '', service_requested: 'Test', notes: '' }, status: 'dispatching', created_at_ms: 1800000000000, updated_at_ms: 1800000000000, response_timestamp: '2026-12-13T00:00:00.000Z', attempt_started_at_ms: 1800000000000, review_flagged_at_ms: null, escalated_at_ms: null, attempt_token: 'short-token' };
+  while (Buffer.byteLength(JSON.stringify(record)) <= 8 * 1024 && context.relayReservedPendingBytes(record) <= 8 * 1024) record.payload.notes += 'x';
+  assert.ok(Buffer.byteLength(JSON.stringify(record)) <= 8 * 1024);
+  assert.ok(context.relayReservedPendingBytes(record) > 8 * 1024, 'synthetic candidate only crosses limit after reserved metadata is included');
+  assert.throws(() => context.ensureRelayAdmission(properties, context.relayPendingKey(identity), JSON.stringify(record)), /claim and aging metadata/);
+  assert.deepEqual(properties.getProperties(), { cabms_relay_digest_secret: TEST_RELAY_DIGEST_SECRET }, 'no partial pending value is stored');
+});
+
+test('UTF-8 pending value accepts the exact reserved byte boundary and rejects the next multibyte character', () => {
+  const properties = makeProperties();
+  const context = { Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties } };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  const identity = 'gform_solarcell_' + 'm'.repeat(43);
+  const buildRecord = count => ({ submission_id: identity, digest_version: 2, payload_digest: 'd'.repeat(43), destination_digest: 'e'.repeat(43), payload: { workspace_id: 'solarcell', customer_name: 'Synthetic', email: '', phone: '', service_requested: 'Test', notes: 'é'.repeat(count) }, status: 'dispatching', created_at_ms: 1800000000000, updated_at_ms: 1800000000000, response_timestamp: '2026-12-13T00:00:00.000Z', attempt_started_at_ms: 1800000000000, review_flagged_at_ms: null, escalated_at_ms: null, attempt_token: 'short-token' });
+  let low = 0, high = 8192;
+  while (low < high) { const mid = Math.ceil((low + high) / 2); if (context.relayReservedPendingBytes(buildRecord(mid)) <= 8192) low = mid; else high = mid - 1; }
+  const atLimit = buildRecord(low); const overLimit = buildRecord(low + 1);
+  assert.ok(context.relayReservedPendingBytes(atLimit) <= 8192);
+  assert.ok(context.relayReservedPendingBytes(overLimit) > 8192);
+  assert.doesNotThrow(() => context.ensureRelayAdmission(properties, context.relayPendingKey(identity), JSON.stringify(atLimit)));
+  assert.throws(() => context.ensureRelayAdmission(properties, context.relayPendingKey(identity), JSON.stringify(overLimit)), /claim and aging metadata/);
+  assert.deepEqual(properties.getProperties(), { cabms_relay_digest_secret: TEST_RELAY_DIGEST_SECRET });
+});
+
+test('Ninety-day cutoff uses the clock read after lock acquisition and lock contention never changes relay state', () => {
+  const responseMs = Date.UTC(2026, 0, 1); let clock = responseMs; let fetches = 0; let lockCalls = 0;
+  class TestDate extends Date { static now() { return clock; } }
+  const properties = makeProperties();
+  const context = {
+    Date: TestDate,
+    FormApp: { getActiveForm: () => ({ getId: () => 'clock-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(),
+    LockService: { getScriptLock: () => ({ waitLock: () => { lockCalls++; clock = responseMs + 90 * 24 * 60 * 60 * 1000; }, releaseLock: () => {} }) },
+    PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: () => { fetches++; } }, Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  context.onFormSubmit(makeFormEvent('clock-cutoff', { timestamp: new Date(responseMs).toISOString() }));
+  assert.equal(lockCalls, 1);
+  assert.equal(fetches, 0, 'at the exact 90-day boundary the post-lock clock rejects dispatch');
+  assert.deepEqual(properties.getProperties(), { cabms_relay_digest_secret: TEST_RELAY_DIGEST_SECRET });
+
+  const contentionProps = makeProperties(); let contentionClock = responseMs;
+  class ContendedDate extends Date { static now() { return contentionClock; } }
+  const contention = {
+    Date: ContendedDate, Utilities: makeUtilities(), PropertiesService: { getScriptProperties: () => contentionProps },
+    LockService: { getScriptLock: () => ({ waitLock: () => { throw new Error('synthetic lock contention'); }, releaseLock: () => {} }) },
+  };
+  vm.createContext(contention); vm.runInContext(source, contention, { filename: sourcePath });
+  assert.throws(() => contention.reviewAgingRelayRecords(), /contention/);
+  assert.deepEqual(contentionProps.getProperties(), { cabms_relay_digest_secret: TEST_RELAY_DIGEST_SECRET });
+});
+
+test('Legacy version-1 receipt is recognized until expiry and never parsed as version 2', () => {
+  const properties = makeProperties(); let fetches = 0;
+  const context = {
+    FormApp: { getActiveForm: () => ({ getId: () => 'legacy-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: () => { fetches++; return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-LEGACY' } }) }; } },
+    Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  const event = makeFormEvent('legacy-response');
+  const payload = { workspace_id: 'solarcell', customer_name: 'Synthetic Person', email: 'person@example.invalid', phone: '0412345678', service_requested: 'Synthetic service' };
+  const key = 'gform_solarcell_' + context.relayIdentityHash('legacy-form:legacy-response');
+  const legacyDigest = crypto.createHmac('sha256', TEST_RELAY_DIGEST_SECRET).update(JSON.stringify(payload)).digest('hex');
+  properties.setProperty(context.relayTombstoneKey(key), JSON.stringify({ submission_id: key, payload_digest: legacyDigest, status: 'confirmed_by_worker', receipt_id: 'ENQ-OLD', expires_at_ms: Date.now() + 60_000 }));
+  context.onFormSubmit(event);
+  assert.equal(fetches, 0);
+  assert.equal(JSON.parse(properties.getProperty(context.relayTombstoneKey(key))).v, undefined);
+});
+
+test('A verified manual receipt safely migrates an unchanged legacy pending record to v2', () => {
+  const properties = makeProperties();
+  const context = {
+    FormApp: { getActiveForm: () => ({ getId: () => 'legacy-pending-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: () => { throw new Error('synthetic ambiguous failure'); } }, Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  context.onFormSubmit(makeFormEvent('legacy-pending-response'));
+  const key = 'gform_solarcell_' + context.relayIdentityHash('legacy-pending-form:legacy-pending-response');
+  const pendingKey = context.relayPendingKey(key);
+  const record = JSON.parse(properties.getProperty(pendingKey));
+  delete record.digest_version; delete record.destination_digest;
+  record.payload_digest = crypto.createHmac('sha256', TEST_RELAY_DIGEST_SECRET).update(JSON.stringify(record.payload)).digest('hex');
+  properties.setProperty(pendingKey, JSON.stringify(record));
+  assert.equal(context.manuallyReconcileRelayReceipt('legacy-pending-form', 'legacy-pending-response', 'ENQ-LEGACY-MANUAL', 'I_CONFIRM_VERIFIED_RECEIPT'), true);
+  assert.equal(properties.getProperty(pendingKey), null);
+  const migrated = JSON.parse(properties.getProperty(context.relayTombstoneKey(key)));
+  assert.equal(migrated.v, 2);
+  assert.equal(migrated.d, context.relayPayloadDigest(key, record.payload));
 });
 
 test('Google Forms blank service reaches local WordPress review_required persistence', { skip: !process.env.CABMS_WP_TEST_E2E }, async () => {

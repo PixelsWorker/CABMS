@@ -67,3 +67,47 @@ test('MYOB settings and customer controls call the workspace-scoped Worker route
     dom.window.close();
   }
 });
+
+test('scope reauthorization status keeps an administrator reconnect action visible', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://cabms.test/' });
+  const keys = ['window', 'document', 'navigator', 'HTMLElement', 'IS_REACT_ACT_ENVIRONMENT'];
+  const saved = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) Object.defineProperty(globalThis, key, {
+    configurable: true, writable: true,
+    value: key === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[key],
+  });
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method: string }> = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    const method = init.method ?? 'GET';
+    calls.push({ url, method });
+    if (url.endsWith('/myob/status')) return Response.json({ configured: true,
+      connection_status: 'REAUTH_REQUIRED', writes_enabled: false });
+    if (url.endsWith('/myob/authorize')) return Response.json({ authorization_url:
+      'https://secure.myob.com/oauth2/account/authorize?scope=sme-company-file' });
+    throw new Error(`Unexpected MYOB reconnect request: ${method} ${url}`);
+  };
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async () => {
+      root.render(React.createElement(MyobSandboxSettings, { workspace: 'solarcell', token: async () => 'fixture-token' }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.match(dom.window.document.body.textContent ?? '', /Authorisation required/);
+    const reconnect = [...dom.window.document.querySelectorAll('button')]
+      .find(button => button.textContent?.trim() === 'Reconnect MYOB');
+    assert.ok(reconnect, 'reconnect remains available when required scopes changed');
+    assert.equal((reconnect as HTMLButtonElement).disabled, false);
+    assert.equal(calls[0].url, 'https://cabms.test/api/v1/workspaces/solarcell/myob/status');
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = originalFetch;
+    for (const key of keys) {
+      const descriptor = saved.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as any)[key];
+    }
+    dom.window.close();
+  }
+});

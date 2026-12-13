@@ -73,7 +73,8 @@ export function MyobSandboxSettings({ workspace, token }: { workspace: string; t
     {status && !status.configured && <p>Sandbox identity and callback configuration are required.</p>}
     {status && !status.writes_enabled && <p>Sandbox writes are disabled.</p>}
     {status?.configured && <button type="button" className="underline" disabled={busy} onClick={() => void authorize()}>
-      {status.connection_status === 'CONNECTED_SANDBOX' ? 'Reconnect MYOB' : 'Connect MYOB'}
+      {status.connection_status === 'CONNECTED_SANDBOX' || status.connection_status === 'REAUTH_REQUIRED'
+        ? 'Reconnect MYOB' : 'Connect MYOB'}
     </button>}
     {error && <p role="alert">{error}</p>}
   </section>;

@@ -109,13 +109,13 @@ export class MyobConnection {
     const row = await this.db.prepare(`SELECT company_guid, token_ciphertext,expires_at,sales_scope,status,refresh_deadline,revision
       FROM myob_sandbox_connections WHERE workspace_id=? AND company_guid=?`)
       .bind(this.settings.workspaceId, company).first<ConnectionRow>();
-    if (row && row.sales_scope !== Number(this.settings.enableSalesScope)) throw new MyobError('AUTHORIZATION_REQUIRED');
     return row;
   }
 
   async status() {
     const row = await this.connection();
     if (!row) return 'DISCONNECTED';
+    if (row.sales_scope !== Number(this.settings.enableSalesScope)) return 'REAUTH_REQUIRED';
     if (row.status === 'REAUTH_REQUIRED' || row.status === 'REFRESHING' && Number(row.refresh_deadline) <= this.now()) {
       return 'REAUTH_REQUIRED';
     }
@@ -125,7 +125,13 @@ export class MyobConnection {
   async accessToken(): Promise<string> {
     const row = await this.connection();
     const { workspaceId } = this.settings;
-    if (!row || !row.token_ciphertext) {
+    if (!row) {
+      throw new MyobError('DISCONNECTED');
+    }
+    if (row.sales_scope !== Number(this.settings.enableSalesScope)) {
+      throw new MyobError('AUTHORIZATION_REQUIRED');
+    }
+    if (!row.token_ciphertext) {
       throw new MyobError(row?.status === 'REAUTH_REQUIRED' ? 'AUTHORIZATION_REQUIRED' : 'DISCONNECTED');
     }
     if (row.status === 'REAUTH_REQUIRED') throw new MyobError('AUTHORIZATION_REQUIRED');

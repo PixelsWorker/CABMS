@@ -2,7 +2,7 @@ import type { Env } from '../../types.ts';
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
 import { createDraft, InvoiceProblem, invoiceRow, type InvoiceDependencies } from '../../modules/accounting/invoices/repository.ts';
 import { invoiceResponse, issueInvoice, refreshInvoice } from '../../modules/accounting/invoices/operations.ts';
-import { invoiceRecoveryReason, recoverRejectedInvoice } from '../../modules/accounting/invoices/recovery.ts';
+import { canRebuildStaleDraft, invoiceRecoveryReason, rebuildStaleDraft, recoverRejectedInvoice } from '../../modules/accounting/invoices/recovery.ts';
 
 const browseRoles = new Set(['office_staff', 'owner_admin', 'super_admin']);
 const mutationRoles = new Set(['owner_admin', 'super_admin']);
@@ -30,7 +30,9 @@ export async function handleInvoices(request: Request, env: Env, workspace: stri
     const who = {userId: actor.userId, providerSubjectId: actor.providerSubjectId, role: member.role};
     const now = dependencies.now?.() ?? new Date();
     const existing = await invoiceRow(env.DB, workspace, jobId);
-    if (request.method === 'GET') return reply({invoice: existing ? invoiceResponse(existing, now) : null});
+    const view = async (row: NonNullable<typeof existing>) => invoiceResponse(row, now,
+      mutationRoles.has(member.role) && await canRebuildStaleDraft(env.DB, row));
+    if (request.method === 'GET') return reply({invoice: existing ? await view(existing) : null});
 
     const command = new URL(request.url).searchParams.get('action');
     if (command === 'recover') {
@@ -38,7 +40,14 @@ export async function handleInvoices(request: Request, env: Env, workspace: stri
       if (request.headers.get('If-Match') !== '"' + existing.version + '"') return problem('INVOICE_VERSION_CHANGED', 412);
       const reason = await invoiceRecoveryReason(request);
       const saved = await recoverRejectedInvoice(env.DB, existing, who, dependencies, reason, now);
-      return reply({invoice: invoiceResponse(saved, dependencies.now?.() ?? new Date())});
+      return reply({invoice: await view(saved)});
+    }
+    if (command === 'rebuild') {
+      if (!existing) return problem('INVOICE_DRAFT_REQUIRED', 409);
+      if (request.headers.get('If-Match') !== '"' + existing.version + '"') return problem('INVOICE_VERSION_CHANGED', 412);
+      const reason = await invoiceRecoveryReason(request);
+      const saved = await rebuildStaleDraft(env.DB, existing, who, dependencies, reason, now);
+      return reply({invoice: await view(saved)});
     }
     if (request.body) {
       const reader = request.body.getReader();
@@ -49,14 +58,14 @@ export async function handleInvoices(request: Request, env: Env, workspace: stri
     }
     if (command === 'draft') {
       const row = await createDraft(env.DB, workspace, jobId, who, dependencies, now);
-      return reply({invoice: invoiceResponse(row, now)});
+      return reply({invoice: await view(row)});
     }
     if (command !== 'issue' && command !== 'refresh') return problem('INVOICE_ACTION_INVALID', 400);
     if (!existing) return problem('INVOICE_DRAFT_REQUIRED', 409);
     if (request.headers.get('If-Match') !== '"' + existing.version + '"') return problem('INVOICE_VERSION_CHANGED', 412);
     const saved = command === 'issue' ? await issueInvoice(env.DB, existing, who, dependencies, now) :
       await refreshInvoice(env.DB, existing, who, dependencies, now);
-    return reply({invoice: invoiceResponse(saved, dependencies.now?.() ?? new Date())});
+    return reply({invoice: await view(saved)});
   } catch (error) {
     if (error instanceof InvoiceProblem) return problem(error.code, error.status);
     // No credentials, provider response bodies or input values leave the Worker.

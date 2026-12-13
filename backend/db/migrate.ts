@@ -37,6 +37,7 @@ export const G01_MIGRATION_MANIFEST = [
   ['0029_persistent_invoice_workflow.sql', '70d032b8bcb053379daa286de1a8b3d5a721511c659773a0744a3f9a2716b96d'],
   ['0030_quotation_line_item_immutability.sql', 'c6a57ae9253ee2b4cf6fa14ba3cce623c3b342c5c31835059d69d9e23fdb455a'],
   ['0031_evidence_capacity_and_quotation_state.sql', 'e6cbeb9f802aa0223056db4f99080631034152291c1eb59822d802f3cd2534cc'],
+  ['0032_accounting_invoice_draft_rebuild.sql', '1f9b3906a94a508e188e507b22ea3aa1674b1cf45722b2c3a8d98e96131ab65e'],
 ] as const;
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../migrations');

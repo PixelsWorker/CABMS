@@ -17,22 +17,25 @@ function InvoicePanel({workspaceId, jobId, api, canManage, offline}: {workspaceI
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [recoveryReason, setRecoveryReason] = useState('');
+  const [rebuildReason, setRebuildReason] = useState('');
   const revision = useRef(0);
   const running = useRef(false);
   const apiRef = useRef(api);
   apiRef.current = api;
 
-  function load(action?: 'draft' | 'issue' | 'refresh' | 'recover', clearError = true) {
+  function load(action?: 'draft' | 'issue' | 'refresh' | 'recover' | 'rebuild', clearError = true) {
     if (running.current || (action && offline)) return;
     const sequence = ++revision.current;
     running.current = true;
     setBusy(true);
     if (clearError) setError('');
-    void apiRef.current(workspaceId, jobId, action, action && action !== 'draft' ? invoice?.version : undefined, recoveryReason)
+    const reason = action === 'rebuild' ? rebuildReason : recoveryReason;
+    void apiRef.current(workspaceId, jobId, action, action && action !== 'draft' ? invoice?.version : undefined, reason)
       .then(result => {
         if (sequence !== revision.current) return;
         setInvoice(result);
         if (action === 'recover') setRecoveryReason('');
+        if (action === 'rebuild') setRebuildReason('');
       })
       .catch(problem => { if (sequence === revision.current) setError(problem instanceof Error ? problem.message : invoiceProblemLabel('UNKNOWN')); })
       .finally(() => { if (sequence === revision.current) {running.current = false; setBusy(false);} });
@@ -80,7 +83,16 @@ function InvoicePanel({workspaceId, jobId, api, canManage, offline}: {workspaceI
         <button type="button" disabled={busy || offline || Boolean(error) || !recoveryReason.trim()}
           onClick={() => load('recover')}>Prepare corrected invoice draft</button>
       </div>}
-      {canManage && invoice.status === 'DRAFT' && <button type="button" disabled={busy || offline || Boolean(error)} onClick={() => load('issue')}>Create MYOB invoice</button>}
+      {canManage && invoice.status === 'DRAFT' && invoice.can_rebuild && <div>
+        <p>Approved pricing or accounting settings changed. Rebuild the saved draft to refresh its financial revision. This does not submit an invoice to MYOB.</p>
+        <label>Reason for rebuilding this invoice draft
+          <textarea value={rebuildReason} maxLength={500} disabled={busy || offline}
+            onChange={event => setRebuildReason(event.target.value)} />
+        </label>
+        <button type="button" disabled={busy || offline || Boolean(error) || !rebuildReason.trim()}
+          onClick={() => load('rebuild')}>Rebuild invoice draft</button>
+      </div>}
+      {canManage && invoice.status === 'DRAFT' && !invoice.can_rebuild && <button type="button" disabled={busy || offline || Boolean(error)} onClick={() => load('issue')}>Create MYOB invoice</button>}
       {canManage && (invoice.can_reconcile || invoice.status === 'ISSUED') && <button type="button" disabled={busy || offline || Boolean(error)} onClick={() => load('refresh')}>
         {invoice.status === 'ISSUED' ? 'Refresh payment status' : 'Check MYOB for invoice'}
       </button>}

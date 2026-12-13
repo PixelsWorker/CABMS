@@ -15,13 +15,13 @@ function storedReceipt(row: InvoiceRow): InvoiceReceiptSnapshot | null {
   return row.provider_receipt_json === null ? null : JSON.parse(row.provider_receipt_json) as InvoiceReceiptSnapshot;
 }
 
-export function invoiceResponse(row: InvoiceRow, now: Date) {
+export function invoiceResponse(row: InvoiceRow, now: Date, canRebuild = false) {
   const snapshot = JSON.parse(row.snapshot_json) as Snapshot;
   const receipt = storedReceipt(row);
   return {
     id: row.id, job_id: row.job_id, quote_id: row.quote_id, status: row.status, version: row.version,
     reference: row.reference, provider_mode: row.provider_mode, issue_date: snapshot.issueDate, due_date: receipt?.dueDate ?? snapshot.dueDate,
-    financial_revision: row.financial_revision, can_recover: hasInvoiceRejectionProof(row),
+    financial_revision: row.financial_revision, can_recover: hasInvoiceRejectionProof(row), can_rebuild: canRebuild,
     currency: snapshot.currency, subtotal_cents: snapshot.subtotalMinor, gst_cents: snapshot.taxMinor, total_cents: snapshot.totalMinor,
     issuer_name: snapshot.issuerName, issuer_abn: snapshot.issuerAbn, customer_name: snapshot.customerName,
     lines: snapshot.lines.map(line => ({description: line.description, quantity: line.quantity, unit_amount_cents: line.unitAmountMinor,

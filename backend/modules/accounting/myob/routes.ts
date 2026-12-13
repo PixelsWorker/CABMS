@@ -133,10 +133,14 @@ export async function handleMyobSandbox(
       return reply({ reference });
     }
     const operations = new MyobCustomerOperations(env.DB, connection);
-    if (route === 'customer-status') return reply({
-      operation: await operations.status(workspace, customerId),
-      enabled: connection.settings.allowSandboxWrites && connection.settings.approvedCustomerIds.has(customerId) && await connection.status() !== 'DISCONNECTED',
-    });
+    if (route === 'customer-status') {
+      const connectionStatus = await connection.status();
+      return reply({
+        operation: await operations.status(workspace, customerId),
+        enabled: connection.settings.allowSandboxWrites && connection.settings.approvedCustomerIds.has(customerId) &&
+          (connectionStatus === 'CONNECTED_SANDBOX' || connectionStatus === 'EXPIRED'),
+      });
+    }
     if (route === 'customer-reconcile') return reply({ operation: await operations.reconcile(auth, workspace, customerId) });
     if (route === 'customer-sync') {
       const body = await readObject(request);

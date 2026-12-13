@@ -19,8 +19,9 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
   const migrations = join(dir, 'migrations');
   mkdirSync(migrations);
   const invoiceMigrationName = '0029_persistent_invoice_workflow.sql';
+  const rebuildMigrationName = '0032_accounting_invoice_draft_rebuild.sql';
   const verified = loadVerifiedMigrations();
-  for (const migration of verified) if (migration.name !== invoiceMigrationName)
+  for (const migration of verified) if (migration.name !== invoiceMigrationName && migration.name !== rebuildMigrationName)
     writeFileSync(join(migrations, migration.name), migration.bytes);
   const pendingMigration = process.env.CABMS_TEST_INVOICE_MIGRATION;
   const myobMigration = process.env.CABMS_MYOB_PROPOSED_MIGRATION;
@@ -83,6 +84,9 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
       if (!invoiceMigration) throw new Error('Supply CABMS_TEST_INVOICE_MIGRATION pointing to the exact 0029 proposal');
       writeFileSync(join(migrations, invoiceMigrationName),invoiceMigration.bytes);
     }
+    const rebuildMigration = verified.find(migration => migration.name === rebuildMigrationName);
+    if (!rebuildMigration) throw new Error('The approved 0032 rebuild migration is absent from the verified inventory');
+    writeFileSync(join(migrations, rebuildMigrationName),rebuildMigration.bytes);
     await worker.applyD1Migrations('DB');
     await db.prepare(`INSERT INTO accounting_job_billing_events
       (workspace_id,job_id,version,customer_id,actor_id,reason,occurred_at)
@@ -131,9 +135,19 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
     ]);
     const quoted = await solar('invoice-test-quote','draft');
     assert.equal(quoted.status, 200, JSON.stringify(quoted.body));
-    const quoteDraft = quoted.body.invoice;
+    let quoteDraft = quoted.body.invoice;
     assert.equal(quoteDraft.total_cents, 1378);
     assert.equal(quoteDraft.quote_id, 'invoice-fixture-quote');
+    await db.prepare("UPDATE accounting_invoice_policy SET version=version+1 WHERE workspace_id='solarcell'").run();
+    assert.equal((await solar('invoice-test-quote')).body.invoice.can_rebuild, true);
+    const rebuiltQuote = await solar('invoice-test-quote','rebuild',quoteDraft.version,'{"reason":"Synthetic accepted-quote policy rebuild"}');
+    assert.equal(rebuiltQuote.status, 200, JSON.stringify(rebuiltQuote.body));
+    assert.equal(rebuiltQuote.body.invoice.id, quoteDraft.id);
+    assert.equal(rebuiltQuote.body.invoice.reference, quoteDraft.reference);
+    assert.equal(rebuiltQuote.body.invoice.quote_id, 'invoice-fixture-quote');
+    assert.equal(rebuiltQuote.body.invoice.total_cents, 1378);
+    assert.equal(rebuiltQuote.body.invoice.can_rebuild, false);
+    quoteDraft = rebuiltQuote.body.invoice;
     const uncertain = (await solar('invoice-test-quote','issue',quoteDraft.version)).body.invoice;
     assert.equal(uncertain.status,'UNCERTAIN');
     assert.equal(uncertain.can_reconcile,true);
@@ -147,7 +161,7 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
     assert.equal(reconciled.status,'ISSUED');
     assert.equal(reconciled.total_cents,1378);
     assert.equal(await db.prepare('SELECT count(*) AS n FROM invoice_test_receipts').first('n'), 2);
-    assert.equal(await db.prepare('SELECT count(*) AS n FROM accounting_invoice_events WHERE invoice_id=?').bind(uncertain.id).first('n'), 5);
+    assert.equal(await db.prepare('SELECT count(*) AS n FROM accounting_invoice_events WHERE invoice_id=?').bind(uncertain.id).first('n'), 6);
     assert.equal((await db.prepare('PRAGMA foreign_key_check').all()).results.length, 0);
 
     const {chromium} = createRequire(join(tmpdir(), 'cabms-browser-tools', 'entry.js'))('playwright-core');
@@ -206,6 +220,26 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
     const refusedStalePolicy = await solar('invoice-test-stale-policy', 'issue', stalePolicy.body.invoice.version);
     assert.equal(refusedStalePolicy.status, 409);
     assert.equal(refusedStalePolicy.body.code, 'INVOICE_POLICY_OR_ACCESS_CHANGED');
+    const stalePolicyView = await solar('invoice-test-stale-policy');
+    assert.equal(stalePolicyView.body.invoice.can_rebuild, true);
+    const stalePolicyVersion = stalePolicyView.body.invoice.version;
+    const deniedStalePolicyRebuild = await call('solarcell','invoice-test-stale-policy',office,'rebuild',stalePolicyVersion,'{"reason":"Synthetic policy rebuild"}');
+    assert.equal(deniedStalePolicyRebuild.status, 403);
+    const rebuildReplies = await Promise.all(Array.from({length: 2}, () =>
+      solar('invoice-test-stale-policy','rebuild',stalePolicyVersion,'{"reason":"Synthetic policy rebuild"}')));
+    assert.deepEqual(rebuildReplies.map(result => result.status).sort(), [200,412]);
+    const rebuiltPolicyDraft = (await solar('invoice-test-stale-policy')).body.invoice;
+    assert.equal(rebuiltPolicyDraft.status, 'DRAFT');
+    assert.equal(rebuiltPolicyDraft.id, stalePolicy.body.invoice.id);
+    assert.equal(rebuiltPolicyDraft.reference, stalePolicy.body.invoice.reference);
+    assert.equal(rebuiltPolicyDraft.financial_revision, stalePolicy.body.invoice.financial_revision + 1);
+    assert.equal(rebuiltPolicyDraft.can_rebuild, false);
+    const policyRevisions = await db.prepare(`SELECT revision,configuration_version,recovery_reason
+      FROM accounting_invoice_revisions WHERE invoice_id=? ORDER BY revision`).bind(rebuiltPolicyDraft.id)
+      .all<{revision:number;configuration_version:number;recovery_reason:string|null}>();
+    assert.deepEqual(policyRevisions.results.map(row=>row.revision), [1,2]);
+    assert.deepEqual(policyRevisions.results.map(row=>row.configuration_version), [2,3]);
+    assert.deepEqual(policyRevisions.results.map(row=>row.recovery_reason), [null,'Synthetic policy rebuild']);
 
     await job('invoice-test-interrupted');
     const interrupted = await solar('invoice-test-interrupted', 'draft');
@@ -229,6 +263,18 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
     assert.equal(await db.prepare("SELECT outcome FROM accounting_invoice_attempt_outcomes WHERE invoice_id=?")
       .bind(unsent.id).first('outcome'), 'NOT_DISPATCHED');
     assert.equal(await db.prepare("SELECT count(*) AS n FROM invoice_test_receipts").first('n'), 3);
+    await db.prepare("UPDATE accounting_direct_prices SET version=version+1,unit_cents=52000,description='Fixture rebuilt after local non-dispatch' WHERE workspace_id='solarcell'").run();
+    const staleUnsent = await solar('invoice-test-not-dispatched');
+    assert.equal(staleUnsent.body.invoice.can_rebuild, true);
+    const rebuiltUnsent = await solar('invoice-test-not-dispatched','rebuild',staleUnsent.body.invoice.version,'{"reason":"Synthetic local non-dispatch rebuild"}');
+    assert.equal(rebuiltUnsent.status, 200, JSON.stringify(rebuiltUnsent.body));
+    assert.equal(rebuiltUnsent.body.invoice.id, unsent.id);
+    assert.equal(rebuiltUnsent.body.invoice.reference, unsent.reference);
+    assert.equal(rebuiltUnsent.body.invoice.total_cents, 52000);
+    assert.equal(rebuiltUnsent.body.invoice.financial_revision, unsent.financial_revision + 1);
+    assert.equal(rebuiltUnsent.body.invoice.can_rebuild, false);
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM accounting_invoice_attempt_outcomes WHERE invoice_id=? AND outcome='NOT_DISPATCHED' AND proof='LOCAL_NO_REQUEST' AND issue_code IS NOT NULL")
+      .bind(unsent.id).first('n'), 1);
 
     await job('invoice-test-definitive-reject');
     await db.prepare("UPDATE accounting_direct_prices SET version=version+1,description='Fixture provider rejected' WHERE workspace_id='solarcell'").run();
@@ -260,7 +306,7 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
     assert.equal(revised.financial_revision, prior.financial_revision+1);
     const revisions = await db.prepare(`SELECT revision,json_extract(snapshot_json,'$.totalMinor') AS total,recovery_reason
       FROM accounting_invoice_revisions WHERE invoice_id=? ORDER BY revision`).bind(prior.id).all<{total:number; recovery_reason:string|null}>();
-    assert.deepEqual(revisions.results.map(row=>row.total), [36950,119900]);
+    assert.deepEqual(revisions.results.map(row=>row.total), [52000,119900]);
     assert.deepEqual(revisions.results.map(row=>row.recovery_reason), [null,'Corrected approved direct price and details']);
     const submitted = await solar('invoice-test-definitive-reject','issue',revised.version);
     assert.equal(submitted.body.invoice.status,'ISSUED');
@@ -273,6 +319,22 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
       SELECT * FROM accounting_invoice_revisions WHERE invoice_id=?`).bind(prior.id).run(), /INVOICE_HISTORY_IMMUTABLE/);
     assert.equal(await db.prepare("SELECT count(*) AS n FROM invoice_test_receipts").first('n'), 4);
     assert.equal((await db.prepare('PRAGMA foreign_key_check').all()).results.length, 0);
+
+    await job('invoice-test-rejected-history-rebuild');
+    await db.prepare("UPDATE accounting_direct_prices SET version=version+1,description='Fixture provider rejected' WHERE workspace_id='solarcell'").run();
+    const rejectedHistoryDraft = (await solar('invoice-test-rejected-history-rebuild','draft')).body.invoice;
+    const rejectedHistory = (await solar('invoice-test-rejected-history-rebuild','issue',rejectedHistoryDraft.version)).body.invoice;
+    assert.equal(rejectedHistory.status, 'REJECTED');
+    const rejectedHistoryRecovered = await solar('invoice-test-rejected-history-rebuild','recover',rejectedHistory.version,'{"reason":"Preserve existing rejected recovery"}');
+    assert.equal(rejectedHistoryRecovered.status, 200);
+    assert.equal(rejectedHistoryRecovered.body.invoice.status, 'DRAFT');
+    await db.prepare("UPDATE accounting_direct_prices SET version=version+1,unit_cents=121000,description='Fixture price changed after recovery' WHERE workspace_id='solarcell'").run();
+    const recoveredView = await solar('invoice-test-rejected-history-rebuild');
+    assert.equal(recoveredView.body.invoice.can_rebuild, false);
+    const rebuildRejectedHistory = await solar('invoice-test-rejected-history-rebuild','rebuild',recoveredView.body.invoice.version,'{"reason":"Must not rebuild rejected history"}');
+    assert.equal(rebuildRejectedHistory.status, 409);
+    assert.equal((await solar('invoice-test-rejected-history-rebuild')).body.invoice.financial_revision,
+      rejectedHistoryRecovered.body.invoice.financial_revision);
   } finally {
     await harness.close();
     rmSync(dir, {recursive:true,force:true});
@@ -285,7 +347,7 @@ test('failed payment lookup leaves the last confirmed invoice receipt unchanged'
   mkdirSync(migrations);
   const invoiceMigrationName = '0029_persistent_invoice_workflow.sql';
   const verified = loadVerifiedMigrations();
-  for (const migration of verified) if (migration.name !== invoiceMigrationName)
+  for (const migration of verified) if (migration.name !== invoiceMigrationName && migration.name !== '0032_accounting_invoice_draft_rebuild.sql')
     writeFileSync(join(migrations, migration.name), migration.bytes);
 
   const firebase = await createFirebaseFixture();

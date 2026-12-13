@@ -1,0 +1,300 @@
+<?php
+/**
+ * Real WordPress/MySQL regression for review correction SQL formats.
+ *
+ * Run from the workspace with the approved disposable WordPress container:
+ *   Get-Content -Raw integrations/wordpress/tests/wp-mysql-review-correction.test.php |
+ *     docker exec -i cabms-wp-test-wordpress php -
+ *
+ * Uses one uniquely keyed synthetic row and removes that row and its audit
+ * record in finally. No Worker request or external provider call is made.
+ */
+
+require '/var/www/html/wp-load.php';
+require_once '/var/www/html/wp-content/plugins/cabms-lead-relay/includes/class-cabms-lead-db.php';
+require_once '/var/www/html/wp-content/plugins/cabms-lead-relay/includes/class-cabms-lead-admin.php';
+require_once '/var/www/html/wp-content/plugins/cabms-lead-relay/includes/class-cabms-lead-dispatcher.php';
+
+function mysql_check($condition, $message) {
+    if (!$condition) {
+        fwrite(STDERR, "FAIL: {$message}\n");
+        throw new RuntimeException($message);
+    }
+    echo "PASS: {$message}\n";
+}
+
+global $wpdb;
+$original_site_options = get_option('cabms_lead_relay_settings', false);
+$original_user_id = get_current_user_id();
+$submission_id = 0;
+$correction_id = 0;
+$extra_ids = array();
+$submission_table = CABMS_Lead_DB::get_table_name();
+$audit_table = CABMS_Lead_DB::get_correction_table_name();
+$idempotency_key = 'pr43_mysql_review_' . bin2hex(random_bytes(12));
+$original_payload = array(
+    'workspace_id' => 'smart_home',
+    'customer_name' => 'Synthetic Review Contact',
+    'email' => 'review@example.invalid',
+    'phone' => '123',
+    'service_requested' => 'Home security',
+);
+$original_json = wp_json_encode($original_payload);
+$corrected_payload = $original_payload;
+$corrected_payload['phone'] = '0412345678';
+$corrected_json = wp_json_encode($corrected_payload);
+
+try {
+    mysql_check(CABMS_Lead_DB::ensure_schema(), 'WordPress plugin schema is available in MySQL');
+    $submission_id = CABMS_Lead_DB::insert_submission(
+        $original_payload,
+        $idempotency_key,
+        $original_json,
+        'review_required',
+        'Synthetic review correction SQL regression.'
+    );
+    mysql_check(is_int($submission_id) && $submission_id > 0, 'Synthetic review row is stored in MySQL');
+    $previous_suppression = $wpdb->suppress_errors(true);
+    $duplicate_insert = CABMS_Lead_DB::insert_submission($original_payload, $idempotency_key, $original_json, 'review_required', 'Duplicate replay');
+    mysql_check($duplicate_insert === false, 'MySQL idempotency unique key rejects a duplicate insert');
+    $duplicate_winner = CABMS_Lead_DB::get_by_idempotency_key($idempotency_key);
+    mysql_check($duplicate_winner && (int) $duplicate_winner->id === $submission_id && $duplicate_winner->raw_payload === $original_json, 'Duplicate lookup recovers the original durable row and payload');
+    $conflicting_payload = $original_payload;
+    $conflicting_payload['customer_name'] = 'Conflicting Synthetic Contact';
+    mysql_check(CABMS_Lead_DB::insert_submission($conflicting_payload, $idempotency_key, wp_json_encode($conflicting_payload), 'review_required') === false, 'Same key with changed payload cannot overwrite the durable row');
+    $wpdb->suppress_errors($previous_suppression);
+    $no_correction = CABMS_Lead_DB::get_latest_correction_result($submission_id);
+    mysql_check($no_correction['status'] === 'none' && $no_correction['correction'] === null, 'Successful empty audit lookup is classified as no correction');
+
+    $reservation_sql = '';
+    $query_filter = function ($query) use (&$reservation_sql, $submission_table) {
+        if (stripos($query, 'UPDATE') === 0
+            && strpos($query, $submission_table) !== false
+            && strpos($query, "SET `sync_status` = 'correction_in_progress'") !== false) {
+            $reservation_sql = $query;
+        }
+        return $query;
+    };
+    add_filter('query', $query_filter, 10, 1);
+    $correction_id = CABMS_Lead_DB::append_review_correction(
+        $submission_id,
+        1,
+        wp_json_encode(array('phone')),
+        hash('sha256', $original_json),
+        $corrected_json,
+        hash('sha256', $corrected_json),
+        'smart_home'
+    );
+    remove_filter('query', $query_filter, 10);
+    mysql_check(is_int($correction_id) && $correction_id > 0, 'Correction reservation, audit insert, and activation succeed');
+    mysql_check(strpos($reservation_sql, "AND `workspace_id` = 'smart_home'") !== false, 'MySQL reservation compares workspace_id as text, not a numeric coercion');
+    mysql_check(strpos($reservation_sql, 'AND `raw_payload` =') !== false, 'MySQL reservation includes the original raw payload guard');
+
+    $row = CABMS_Lead_DB::get_by_id($submission_id);
+    mysql_check($row && $row->sync_status === 'pending', 'Corrected row becomes pending for first dispatch');
+    mysql_check($row && $row->workspace_id === 'smart_home', 'Workspace text comparison preserves the authorized workspace');
+    mysql_check($row && $row->raw_payload === $original_json, 'Original submitted payload remains immutable');
+
+    $audit = $wpdb->get_row($wpdb->prepare("SELECT * FROM $audit_table WHERE id = %d", $correction_id));
+    mysql_check($audit && (int) $audit->submission_id === $submission_id, 'Append-only audit record is linked to the submission');
+    mysql_check($audit && hash_equals(hash('sha256', $original_json), $audit->original_payload_sha256), 'Audit records the original payload hash');
+    mysql_check($audit && hash_equals(hash('sha256', $corrected_json), $audit->corrected_payload_sha256), 'Audit records the corrected payload hash');
+    mysql_check($audit && $audit->corrected_payload === $corrected_json, 'Audit retains the exact corrected dispatch snapshot');
+    $latest_correction = CABMS_Lead_DB::get_latest_correction_result($submission_id);
+    mysql_check($latest_correction['status'] === 'found' && $latest_correction['correction']->corrected_payload === $corrected_json, 'Existing correction snapshot is classified as found');
+
+    update_option('cabms_lead_relay_settings', array('workspace_id' => 'solarcell'));
+    wp_set_current_user(1);
+    $review_fixture = (object) array('id' => 987654, 'workspace_id' => '', 'raw_payload' => $original_json);
+    $render_form = new ReflectionMethod('CABMS_Lead_Admin', 'render_review_correction_form');
+    $render_form->setAccessible(true);
+    ob_start();
+    $render_form->invoke(null, $review_fixture);
+    $correction_form_html = ob_get_clean();
+    mysql_check(strpos($correction_form_html, 'name="expected_workspace_id" value="solarcell"') !== false, 'Correction form records the displayed workspace consent');
+    mysql_check(strpos($correction_form_html, 'name="cabms_review_nonce"') !== false, 'Correction form retains its nonce-protected admin action');
+
+    $fail_correction_read = function ($query) use ($audit_table) {
+        return stripos($query, 'SELECT') === 0 && strpos($query, $audit_table) !== false
+            ? 'SELECT * FROM cabms_pr43_intentionally_missing_corrections WHERE submission_id = 0'
+            : $query;
+    };
+    $previous_suppression = $wpdb->suppress_errors(true);
+    add_filter('query', $fail_correction_read, 10, 1);
+    $correction_read_failure = CABMS_Lead_DB::get_latest_correction_result($submission_id);
+    remove_filter('query', $fail_correction_read, 10);
+    $wpdb->suppress_errors($previous_suppression);
+    mysql_check($correction_read_failure['status'] === 'error' && $correction_read_failure['correction'] === null, 'Audit query failure is distinguished from a successful empty read');
+
+    $repeat = CABMS_Lead_DB::append_review_correction(
+        $submission_id,
+        1,
+        wp_json_encode(array('phone')),
+        hash('sha256', $original_json),
+        $corrected_json,
+        hash('sha256', $corrected_json),
+        'smart_home'
+    );
+    mysql_check($repeat === false, 'A corrected row cannot be corrected or queued a second time');
+
+    $rollback_payload = $original_payload;
+    $rollback_payload['customer_name'] = 'Synthetic Rollback Contact';
+    $rollback_json = wp_json_encode($rollback_payload);
+    $rollback_id = CABMS_Lead_DB::insert_submission(
+        $rollback_payload,
+        'pr43_mysql_rollback_' . bin2hex(random_bytes(12)),
+        $rollback_json,
+        'review_required',
+        'Synthetic correction rollback regression.'
+    );
+    if (is_int($rollback_id) && $rollback_id > 0) $extra_ids[] = $rollback_id;
+    mysql_check(is_int($rollback_id) && $rollback_id > 0, 'Rollback fixture is stored');
+    $reject_audit_insert = function ($query) use ($audit_table) {
+        return stripos($query, 'INSERT INTO') === 0 && strpos($query, $audit_table) !== false
+            ? 'INSERT INTO cabms_pr43_intentionally_missing (id) VALUES (1)'
+            : $query;
+    };
+    $previous_suppression = $wpdb->suppress_errors(true);
+    add_filter('query', $reject_audit_insert, 10, 1);
+    $rollback_result = CABMS_Lead_DB::append_review_correction(
+        $rollback_id,
+        1,
+        wp_json_encode(array('phone')),
+        hash('sha256', $rollback_json),
+        $corrected_json,
+        hash('sha256', $corrected_json),
+        'smart_home'
+    );
+    remove_filter('query', $reject_audit_insert, 10);
+    $wpdb->suppress_errors($previous_suppression);
+    mysql_check($rollback_result === false, 'Failed audit persistence rejects the correction');
+    mysql_check(CABMS_Lead_DB::get_by_id($rollback_id)->sync_status === 'review_required', 'Audit failure rolls back the correction reservation');
+    mysql_check((int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $audit_table WHERE submission_id = %d", $rollback_id)) === 0, 'Failed correction leaves no partial audit event');
+
+    $blocked_payload = array('workspace_id' => '', 'customer_name' => 'Synthetic Blocked Contact', 'email' => 'blocked@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Security');
+    $blocked_json = wp_json_encode($blocked_payload);
+    $atomic_blocked_id = CABMS_Lead_DB::insert_submission($blocked_payload, 'pr43_mysql_atomic_blocked_' . bin2hex(random_bytes(12)), $blocked_json, 'configuration_blocked', 'Synthetic missing workspace configuration.');
+    if (is_int($atomic_blocked_id) && $atomic_blocked_id > 0) $extra_ids[] = $atomic_blocked_id;
+    mysql_check(is_int($atomic_blocked_id) && $atomic_blocked_id > 0, 'Configuration-blocked state can be stored with the original enquiry insert');
+    mysql_check(CABMS_Lead_DB::get_by_id($atomic_blocked_id)->sync_status === 'configuration_blocked', 'Atomic blocked insert is visible without a follow-up status update');
+
+    update_option('cabms_lead_relay_settings', array('workspace_id' => '', 'enable_relay' => false, 'enable_email_backup' => false));
+    $blocked_process_result = CABMS_Lead_Dispatcher::process_lead(array(
+        'customer_name' => 'Synthetic Misconfigured Contact', 'email' => 'misconfigured@example.invalid',
+        'phone' => '0412345678', 'service_requested' => 'Security',
+        'idempotency_key' => 'pr43_mysql_process_blocked_' . bin2hex(random_bytes(8)),
+    ), 'synthetic_test', 'Atomic configuration-blocked insert', 'https://example.invalid/form');
+    $process_blocked_row = CABMS_Lead_DB::get_by_id($blocked_process_result['submission_id']);
+    $extra_ids[] = (int) $blocked_process_result['submission_id'];
+    mysql_check(!empty($blocked_process_result['local_saved']) && $process_blocked_row->sync_status === 'configuration_blocked', 'Misconfigured submission is persisted blocked in its first insert');
+    mysql_check(($blocked_process_result['delivery_status'] ?? '') === 'configuration_blocked', 'Misconfigured response reports the durable blocked state');
+
+    update_option('cabms_lead_relay_settings', array(
+        'workspace_id' => 'solarcell', 'enable_relay' => true, 'enable_email_backup' => false,
+        'intake_token_solarcell' => 'synthetic-only-test-token',
+        'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
+    ));
+    $read_failure_payload = array('workspace_id' => 'solarcell', 'customer_name' => 'Synthetic Audit Read Failure', 'email' => 'audit@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Security');
+    $read_failure_id = CABMS_Lead_DB::insert_submission($read_failure_payload, 'pr43_mysql_audit_read_' . bin2hex(random_bytes(8)), wp_json_encode($read_failure_payload));
+    if (is_int($read_failure_id) && $read_failure_id > 0) $extra_ids[] = $read_failure_id;
+    mysql_check(is_int($read_failure_id) && $read_failure_id > 0, 'Audit-read failure fixture is stored');
+    $pre_http_calls = 0;
+    $deny_remote = function ($pre, $args, $url) use (&$pre_http_calls) {
+        $pre_http_calls++;
+        return new WP_Error('unexpected_network', 'Network request must not be sent by the audit-read failure test.');
+    };
+    $allow_disposable_destination = function ($hosts) {
+        $hosts = is_array($hosts) ? $hosts : array();
+        $hosts[] = 'cabms.pixelsworker.workers.dev';
+        return array_values(array_unique($hosts));
+    };
+    $fail_correction_read = function ($query) use ($audit_table) {
+        return stripos($query, 'SELECT') === 0 && strpos($query, $audit_table) !== false
+            ? 'SELECT * FROM cabms_pr43_intentionally_missing_corrections WHERE submission_id = 0'
+            : $query;
+    };
+    $previous_suppression = $wpdb->suppress_errors(true);
+    add_filter('pre_http_request', $deny_remote, 10, 3);
+    add_filter('cabms_lead_relay_allowed_api_hosts', $allow_disposable_destination);
+    add_filter('query', $fail_correction_read, 10, 1);
+    $read_failure_retry = CABMS_Lead_Dispatcher::retry_submission($read_failure_id);
+    remove_filter('query', $fail_correction_read, 10);
+    remove_filter('cabms_lead_relay_allowed_api_hosts', $allow_disposable_destination);
+    remove_filter('pre_http_request', $deny_remote, 10);
+    $wpdb->suppress_errors($previous_suppression);
+    $read_failure_row = CABMS_Lead_DB::get_by_id($read_failure_id);
+    mysql_check(empty($read_failure_retry['success']) && empty($read_failure_retry['request_sent']), 'Correction read failure stops before a Worker request');
+    mysql_check($read_failure_retry['error'] === 'Correction audit could not be read. No Worker request was sent; inspect the database and retry after recovery.', 'Correction read failure has a distinct actionable result');
+    mysql_check(!empty($read_failure_retry['blocked']) && $read_failure_row->sync_status === 'configuration_blocked', 'Correction read failure is durably blocked before retry scheduling');
+    mysql_check($pre_http_calls === 0 && empty($read_failure_row->dispatch_claim_token), 'Correction read failure acquires no dispatch claim and makes no HTTP request');
+
+    $blocked_id = CABMS_Lead_DB::insert_submission($blocked_payload, 'pr43_mysql_blocked_' . bin2hex(random_bytes(12)), $blocked_json);
+    if (is_int($blocked_id) && $blocked_id > 0) $extra_ids[] = $blocked_id;
+    mysql_check(is_int($blocked_id) && $blocked_id > 0, 'Workspace-less blocked fixture is stored');
+    mysql_check(CABMS_Lead_DB::mark_configuration_blocked($blocked_id, 'Synthetic missing workspace configuration.') === 1, 'Pending fixture transitions to configuration-blocked');
+    mysql_check(!CABMS_Lead_DB::assign_blocked_submission_workspace($blocked_id, 'solarcell', 'cctv'), 'Stale workspace confirmation cannot rebind a blocked enquiry');
+    mysql_check((string) CABMS_Lead_DB::get_by_id($blocked_id)->workspace_id === '', 'Rejected stale confirmation preserves the blank workspace');
+    mysql_check(CABMS_Lead_DB::assign_blocked_submission_workspace($blocked_id, 'solarcell', 'solarcell') === true, 'Matching displayed workspace can be atomically assigned');
+    $bound_blocked = CABMS_Lead_DB::get_by_id($blocked_id);
+    mysql_check($bound_blocked && $bound_blocked->workspace_id === 'solarcell', 'Assigned workspace persists with the blocked row');
+    mysql_check(json_decode($bound_blocked->raw_payload, true)['workspace_id'] === 'solarcell', 'Assigned workspace is added to the original dispatch snapshot');
+
+    $receipt_payload = array('workspace_id' => 'solarcell', 'customer_name' => 'Synthetic Receipt Contact', 'email' => 'receipt@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Security');
+    $receipt_id = CABMS_Lead_DB::insert_submission($receipt_payload, 'pr43_mysql_receipt_' . bin2hex(random_bytes(12)), wp_json_encode($receipt_payload));
+    if (is_int($receipt_id) && $receipt_id > 0) $extra_ids[] = $receipt_id;
+    mysql_check(is_int($receipt_id) && $receipt_id > 0, 'Receipt-preservation fixture is stored');
+    $claim_token = 'pr43syntheticclaimtoken';
+    $wpdb->update($submission_table, array(
+        'sync_status' => 'dispatching', 'dispatch_claim_token' => $claim_token,
+        'http_status' => 201, 'cabms_enquiry_id' => 'ENQ-PR43-SYNTHETIC',
+        'updated_at' => gmdate('Y-m-d H:i:s', time() - 1500),
+    ), array('id' => $receipt_id), array('%s', '%s', '%d', '%s', '%s'), array('%d'));
+    mysql_check(CABMS_Lead_DB::claim_submission($receipt_id) === false, 'A stale receipt-bearing dispatch cannot be reclaimed');
+    mysql_check(CABMS_Lead_DB::mark_failed($receipt_id, 503, 'synthetic late error', '', true, $claim_token) !== 1, 'Late failure cannot overwrite a stored persistence receipt');
+    mysql_check(CABMS_Lead_DB::mark_synced($receipt_id, 200, 'ENQ-OVERWRITE', '', $claim_token) !== 1, 'Duplicate completion cannot overwrite an existing persistence receipt');
+    $receipt_row = CABMS_Lead_DB::get_by_id($receipt_id);
+    mysql_check($receipt_row && $receipt_row->cabms_enquiry_id === 'ENQ-PR43-SYNTHETIC' && (int) $receipt_row->http_status === 201, 'Existing Worker receipt remains intact');
+    mysql_check(!in_array($receipt_id, array_map(function ($row) { return (int) $row->id; }, CABMS_Lead_DB::get_retryable_submissions(100)), true), 'Receipt-bearing row is excluded from automatic retry sweep');
+    $wpdb->update($submission_table, array('sync_status' => 'correction_in_progress', 'dispatch_claim_token' => null,
+        'updated_at' => gmdate('Y-m-d H:i:s', time() - CABMS_Lead_DB::REVIEW_CORRECTION_STALE_AFTER_SECONDS - 60)),
+        array('id' => $receipt_id), array('%s', '%s', '%s'), array('%d'));
+    mysql_check(CABMS_Lead_DB::recover_stale_review_correction($receipt_id) === false, 'Interrupted-correction recovery cannot unlock a receipt-bearing row');
+    mysql_check(CABMS_Lead_DB::get_by_id($receipt_id)->sync_status === 'correction_in_progress', 'Receipt-bearing recovery row remains locked');
+
+    $blocked_receipt_id = CABMS_Lead_DB::insert_submission($receipt_payload, 'pr43_mysql_blocked_receipt_' . bin2hex(random_bytes(12)), wp_json_encode($receipt_payload));
+    if (is_int($blocked_receipt_id) && $blocked_receipt_id > 0) $extra_ids[] = $blocked_receipt_id;
+    mysql_check(is_int($blocked_receipt_id) && $blocked_receipt_id > 0, 'Blocked-receipt fixture is stored');
+    $wpdb->update($submission_table, array('http_status' => 201, 'cabms_enquiry_id' => 'ENQ-PR43-BLOCKED'), array('id' => $blocked_receipt_id), array('%d', '%s'), array('%d'));
+    mysql_check(CABMS_Lead_DB::mark_configuration_blocked($blocked_receipt_id, 'late configuration error') !== 1, 'Configuration failure cannot overwrite a receipt-bearing row');
+    mysql_check(CABMS_Lead_DB::get_by_id($blocked_receipt_id)->cabms_enquiry_id === 'ENQ-PR43-BLOCKED', 'Configuration-block attempt preserves the receipt');
+
+    $claim_payload = array('workspace_id' => 'solarcell', 'customer_name' => 'Synthetic Claim Contact', 'email' => 'claim@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Security');
+    $claim_id = CABMS_Lead_DB::insert_submission($claim_payload, 'pr43_mysql_claim_' . bin2hex(random_bytes(12)), wp_json_encode($claim_payload));
+    if (is_int($claim_id) && $claim_id > 0) $extra_ids[] = $claim_id;
+    mysql_check(is_int($claim_id) && $claim_id > 0, 'Atomic-claim fixture is stored');
+    $first_token = CABMS_Lead_DB::claim_submission($claim_id);
+    mysql_check(is_string($first_token) && $first_token !== '', 'First MySQL worker acquires dispatch claim');
+    mysql_check(CABMS_Lead_DB::claim_submission($claim_id) === false, 'Concurrent MySQL worker cannot acquire a live claim');
+    $wpdb->update($submission_table, array('updated_at' => gmdate('Y-m-d H:i:s', time() - 1500)), array('id' => $claim_id), array('%s'), array('%d'));
+    $second_token = CABMS_Lead_DB::claim_submission($claim_id);
+    mysql_check(is_string($second_token) && $second_token !== '' && $second_token !== $first_token, 'Expired claim is atomically reclaimed by a new owner');
+    mysql_check(CABMS_Lead_DB::mark_failed($claim_id, 503, 'stale owner response', '', true, $first_token) !== 1, 'Stale owner cannot change the reclaimed row');
+    mysql_check(CABMS_Lead_DB::mark_synced($claim_id, 201, 'ENQ-PR43-CLAIMED', '{}', $second_token) === 1, 'Current owner can persist the Worker receipt');
+    $claim_row = CABMS_Lead_DB::get_by_id($claim_id);
+    mysql_check($claim_row && $claim_row->sync_status === 'synced' && $claim_row->cabms_enquiry_id === 'ENQ-PR43-CLAIMED', 'Current owner status and receipt persist together');
+} finally {
+    wp_set_current_user($original_user_id);
+    foreach ($extra_ids as $extra_id) {
+        $wpdb->delete($audit_table, array('submission_id' => $extra_id), array('%d'));
+        $wpdb->delete($submission_table, array('id' => $extra_id), array('%d'));
+    }
+    if ($submission_id > 0) {
+        $wpdb->delete($audit_table, array('submission_id' => $submission_id), array('%d'));
+        $wpdb->delete($submission_table, array('id' => $submission_id), array('%d'));
+    }
+    if ($original_site_options === false) {
+        delete_option('cabms_lead_relay_settings');
+    } else {
+        update_option('cabms_lead_relay_settings', $original_site_options);
+    }
+}

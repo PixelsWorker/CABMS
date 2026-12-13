@@ -16,6 +16,14 @@ class CABMS_Form_Mapping {
     private const REQUIRED_FIELDS = array('customer_name', 'email', 'phone', 'service_requested');
     private const ALLOWED_FIELDS = array('customer_name', 'email', 'phone', 'service_requested', 'site_address', 'notes');
 
+    /** Keep email classification identical to the Worker intake contract. */
+    public static function worker_email_is_valid($email) {
+        if (!is_string($email)) return false;
+        $email = strtolower(trim($email));
+        return strlen($email) <= 254
+            && (bool) preg_match("/^[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/", $email);
+    }
+
     public static function handle_elementor($record) {
         try {
             if (!is_object($record) || !method_exists($record, 'get_form_settings') || !method_exists($record, 'get')) {
@@ -148,11 +156,28 @@ class CABMS_Form_Mapping {
             }
             $mapped[$canonical] = (string) $value;
         }
+        if (isset($mapped['email'])) $mapped['email'] = strtolower(trim($mapped['email']));
+        if (isset($mapped['phone'])) $mapped['phone'] = trim($mapped['phone']);
         return $mapped;
     }
 
     private static function valid_worker_fields($data) {
         return self::valid_mapped_fields($data);
+    }
+
+    /** Classify shortcode/provider data before it can enter the dispatch queue. */
+    public static function classify_for_dispatch($data) {
+        $review_reason = self::recoverable_validation_reason($data);
+        if ($review_reason !== '') {
+            return array('status' => 'review_required', 'reason' => $review_reason);
+        }
+        if (!self::valid_worker_fields($data)) {
+            return array(
+                'status' => 'invalid',
+                'message' => 'Provide valid contact information and required enquiry fields before submitting.',
+            );
+        }
+        return array('status' => 'ready', 'reason' => '');
     }
 
     private static function recoverable_validation_reason($data) {
@@ -172,7 +197,7 @@ class CABMS_Form_Mapping {
             || count($urls[0]) > 3) {
             return '';
         }
-        $email_usable = is_email($email);
+        $email_usable = self::worker_email_is_valid($email);
         $phone_usable = self::worker_string_length($phone) >= 4;
         // No contact method means the allow-listed adapter does not accept or store this enquiry.
         if (!$email_usable && !$phone_usable) return '';
@@ -202,7 +227,7 @@ class CABMS_Form_Mapping {
         $notes = (string) ($data['notes'] ?? '');
         preg_match_all('~https?://\S+~i', $notes, $urls);
         return self::worker_string_length($name) >= 1 && self::worker_string_length($name) <= 120
-            && self::worker_string_length($email) <= 254 && is_email($email)
+            && self::worker_string_length($email) <= 254 && self::worker_email_is_valid($email)
             && self::worker_string_length($phone) >= 4 && self::worker_string_length($phone) <= 40
             && self::worker_string_length($service) >= 1 && self::worker_string_length($service) <= 500
             && self::worker_string_length($address) <= 500
@@ -239,6 +264,8 @@ class CABMS_Form_Mapping {
             'service_requested' => isset($raw_fields['property_type']) && is_scalar($raw_fields['property_type']) ? trim((string) $raw_fields['property_type']) : '',
             'notes' => isset($raw_fields['message']) && is_scalar($raw_fields['message']) ? trim((string) $raw_fields['message']) : '',
         );
+        $mapped['email'] = strtolower(trim($mapped['email']));
+        $mapped['phone'] = trim($mapped['phone']);
         return self::valid_worker_fields($mapped) ? $mapped : array();
     }
 }

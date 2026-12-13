@@ -12,6 +12,8 @@ if (!defined('ABSPATH')) {
 }
 
 class CABMS_REST_API {
+    private const MAX_WEBHOOK_BODY_BYTES = 64 * 1024;
+    private const MAX_WEBHOOK_SOURCE_FIELD_BYTES = 8192;
 
     public static function init() {
         add_action('rest_api_init', array(__CLASS__, 'register_routes'));
@@ -45,6 +47,9 @@ class CABMS_REST_API {
         $signature = $request->get_header('x-cabms-signature');
         $timestamp = $request->get_header('x-cabms-timestamp');
         $raw_body  = $request->get_body();
+        if (is_string($raw_body) && strlen($raw_body) > self::MAX_WEBHOOK_BODY_BYTES) {
+            return new WP_Error('cabms_rest_payload_too_large', 'Webhook body exceeds 64 KiB.', array('status' => 413));
+        }
 
         if (!empty($signature) && !empty($timestamp)) {
             // Check timestamp freshness window (within 300 seconds)
@@ -85,9 +90,16 @@ class CABMS_REST_API {
      */
     public static function handle_google_form_webhook($request) {
         try {
+            $raw_body = $request->get_body();
+            if (is_string($raw_body) && strlen($raw_body) > self::MAX_WEBHOOK_BODY_BYTES) {
+                return new WP_REST_Response(array('success' => false, 'local_saved' => false, 'delivery_status' => 'rejected', 'error' => 'Webhook body exceeds 64 KiB.'), 413);
+            }
             $params = $request->get_json_params();
             if (!is_array($params) || !$params) $params = $request->get_params();
             if (!is_array($params)) return self::validation_error('The request payload must be an object.');
+
+            $allowed_keys = array('workspace_id', 'brand_id', 'customer_name', 'name', 'email', 'phone', 'tel', 'service_requested', 'site_address', 'address', 'notes', 'source_website', 'source_page_url', 'source_form_name', 'idempotency_key');
+            if (array_diff(array_keys($params), $allowed_keys)) return self::validation_error('The request contains an unsupported field.');
 
             $raw_fields = array(
                 'customer_name' => $params['customer_name'] ?? $params['name'] ?? '',
@@ -98,14 +110,16 @@ class CABMS_REST_API {
                 'notes' => $params['notes'] ?? '',
             );
             foreach ($raw_fields as $field => $value) {
-                if (!is_scalar($value)) return self::validation_error('The request contains a malformed field.');
+                if (!is_string($value)) return self::validation_error('The request contains a malformed field.');
                 $raw_fields[$field] = (string) $value;
-                if (strlen($raw_fields[$field]) > 8192) return self::validation_error('The request contains a field that exceeds the accepted size.');
+                if (strlen($raw_fields[$field]) > self::MAX_WEBHOOK_SOURCE_FIELD_BYTES) return self::validation_error('The request contains a field that exceeds the accepted size.');
             }
 
             $lead_data = array(
                 'customer_name' => sanitize_text_field($raw_fields['customer_name']),
-                'email' => sanitize_email($raw_fields['email']),
+                // Classify using the same trim/lowercase/email contract as Worker.
+                // The dispatcher sanitizes its local display copy after review classification.
+                'email' => strtolower(trim($raw_fields['email'])),
                 'phone' => sanitize_text_field($raw_fields['phone']),
                 'site_address' => sanitize_textarea_field($raw_fields['site_address']),
                 'service_requested' => sanitize_text_field($raw_fields['service_requested']),
@@ -116,7 +130,7 @@ class CABMS_REST_API {
                 return self::validation_error('The request contains a field outside the accepted CABMS limits.');
             }
 
-            $email_usable = is_email($lead_data['email']);
+            $email_usable = CABMS_Form_Mapping::worker_email_is_valid($lead_data['email']);
             $phone_usable = self::worker_string_length($lead_data['phone']) >= 4;
             if (!$email_usable && !$phone_usable) {
                 return self::validation_error('Provide at least one valid email address or phone number.');
@@ -132,23 +146,38 @@ class CABMS_REST_API {
                 : '';
 
             $header_key = $request->get_header('idempotency-key');
-            $body_key = $params['idempotency_key'] ?? '';
-            if (!is_scalar($header_key)) $header_key = '';
-            if (!is_scalar($body_key)) return self::validation_error('The idempotency key is malformed.');
-            $idempotency_key = sanitize_text_field((string) ($header_key !== '' ? $header_key : $body_key));
-            $lead_data['idempotency_key'] = $idempotency_key;
+            $body_key_present = array_key_exists('idempotency_key', $params) && $params['idempotency_key'] !== null;
+            $body_key = $body_key_present ? $params['idempotency_key'] : null;
+            $header_key_present = $header_key !== null;
+            if ($header_key_present && !is_string($header_key)) return self::validation_error('The idempotency key is malformed.');
+            if ($body_key_present && !is_string($body_key)) return self::validation_error('The idempotency key is malformed.');
+            $key_supplied = $header_key_present || $body_key_present;
+            $idempotency_key = $header_key_present ? trim($header_key) : ($body_key_present ? trim($body_key) : '');
+            if ($key_supplied && !preg_match('/^[A-Za-z0-9._:-]{1,128}$/', $idempotency_key)) {
+                return self::validation_error('The idempotency key is malformed.');
+            }
+            if ($key_supplied) $lead_data['idempotency_key'] = $idempotency_key;
 
             $source_name = $params['source_form_name'] ?? 'Google Form Submission';
-            $source_url = $params['source_page_url'] ?? '';
-            if (!is_scalar($source_name) || !is_scalar($source_url)) {
+            // `source_website` is the Google Form's published URL. Prefer an
+            // explicit host-page URL when supplied by an embed; otherwise keep
+            // the form URL intact through the local queue and Worker payload.
+            $source_page_url = $params['source_page_url'] ?? '';
+            $source_url = is_string($source_page_url) && trim($source_page_url) !== ''
+                ? $source_page_url
+                : ($params['source_website'] ?? '');
+            if (!is_string($source_name) || !is_string($source_url)) {
                 return self::validation_error('The request metadata is malformed.');
             }
+            $source_url = self::worker_slice(esc_url_raw((string) $source_url), 200);
+            $source_name = sanitize_text_field((string) $source_name);
+            if (self::worker_string_length($source_name) > 255) return self::validation_error('The form name exceeds the accepted size.');
 
             $result = CABMS_Lead_Dispatcher::process_lead(
                 $lead_data,
                 'google_forms',
-                sanitize_text_field((string) $source_name),
-                esc_url_raw((string) $source_url),
+                $source_name,
+                $source_url,
                 $manual_review_reason
             );
 
@@ -181,7 +210,7 @@ class CABMS_REST_API {
             }
 
             $local_idempotency_conflict = $status === 0 && $has_existing_row
-                && !empty($result['idempotency_key']);
+                && isset($result['idempotency_key']) && is_string($result['idempotency_key']) && $result['idempotency_key'] !== '';
             if (!$retryable && ($status === 409 || $local_idempotency_conflict)) {
                 return new WP_REST_Response(array(
                     'success' => false,
@@ -237,7 +266,14 @@ class CABMS_REST_API {
         if (!is_string($value)) return PHP_INT_MAX;
         $code_points = preg_match_all('/./us', $value);
         $supplementary = preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $value);
-        if ($code_points === false || $supplementary === false) return PHP_INT_MAX;
-        return $code_points + $supplementary;
+        return $code_points === false || $supplementary === false ? PHP_INT_MAX : $code_points + $supplementary;
     }
+
+    private static function worker_slice($value, $limit) {
+        if (!is_string($value)) return '';
+        $matched = preg_match_all('/./us', $value, $characters);
+        if ($matched === false) return '';
+        return implode('', array_slice($characters[0], 0, $limit));
+    }
+
 }

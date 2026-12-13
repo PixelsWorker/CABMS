@@ -139,17 +139,26 @@ Use `google-forms-relay.gs` in your Google Form's Apps Script project.
 ```javascript
 const CONFIG = {
   ENDPOINT_URL: 'https://<approved-worker-host>/api/v1/public/enquiries', // replace only after host verification
-  WORKSPACE_ID: '<workspace configured for this form>' // solarcell, smart_home, or cctv
+  WORKSPACE_ID: '<workspace configured for this form>', // solarcell, smart_home, or cctv
   INTAKE_TOKEN: '<workspace-bound secret stored securely>', // never commit or expose
   WEBHOOK_SECRET: '', // only for WP webhook path
   ALERT_EMAIL: '', // set a verified business recipient only
-  SOURCE_LABEL: 'Google Forms Relay'
+  SOURCE_LABEL: 'Google Forms Relay',
+  SOURCE_WEBSITE: '' // optional published-form URL fallback
 };
 ```
+
+The example is valid JavaScript as shown. Attach this script to the Google Form and create a **From form → On form submit** trigger. Do not attach a spreadsheet trigger: row events do not carry the immutable `FormResponse.getId()` required for safe replay handling. The handler rejects spreadsheet-row events and saves a reconciliation record without sending them.
+
+`testFormRelay(confirmation)` is disabled by default and sends a real disposable enquiry when enabled. Only run it after the owner approves the exact endpoint/workspace and disposable record. Set `ALLOW_DISPOSABLE_TEST_ENQUIRY` to `true` for that approved run and pass the exact confirmation string `I_APPROVE_DISPOSABLE_TEST`; restore the flag to `false` afterward. Unit tests use synthetic transports and never invoke the live test function.
 
 ### Two Deployment Modes:
 1. **Direct to Worker API** (recommended): Set `ENDPOINT_URL` to Worker API, provide `INTAKE_TOKEN`. Uses `X-Enquiry-Intake-Token` auth.
 2. **Via WordPress Webhook**: Set `ENDPOINT_URL` to `https://yoursite.com/wp-json/cabms/v1/google-form-webhook`, provide `WEBHOOK_SECRET`. Uses legacy HMAC auth.
+
+`source_website` records the published Google Form URL. Set `SOURCE_WEBSITE` only as a fallback when the direct Form trigger cannot resolve its active form URL. For an embedded form, an optional `source_page_url` in the WordPress webhook payload takes precedence and records the host page; the direct Worker API has only `source_website`, so it records the published form URL. The WordPress webhook preserves either value in the local queue and Worker payload.
+
+Google Forms delivery uses a direct Form trigger and `FormResponse.getId()` for stable response-level idempotency. Spreadsheet-row triggers are unsupported and rejected; do not install one.
 
 ---
 

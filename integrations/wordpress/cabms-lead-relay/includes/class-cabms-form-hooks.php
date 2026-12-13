@@ -93,7 +93,7 @@ class CABMS_Form_Hooks {
             || !CABMS_Form_Mapping::cctv_form_id_matches($options, $form_id)) {
             wp_send_json_error('CCTV integration is not configured for this form.', 403);
         }
-        send_nocache_headers();
+        nocache_headers();
         wp_send_json_success(array('nonce' => wp_create_nonce('cabms_cctv_mirror_' . $form_id)));
     }
 
@@ -102,6 +102,9 @@ class CABMS_Form_Hooks {
         if (!defined('CABMS_CCTV_STANDALONE_MIRROR_APPROVED') || CABMS_CCTV_STANDALONE_MIRROR_APPROVED !== true) {
             wp_send_json_error('CCTV mirroring is disabled pending explicit architecture and site approval.', 403);
         }
+        $response_error = '';
+        $response_status = 500;
+        $response_data = array();
         try {
             $options = get_option('cabms_lead_relay_settings', array());
             $form_id = isset($_POST['cctv_form_id']) ? sanitize_text_field(wp_unslash($_POST['cctv_form_id'])) : '';
@@ -109,24 +112,44 @@ class CABMS_Form_Hooks {
             if (CABMS_Lead_Dispatcher::get_configured_workspace_id($options) !== 'cctv'
                 || !CABMS_Form_Mapping::cctv_form_id_matches($options, $form_id)
                 || !wp_verify_nonce($nonce, 'cabms_cctv_mirror_' . $form_id)) {
-                wp_send_json_error('CCTV form verification failed.', 403);
+                $response_error = 'CCTV form verification failed.';
+                $response_status = 403;
+            } elseif (!empty($_POST['website_address_hp'])) {
+                $response_data = array('message' => 'received');
+            } else {
+                $data = CABMS_Form_Mapping::map_cctv_standalone_fields(wp_unslash($_POST));
+                if (!$data) {
+                    $response_error = 'Required CCTV enquiry fields are missing or invalid.';
+                    $response_status = 400;
+                } else {
+                    if (array_key_exists('cabms_idempotency_key', $_POST)) {
+                        $supplied_key = wp_unslash($_POST['cabms_idempotency_key']);
+                        $data['idempotency_key'] = is_string($supplied_key) ? sanitize_text_field($supplied_key) : $supplied_key;
+                    }
+                    $result = CABMS_Lead_Dispatcher::process_lead($data, 'custom_cctv_form', $form_id, isset($_POST['page_url']) ? esc_url_raw(wp_unslash($_POST['page_url'])) : '');
+                    $submission_id = is_array($result) && isset($result['submission_id']) && is_numeric($result['submission_id'])
+                        ? (int) $result['submission_id']
+                        : 0;
+                    $saved_row = $submission_id > 0 ? CABMS_Lead_DB::get_by_id($submission_id) : null;
+                    if (empty($result['success']) || !$saved_row || (int) $saved_row->id !== $submission_id) {
+                        $response_error = 'The enquiry could not be saved to the local CABMS queue.';
+                        $response_status = 503;
+                    } else {
+                        // This private AJAX receipt confirms local persistence only.
+                        // It is not evidence that CABMS Worker/D1 delivery has completed.
+                        $response_data = array('message' => 'received', 'local_saved' => true, 'submission_id' => $submission_id);
+                    }
+                }
             }
-            if (!empty($_POST['website_address_hp'])) {
-                wp_send_json_success(array('message' => 'received'));
-            }
-            $data = CABMS_Form_Mapping::map_cctv_standalone_fields(wp_unslash($_POST));
-            if (!$data) {
-                wp_send_json_error('Required CCTV enquiry fields are missing or invalid.', 400);
-            }
-            if (!empty($_POST['cabms_idempotency_key']) && is_string($_POST['cabms_idempotency_key'])) {
-                $data['idempotency_key'] = sanitize_text_field(wp_unslash($_POST['cabms_idempotency_key']));
-            }
-            CABMS_Lead_Dispatcher::process_lead($data, 'custom_cctv_form', $form_id, isset($_POST['page_url']) ? esc_url_raw(wp_unslash($_POST['page_url'])) : '');
-            wp_send_json_success(array('message' => 'received'));
         } catch (Throwable $error) {
             error_log('[CABMS Lead Relay] CCTV mirror skipped after an integration error.');
-            wp_send_json_error('The original website form is still being processed.', 500);
+            $response_error = 'The original website form is still being processed.';
+            $response_status = 500;
         }
+        if ($response_error !== '') {
+            wp_send_json_error($response_error, $response_status);
+        }
+        wp_send_json_success($response_data);
     }
 
     /**
@@ -194,8 +217,8 @@ class CABMS_Form_Hooks {
             $requested_service = sanitize_text_field(wp_unslash($_POST['property_type'] ?? $_POST['service'] ?? ''));
             $extracted = array(
                 'customer_name'     => sanitize_text_field(wp_unslash($name)),
-                'email'             => sanitize_email(wp_unslash($email)),
-                'phone'             => sanitize_text_field(wp_unslash($phone)),
+                'email'             => is_string($email) ? strtolower(trim(wp_unslash($email))) : '',
+                'phone'             => is_string($phone) ? trim(sanitize_text_field(wp_unslash($phone))) : '',
                 'address'           => sanitize_text_field(wp_unslash($suburb)),
                 'service_requested' => $requested_service,
                 'notes'             => sanitize_textarea_field(wp_unslash($_POST['project_details'] ?? $_POST['security_priorities'] ?? $_POST['message'] ?? $_POST['notes'] ?? '')),
@@ -235,6 +258,7 @@ class CABMS_Form_Hooks {
 
         $nonce_action = $workspace_id === '' ? 'cabms_lead_form_action_unconfigured' : 'cabms_lead_form_action_' . $workspace_id;
         $nonce = wp_create_nonce($nonce_action);
+        $instance_id = wp_unique_id('cabms-contact-');
         $ajax_url = admin_url('admin-ajax.php');
 
         ob_start();
@@ -254,31 +278,31 @@ class CABMS_Form_Hooks {
                 </div>
 
                 <div class="cabms-form-group">
-                    <label for="cabms_name">Full Name <span class="required">*</span></label>
-                    <input type="text" id="cabms_name" name="customer_name" required placeholder="e.g. John Smith" autocomplete="name" />
+                    <label for="cabms_name_<?php echo esc_attr($instance_id); ?>">Full Name <span class="required">*</span></label>
+                    <input type="text" id="cabms_name_<?php echo esc_attr($instance_id); ?>" name="customer_name" required placeholder="e.g. John Smith" autocomplete="name" />
                 </div>
 
                 <div class="cabms-form-row">
                     <div class="cabms-form-group">
-                        <label for="cabms_phone">Phone Number <span class="required">*</span></label>
-                        <input type="tel" id="cabms_phone" name="phone" required placeholder="e.g. 0448 765 274" autocomplete="tel" />
+                        <label for="cabms_phone_<?php echo esc_attr($instance_id); ?>">Phone Number <span class="required">*</span></label>
+                        <input type="tel" id="cabms_phone_<?php echo esc_attr($instance_id); ?>" name="phone" required placeholder="e.g. 0448 765 274" autocomplete="tel" />
                     </div>
 
                     <div class="cabms-form-group">
-                        <label for="cabms_email">Email Address <span class="required">*</span></label>
-                        <input type="email" id="cabms_email" name="email" required placeholder="e.g. john@example.com" autocomplete="email" />
+                        <label for="cabms_email_<?php echo esc_attr($instance_id); ?>">Email Address <span class="required">*</span></label>
+                        <input type="email" id="cabms_email_<?php echo esc_attr($instance_id); ?>" name="email" required placeholder="e.g. john@example.com" autocomplete="email" />
                     </div>
                 </div>
 
                 <div class="cabms-form-row">
                     <div class="cabms-form-group">
-                        <label for="cabms_address">Property Address / Suburb</label>
-                        <input type="text" id="cabms_address" name="address" placeholder="e.g. Surfers Paradise, QLD 4217" autocomplete="street-address" />
+                        <label for="cabms_address_<?php echo esc_attr($instance_id); ?>">Property Address / Suburb</label>
+                        <input type="text" id="cabms_address_<?php echo esc_attr($instance_id); ?>" name="address" placeholder="e.g. Surfers Paradise, QLD 4217" autocomplete="street-address" />
                     </div>
 
                     <div class="cabms-form-group">
-                        <label for="cabms_service">Service Required</label>
-                        <select id="cabms_service" name="service_requested">
+                        <label for="cabms_service_<?php echo esc_attr($instance_id); ?>">Service Required</label>
+                        <select id="cabms_service_<?php echo esc_attr($instance_id); ?>" name="service_requested">
                             <option value="Solar Inverter Repair">Solar Inverter Repair</option>
                             <option value="Solar Panel Health Check">Solar Panel Health Check</option>
                             <option value="CCTV Camera Installation">CCTV Camera Installation</option>
@@ -289,8 +313,8 @@ class CABMS_Form_Hooks {
                 </div>
 
                 <div class="cabms-form-group">
-                    <label for="cabms_notes">Details or Symptoms</label>
-                    <textarea id="cabms_notes" name="notes" rows="4" placeholder="Please describe the issue, inverter brand/model, or security requirements..."></textarea>
+                    <label for="cabms_notes_<?php echo esc_attr($instance_id); ?>">Details or Symptoms</label>
+                    <textarea id="cabms_notes_<?php echo esc_attr($instance_id); ?>" name="notes" rows="4" placeholder="Please describe the issue, inverter brand/model, or security requirements..."></textarea>
                 </div>
 
                 <button type="submit" class="cabms-submit-btn">
@@ -317,6 +341,8 @@ class CABMS_Form_Hooks {
                     responseBox.style.display = 'none';
 
                     var formData = new FormData(form);
+                    var serviceRadio = form.querySelector('input[type="radio"][name^="cabms_service_"]:checked');
+                    if (serviceRadio) formData.set('service_requested', serviceRadio.value);
 
                     fetch(form.action, {
                         method: 'POST',
@@ -373,6 +399,7 @@ class CABMS_Form_Hooks {
         $atts['brand'] = 'cctv';
 
         $nonce = wp_create_nonce('cabms_lead_form_action_cctv');
+        $instance_id = wp_unique_id('cabms-cctv-');
         $ajax_url = admin_url('admin-ajax.php');
 
         ob_start();
@@ -399,23 +426,23 @@ class CABMS_Form_Hooks {
 
                         <div class="cabms-form-row">
                             <div class="cabms-form-group">
-                                <label for="cctv_name_<?php echo esc_attr($nonce); ?>">Your Name <span class="required">*</span></label>
-                                <input type="text" id="cctv_name_<?php echo esc_attr($nonce); ?>" name="customer_name" required placeholder="e.g. David Smith" autocomplete="name" />
+                                <label for="cctv_name_<?php echo esc_attr($instance_id); ?>">Your Name <span class="required">*</span></label>
+                                <input type="text" id="cctv_name_<?php echo esc_attr($instance_id); ?>" name="customer_name" required placeholder="e.g. David Smith" autocomplete="name" />
                             </div>
                             <div class="cabms-form-group">
-                                <label for="cctv_phone_<?php echo esc_attr($nonce); ?>">Phone Number <span class="required">*</span></label>
-                                <input type="tel" id="cctv_phone_<?php echo esc_attr($nonce); ?>" name="phone" required placeholder="e.g. 0400 000 000" autocomplete="tel" />
+                                <label for="cctv_phone_<?php echo esc_attr($instance_id); ?>">Phone Number <span class="required">*</span></label>
+                                <input type="tel" id="cctv_phone_<?php echo esc_attr($instance_id); ?>" name="phone" required placeholder="e.g. 0400 000 000" autocomplete="tel" />
                             </div>
                         </div>
 
                         <div class="cabms-form-row">
                             <div class="cabms-form-group">
-                                <label for="cctv_email_<?php echo esc_attr($nonce); ?>">Email Address <span class="required">*</span></label>
-                                <input type="email" id="cctv_email_<?php echo esc_attr($nonce); ?>" name="email" required placeholder="e.g. david@example.com.au" autocomplete="email" />
+                                <label for="cctv_email_<?php echo esc_attr($instance_id); ?>">Email Address <span class="required">*</span></label>
+                                <input type="email" id="cctv_email_<?php echo esc_attr($instance_id); ?>" name="email" required placeholder="e.g. david@example.com.au" autocomplete="email" />
                             </div>
                             <div class="cabms-form-group">
-                                <label for="cctv_suburb_<?php echo esc_attr($nonce); ?>">Property Suburb <span class="required">*</span></label>
-                                <input type="text" id="cctv_suburb_<?php echo esc_attr($nonce); ?>" name="address" required placeholder="e.g. Southport, Robina, Broadbeach" autocomplete="address-level2" />
+                                <label for="cctv_suburb_<?php echo esc_attr($instance_id); ?>">Property Suburb <span class="required">*</span></label>
+                                <input type="text" id="cctv_suburb_<?php echo esc_attr($instance_id); ?>" name="address" required placeholder="e.g. Southport, Robina, Broadbeach" autocomplete="address-level2" />
                             </div>
                         </div>
 
@@ -424,31 +451,31 @@ class CABMS_Form_Hooks {
                             <p class="description">Select a property type</p>
                             <div class="cabms-pill-selector">
                                 <label class="cabms-pill-item">
-                                    <input type="radio" name="service_requested" value="Residential Home" required />
+                                    <input type="radio" name="cabms_service_<?php echo esc_attr($instance_id); ?>" value="Residential Home" required />
                                     <span class="cabms-pill-btn">Residential Home</span>
                                 </label>
                                 <label class="cabms-pill-item">
-                                    <input type="radio" name="service_requested" value="Commercial / Office" />
+                                    <input type="radio" name="cabms_service_<?php echo esc_attr($instance_id); ?>" value="Commercial / Office" />
                                     <span class="cabms-pill-btn">Commercial / Office</span>
                                 </label>
                                 <label class="cabms-pill-item">
-                                    <input type="radio" name="service_requested" value="Retail / Restaurant" />
+                                    <input type="radio" name="cabms_service_<?php echo esc_attr($instance_id); ?>" value="Retail / Restaurant" />
                                     <span class="cabms-pill-btn">Retail / Restaurant</span>
                                 </label>
                                 <label class="cabms-pill-item">
-                                    <input type="radio" name="service_requested" value="Warehouse / Industrial" />
+                                    <input type="radio" name="cabms_service_<?php echo esc_attr($instance_id); ?>" value="Warehouse / Industrial" />
                                     <span class="cabms-pill-btn">Warehouse / Industrial</span>
                                 </label>
                                 <label class="cabms-pill-item">
-                                    <input type="radio" name="service_requested" value="Body Corporate" />
+                                    <input type="radio" name="cabms_service_<?php echo esc_attr($instance_id); ?>" value="Body Corporate" />
                                     <span class="cabms-pill-btn">Body Corporate</span>
                                 </label>
                             </div>
                         </div>
 
                         <div class="cabms-form-group">
-                            <label for="cctv_notes_<?php echo esc_attr($nonce); ?>">Project Details / Security Priorities</label>
-                            <textarea id="cctv_notes_<?php echo esc_attr($nonce); ?>" name="notes" rows="4" placeholder="Tell us about the property layout, driveway, front door, cash register, loading zone or issues with an existing system..."></textarea>
+                        <label for="cctv_notes_<?php echo esc_attr($instance_id); ?>">Project Details / Security Priorities</label>
+                        <textarea id="cctv_notes_<?php echo esc_attr($instance_id); ?>" name="notes" rows="4" placeholder="Tell us about the property layout, driveway, front door, cash register, loading zone or issues with an existing system..."></textarea>
                         </div>
 
                         <button type="submit" class="cabms-submit-btn cabms-cctv-submit-btn">
@@ -514,6 +541,8 @@ class CABMS_Form_Hooks {
                     if (responseBox) responseBox.style.display = 'none';
 
                     var formData = new FormData(form);
+                    var serviceRadio = form.querySelector('input[type="radio"][name^="cabms_service_"]:checked');
+                    if (serviceRadio) formData.set('service_requested', serviceRadio.value);
 
                     fetch(form.action, {
                         method: 'POST',
@@ -577,12 +606,10 @@ class CABMS_Form_Hooks {
         }
 
         $customer_name = sanitize_text_field(wp_unslash($_POST['customer_name'] ?? ''));
-        $email         = sanitize_email(wp_unslash($_POST['email'] ?? ''));
-        $phone         = sanitize_text_field(wp_unslash($_POST['phone'] ?? ''));
-
-        if (empty($customer_name) || (empty($email) && empty($phone))) {
-            wp_send_json_error('Please provide your name and at least an email or phone number.', 400);
-        }
+        $email_raw     = $_POST['email'] ?? '';
+        $phone_raw     = $_POST['phone'] ?? '';
+        $email         = is_string($email_raw) ? strtolower(trim(wp_unslash($email_raw))) : '';
+        $phone         = is_string($phone_raw) ? trim(sanitize_text_field(wp_unslash($phone_raw))) : '';
 
         $lead = array(
             'workspace_id'      => $requested_workspace,
@@ -594,12 +621,20 @@ class CABMS_Form_Hooks {
             'notes'             => sanitize_textarea_field(wp_unslash($_POST['notes'] ?? '')),
         );
 
+        $validation = CABMS_Form_Mapping::classify_for_dispatch($lead);
+        if (($validation['status'] ?? '') === 'invalid') {
+            wp_send_json_error($validation['message'] ?? 'Provide valid contact information and required enquiry fields.', 422);
+        }
+        $manual_review_reason = ($validation['status'] ?? '') === 'review_required'
+            ? (string) ($validation['reason'] ?? 'Manual review required: visitor contact details need verification.')
+            : '';
+
         $result = CABMS_Lead_Dispatcher::process_lead(
             $lead,
             'shortcode',
             'CABMS Standard Contact Shortcode',
             wp_get_referer(),
-            trim((string) $lead['service_requested']) === '' ? 'Manual review required: the visitor left the service selection blank.' : ''
+            $manual_review_reason
         );
 
         if (!empty($result['success']) || !empty($result['submission_id'])) {

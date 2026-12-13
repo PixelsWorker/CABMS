@@ -127,7 +127,7 @@ class CABMS_Lead_Dispatcher {
         $intake_token = self::get_workspace_intake_token($options, $workspace_id);
         $base_api_url = self::get_configured_api_url($options);
         $enable_relay   = isset($options['enable_relay']) ? (bool) $options['enable_relay'] : true;
-        $enable_email   = isset($options['enable_email_backup']) ? (bool) $options['enable_email_backup'] : true;
+        $enable_email   = isset($options['enable_email_backup']) ? (bool) $options['enable_email_backup'] : false;
         $admin_emails = isset($options['notification_emails']) && is_string($options['notification_emails'])
             ? $options['notification_emails']
             : '';
@@ -173,17 +173,18 @@ class CABMS_Lead_Dispatcher {
             $manual_review_reason .= ' ' . $configuration_error;
         }
 
-        // 2. Generate a per-submission key. Once inserted, it is reused unchanged.
-        $idempotency_key = 'wp_' . $workspace_id . '_' . str_replace('-', '', wp_generate_uuid4());
-
-        // Allow explicit idempotency key if passed (e.g. from Google Forms relay)
-        if (!empty($raw_data['idempotency_key'])) {
+        // 2. Generate a key only when the caller did not supply one. Every
+        // Worker-valid nonempty string is meaningful, including the string "0".
+        $key_supplied = array_key_exists('idempotency_key', $raw_data);
+        if ($key_supplied) {
+            if (!is_string($raw_data['idempotency_key'])) {
+                return array('success' => false, 'submission_id' => null, 'error' => 'The idempotency key is malformed.', 'retryable' => false);
+            }
             $idempotency_key = sanitize_text_field($raw_data['idempotency_key']);
-        }
-
-        // Validate idempotency key format (Worker regex: ^[A-Za-z0-9._:-]{1,128}$)
-        if (!preg_match('/^[A-Za-z0-9._:-]{1,128}$/', $idempotency_key)) {
-            error_log('[CABMS Lead Relay] Invalid idempotency key format; generated a replacement key.');
+            if (!preg_match('/^[A-Za-z0-9._:-]{1,128}$/', $idempotency_key)) {
+                return array('success' => false, 'submission_id' => null, 'error' => 'The idempotency key is malformed.', 'retryable' => false);
+            }
+        } else {
             $idempotency_key = 'wp_' . $workspace_id . '_' . str_replace('-', '', wp_generate_uuid4());
         }
 
@@ -215,22 +216,23 @@ class CABMS_Lead_Dispatcher {
         }
 
         // 4. Save to local WordPress database first (dual-write local logging)
-        $initial_status = $review_required ? 'review_required' : 'pending';
+        $initial_status = $review_required
+            ? 'review_required'
+            : ($configuration_error !== '' ? 'configuration_blocked' : 'pending');
+        $initial_error = $review_required
+            ? $manual_review_reason
+            : ($configuration_error !== '' ? $configuration_error : '');
         $sub_id = CABMS_Lead_DB::insert_submission(
             $lead,
             $idempotency_key,
             $worker_payload_json,
             $initial_status,
-            $review_required ? $manual_review_reason : ''
+            $initial_error
         );
         if (!$sub_id) {
             error_log('[CABMS Lead Relay] Failed to save submission to local database.');
-        }
-
-        // Send only to valid, explicitly configured recipients. Never fall back
-        // to the WordPress administrator address.
-        if ($enable_email && $admin_emails !== '') {
-            self::send_staff_email($lead, $admin_emails);
+        } else {
+            $lead['submission_id'] = (int) $sub_id;
         }
 
         // A failed insert means there is no durable receipt to reconcile; do not POST.
@@ -243,6 +245,9 @@ class CABMS_Lead_Dispatcher {
         // atomically as review-only; never schedule or transmit an incomplete
         // Worker payload, and never invent the missing business classification.
         if ($review_required) {
+            $notification_status = $enable_email && $admin_emails !== ''
+                ? self::send_staff_email($lead, $admin_emails, 'review_required')
+                : 'not_configured';
             return array(
                 'success' => true,
                 'submission_id' => $sub_id,
@@ -250,21 +255,30 @@ class CABMS_Lead_Dispatcher {
                 'local_saved' => true,
                 'relay_blocked' => true,
                 'manual_review' => true,
+                'delivery_status' => 'review_required',
+                'staff_notification_status' => $notification_status,
                 'error' => $manual_review_reason,
             );
         }
 
         if ($configuration_error !== '') {
-            CABMS_Lead_DB::mark_configuration_blocked($sub_id, $configuration_error);
+            $notification_status = $enable_email && $admin_emails !== ''
+                ? self::send_staff_email($lead, $admin_emails, 'configuration_blocked')
+                : 'not_configured';
             return array('success' => true, 'submission_id' => $sub_id, 'idempotency_key' => $idempotency_key,
-                'local_saved' => true, 'relay_blocked' => true, 'error' => $configuration_error);
+                'local_saved' => true, 'relay_blocked' => true, 'delivery_status' => 'configuration_blocked',
+                'staff_notification_status' => $notification_status, 'error' => $configuration_error);
         }
 
         // Persist first, then enqueue. The form request never waits on Worker HTTP.
         $dispatch_queued = self::schedule_submission_dispatch($sub_id, time() + 1);
+        $delivery_status = $dispatch_queued ? 'queued' : 'pending';
+        $notification_status = $enable_email && $admin_emails !== ''
+            ? self::send_staff_email($lead, $admin_emails, $delivery_status)
+            : 'not_configured';
         return array('success' => true, 'submission_id' => $sub_id, 'idempotency_key' => $idempotency_key,
             'local_saved' => true, 'relay_queued' => $dispatch_queued,
-            'delivery_status' => $dispatch_queued ? 'queued' : 'pending',
+            'delivery_status' => $delivery_status, 'staff_notification_status' => $notification_status,
             'message' => $dispatch_queued
                 ? 'Saved locally; WordPress Cron has a dispatch event scheduled. CABMS receipt is still pending.'
                 : 'Saved locally; dispatch remains pending because WordPress could not confirm a Cron event.');
@@ -632,7 +646,20 @@ class CABMS_Lead_Dispatcher {
 
         // The original row remains immutable. The latest correction event, when
         // present, is the exact dispatch snapshot for the first attempt and retries.
-        $correction = CABMS_Lead_DB::get_latest_correction($row->id);
+        $correction_result = CABMS_Lead_DB::get_latest_correction_result($row->id);
+        if (!is_array($correction_result) || !isset($correction_result['status'])
+            || !in_array($correction_result['status'], array('found', 'none'), true)) {
+            $read_error = 'Correction audit could not be read. No Worker request was sent; inspect the database and retry after recovery.';
+            // Only pending/retryable rows can be administratively blocked by this
+            // CAS helper. A stale dispatching row is still left unclaimed here;
+            // its existing claim token remains the sole completion authority.
+            $blocked = in_array($row->sync_status, array('pending', 'retryable'), true)
+                ? CABMS_Lead_DB::mark_configuration_blocked($row->id, $read_error, $row->sync_status)
+                : 0;
+            return array('success' => false, 'submission_id' => (int) $row->id, 'error' => $read_error,
+                'blocked' => $blocked === 1, 'retryable' => false, 'request_sent' => false);
+        }
+        $correction = $correction_result['status'] === 'found' ? $correction_result['correction'] : null;
         $dispatch_json = $correction
             ? (string) $correction->corrected_payload
             : (string) $row->raw_payload;
@@ -768,7 +795,7 @@ class CABMS_Lead_Dispatcher {
      * Send email notification to business staff so no lead is ever lost
      * Per-business email configuration to avoid cross-business PII disclosure
      */
-    private static function send_staff_email($lead, $recipients_str) {
+    private static function send_staff_email($lead, $recipients_str, $delivery_status) {
         $recipients = array_map('trim', explode(',', (string) $recipients_str));
         $to = array_values(array_unique(array_filter($recipients, 'is_email')));
         if (empty($to)) {
@@ -790,13 +817,17 @@ class CABMS_Lead_Dispatcher {
         $message .= "Submitted At:       " . $lead['submitted_at'] . "\n";
         $message .= "--------------------------------------------------------\n\n";
         $message .= "Notes / Message:\n" . $lead['notes'] . "\n\n";
-        $message .= "This lead was logged locally in WordPress and queued for CABMS sync.\n";
+        $message .= "WordPress local receipt: saved (submission " . (int) ($lead['submission_id'] ?? 0) . ").\n";
+        $message .= "CABMS delivery state: " . sanitize_text_field($delivery_status) . ".\n";
+        if ($delivery_status === 'queued' || $delivery_status === 'pending') {
+            $message .= "CABMS has not yet acknowledged a persistence receipt.\n";
+        }
 
         $headers = array('Content-Type: text/plain; charset=UTF-8');
         if (!empty($lead['email'])) {
             $headers[] = 'Reply-To: ' . $lead['customer_name'] . ' <' . $lead['email'] . '>';
         }
 
-        @wp_mail($to, $subject, $message, $headers);
+        return wp_mail($to, $subject, $message, $headers) ? 'accepted' : 'failed';
     }
 }

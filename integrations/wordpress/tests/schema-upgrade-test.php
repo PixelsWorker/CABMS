@@ -69,6 +69,23 @@ class CABMS_Schema_Upgrade_Test_DB {
     }
     public function query($query) {
         $this->query_calls++;
+        if (strpos($query, "SET sync_status = 'dispatching'") !== false) {
+            preg_match('/WHERE id = (\d+)/', $query, $id_match);
+            preg_match("/dispatch_claim_token = '([^']+)'/", $query, $token_match);
+            $required_id = (int) ($id_match[1] ?? 0);
+            $row = $this->submission;
+            $eligible = $row && $row->id === $required_id && $row->http_status === null
+                && $row->cabms_enquiry_id === null && $row->dispatch_claim_token === null
+                && (($row->sync_status === 'pending' && $row->retry_count === 0)
+                    || $row->sync_status === 'configuration_blocked'
+                    || ($row->sync_status === 'retryable' && $row->retry_count < 5 && !empty($row->retry_after) && strtotime($row->retry_after . ' UTC') <= time())
+                    || ($row->sync_status === 'dispatching' && strtotime($row->updated_at . ' UTC') <= time() - 1200));
+            if (!$eligible || empty($token_match[1])) return 0;
+            $row->sync_status = 'dispatching';
+            $row->dispatch_claim_token = $token_match[1];
+            $row->updated_at = gmdate('Y-m-d H:i:s');
+            return 1;
+        }
         if (strpos($query, "SET sync_status = 'review_required'") !== false) {
             preg_match('/WHERE id = (\d+)/', $query, $id_match);
             preg_match('/INTERVAL (\d+) SECOND/', $query, $age_match);
@@ -187,9 +204,17 @@ check($GLOBALS['wpdb']->dbdelta_calls === $dbdelta_after_upgrade, 'Current schem
 update_option('cabms_lead_relay_schema_version', '0', false);
 unset($GLOBALS['wpdb']->columns['dispatch_claim_token']);
 $GLOBALS['wpdb']->fail_upgrade = false;
+$GLOBALS['wpdb']->submission = (object) array('id' => 13, 'sync_status' => 'pending', 'retry_count' => 0,
+    'retry_after' => null, 'http_status' => null, 'cabms_enquiry_id' => null, 'dispatch_claim_token' => null,
+    'updated_at' => gmdate('Y-m-d H:i:s'));
 $claim_before_upgrade = CABMS_Lead_DB::claim_submission(13);
-check(is_string($claim_before_upgrade) && $claim_before_upgrade !== '', 'Queue claim upgrades a legacy schema before running its claim query');
+check(is_string($claim_before_upgrade) && $claim_before_upgrade !== '', 'Existing eligible pending row is claimed after automatic legacy schema upgrade');
 check(isset($GLOBALS['wpdb']->columns['dispatch_claim_token']), 'Claim query sees the new column after automatic upgrade');
+check($GLOBALS['wpdb']->submission->sync_status === 'dispatching' && $GLOBALS['wpdb']->submission->dispatch_claim_token === $claim_before_upgrade, 'Post-upgrade claim query atomically stores status and returned ownership token on the eligible row');
+$GLOBALS['wpdb']->submission = (object) array('id' => 14, 'sync_status' => 'failed', 'retry_count' => 5,
+    'retry_after' => null, 'http_status' => 503, 'cabms_enquiry_id' => null, 'dispatch_claim_token' => null,
+    'updated_at' => gmdate('Y-m-d H:i:s'));
+check(CABMS_Lead_DB::claim_submission(14) === false, 'Schema-upgraded claim refuses an ineligible failed row');
 
 update_option('cabms_lead_relay_schema_version', '0', false);
 unset($GLOBALS['wpdb']->columns['dispatch_claim_token']);

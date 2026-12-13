@@ -15,7 +15,7 @@ class WP_REST_Response { public $data; public $status; function __construct($d=n
 class SyntheticRequest {
   private $headers; private $body; private $json; private $params;
   function __construct($headers=array(),$body='{}',$json=array(),$params=array()){$this->headers=$headers;$this->body=$body;$this->json=$json;$this->params=$params;}
-  function get_header($name){return $this->headers[strtolower($name)] ?? '';}
+  function get_header($name){$key=strtolower($name); return array_key_exists($key,$this->headers) ? $this->headers[$key] : null;}
   function get_body(){return $this->body;}
   function get_json_params(){return $this->json;}
   function get_params(){return $this->params;}
@@ -24,7 +24,18 @@ class CABMS_Lead_Dispatcher {
   public static $calls=array(); public static $handler;
   public static function process_lead($data,$source,$form,$url,$manualReview=''){ self::$calls[]=array($data,$source,$form,$url,$manualReview); return call_user_func(self::$handler,$data,$source,$form,$url,$manualReview); }
 }
-require $argv[1];
+if (!isset($argv[1], $argv[2]) || !is_string($argv[1]) || !is_file($argv[1]) || !is_string($argv[2]) || !is_file($argv[2])) {
+  fwrite(STDERR, "Usage: php rest-webhook-test.php <absolute-path-to-class-cabms-rest-api.php> <absolute-path-to-class-cabms-form-mapping.php>\n");
+  exit(2);
+}
+$restApiSource=realpath($argv[1]);
+$formMappingSource=realpath($argv[2]);
+if ($restApiSource===false || $formMappingSource===false) {
+  fwrite(STDERR, "REST API or Form Mapping source path could not be resolved.\n");
+  exit(2);
+}
+require $restApiSource;
+require_once $formMappingSource;
 function check($ok,$label){$GLOBALS['checks']++; if(!$ok){$GLOBALS['failures']++; echo "FAIL: $label\n";} else echo "PASS: $label\n";}
 function make_hmac_request($secret,$timestamp=null,$body='{"customer_name":"Ada Example","email":"ada@example.invalid","phone":"0412345678","service_requested":"Solar repair"}'){
   $timestamp=(string)($timestamp ?? time());
@@ -110,6 +121,19 @@ $before=count(CABMS_Lead_Dispatcher::$calls);
 $malformedResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($malformed),$malformed));
 check(count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: malformed field types are rejected before persistence');
 check($malformedResponse instanceof WP_REST_Response && $malformedResponse->status===422, 'POST-FIX: malformed field type returns HTTP 422');
+$fieldLimits=array('customer_name'=>120,'email'=>254,'phone'=>40,'service_requested'=>500,'site_address'=>500,'notes'=>2000);
+foreach ($fieldLimits as $field=>$limit) {
+  $boundary=array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','site_address'=>'Southport','notes'=>'Please contact me.','idempotency_key'=>'field-boundary-'.$field);
+  if ($field==='email') $boundary[$field]=str_repeat('a',244).'@x.invalid';
+  else $boundary[$field]=str_repeat($field==='phone'?'4':($field==='customer_name'?'N':($field==='site_address'?'A':($field==='notes'?'n':'S'))),$limit);
+  $before=count(CABMS_Lead_Dispatcher::$calls);
+  $accepted=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($boundary),$boundary));
+  check($accepted instanceof WP_REST_Response && $accepted->status===200 && count(CABMS_Lead_Dispatcher::$calls)===$before+1, 'POST-FIX: '.$field.' at its independent Worker limit is accepted');
+  $boundary[$field].='X';
+  $before=count(CABMS_Lead_Dispatcher::$calls);
+  $rejected=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($boundary),$boundary));
+  check($rejected instanceof WP_REST_Response && $rejected->status===422 && count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: '.$field.' over its independent Worker limit is rejected before persistence');
+}
 CABMS_Lead_Dispatcher::$handler=function(){return array('success'=>false,'error'=>'Local persistence unavailable','retryable'=>false);};
 $operational=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($validBody),$validBody));
 check($operational instanceof WP_REST_Response && $operational->status>=500, 'POST-FIX: operational persistence failure remains 5xx');

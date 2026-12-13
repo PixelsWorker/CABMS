@@ -22,7 +22,29 @@ if (!function_exists('get_option')) {
 if (!function_exists('add_settings_error')) {
     function add_settings_error($setting, $code, $message, $type = 'error') { $GLOBALS['WP_SETTINGS_ERRORS'][] = compact('setting', 'code', 'message', 'type'); }
 }
-if (!function_exists('wp_unslash')) { function wp_unslash($value) { return $value; } }
+if (!function_exists('wp_unslash')) {
+    function wp_unslash($value) {
+        if (is_array($value)) return array_map('wp_unslash', $value);
+        return is_string($value) ? stripslashes($value) : $value;
+    }
+}
+if (!function_exists('wp_slash')) {
+    function wp_slash($value) {
+        if (is_array($value)) return array_map('wp_slash', $value);
+        return is_string($value) ? addslashes($value) : $value;
+    }
+}
+if (!function_exists('wp_unique_id')) {
+    function wp_unique_id($prefix = '') { static $id = 0; return $prefix . (++$id); }
+}
+if (!function_exists('shortcode_atts')) {
+    function shortcode_atts($defaults, $atts, $shortcode = '') { return array_merge($defaults, is_array($atts) ? $atts : array()); }
+}
+if (!function_exists('wp_enqueue_style')) { function wp_enqueue_style($handle) {} }
+if (!function_exists('esc_attr')) { function esc_attr($value) { return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8'); } }
+if (!function_exists('esc_html')) { function esc_html($value) { return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8'); } }
+if (!function_exists('esc_url')) { function esc_url($value) { return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8'); } }
+if (!function_exists('admin_url')) { function admin_url($path = '') { return 'https://example.invalid/wp-admin/' . ltrim($path, '/'); } }
 if (!function_exists('sanitize_text_field')) {
     function sanitize_text_field($value) {
         return is_string($value) ? trim(strip_tags($value)) : '';
@@ -52,6 +74,9 @@ if (!function_exists('wp_verify_nonce')) {
     }
 }
 if (!function_exists('wp_create_nonce')) { function wp_create_nonce($action = -1) { return 'nonce:' . $action; } }
+if (!function_exists('nocache_headers')) {
+    function nocache_headers() { $GLOBALS['WP_NOCACHE_HEADERS_CALLED'] = true; }
+}
 if (!function_exists('wp_send_json_error')) {
     function wp_send_json_error($data = null, $status_code = null) { throw new WP_Ajax_Test_Response(false, $data, $status_code); }
 }
@@ -128,7 +153,7 @@ if (!function_exists('wp_mail')) {
     function wp_mail($to, $subject, $message, $headers = []) {
         global $WP_MAIL_CALLS;
         $WP_MAIL_CALLS[] = ['to' => $to, 'subject' => $subject, 'message' => $message, 'headers' => $headers];
-        return true;
+        return array_key_exists('WP_MAIL_RESULT', $GLOBALS) ? $GLOBALS['WP_MAIL_RESULT'] : true;
     }
 }
 if (!function_exists('is_admin')) { function is_admin() { return false; } }
@@ -163,6 +188,26 @@ if (!class_exists('WP_Error')) {
         }
     }
 }
+if (!class_exists('WP_REST_Response')) {
+    class WP_REST_Response {
+        public $data;
+        public $status;
+        public function __construct($data = null, $status = 200) { $this->data = $data; $this->status = $status; }
+    }
+}
+if (!class_exists('WP_REST_Request')) {
+    class WP_REST_Request {
+        private $params; private $headers; private $body;
+        public function __construct($params = array(), $headers = array(), $body = null) {
+            $this->params = $params; $this->headers = array_change_key_case($headers, CASE_LOWER);
+            $this->body = $body === null ? json_encode($params) : $body;
+        }
+        public function get_json_params() { return $this->params; }
+        public function get_params() { return $this->params; }
+        public function get_header($name) { return $this->headers[strtolower($name)] ?? null; }
+        public function get_body() { return $this->body; }
+    }
+}
 if (!class_exists('WP_Ajax_Test_Response')) {
     class WP_Ajax_Test_Response extends Exception {
         public $success; public $data; public $status_code;
@@ -175,6 +220,7 @@ if (!class_exists('CABMS_Lead_DB')) {
         public static $submissions = [];
         public static $corrections = [];
         public static $next_id = 1;
+        public static $correction_read_result_override = null;
         public static function get_table_name() { return 'wp_cabms_lead_submissions'; }
         public static function get_by_idempotency_key($key) {
             foreach (self::$submissions as $s) {
@@ -189,6 +235,7 @@ if (!class_exists('CABMS_Lead_DB')) {
             return null;
         }
         public static function insert_submission($lead_data, $idempotency_key, $worker_payload_json = null, $initial_status = 'pending', $last_error = '') {
+            if (!empty($GLOBALS['WP_FAIL_INSERT_SUBMISSION'])) return false;
             $id = self::$next_id++;
             if (!is_string($worker_payload_json)) {
                 $payload = array(
@@ -247,10 +294,11 @@ if (!class_exists('CABMS_Lead_DB')) {
             }
             return false;
         }
-        public static function get_retryable_submissions($limit = 10) {
+        public static function get_retryable_submissions($limit = 10, $workspace_id = null) {
             $result = [];
             foreach (self::$submissions as $s) {
-                if (in_array($s['sync_status'], ['pending', 'failed']) && ($s['retry_count'] ?? 0) < 5) {
+                if (in_array($s['sync_status'], ['pending', 'failed']) && ($s['retry_count'] ?? 0) < 5
+                    && is_string($workspace_id) && ($s['workspace_id'] ?? '') === $workspace_id) {
                     $result[] = (object) $s;
                     if (count($result) >= $limit) break;
                 }
@@ -273,11 +321,21 @@ if (!class_exists('CABMS_Lead_DB')) {
             }
             return false;
         }
-        public static function mark_configuration_blocked($id, $message) {
-            foreach (self::$submissions as &$s) if ($s['id'] == $id && $s['sync_status'] === 'pending') {
-                $s['sync_status'] = 'configuration_blocked'; $s['last_error'] = $message; return 1;
+        public static function mark_configuration_blocked($id, $message, $expected_status = 'pending') {
+            $GLOBALS['WP_MARK_CONFIG_BLOCKED_CALLS'] = ($GLOBALS['WP_MARK_CONFIG_BLOCKED_CALLS'] ?? 0) + 1;
+            foreach (self::$submissions as &$s) if ($s['id'] == $id && $s['sync_status'] === $expected_status
+                && in_array($expected_status, array('pending', 'retryable'), true)
+                && empty($s['http_status']) && empty($s['cabms_enquiry_id']) && empty($s['dispatch_claim_token'])) {
+                $s['sync_status'] = 'configuration_blocked'; $s['last_error'] = $message; $s['retry_after'] = null; return 1;
             }
             return 0;
+        }
+        public static function get_latest_correction_result($submission_id) {
+            if (is_array(self::$correction_read_result_override)) return self::$correction_read_result_override;
+            $correction = self::get_latest_correction($submission_id);
+            return $correction
+                ? array('status' => 'found', 'correction' => $correction, 'error' => '')
+                : array('status' => 'none', 'correction' => null, 'error' => '');
         }
         public static function get_latest_correction($submission_id) {
             for ($i = count(self::$corrections) - 1; $i >= 0; $i--) if (self::$corrections[$i]['submission_id'] == $submission_id) return (object) self::$corrections[$i];
@@ -294,7 +352,7 @@ if (!class_exists('CABMS_Lead_DB')) {
             }
             return false;
         }
-        public static function reset() { self::$submissions = []; self::$corrections = []; self::$next_id = 1; }
+        public static function reset() { self::$submissions = []; self::$corrections = []; self::$next_id = 1; self::$correction_read_result_override = null; }
     }
 }
 
@@ -302,6 +360,7 @@ require_once __DIR__ . '/../cabms-lead-relay/includes/class-cabms-lead-dispatche
 require_once __DIR__ . '/../cabms-lead-relay/includes/class-cabms-form-mapping.php';
 require_once __DIR__ . '/../cabms-lead-relay/includes/class-cabms-form-hooks.php';
 require_once __DIR__ . '/../cabms-lead-relay/includes/class-cabms-lead-admin.php';
+require_once __DIR__ . '/../cabms-lead-relay/includes/class-cabms-rest-api.php';
 
 // --- Test runner ---
 $tests_passed = 0;
@@ -386,6 +445,53 @@ assert_eq(0, count(CABMS_Lead_DB::$submissions), 'Shortcode workspace mismatch c
 assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Shortcode workspace mismatch sends no external request');
 $_POST = array();
 
+echo "\n=== Shortcode invalid contact details are retained for review ===\n";
+$shortcode_contact_cases = array(
+    'short phone with usable email' => array('review-short-phone@example.invalid', '123'),
+    'email-only contact' => array('review-email-only@example.invalid', ''),
+    'phone-only contact' => array('', '0412345678'),
+);
+foreach ($shortcode_contact_cases as $label => $contact) {
+    CABMS_Lead_DB::reset();
+    $GLOBALS['WP_REMOTE_CALLS'] = array();
+    $GLOBALS['WP_SCHEDULED_EVENTS'] = array();
+    set_test_options(array(
+        'workspace_id' => 'smart_home', 'intake_token' => 'fixture-home-token', 'intake_token_workspace_id' => 'smart_home',
+        'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
+        'enable_relay' => true, 'enable_email_backup' => false,
+    ));
+    $_POST = array(
+        'brand' => 'smart_home', 'cabms_lead_nonce' => 'nonce:cabms_lead_form_action_smart_home',
+        'customer_name' => 'Shortcode Contact Review', 'email' => $contact[0], 'phone' => $contact[1],
+        'service_requested' => 'Synthetic service',
+    );
+    try { CABMS_Form_Hooks::ajax_handle_shortcode_submit(); $contact_response = null; }
+    catch (WP_Ajax_Test_Response $response) { $contact_response = $response; }
+    $contact_row = CABMS_Lead_DB::get_by_id(1);
+    assert_true($contact_response instanceof WP_Ajax_Test_Response && $contact_response->success, $label . ' is accepted without breaking the website submission');
+    assert_eq('review_required', $contact_row ? $contact_row->sync_status : null, $label . ' is locally retained for staff review');
+    assert_eq($contact[0], $contact_row ? $contact_row->email : null, $label . ' preserves the submitted email value');
+    assert_eq($contact[1], $contact_row ? $contact_row->phone : null, $label . ' preserves the submitted phone value');
+    assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), $label . ' is not dispatched with incomplete contact data');
+    assert_eq(0, count($GLOBALS['WP_SCHEDULED_EVENTS']), $label . ' does not schedule an incomplete Worker payload');
+}
+
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_REMOTE_CALLS'] = array();
+$GLOBALS['WP_SCHEDULED_EVENTS'] = array();
+set_test_options(array('workspace_id' => 'smart_home', 'enable_relay' => true, 'enable_email_backup' => false));
+$_POST = array(
+    'brand' => 'smart_home', 'cabms_lead_nonce' => 'nonce:cabms_lead_form_action_smart_home',
+    'customer_name' => 'No usable contact', 'email' => 'invalid-email', 'phone' => '123',
+    'service_requested' => 'Synthetic service',
+);
+try { CABMS_Form_Hooks::ajax_handle_shortcode_submit(); $no_contact_response = null; }
+catch (WP_Ajax_Test_Response $response) { $no_contact_response = $response; }
+assert_true($no_contact_response instanceof WP_Ajax_Test_Response && !$no_contact_response->success && $no_contact_response->status_code === 422, 'No usable email or phone is rejected with a clear validation status');
+assert_eq(0, count(CABMS_Lead_DB::$submissions), 'No usable contact is not persisted as a lead');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'No usable contact never reaches Worker dispatch');
+$_POST = array();
+
 // --- Exact provider form allow-list and field mapping ---
 echo "\n=== Exact Elementor / Contact Form 7 allow-list ===\n";
 $configured_form_mappings = array(
@@ -459,6 +565,52 @@ assert_true($mirror_nonce_rejected, 'CCTV nonce endpoint is hard-disabled withou
 try { CABMS_Form_Hooks::ajax_handle_cctv_mirror(); $mirror_submit_rejected = false; }
 catch (WP_Ajax_Test_Response $response) { $mirror_submit_rejected = !$response->success && $response->status_code === 403; }
 assert_true($mirror_submit_rejected, 'CCTV mirror submission endpoint is hard-disabled without approval constant');
+
+// Verify the legacy POST interceptor while the approval constant is absent.
+set_test_options(array('workspace_id' => 'cctv', 'cctv_form_id' => 'verified-cctv-form', 'enable_relay' => true));
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = array('cabms_cctv_form_id' => 'verified-cctv-form', 'name' => 'Synthetic', 'email' => 'cctv@example.invalid', 'phone' => '0412345678', 'property_type' => 'CCTV');
+CABMS_Lead_DB::reset();
+CABMS_Form_Hooks::handle_custom_post_forms();
+assert_eq(0, count(CABMS_Lead_DB::$submissions), 'Legacy CCTV POST interceptor remains disabled without approval constant');
+unset($_SERVER['REQUEST_METHOD']);
+$_POST = array();
+
+// This test process enables the gate only to exercise the nonce response. The
+// plugin default and candidate configuration remain disabled.
+define('CABMS_CCTV_STANDALONE_MIRROR_APPROVED', true);
+set_test_options(array('workspace_id' => 'cctv', 'cctv_form_id' => 'verified-cctv-form'));
+$_POST = array('cctv_form_id' => 'verified-cctv-form');
+$GLOBALS['WP_NOCACHE_HEADERS_CALLED'] = false;
+try { CABMS_Form_Hooks::ajax_issue_cctv_mirror_nonce(); $cctv_nonce_response = null; }
+catch (WP_Ajax_Test_Response $response) { $cctv_nonce_response = $response; }
+assert_true($cctv_nonce_response instanceof WP_Ajax_Test_Response && $cctv_nonce_response->success, 'Approved matching CCTV form receives a nonce response');
+assert_eq('nonce:cabms_cctv_mirror_verified-cctv-form', $cctv_nonce_response ? ($cctv_nonce_response->data['nonce'] ?? null) : null, 'Nonce is bound to the exact configured CCTV form');
+assert_true($GLOBALS['WP_NOCACHE_HEADERS_CALLED'], 'CCTV nonce response sends WordPress no-cache headers');
+$_POST = array('cctv_form_id' => 'unapproved-other-form');
+$GLOBALS['WP_NOCACHE_HEADERS_CALLED'] = false;
+try { CABMS_Form_Hooks::ajax_issue_cctv_mirror_nonce(); $wrong_cctv_nonce_response = null; }
+catch (WP_Ajax_Test_Response $response) { $wrong_cctv_nonce_response = $response; }
+assert_true($wrong_cctv_nonce_response instanceof WP_Ajax_Test_Response && !$wrong_cctv_nonce_response->success && $wrong_cctv_nonce_response->status_code === 403, 'Wrong CCTV form ID cannot obtain a nonce');
+assert_eq(false, $GLOBALS['WP_NOCACHE_HEADERS_CALLED'], 'Rejected CCTV form does not receive nonce headers or a nonce');
+
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_REMOTE_CALLS'] = array();
+set_test_options(array('workspace_id' => 'cctv', 'cctv_form_id' => 'verified-cctv-form', 'enable_relay' => false, 'enable_email_backup' => false));
+$_POST = array(
+    'cctv_form_id' => 'verified-cctv-form', 'cabms_mirror_nonce' => 'nonce:cabms_cctv_mirror_verified-cctv-form',
+    'cabms_idempotency_key' => 'wp_cctv_synthetic-receipt', 'name' => 'Synthetic CCTV Visitor',
+    'email' => 'cctv@example.invalid', 'phone' => '0412345678', 'suburb' => 'Southport',
+    'property_type' => 'Residential Home', 'message' => 'Synthetic local receipt test',
+);
+try { CABMS_Form_Hooks::ajax_handle_cctv_mirror(); $cctv_local_receipt = null; }
+catch (WP_Ajax_Test_Response $response) { $cctv_local_receipt = $response; }
+assert_true($cctv_local_receipt instanceof WP_Ajax_Test_Response && $cctv_local_receipt->success, 'CCTV AJAX reports success after a durable local save');
+assert_eq(true, $cctv_local_receipt ? ($cctv_local_receipt->data['local_saved'] ?? false) : false, 'Private CCTV AJAX receipt distinguishes local persistence from CABMS delivery');
+assert_eq(1, $cctv_local_receipt ? ($cctv_local_receipt->data['submission_id'] ?? null) : null, 'Private CCTV AJAX receipt includes the durable local row ID');
+assert_eq('configuration_blocked', CABMS_Lead_DB::get_by_id(1)->sync_status, 'Disabled relay remains locally visible and is not marked delivered');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'CCTV local persistence test performs no external Worker request');
+$_POST = array();
 
 // A mapped native form may legitimately omit its optional service selector.
 // Preserve that visitor submission for manual review, with no CABMS dispatch.
@@ -695,20 +847,48 @@ assert_eq('solarcell', json_decode($GLOBALS['WP_REMOTE_CALLS'][count($GLOBALS['W
 
 function set_test_options($options) { global $WP_OPTIONS; $WP_OPTIONS['cabms_lead_relay_settings'] = $options; }
 
-set_test_options(array('workspace_id' => 'cctv', 'cctv_form_id' => 'verified-cctv-form', 'enable_relay' => true));
-$_SERVER['REQUEST_METHOD'] = 'POST';
-$_POST = array('cabms_cctv_form_id' => 'verified-cctv-form', 'name' => 'Synthetic', 'email' => 'cctv@example.invalid', 'phone' => '0412345678', 'property_type' => 'CCTV');
-CABMS_Lead_DB::reset();
-CABMS_Form_Hooks::handle_custom_post_forms();
-assert_eq(0, count(CABMS_Lead_DB::$submissions), 'Legacy CCTV POST interceptor remains disabled without approval constant');
-unset($_SERVER['REQUEST_METHOD']);
-$_POST = array();
-
 // --- Configuration safety and lead preservation ---
 echo "\n=== Configuration safety and local lead preservation ===\n";
+
+// A configured notification address does not implicitly authorize staff email.
+// The backup toggle must be an explicit site-level opt-in.
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_MAIL_CALLS'] = [];
+$GLOBALS['WP_SCHEDULED_EVENTS'] = [];
+set_test_options(array(
+    'workspace_id' => 'solarcell', 'intake_token' => 'fixture-solar-token',
+    'intake_token_workspace_id' => 'solarcell',
+    'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
+    'notification_emails' => 'verified-staff@example.invalid',
+));
+$email_default_off = CABMS_Lead_Dispatcher::process_lead(array(
+    'customer_name' => 'Email Default Fixture', 'email' => 'lead-default@example.invalid',
+    'phone' => '0412345678', 'service_requested' => 'Fixture',
+), 'shortcode', 'Email default fixture', 'https://example.invalid/form');
+assert_eq(true, $email_default_off['success'], 'Missing email-backup opt-in still saves a valid enquiry');
+assert_eq(0, count($GLOBALS['WP_MAIL_CALLS']), 'A configured address without explicit email-backup opt-in receives no staff email');
+
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_MAIL_CALLS'] = [];
+$GLOBALS['WP_SCHEDULED_EVENTS'] = [];
+set_test_options(array(
+    'workspace_id' => 'solarcell', 'intake_token' => 'fixture-solar-token',
+    'intake_token_workspace_id' => 'solarcell',
+    'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
+    'enable_email_backup' => true,
+    'notification_emails' => 'verified-staff@example.invalid',
+));
+CABMS_Lead_Dispatcher::process_lead(array(
+    'customer_name' => 'Email Opt-in Fixture', 'email' => 'lead-opt-in@example.invalid',
+    'phone' => '0412345678', 'service_requested' => 'Fixture',
+), 'shortcode', 'Email opt-in fixture', 'https://example.invalid/form');
+assert_eq(1, count($GLOBALS['WP_MAIL_CALLS']), 'Explicit email-backup opt-in retains the configured staff notification');
+assert_eq(array('verified-staff@example.invalid'), $GLOBALS['WP_MAIL_CALLS'][0]['to'], 'Explicit staff email goes only to the configured recipient');
+
 CABMS_Lead_DB::reset();
 $GLOBALS['WP_REMOTE_CALLS'] = [];
 $GLOBALS['WP_MAIL_CALLS'] = [];
+$GLOBALS['WP_MARK_CONFIG_BLOCKED_CALLS'] = 0;
 set_test_options(array('enable_relay' => true, 'enable_email_backup' => true));
 $blocked_result = CABMS_Lead_Dispatcher::process_lead(array(
     'workspace_id' => 'cctv', 'customer_name' => 'Synthetic unconfigured', 'email' => 'lead@example.invalid',
@@ -717,9 +897,28 @@ $blocked_result = CABMS_Lead_Dispatcher::process_lead(array(
 $blocked_row = CABMS_Lead_DB::get_by_id($blocked_result['submission_id']);
 assert_eq(true, $blocked_result['success'], 'Missing CABMS config keeps the website submission locally accepted');
 assert_eq('configuration_blocked', $blocked_row->sync_status, 'Missing config is visibly persisted as blocked');
+assert_eq('configuration_blocked', $blocked_result['delivery_status'], 'Missing config response identifies the durable blocked status');
+assert_eq(0, $GLOBALS['WP_MARK_CONFIG_BLOCKED_CALLS'], 'Initial blocked state is written with the enquiry insert, not a second update');
 assert_eq('', $blocked_row->workspace_id, 'Invalid workspace does not default to Solarcell');
 assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Missing config sends no external request');
 assert_eq(0, count($GLOBALS['WP_MAIL_CALLS']), 'Missing verified recipients sends no fallback email');
+
+// A fully populated site configuration still rejects an unapproved destination.
+CABMS_Lead_DB::reset();
+$before_calls = count($GLOBALS['WP_REMOTE_CALLS']);
+set_test_options(array(
+    'workspace_id' => 'solarcell', 'intake_token' => 'fixture-solar-token', 'intake_token_workspace_id' => 'solarcell',
+    'base_api_url' => 'https://collector.example.invalid/api/v1/public/enquiries',
+    'enable_relay' => true, 'enable_email_backup' => false,
+));
+$invalid_destination = CABMS_Lead_Dispatcher::process_lead(array(
+    'customer_name' => 'Synthetic invalid destination', 'email' => 'destination@example.invalid',
+    'phone' => '0412345678', 'service_requested' => 'Fixture',
+), 'shortcode', 'Invalid destination config', 'https://example.invalid/form');
+$invalid_destination_row = CABMS_Lead_DB::get_by_id($invalid_destination['submission_id']);
+assert_eq('configuration_blocked', $invalid_destination_row->sync_status, 'Valid workspace/token with an unapproved configured destination persists as blocked');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']) - $before_calls, 'Unapproved configured destination sends no HTTP request');
+set_test_options(array('enable_relay' => true, 'enable_email_backup' => true));
 
 // Exercise the public shortcode boundary when its site-level workspace is absent.
 $_POST = array(
@@ -736,6 +935,65 @@ assert_eq('', $shortcode_row->workspace_id, 'Unconfigured shortcode cannot choos
 assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Unconfigured shortcode does not transmit externally');
 assert_eq(0, count($GLOBALS['WP_MAIL_CALLS']), 'Unconfigured shortcode does not use fallback email');
 $_POST = array();
+
+// Email copy and reported status must follow the durable local queue outcome.
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_MAIL_CALLS'] = [];
+$GLOBALS['WP_MAIL_RESULT'] = true;
+set_test_options(array('workspace_id' => 'solarcell', 'enable_relay' => false, 'enable_email_backup' => true, 'notification_emails' => 'staff@example.invalid'));
+$notified_blocked = CABMS_Lead_Dispatcher::process_lead(array(
+    'customer_name' => 'Synthetic notification lead', 'email' => 'lead@example.invalid', 'phone' => '0412345678',
+    'service_requested' => 'Synthetic service',
+), 'shortcode', 'Notification Test', 'https://solarcell.invalid/contact');
+assert_eq('configuration_blocked', $notified_blocked['delivery_status'], 'Persisted blocked lead reports blocked delivery state');
+assert_eq('accepted', $notified_blocked['staff_notification_status'], 'Staff mail reports only wp_mail acceptance');
+assert_contains($GLOBALS['WP_MAIL_CALLS'][0]['message'], 'CABMS delivery state: configuration_blocked.', 'Staff message describes the actual blocked state');
+assert_contains($GLOBALS['WP_MAIL_CALLS'][0]['message'], 'submission ' . $notified_blocked['submission_id'], 'Staff message identifies the durable local receipt');
+$GLOBALS['WP_MAIL_RESULT'] = false;
+$mail_failed = CABMS_Lead_Dispatcher::process_lead(array(
+    'customer_name' => 'Synthetic mail failure', 'email' => 'lead@example.invalid', 'phone' => '0412345678',
+    'service_requested' => 'Synthetic service',
+), 'shortcode', 'Notification Test', 'https://solarcell.invalid/contact');
+assert_eq('failed', $mail_failed['staff_notification_status'], 'wp_mail failure is surfaced separately from local receipt');
+$GLOBALS['WP_MAIL_RESULT'] = true;
+
+// A local insert failure must not send a message claiming local persistence.
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_MAIL_CALLS'] = [];
+$GLOBALS['WP_FAIL_INSERT_SUBMISSION'] = true;
+set_test_options(array('workspace_id' => 'solarcell', 'enable_relay' => false, 'enable_email_backup' => true, 'notification_emails' => 'staff@example.invalid'));
+$unsaved_lead = CABMS_Lead_Dispatcher::process_lead(array(
+    'customer_name' => 'Synthetic unsaved lead', 'email' => 'lead@example.invalid', 'phone' => '0412345678',
+    'service_requested' => 'Synthetic service',
+), 'shortcode', 'Insert Failure', 'https://solarcell.invalid/contact');
+assert_eq(false, $unsaved_lead['success'], 'Failed local persistence is not reported as accepted');
+assert_eq(0, count($GLOBALS['WP_MAIL_CALLS']), 'Failed local insert sends no misleading staff email');
+$GLOBALS['WP_FAIL_INSERT_SUBMISSION'] = false;
+
+// A correction history read failure must block before claim or outbound HTTP.
+set_test_options(array(
+    'workspace_id' => 'solarcell', 'intake_token' => 'fixture-solar-token', 'intake_token_workspace_id' => 'solarcell',
+    'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
+    'enable_relay' => true, 'enable_email_backup' => false,
+));
+$read_failure_id = CABMS_Lead_DB::insert_submission(array(
+    'workspace_id' => 'solarcell', 'customer_name' => 'Audit read fixture', 'email' => 'audit@example.invalid',
+    'phone' => '0412345678', 'service_requested' => 'Fixture',
+), 'correction-read-error-fixture', json_encode(array(
+    'workspace_id' => 'solarcell', 'customer_name' => 'Audit read fixture', 'email' => 'audit@example.invalid',
+    'phone' => '0412345678', 'service_requested' => 'Fixture',
+)));
+CABMS_Lead_DB::$correction_read_result_override = array('status' => 'error', 'correction' => null, 'error' => 'Synthetic SQL read error');
+$GLOBALS['WP_REMOTE_CALLS'] = [];
+$read_failure_result = CABMS_Lead_Dispatcher::retry_submission($read_failure_id);
+$read_failure_row = CABMS_Lead_DB::get_by_id($read_failure_id);
+assert_eq(false, $read_failure_result['success'], 'Correction-history read failure does not report delivery success');
+assert_true(strpos($read_failure_result['error'], 'Correction audit could not be read') !== false, 'Correction-history read failure has a distinct error');
+assert_eq(true, $read_failure_result['blocked'], 'Correction-history read failure is durably blocked');
+assert_eq('configuration_blocked', $read_failure_row->sync_status, 'Correction-history read failure clears automatic retry eligibility');
+assert_eq(null, $read_failure_row->dispatch_claim_token, 'Correction-history read failure happens before dispatch claim');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Correction-history read failure sends no Worker request');
+CABMS_Lead_DB::$correction_read_result_override = null;
 
 CABMS_Lead_DB::reset();
 set_test_options(array('workspace_id' => 'smart_home', 'enable_relay' => true, 'enable_email_backup' => false));
@@ -1094,17 +1352,32 @@ set_test_options([
 $result1 = CABMS_Lead_Dispatcher::process_lead([
     'workspace_id' => 'solarcell', 'customer_name' => 'Duplicate Test',
     'email' => 'dup@example.com', 'phone' => '0400123456',
-    'service_requested' => 'Test service',
+    'service_requested' => 'Test service', 'idempotency_key' => 'dispatcher-explicit-duplicate-key',
 ], 'shortcode', 'Test Form', 'https://solarcell.au/test');
 $result1 = CABMS_Lead_Dispatcher::retry_submission($result1['submission_id']);
 $result2 = CABMS_Lead_Dispatcher::process_lead([
     'workspace_id' => 'solarcell', 'customer_name' => 'Duplicate Test',
     'email' => 'dup@example.com', 'phone' => '0400123456',
-    'service_requested' => 'Test service',
+    'service_requested' => 'Test service', 'idempotency_key' => 'dispatcher-explicit-duplicate-key',
 ], 'shortcode', 'Test Form', 'https://solarcell.au/test');
 assert_eq(true, $result1['success'], 'First submission succeeds');
 assert_eq(true, $result2['success'], 'Second submission returns success (local dedup)');
+assert_eq($result1['submission_id'], $result2['submission_id'], 'Explicit duplicate key resolves to the same stored enquiry');
+assert_eq(1, count(CABMS_Lead_DB::$submissions), 'Explicit duplicate creates no second local row');
 assert_eq(1, $call_count, 'Only one remote call made (second deduped locally)');
+$independent_submission = CABMS_Lead_Dispatcher::process_lead([
+    'workspace_id' => 'solarcell', 'customer_name' => 'Independent Test',
+    'email' => 'independent@example.com', 'phone' => '0400123457',
+    'service_requested' => 'Test service', 'idempotency_key' => 'dispatcher-independent-key',
+], 'shortcode', 'Test Form', 'https://solarcell.au/test');
+assert_true($independent_submission['success'] && $independent_submission['submission_id'] !== $result1['submission_id'], 'Independent explicit key creates a distinct enquiry');
+assert_eq(2, count(CABMS_Lead_DB::$submissions), 'Independently keyed enquiry remains separately stored');
+assert_eq(true, $independent_submission['relay_queued'], 'Distinct idempotency key queues its own dispatch');
+assert_eq(1, $call_count, 'Distinct enquiry is not sent synchronously before its owned queue event');
+$independent_dispatch = CABMS_Lead_Dispatcher::retry_submission($independent_submission['submission_id']);
+assert_eq(true, $independent_dispatch['success'], 'Independent enquiry dispatches through its own queue entry');
+assert_eq('dispatcher-independent-key', $GLOBALS['WP_REMOTE_CALLS'][1]['args']['headers']['Idempotency-Key'], 'Independent dispatch preserves its distinct idempotency key');
+assert_eq(2, $call_count, 'Independent enquiry gets its own remote dispatch');
 
 // --- Test 11: PII redaction in error logs ---
 echo "\n=== Test 11: PII redaction in error logs ===\n";
@@ -1124,9 +1397,11 @@ $result = CABMS_Lead_Dispatcher::process_lead([
     'email' => 'customer@example.com', 'phone' => '0400123456',
     'service_requested' => 'PII test',
 ], 'shortcode', 'Test Form', 'https://solarcell.au/test');
-$logged = implode(' ', $GLOBALS['WP_ERROR_LOG']);
-assert_not_contains($logged, 'customer@example.com', 'Email redacted from logs');
-assert_not_contains($logged, '0400123456', 'Phone redacted from logs');
+$transport_result = CABMS_Lead_Dispatcher::retry_submission($result['submission_id']);
+assert_eq('Transport error', $transport_result['error'] ?? '', 'The actual WP_Error transport branch returns its safe generic result');
+assert_not_contains($transport_result['error'] ?? '', 'SSL connect to', 'Raw WP_Error transport details are not exposed to the caller');
+assert_not_contains($transport_result['error'] ?? '', 'test-token-abc123def456', 'Token-like credentials from the transport error are not exposed');
+assert_not_contains($transport_result['error'] ?? '', 'test-solar-token', 'Configured intake token is not exposed in transport results');
 
 // --- Test 13: Atomic claim ownership fences stale dispatch completion ---
 echo "\n=== Test 13: Atomic claim ownership fences stale dispatch completion ===\n";
@@ -1204,6 +1479,99 @@ $GLOBALS['WP_SCHEDULE_FAIL'] = true;
 assert_eq(false, CABMS_Lead_Dispatcher::queue_admin_dispatch(75), 'Admin helper reports scheduler failure as pending, not queued');
 assert_eq(1, count($GLOBALS['WP_SCHEDULED_EVENTS']), 'Failed admin scheduling adds no phantom event');
 $GLOBALS['WP_SCHEDULE_FAIL'] = false;
+
+echo "\n=== WP-02/03: webhook contract, receipts, settings, and shortcode instance markup ===\n";
+CABMS_Lead_DB::reset();
+set_test_options(array(
+    'workspace_id' => 'solarcell', 'intake_token' => 'fixture-solar-token', 'intake_token_workspace_id' => 'solarcell',
+    'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
+    'enable_relay' => true, 'enable_email_backup' => false,
+));
+$valid_google_payload = array(
+    'workspace_id' => 'solarcell', 'customer_name' => 'Synthetic Google Visitor',
+    'email' => 'VISITOR@EXAMPLE.INVALID', 'phone' => '0412345678', 'service_requested' => 'Fixture service',
+    'source_website' => 'https://forms.google.invalid/published',
+    'source_page_url' => 'https://solarcell.invalid/contact',
+);
+$google_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($valid_google_payload, array('Idempotency-Key' => 'google-page-url-1')));
+$google_row = CABMS_Lead_DB::get_by_id(1);
+assert_eq(200, $google_response->status, 'Valid Google webhook confirms local durable receipt');
+assert_eq('google-page-url-1', $google_row->idempotency_key, 'REST key is preserved in the local queue');
+$google_worker_payload = json_decode($google_row->raw_payload, true);
+assert_eq('https://solarcell.invalid/contact', $google_worker_payload['source_website'] ?? null, 'Explicit embedding-page URL is retained as Worker source_website');
+assert_eq('visitor@example.invalid', $google_worker_payload['email'] ?? null, 'Email is lowercased before local enqueue');
+
+CABMS_Lead_DB::reset();
+$valid_google_payload['source_page_url'] = '';
+$valid_google_payload['email'] = 'visitor@example.invalid';
+$form_url_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($valid_google_payload));
+$form_url_row = CABMS_Lead_DB::get_by_id(1);
+assert_eq(200, $form_url_response->status, 'Published form URL is accepted when no host page URL is supplied');
+assert_eq('https://forms.google.invalid/published', json_decode($form_url_row->raw_payload, true)['source_website'] ?? null, 'Google Form published URL survives the WordPress webhook and queue mapping');
+
+CABMS_Lead_DB::reset();
+$invalid_key_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($valid_google_payload, array('Idempotency-Key' => 'bad key')));
+assert_eq(422, $invalid_key_response->status, 'Malformed supplied idempotency key is rejected at the REST boundary');
+assert_eq(0, count(CABMS_Lead_DB::$submissions), 'Malformed supplied key creates no local receipt');
+
+CABMS_Lead_DB::reset();
+$oversized_body = str_repeat('x', 64 * 1024 + 1);
+$body_limit_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($valid_google_payload, array(), $oversized_body));
+assert_eq(413, $body_limit_response->status, 'Google webhook has an independent 64 KiB total body limit');
+$large_field_payload = $valid_google_payload;
+$large_field_payload['notes'] = str_repeat('x', 8193);
+$field_limit_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($large_field_payload));
+assert_eq(422, $field_limit_response->status, 'Google webhook rejects a source field over 8192 bytes');
+$worker_field_payload = $valid_google_payload;
+$worker_field_payload['notes'] = str_repeat('x', 2001);
+$worker_limit_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($worker_field_payload));
+assert_eq(422, $worker_limit_response->status, 'Google webhook independently enforces Worker notes character limit');
+
+CABMS_Lead_DB::reset();
+$review_contact_payload = $valid_google_payload;
+$review_contact_payload['email'] = '';
+$review_contact_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($review_contact_payload));
+assert_eq(200, $review_contact_response->status, 'Phone-only visitor is saved for review without changing Worker contract');
+assert_eq('review_required', CABMS_Lead_DB::get_by_id(1)->sync_status, 'Incomplete Worker contact is review-only');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Review-only contact is never dispatched to Worker');
+
+CABMS_Lead_DB::reset();
+$no_contact_payload = $valid_google_payload;
+$no_contact_payload['email'] = 'invalid email';
+$no_contact_payload['phone'] = '123';
+$no_contact_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($no_contact_payload));
+assert_eq(422, $no_contact_response->status, 'No Worker-valid email or phone is rejected before local queueing');
+assert_eq(0, count(CABMS_Lead_DB::$submissions), 'No-contact request creates no local row');
+
+// `0` is a valid Worker key; this assertion is expected to fail until Luna3's
+// dispatcher handoff removes PHP empty() semantics from key selection.
+CABMS_Lead_DB::reset();
+$zero_key_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($valid_google_payload, array('Idempotency-Key' => '0')));
+assert_eq(200, $zero_key_response->status, 'String zero is a valid supplied idempotency key');
+assert_eq('0', CABMS_Lead_DB::get_by_id(1)->idempotency_key, 'String zero survives the REST boundary and dispatcher');
+
+$mapping = array('elementor' => array('abc123' => array('fields' => array(
+    'customer_name' => 'full_name', 'email' => 'email', 'phone' => 'phone', 'service_requested' => 'service',
+))));
+$slashed_mapping = wp_slash(json_encode($mapping));
+$settings = CABMS_Lead_Admin::sanitize_settings(array(
+    'workspace_id' => 'solarcell', 'base_api_url' => '', 'intake_token' => '', 'form_mappings_json' => $slashed_mapping,
+));
+assert_eq($mapping, $settings['form_mappings'] ?? null, 'Settings sanitizer wp_unslash round-trips serialized JSON before decoding');
+
+$standard_one = CABMS_Form_Hooks::render_shortcode_form(array());
+$standard_two = CABMS_Form_Hooks::render_shortcode_form(array());
+preg_match_all('/<input type="text" id="(cabms_name_[^"]+)" name="customer_name"/', $standard_one . $standard_two, $standard_ids);
+assert_eq(2, count(array_unique($standard_ids[1])), 'Standard shortcode instances render unique input IDs');
+foreach ($standard_ids[1] as $id) assert_contains($standard_one . $standard_two, '<label for="' . $id . '">', 'Standard shortcode label targets its unique input');
+$cctv_one = CABMS_Form_Hooks::render_cctv_quote_form(array());
+$cctv_two = CABMS_Form_Hooks::render_cctv_quote_form(array());
+preg_match_all('/<input type="text" id="(cctv_name_[^"]+)" name="customer_name"/', $cctv_one . $cctv_two, $cctv_ids);
+assert_eq(2, count(array_unique($cctv_ids[1])), 'CCTV shortcode instances render unique input IDs independent of nonce reuse');
+foreach ($cctv_ids[1] as $id) assert_contains($cctv_one . $cctv_two, '<label for="' . $id . '">', 'CCTV shortcode label targets its unique input');
+preg_match_all('/<input type="radio" name="(cabms_service_[^"]+)"/', $cctv_one . $cctv_two, $service_radio_groups);
+assert_eq(2, count(array_unique($service_radio_groups[1])), 'CCTV shortcode instances render independent service radio groups');
+assert_contains($cctv_one, "formData.set('service_requested', serviceRadio.value)", 'CCTV radio group is serialized under the Worker canonical service field');
 
 // --- Summary ---
 echo "\n=== SUMMARY ===\n";

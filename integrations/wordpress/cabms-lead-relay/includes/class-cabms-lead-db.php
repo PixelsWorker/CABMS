@@ -139,7 +139,7 @@ class CABMS_Lead_DB {
         // A unique-key race is a queue failure for this caller. Never return an
         // existing row as if this request had created a durable delivery record.
         if (!is_string($worker_payload_json) || $worker_payload_json === ''
-            || !in_array($initial_status, array('pending', 'review_required'), true)) {
+            || !in_array($initial_status, array('pending', 'review_required', 'configuration_blocked'), true)) {
             return false;
         }
 
@@ -193,9 +193,10 @@ class CABMS_Lead_DB {
                 'dispatch_claim_token' => null,
                 'updated_at'       => current_time('mysql', 1),
             ),
-            array('id' => intval($id), 'sync_status' => 'dispatching', 'dispatch_claim_token' => $claim_token),
+            array('id' => intval($id), 'sync_status' => 'dispatching', 'dispatch_claim_token' => $claim_token,
+                'http_status' => null, 'cabms_enquiry_id' => null),
             array('%s', '%d', '%s', '%s', '%s', '%s', '%s'),
-            array('%d', '%s', '%s')
+            array('%d', '%s', '%s', '%s', '%s')
         );
     }
 
@@ -229,9 +230,10 @@ class CABMS_Lead_DB {
                 'dispatch_claim_token' => null,
                 'updated_at'    => current_time('mysql', 1),
             ),
-            array('id' => intval($id), 'sync_status' => 'dispatching', 'dispatch_claim_token' => $claim_token),
+            array('id' => intval($id), 'sync_status' => 'dispatching', 'dispatch_claim_token' => $claim_token,
+                'http_status' => null, 'cabms_enquiry_id' => null),
             array('%s', '%d', '%s', '%s', '%d', '%s', '%s', '%s'),
-            array('%d', '%s', '%s')
+            array('%d', '%s', '%s', '%s', '%s')
         );
     }
 
@@ -255,7 +257,8 @@ class CABMS_Lead_DB {
                     OR (sync_status = 'configuration_blocked')
                     OR (sync_status = 'retryable' AND retry_count < 5 AND retry_after IS NOT NULL AND retry_after <= UTC_TIMESTAMP())
                     OR (sync_status = 'dispatching' AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 MINUTE))
-                 )",
+                 )
+                   AND http_status IS NULL AND cabms_enquiry_id IS NULL",
                 $claim_token,
                 intval($id)
             )
@@ -264,7 +267,10 @@ class CABMS_Lead_DB {
     }
 
     /** Mark a durable enquiry as blocked pending site-configuration correction. */
-    public static function mark_configuration_blocked($id, $message) {
+    public static function mark_configuration_blocked($id, $message, $expected_status = 'pending') {
+        if (!in_array($expected_status, array('pending', 'retryable'), true)) {
+            return 0;
+        }
         global $wpdb;
         $table_name = self::get_table_name();
         return $wpdb->update(
@@ -272,23 +278,40 @@ class CABMS_Lead_DB {
             array(
                 'sync_status' => 'configuration_blocked',
                 'last_error' => sanitize_textarea_field($message),
+                'retry_after' => null,
                 'updated_at' => current_time('mysql', 1),
             ),
-            array('id' => intval($id), 'sync_status' => 'pending'),
-            array('%s', '%s', '%s'),
-            array('%d', '%s')
+            array('id' => intval($id), 'sync_status' => $expected_status,
+                'http_status' => null, 'cabms_enquiry_id' => null, 'dispatch_claim_token' => null),
+            array('%s', '%s', '%s', '%s'),
+            array('%d', '%s', '%s', '%s', '%s')
         );
     }
 
     /** Latest immutable correction snapshot is reused for the initial request and every retry. */
-    public static function get_latest_correction($submission_id) {
-        if (!self::ensure_schema()) return null;
+    public static function get_latest_correction_result($submission_id) {
+        if (!self::ensure_schema()) {
+            return array('status' => 'error', 'correction' => null, 'error' => 'Correction audit schema is unavailable.');
+        }
         global $wpdb;
         $table = self::get_correction_table_name();
-        return $wpdb->get_row($wpdb->prepare(
+        $wpdb->last_error = '';
+        $correction = $wpdb->get_row($wpdb->prepare(
             "SELECT * FROM $table WHERE submission_id = %d ORDER BY id DESC LIMIT 1",
             intval($submission_id)
         ));
+        if (!empty($wpdb->last_error)) {
+            return array('status' => 'error', 'correction' => null, 'error' => 'Correction audit could not be read.');
+        }
+        return $correction
+            ? array('status' => 'found', 'correction' => $correction, 'error' => '')
+            : array('status' => 'none', 'correction' => null, 'error' => '');
+    }
+
+    /** Compatibility accessor; new dispatch code must use the status-bearing result. */
+    public static function get_latest_correction($submission_id) {
+        $result = self::get_latest_correction_result($submission_id);
+        return $result['status'] === 'found' ? $result['correction'] : null;
     }
 
     /** Return append-only correction metadata in creation order; payloads stay server-side. */
@@ -333,6 +356,9 @@ class CABMS_Lead_DB {
 
         global $wpdb;
         $table = self::get_table_name();
+        if ($wpdb->query('START TRANSACTION') === false) {
+            return false;
+        }
         $reserved = $wpdb->update($table, array(
             'sync_status' => 'correction_in_progress',
             'updated_at' => current_time('mysql', 1),
@@ -345,8 +371,9 @@ class CABMS_Lead_DB {
             'cabms_enquiry_id' => null,
             'dispatch_claim_token' => null,
             'raw_payload' => (string) $row->raw_payload,
-        ), array('%s', '%s'), array('%d', '%s', '%d', '%d', '%s', '%s', '%s'));
+        ), array('%s', '%s'), array('%d', '%s', '%d', '%s', '%s', '%s', '%s', '%s'));
         if ($reserved !== 1) {
+            $wpdb->query('ROLLBACK');
             return false;
         }
 
@@ -361,10 +388,10 @@ class CABMS_Lead_DB {
             'created_at' => current_time('mysql', 1),
         ), array('%d', '%d', '%s', '%s', '%s', '%s', '%s'));
         if (!$inserted) {
-            $wpdb->update($table, array('sync_status' => 'review_required', 'updated_at' => current_time('mysql', 1)),
-                array('id' => (int) $submission_id, 'sync_status' => 'correction_in_progress'), array('%s', '%s'), array('%d', '%s'));
+            $wpdb->query('ROLLBACK');
             return false;
         }
+        $correction_id = (int) $wpdb->insert_id;
 
         $activated = $wpdb->update($table, array(
             'workspace_id' => $workspace_id,
@@ -379,11 +406,14 @@ class CABMS_Lead_DB {
             'raw_payload' => (string) $row->raw_payload,
         ), array('%s', '%s', '%s', '%s'), array('%d', '%s', '%s', '%s'));
         if ($activated !== 1) {
-            $wpdb->update($table, array('sync_status' => 'review_required', 'updated_at' => current_time('mysql', 1)),
-                array('id' => (int) $submission_id, 'sync_status' => 'correction_in_progress'), array('%s', '%s'), array('%d', '%s'));
+            $wpdb->query('ROLLBACK');
             return false;
         }
-        return $activated === 1 ? (int) $wpdb->insert_id : false;
+        if ($wpdb->query('COMMIT') === false) {
+            $wpdb->query('ROLLBACK');
+            return false;
+        }
+        return $correction_id;
     }
 
     /** Explicitly release an interrupted correction reservation after a ten-minute safety window. */
@@ -418,9 +448,10 @@ class CABMS_Lead_DB {
     }
 
     /** Bind a workspace-less blocked enquiry only after an administrator's explicit action. */
-    public static function assign_blocked_submission_workspace($id, $workspace_id) {
+    public static function assign_blocked_submission_workspace($id, $workspace_id, $expected_workspace_id = null) {
         global $wpdb;
-        if (!in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)) {
+        if (!in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)
+            || $expected_workspace_id !== $workspace_id) {
             return false;
         }
         $row = self::get_by_id($id);
@@ -435,9 +466,11 @@ class CABMS_Lead_DB {
         $updated = $wpdb->update(
             self::get_table_name(),
             array('workspace_id' => $workspace_id, 'raw_payload' => wp_json_encode($payload), 'last_error' => 'Workspace assigned by an administrator; verify the enquiry before retrying.', 'updated_at' => current_time('mysql', 1)),
-            array('id' => intval($id), 'sync_status' => 'configuration_blocked', 'workspace_id' => ''),
+            array('id' => intval($id), 'sync_status' => 'configuration_blocked', 'workspace_id' => '',
+                'http_status' => null, 'cabms_enquiry_id' => null, 'dispatch_claim_token' => null,
+                'retry_count' => 0, 'raw_payload' => (string) $row->raw_payload),
             array('%s', '%s', '%s', '%s'),
-            array('%d', '%s', '%s')
+            array('%d', '%s', '%s', '%s', '%s', '%s', '%d', '%s')
         );
         return $updated === 1;
     }
@@ -463,17 +496,23 @@ class CABMS_Lead_DB {
     /**
      * Retrieve pending/failed submissions eligible for retry (retry_count < 5)
      */
-    public static function get_retryable_submissions($limit = 10) {
+    public static function get_retryable_submissions($limit = 10, $workspace_id = null) {
         global $wpdb;
         $table_name = self::get_table_name();
+        if (!is_string($workspace_id) || !in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)) {
+            return array();
+        }
         return $wpdb->get_results(
             $wpdb->prepare(
                 "SELECT * FROM $table_name
-                 WHERE (sync_status = 'pending' AND retry_count = 0)
+                 WHERE workspace_id = %s AND http_status IS NULL AND cabms_enquiry_id IS NULL AND (
+                   (sync_status = 'pending' AND retry_count = 0)
                     OR (sync_status = 'retryable' AND retry_count < 5 AND retry_after IS NOT NULL AND retry_after <= UTC_TIMESTAMP())
                     OR (sync_status = 'dispatching' AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 MINUTE))
+                 )
                  ORDER BY created_at ASC
                  LIMIT %d",
+                $workspace_id,
                 intval($limit)
             )
         );

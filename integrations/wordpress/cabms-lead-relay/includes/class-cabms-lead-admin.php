@@ -127,7 +127,7 @@ class CABMS_Lead_Admin {
 
         // Feature flags
         $sanitized['enable_relay']        = isset($input['enable_relay']) ? (bool) $input['enable_relay'] : true;
-        $sanitized['enable_email_backup'] = isset($input['enable_email_backup']) ? (bool) $input['enable_email_backup'] : true;
+        $sanitized['enable_email_backup'] = isset($input['enable_email_backup']) ? (bool) $input['enable_email_backup'] : false;
         $sanitized['allow_disposable_test_enquiries'] = !empty($input['allow_disposable_test_enquiries']);
 
         // Staff notification emails (comma-separated)
@@ -203,7 +203,7 @@ class CABMS_Lead_Admin {
         $allow_disposable_tests = !empty($options['allow_disposable_test_enquiries']);
         $webhook_secret_configured = !empty($options['webhook_secret']);
         $enable_relay       = isset($options['enable_relay']) ? (bool) $options['enable_relay'] : true;
-        $enable_email       = isset($options['enable_email_backup']) ? (bool) $options['enable_email_backup'] : true;
+        $enable_email       = isset($options['enable_email_backup']) ? (bool) $options['enable_email_backup'] : false;
         $admin_emails       = isset($options['notification_emails']) && is_string($options['notification_emails']) ? $options['notification_emails'] : '';
 
         ?>
@@ -544,8 +544,9 @@ class CABMS_Lead_Admin {
                                         <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                                             <input type="hidden" name="action" value="cabms_assign_workspace_retry" />
                                             <input type="hidden" name="submission_id" value="<?php echo esc_attr($sub->id); ?>" />
-                                            <?php wp_nonce_field('cabms_assign_workspace_' . $sub->id, 'cabms_assign_nonce'); ?>
-                                            <label><input type="checkbox" name="confirm_workspace_assignment" value="1" required /> Assign to this site's configured workspace after review</label>
+                                            <input type="hidden" name="expected_workspace_id" value="<?php echo esc_attr(CABMS_Lead_Dispatcher::get_configured_workspace_id()); ?>" />
+                                            <?php wp_nonce_field('cabms_assign_workspace_' . $sub->id . '_workspace_' . CABMS_Lead_Dispatcher::get_configured_workspace_id(), 'cabms_assign_nonce'); ?>
+                                            <label><input type="checkbox" name="confirm_workspace_assignment" value="1" required /> Assign to this site's configured workspace <strong><?php echo esc_html(CABMS_Lead_Dispatcher::get_configured_workspace_id()); ?></strong> after review</label>
                                             <button type="submit" class="button button-small">Review and queue</button>
                                         </form>
                                     <?php elseif ($sub->sync_status === 'failed'): ?>
@@ -641,7 +642,8 @@ class CABMS_Lead_Admin {
             <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                 <input type="hidden" name="action" value="cabms_correct_review_submission" />
                 <input type="hidden" name="submission_id" value="<?php echo esc_attr($submission->id); ?>" />
-                <?php wp_nonce_field('cabms_correct_review_' . $submission->id, 'cabms_review_nonce'); ?>
+                <input type="hidden" name="expected_workspace_id" value="<?php echo esc_attr($configured_workspace); ?>" />
+                <?php wp_nonce_field('cabms_correct_review_' . $submission->id . '_workspace_' . $configured_workspace, 'cabms_review_nonce'); ?>
                 <?php if ((string) ($submission->workspace_id ?? '') === '' && $configured_workspace !== ''): ?>
                     <label style="display:block; margin:8px 0;"><input type="checkbox" name="confirm_workspace_assignment" value="1" required /> Bind this enquiry to the site’s configured workspace: <strong><?php echo esc_html($configured_workspace); ?></strong></label>
                 <?php elseif ((string) ($submission->workspace_id ?? '') === ''): ?>
@@ -668,11 +670,19 @@ class CABMS_Lead_Admin {
             wp_die('Unauthorized');
         }
         $id = isset($_POST['submission_id']) ? intval($_POST['submission_id']) : 0;
-        check_admin_referer('cabms_correct_review_' . $id, 'cabms_review_nonce');
+        $expected_workspace = isset($_POST['expected_workspace_id']) && is_string($_POST['expected_workspace_id'])
+            ? sanitize_text_field(wp_unslash($_POST['expected_workspace_id']))
+            : '';
+        check_admin_referer('cabms_correct_review_' . $id . '_workspace_' . $expected_workspace, 'cabms_review_nonce');
         $corrected = isset($_POST['corrected']) && is_array($_POST['corrected']) ? wp_unslash($_POST['corrected']) : array();
         $confirm_workspace_assignment = !empty($_POST['confirm_workspace_assignment']);
-        $result = CABMS_Lead_Dispatcher::correct_review_required_submission($id, $corrected, get_current_user_id(), $confirm_workspace_assignment);
+        $current_workspace = CABMS_Lead_Dispatcher::get_configured_workspace_id();
         $redirect = admin_url('admin.php?page=cabms-lead-relay&tab=logs&filter_status=review_required');
+        if ($expected_workspace === '' || $expected_workspace !== $current_workspace) {
+            wp_safe_redirect(add_query_arg('review_correction_error', urlencode('Workspace configuration changed since this correction form was displayed. Review the current destination and confirm again.'), $redirect));
+            exit;
+        }
+        $result = CABMS_Lead_Dispatcher::correct_review_required_submission($id, $corrected, get_current_user_id(), $confirm_workspace_assignment);
         if (!empty($result['success'])) {
             $scheduled = CABMS_Lead_Dispatcher::queue_admin_dispatch($id);
             $redirect = add_query_arg($scheduled ? 'review_correction_success' : 'review_correction_pending', '1', $redirect);
@@ -707,12 +717,16 @@ class CABMS_Lead_Admin {
             wp_die('Unauthorized');
         }
         $id = isset($_POST['submission_id']) ? intval($_POST['submission_id']) : 0;
-        check_admin_referer('cabms_assign_workspace_' . $id, 'cabms_assign_nonce');
+        $expected_workspace = isset($_POST['expected_workspace_id']) && is_string($_POST['expected_workspace_id'])
+            ? sanitize_text_field(wp_unslash($_POST['expected_workspace_id']))
+            : '';
+        check_admin_referer('cabms_assign_workspace_' . $id . '_workspace_' . $expected_workspace, 'cabms_assign_nonce');
         if (empty($_POST['confirm_workspace_assignment'])) {
             wp_die('Workspace assignment requires explicit confirmation.');
         }
         $workspace_id = CABMS_Lead_Dispatcher::get_configured_workspace_id();
-        if ($workspace_id === '' || !CABMS_Lead_DB::assign_blocked_submission_workspace($id, $workspace_id)) {
+        if ($workspace_id === '' || $expected_workspace === '' || $expected_workspace !== $workspace_id
+            || !CABMS_Lead_DB::assign_blocked_submission_workspace($id, $workspace_id, $expected_workspace)) {
             wp_die('This enquiry cannot be reassigned. Verify it is blocked and has no saved workspace.');
         }
         $scheduled = CABMS_Lead_Dispatcher::queue_admin_dispatch($id);

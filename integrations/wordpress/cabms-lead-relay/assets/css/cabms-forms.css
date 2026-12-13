@@ -109,6 +109,12 @@
     background: #1d4ed8;
 }
 
+.cabms-submit-btn:focus-visible,
+.cabms-cctv-submit-btn:focus-visible {
+    outline: 3px solid #0f172a;
+    outline-offset: 3px;
+}
+
 .cabms-submit-btn:active {
     transform: scale(0.99);
 }
@@ -250,6 +256,11 @@
     color: #ffffff;
     font-weight: 600;
     box-shadow: 0 4px 10px rgba(0, 156, 178, 0.35);
+}
+
+.cabms-pill-item input[type="radio"]:focus-visible + .cabms-pill-btn {
+    outline: 3px solid #0f172a;
+    outline-offset: 3px;
 }
 
 /* Submit button matching cyan theme */

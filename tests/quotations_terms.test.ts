@@ -24,6 +24,7 @@ import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
 import { retryEmailDelivery } from '../backend/services/emailService.ts';
+import { dispatchDueQuotationFollowUps } from '../backend/modules/accounting/quotationFollowUpScheduler.ts';
 
 async function setupQuotationDb(t: test.TestContext): Promise<LocalD1Database> {
   const db = createLocalD1Database() as LocalD1Database;
@@ -258,7 +259,7 @@ test('quotations: send freezes immutable Terms snapshot, schedules follow-ups, d
   const fixture = await createFirebaseFixture();
   const authService = createAuthenticationService(fixture.transport);
   const dispatched: QuoteEmailDispatchRequest[] = [];
-  const currentTime = new Date('2026-11-02T09:00:00+10:00');
+  let currentTime = new Date('2026-11-02T09:00:00+10:00');
 
   const { callWorkspace, callPublic } = makeHarness(db, authService, {
     now: () => currentTime,
@@ -347,16 +348,25 @@ test('quotations: send freezes immutable Terms snapshot, schedules follow-ups, d
     /immutable/i
   );
 
-  // Follow-up dispatch hook
+  // Early manual dispatch must fail; advance to the persisted due date before dispatch.
+  const early = await callWorkspace('solarcell', `${created.quotation.id}/follow-ups/dispatch`, 'POST',
+    { stage: 'STAGE_1_COURTESY', recipient_email: 'attacker@example.invalid' }, staffToken);
+  assert.equal(early.status, 409);
+  assert.equal((await early.json() as { code: string }).code, 'FOLLOW_UP_NOT_DUE');
+  assert.equal(dispatched.length, 1);
+  currentTime = new Date('2026-11-05T09:00:00+10:00');
+
+  // Follow-up dispatch hook derives its recipient from the persisted successful send.
   const fuRes = await callWorkspace(
     'solarcell',
     `${created.quotation.id}/follow-ups/dispatch`,
     'POST',
-    { stage: 'STAGE_1_COURTESY', recipient_email: 'client@example.invalid' },
+    { stage: 'STAGE_1_COURTESY', recipient_email: 'attacker@example.invalid' },
     staffToken
   );
   assert.equal(fuRes.status, 200);
   assert.equal(dispatched[1].category, 'QUOTE_FOLLOW_UP_STAGE_1');
+  assert.equal(dispatched[1].to, 'client@example.invalid');
 
   // Public token preview & acceptance
   assert.equal((await callPublic('qtok_invalid_token_12345')).status, 404);
@@ -394,6 +404,42 @@ test('quotations: send freezes immutable Terms snapshot, schedules follow-ups, d
   // Second accept -> 409 ALREADY_ACCEPTED
   const secondAccept = await callPublic(sentBody.acceptance_token, 'accept', 'POST', { confirmed: true });
   assert.equal(secondAccept.status, 409);
+});
+
+test('follow-up refuses ambiguous successful quote-send recipients', async t => {
+  const db = await setupQuotationDb(t);
+  const fixture = await createFirebaseFixture();
+  const staff = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  await seedPublishedQuoteTerms(db, 'solarcell', 'v-follow-recipient-ambiguous', 'Terms');
+  let now = new Date('2026-11-02T09:00:00+10:00');
+  let followUpCalls = 0;
+  const h = makeHarness(db, createAuthenticationService(fixture.transport), {
+    now: () => now,
+    emailDispatcher: async req => {
+      if (req.category !== 'QUOTE_SENT') followUpCalls++;
+      return { deliveryId: `delivery-${req.requestId}`, status: 'SENT', transport: 'synthetic-test' };
+    },
+  });
+  const created = await (await h.callWorkspace('solarcell', '', 'POST', {
+    job_id: 'JOB-FU-ATOMIC', title: 'Recipient ambiguity', line_items: [{ description: 'Item', quantity: 1, unit_price: 10 }],
+  }, staff)).json() as { quotation: { id: string } };
+  const id = created.quotation.id;
+  await h.callWorkspace('solarcell', `${id}/send`, 'POST', { recipient_email: 'approved@example.invalid' }, staff);
+  const original = await db.prepare("SELECT actor_user_id FROM quotation_dispatch_operations WHERE quote_id=? AND action='SEND' AND phase='SENT'")
+    .bind(id).first<{ actor_user_id: string }>();
+  await db.prepare(`INSERT INTO quotation_dispatch_operations(workspace_id,quote_id,operation_id,action,payload_hash,actor_user_id,request_id,phase,created_at,updated_at)
+    VALUES('solarcell',?,'second-initial-send','SEND',? ,?,'second-send','SENT','2026-11-02T10:00:00+10:00','2026-11-02T10:00:00+10:00')`)
+    .bind(id, 'a'.repeat(64), original!.actor_user_id).run();
+  await db.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_name,request_id,details_json,created_at)
+    VALUES('second-successful-send','solarcell',?,'EMAIL_DISPATCHED','Fixture','second-send',?,'2026-11-02T10:00:00+10:00')`)
+    .bind(id, JSON.stringify({ category: 'QUOTE_SENT', status: 'SENT', recipient_email: 'other@example.invalid' })).run();
+  now = new Date('2026-11-05T09:00:00+10:00');
+  const response = await h.callWorkspace('solarcell', `${id}/follow-ups/dispatch`, 'POST', {
+    stage: 'STAGE_1_COURTESY', recipient_email: 'caller@example.invalid',
+  }, staff);
+  assert.equal(response.status, 409);
+  assert.equal((await response.json() as { code: string }).code, 'FOLLOW_UP_RECIPIENT_UNAVAILABLE');
+  assert.equal(followUpCalls, 0);
 });
 
 test('quotations: enforces refusal, revocation, expiry, and revise/supersede guards', async t => {
@@ -666,9 +712,10 @@ test('Thread #15: follow-ups/dispatch claims atomically before dispatch and pres
   let followUpDispatchCount = 0;
   let releaseSlowDispatch: () => void = () => {};
   let slowMode = false;
+  let now = new Date('2026-11-02T09:00:00+10:00');
 
   const { callWorkspace } = makeHarness(db, authService, {
-    now: () => new Date('2026-11-02T09:00:00+10:00'),
+    now: () => now,
     emailDispatcher: async (req): Promise<QuoteEmailDispatchResult> => {
       if (req.category === 'QUOTE_SENT') {
         return { deliveryId: 'del_quote_sent', status: 'SENT', transport: 'smtp_tcp' };
@@ -693,6 +740,7 @@ test('Thread #15: follow-ups/dispatch claims atomically before dispatch and pres
     line_items: [{ description: 'Service', quantity: 1, unit_price: 400 }],
   }, staffToken)).json()) as { quotation: { id: string } };
   await callWorkspace('solarcell', `${q.quotation.id}/send`, 'POST', { recipient_email: 'fu@example.invalid' }, staffToken);
+  now = new Date('2026-11-05T09:00:00+10:00');
 
   // 1. FAILED outcome must NOT mark follow-up SENT; stays SCHEDULED & retryable
   nextFollowUpOutcome = 'FAILED';
@@ -738,6 +786,7 @@ test('Thread #15: follow-ups/dispatch claims atomically before dispatch and pres
   assert.ok(stage1AfterSent.sent_at);
 
   // 3. UNCERTAIN outcome on STAGE_2_EXPIRY stays SCHEDULED with deliveryId recorded & blocks duplicate auto-send
+  now = new Date('2026-11-11T09:00:00+10:00');
   slowMode = false;
   nextFollowUpOutcome = 'UNCERTAIN';
   const uncFuRes = await callWorkspace('solarcell', `${q.quotation.id}/follow-ups/dispatch`, 'POST', {
@@ -1340,12 +1389,14 @@ test('follow-up completion is recorded if quotation is accepted during dispatch'
   let release!: () => void; let entered!: () => void;
   const started = new Promise<void>(r => { entered = r; });
   const gate = new Promise<void>(r => { release = r; });
-  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => new Date('2026-11-02T00:00:00Z'), emailDispatcher: async req => {
+  let now = new Date('2026-11-02T00:00:00Z');
+  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => now, emailDispatcher: async req => {
     if (req.category !== 'QUOTE_SENT') { entered(); await gate; }
     return { deliveryId: 'synthetic-delivery', status: 'SENT', transport: 'test' };
   } });
   const created = await (await h.callWorkspace('solarcell', '', 'POST', { job_id: 'JOB-FU-ATOMIC', title: 'Follow race', line_items: [{ description: 'Item', quantity: 1, unit_price: 10 }] }, token)).json() as { quotation: { id: string } };
   const sent = await (await h.callWorkspace('solarcell', `${created.quotation.id}/send`, 'POST', { recipient_email: 'x@example.invalid' }, token)).json() as { acceptance_token: string };
+  now = new Date('2026-11-05T00:00:00Z');
   const dispatch = h.callWorkspace('solarcell', `${created.quotation.id}/follow-ups/dispatch`, 'POST', { stage: 'STAGE_1_COURTESY', recipient_email: 'x@example.invalid' }, token);
   await started;
   assert.equal((await h.callPublic(sent.acceptance_token, 'accept', 'POST', { confirmed: true })).status, 200);
@@ -1368,13 +1419,15 @@ test('follow-up reconciliation preserves cancellation after confirmed delivery',
   const token = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
   await seedPublishedQuoteTerms(db, 'solarcell', 'v-follow-reconcile', 'Terms');
   let followRequest = '';
-  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => new Date('2026-11-02T00:00:00Z'), emailDispatcher: async req => {
+  let now = new Date('2026-11-02T00:00:00Z');
+  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => now, emailDispatcher: async req => {
     if (req.category === 'QUOTE_SENT') return { deliveryId: 'sent', status: 'SENT', transport: 'test' };
     followRequest = req.requestId; throw new Error('interrupted');
   } });
   const created = await (await h.callWorkspace('solarcell', '', 'POST', { job_id: 'JOB-FU-ATOMIC', title: 'Follow recovery', line_items: [{ description: 'Item', quantity: 1, unit_price: 10 }] }, token)).json() as { quotation: { id: string } };
   const id = created.quotation.id;
   const sent = await (await h.callWorkspace('solarcell', `${id}/send`, 'POST', { recipient_email: 'x@example.invalid' }, token)).json() as { acceptance_token: string };
+  now = new Date('2026-11-05T00:00:00Z');
   const outcome = await (await h.callWorkspace('solarcell', `${id}/follow-ups/dispatch`, 'POST', { stage: 'STAGE_1_COURTESY', recipient_email: 'x@example.invalid' }, token)).json() as { email_dispatch: {status:string} };
   assert.equal(outcome.email_dispatch.status, 'UNCERTAIN');
   assert.equal((await h.callWorkspace('solarcell', `${id}/follow-ups/reconcile`, 'POST', {stage:'STAGE_1_COURTESY'}, token)).status, 409);
@@ -1510,6 +1563,7 @@ for (const terminal of ['refuse', 'revoke', 'expire'] as const) {
     const created = await (await h.callWorkspace('solarcell', '', 'POST', {job_id:'JOB-RACE-1',title:'Terminal race',line_items:[{description:'Item',quantity:1,unit_price:10}]}, staff)).json() as {quotation:{id:string}};
     const id=created.quotation.id;
     const sent=await (await h.callWorkspace('solarcell', `${id}/send`, 'POST', {recipient_email:'x@example.invalid'}, staff)).json() as {acceptance_token:string};
+    time=new Date('2026-11-05T00:00:00Z');
     const dispatch=h.callWorkspace('solarcell', `${id}/follow-ups/dispatch`, 'POST', {stage:'STAGE_1_COURTESY',recipient_email:'x@example.invalid'}, staff);
     await started;
     if (terminal === 'refuse') assert.equal((await h.callPublic(sent.acceptance_token,'refuse','POST',{reason:'Declined'})).status,200);
@@ -1639,6 +1693,65 @@ test('only an administrator can inspect unresolved dispatches and their investig
   const data=await result.json() as {operations:Array<{operation_id:string;phase:string}>;investigations:Array<{operation_id:string;outcome:string}>};
   assert.ok(data.operations.some(x=>x.operation_id==='visibility-op' && x.phase==='UNCERTAIN'));
   assert.ok(data.investigations.some(x=>x.operation_id==='visibility-op' && x.outcome==='UNRESOLVED'));
+});
+
+test('automated quote follow-ups are due-gated, retry sandbox failures, and dispatch once from persisted recipients', async t => {
+  const db=await setupQuotationDb(t); const fixture=await createFirebaseFixture();
+  const staff=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  await seedPublishedQuoteTerms(db,'solarcell','v-auto-followup','Terms');
+  let now=new Date('2026-11-05T02:00:00.000Z');
+  const h=makeHarness(db,createAuthenticationService(fixture.transport),{
+    now:()=>now,
+    emailDispatcher:async(req):Promise<QuoteEmailDispatchResult>=>({deliveryId:`synthetic-${req.category}`,status:'SENT',transport:'synthetic_fixture'}),
+  });
+  const created=await (await h.callWorkspace('solarcell','','POST',{job_id:'JOB-RACE-1',title:'Automated follow-up',line_items:[{description:'Item',quantity:1,unit_price:10}]},staff)).json() as {quotation:{id:string}};
+  const quoteId=created.quotation.id;
+  assert.equal((await h.callWorkspace('solarcell',`${quoteId}/send`,'POST',{recipient_email:'quote-customer@example.invalid'},staff)).status,200);
+  await db.prepare("UPDATE quotation_follow_ups SET scheduled_date='2026-11-05' WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  await db.prepare(`INSERT INTO quotations(id,workspace_id,job_id,brand_id,title,subtotal_cents,gst_cents,total_cents,acceptance_status,expires_at,created_at,updated_at)
+    VALUES('isolated-cctv-quote','cctv','foreign-job','cctv','Foreign workspace',100,10,110,'SENT','2026-12-01T00:00:00Z','2026-11-01T00:00:00Z','2026-11-01T00:00:00Z')`).run();
+  await db.prepare(`INSERT INTO quotation_follow_ups(id,workspace_id,quote_id,stage,scheduled_date,status,channel,created_at,updated_at)
+    VALUES('isolated-cctv-followup','cctv','isolated-cctv-quote','STAGE_1_COURTESY','2026-11-05','SCHEDULED','EMAIL_SIMULATED','2026-11-01T00:00:00Z','2026-11-01T00:00:00Z')`).run();
+  const env={DB:db,ENVIRONMENT:'test',QUOTE_FOLLOWUP_AUTOMATION_ENABLED:'true',EMAIL_SANDBOX_ONLY:'true'};
+  const disabled=await dispatchDueQuotationFollowUps({...env,QUOTE_FOLLOWUP_AUTOMATION_ENABLED:undefined},now);
+  assert.deepEqual(disabled,{considered:0,sent:0,failed:0,uncertain:0});
+  const early=await dispatchDueQuotationFollowUps(env,new Date('2026-11-04T12:00:00.000Z'));
+  assert.deepEqual(early,{considered:0,sent:0,failed:0,uncertain:0},'Brisbane business date gates early execution');
+  let attempts=0;
+  const synthetic=async(message:{workspaceId:string;to:string;stage:string;quoteId:string;followUpId:string})=>{
+    attempts++; assert.equal(message.workspaceId,'solarcell'); assert.equal(message.to,'quote-customer@example.invalid');
+    return attempts===1?{status:'FAILED' as const,transport:'synthetic_failure'}:{status:'SANDBOX_LOGGED' as const,deliveryId:'synthetic-followup-receipt',transport:'synthetic_success'};
+  };
+  const failed=await dispatchDueQuotationFollowUps(env,now,synthetic);
+  assert.deepEqual(failed,{considered:2,sent:0,failed:1,uncertain:0},'foreign workspace candidate is counted but skipped without its own successful-send receipt');
+  const stage1=await db.prepare("SELECT status,email_delivery_id FROM quotation_follow_ups WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).first<{status:string;email_delivery_id:string|null}>();
+  assert.equal(stage1?.status,'SCHEDULED'); assert.equal(stage1?.email_delivery_id,null,'definitive failure releases the claim for cron retry');
+  const retried=await dispatchDueQuotationFollowUps(env,now,async message=>{
+    assert.equal(message.to,'quote-customer@example.invalid');
+    assert.equal(message.workspaceId,'solarcell','missing initial receipt in another workspace is never reused');
+    return {status:'SANDBOX_LOGGED',deliveryId:'synthetic-followup-receipt',transport:'synthetic_success'};
+  });
+  assert.equal(retried.sent,1);
+  const duplicate=await dispatchDueQuotationFollowUps(env,now);
+  assert.equal(duplicate.sent,0,'sent follow-ups cannot be claimed again');
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM quotation_events WHERE quote_id=? AND event_type='FOLLOW_UP_SENT'").bind(quoteId).first<{n:number}>())?.n,1);
+  let parallelAttempts=0;
+  await db.prepare("UPDATE quotation_follow_ups SET status='SCHEDULED',sent_at=NULL,email_delivery_id=NULL WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  const concurrentDispatcher=async()=>{parallelAttempts++;await new Promise(resolve=>setTimeout(resolve,10));return {status:'SANDBOX_LOGGED' as const,deliveryId:'parallel-synthetic',transport:'synthetic_success'};};
+  await Promise.all([dispatchDueQuotationFollowUps(env,now,concurrentDispatcher),dispatchDueQuotationFollowUps(env,now,concurrentDispatcher)]);
+  assert.equal(parallelAttempts,1,'atomic claim prevents duplicate concurrent dispatch');
+  await db.prepare("UPDATE quotation_follow_ups SET status='SCHEDULED',sent_at=NULL,email_delivery_id=NULL WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  const productionSandbox=await dispatchDueQuotationFollowUps(env,now);
+  assert.equal(productionSandbox.sent,1,'default scheduler uses the existing forced-sandbox email provider');
+  const delivery=await db.prepare(`SELECT d.status,d.transport_mode FROM email_deliveries d JOIN quotation_follow_ups f
+    ON f.email_delivery_id=d.id WHERE f.quote_id=? AND f.stage='STAGE_1_COURTESY'`).bind(quoteId).first<{status:string;transport_mode:string}>();
+  assert.equal(delivery?.status,'SENT'); assert.equal(delivery?.transport_mode,'SANDBOX_SYNTHETIC');
+  await db.prepare("UPDATE quotation_follow_ups SET status='SCHEDULED',sent_at=NULL,email_delivery_id=NULL WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  const uncertain=await dispatchDueQuotationFollowUps(env,now,async()=>({status:'UNCERTAIN',deliveryId:'uncertain-synthetic-receipt',transport:'synthetic_fixture'}));
+  assert.equal(uncertain.uncertain,1);
+  const held=await db.prepare("SELECT status,email_delivery_id FROM quotation_follow_ups WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).first<{status:string;email_delivery_id:string}>();
+  assert.equal(held?.status,'SCHEDULED'); assert.equal(held?.email_delivery_id,'uncertain-synthetic-receipt');
+  assert.equal((await dispatchDueQuotationFollowUps(env,now)).sent,0,'uncertain delivery remains claimed for receipt reconciliation, never silently retried');
 });
 
 test('quotation creation rejects unrepresentable gross, preserves zero and prevents overlapping POSTs', async () => {

@@ -142,6 +142,85 @@ test('emailService defaults to SANDBOX_SYNTHETIC and resolves business-specific 
   assert.equal(smartSender.is_synthetic_sender, true);
 });
 
+test('Gmail transport remains workspace-gated and sandboxed until approved sender and receipt schema exist', async () => {
+  const db = await setupCommunicationsDb();
+  const env: EmailEnv = {
+    DB: db,
+    GOOGLE_GMAIL_LIVE_ENABLED: 'true',
+    GOOGLE_GMAIL_DELIVERY_SCHEMA_READY: 'true',
+    GOOGLE_GMAIL_WORKSPACES_JSON: JSON.stringify({ solarcell: true }),
+    GOOGLE_OAUTH_CLIENT_ID: 'synthetic-client',
+    GOOGLE_OAUTH_CLIENT_SECRET: 'synthetic-secret',
+    GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN: 'synthetic-refresh',
+    EMAIL_FETCH_OVERRIDE: (async () => { throw new Error('must not contact provider'); }) as typeof fetch,
+  };
+  assert.equal((await emailService.getWorkspaceTransportStatus(db, 'solarcell', env)).mode, 'SANDBOX_SYNTHETIC');
+  assert.equal((await emailService.getWorkspaceTransportStatus(db, 'smart_home', env)).mode, 'SANDBOX_SYNTHETIC');
+  const delivery = await emailService.sendEmail(db, env, { workspaceId: 'solarcell', category: 'GENERAL', toEmail: 'recipient@example.invalid', subject: 'Synthetic', bodyText: 'No live send', requestId: 'gmail-gate-missing-schema' });
+  assert.equal(delivery.is_synthetic, true);
+  assert.equal(delivery.delivery.status, 'SENT');
+  assert.equal(delivery.transport_mode, 'SANDBOX_SYNTHETIC');
+});
+
+test('Gmail service integration records provider receipts and enforces workspace sender and allowlist with synthetic OAuth/API', async () => {
+  const db = await setupCommunicationsDb();
+  await db.exec(`CREATE TABLE workspace_provider_configs(workspace_id TEXT PRIMARY KEY,sender_name TEXT NOT NULL,sender_email TEXT,reply_to_email TEXT,
+    smtp_host TEXT,smtp_port INTEGER,smtp_username TEXT,smtp_use_tls INTEGER,smtp_transport_mode TEXT,version INTEGER,updated_by_user_id TEXT);
+    CREATE TABLE workspace_provider_secrets(workspace_id TEXT,secret_key TEXT,secret_value TEXT);
+    INSERT INTO workspace_provider_configs VALUES('solarcell','Solarcell Display','admin@solarcell.au',NULL,NULL,587,NULL,1,'sandbox',2,'usr_admin');
+    INSERT INTO workspace_provider_configs VALUES('smart_home','Smart Home Display','admin@solarcell.au',NULL,NULL,587,NULL,1,'sandbox',2,'usr_admin');
+    ALTER TABLE email_deliveries ADD COLUMN provider_name TEXT NOT NULL DEFAULT 'LEGACY' CHECK(provider_name IN ('LEGACY','GOOGLE_GMAIL_API'));
+    ALTER TABLE email_delivery_audit_events ADD COLUMN provider_name TEXT NOT NULL DEFAULT 'LEGACY' CHECK(provider_name IN ('LEGACY','GOOGLE_GMAIL_API'));`);
+  const calls: Array<{ url: string; headers: Headers; body: string }> = [];
+  let providerStatus = 200;
+  const env: EmailEnv = {
+    DB: db,
+    GOOGLE_GMAIL_LIVE_ENABLED: 'true',
+    GOOGLE_GMAIL_DELIVERY_SCHEMA_READY: 'true',
+    GOOGLE_GMAIL_WORKSPACES_JSON: JSON.stringify({ solarcell: true }),
+    GOOGLE_OAUTH_CLIENT_ID: 'synthetic-client',
+    GOOGLE_OAUTH_CLIENT_SECRET: 'synthetic-secret',
+    GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN: 'synthetic-gmail-consent',
+    EMAIL_FETCH_OVERRIDE: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input); const headers = new Headers(init?.headers); const body = String(init?.body ?? ''); calls.push({ url, headers, body });
+      if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'synthetic-access', scope: 'https://www.googleapis.com/auth/gmail.send' });
+      return providerStatus === 200 ? Response.json({ id: 'synthetic-gmail-receipt' }) : new Response('private provider response', { status: providerStatus });
+    }) as typeof fetch,
+  };
+  const sent = await emailService.sendEmail(db, env, { workspaceId: 'solarcell', category: 'GENERAL', toEmail: 'recipient@example.invalid', subject: 'Synthetic', bodyText: 'Fixture only', fromNameOverride: 'Caller override', fromEmailOverride: 'caller@example.invalid', requestId: 'gmail-workspace-test' });
+  assert.equal(sent.delivery.status, 'SENT');
+  assert.equal(sent.delivery.transport_mode, 'HTTPS_RELAY', 'transport_mode records HTTPS; provider_name records the actual Gmail service');
+  assert.equal(sent.delivery.provider_name, 'GOOGLE_GMAIL_API');
+  assert.equal(sent.delivery.sender_name, 'Solarcell Display', 'workspace display name comes from persisted configuration, not caller input');
+  assert.equal(sent.delivery.sender_email, 'admin@solarcell.au');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].headers.get('Authorization'), 'Bearer synthetic-access');
+  assert.equal(JSON.parse(calls[1].body).raw.length > 0, true);
+  const audit = await db.prepare('SELECT provider_name,details_json FROM email_delivery_audit_events WHERE delivery_id=?').bind(sent.delivery.id).first<{provider_name:string;details_json:string}>();
+  assert.equal(audit?.provider_name, 'GOOGLE_GMAIL_API');
+  assert.equal(JSON.parse(audit!.details_json).provider_name, 'GOOGLE_GMAIL_API');
+
+  const notAllowed = await emailService.sendEmail(db, env, { workspaceId: 'smart_home', category: 'GENERAL', toEmail: 'other@example.invalid', subject: 'Synthetic', bodyText: 'Fixture only', requestId: 'gmail-other-workspace' });
+  assert.equal(notAllowed.delivery.transport_mode, 'SANDBOX_SYNTHETIC');
+  assert.equal(notAllowed.delivery.provider_name, 'LEGACY');
+  assert.equal(calls.length, 2, 'a workspace outside the explicit Gmail allowlist makes no OAuth/API call');
+
+  providerStatus = 400;
+  const failed = await emailService.sendEmail(db, env, { workspaceId: 'solarcell', category: 'GENERAL', toEmail: 'recipient@example.invalid', subject: 'Synthetic retry', bodyText: 'Fixture only', requestId: 'gmail-failed-retry' });
+  assert.equal(failed.delivery.status, 'FAILED');
+  providerStatus = 200;
+  const retried = await emailService.retryEmailDelivery(db, env, 'solarcell', failed.delivery.id, 'usr_admin', 'gmail-retry-request');
+  assert.equal(retried.ok, true);
+  if (retried.ok) { assert.equal(retried.result.delivery.status, 'SENT'); assert.equal(retried.result.delivery.attempt_count, 2); }
+
+  providerStatus = 429;
+  const uncertain = await emailService.sendEmail(db, env, { workspaceId: 'solarcell', category: 'GENERAL', toEmail: 'recipient@example.invalid', subject: 'Synthetic uncertain', bodyText: 'Fixture only', requestId: 'gmail-uncertain' });
+  assert.equal(uncertain.delivery.status, 'UNCERTAIN');
+  const uncertainRetry = await emailService.retryEmailDelivery(db, env, 'solarcell', uncertain.delivery.id, 'usr_admin', 'gmail-uncertain-retry');
+  assert.equal(uncertainRetry.ok, false); assert.equal(uncertainRetry.code, 'INVALID_STATE');
+  assert.equal(calls.length, 8, 'uncertain acceptance is never silently resent');
+});
+
 test('emailService uses HTTPS_RELAY when configured and never persists or leaks secrets', async () => {
   const db = await setupCommunicationsDb();
   const captured: Array<{ url: string; authHeader: string | null; body: string }> = [];

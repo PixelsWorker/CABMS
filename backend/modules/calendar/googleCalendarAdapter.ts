@@ -1,0 +1,76 @@
+import type { Env } from '../../types.ts';
+
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const API_ROOT = 'https://www.googleapis.com/calendar/v3';
+
+export class CalendarProviderError extends Error {
+  constructor(readonly code: 'DISABLED' | 'NOT_CONFIGURED' | 'WORKSPACE_CALENDAR_MISSING' | 'INVALID_RESOURCE' | 'OAUTH_FAILED' | 'PROVIDER_FAILED') {
+    super(code);
+    this.name = 'CalendarProviderError';
+  }
+}
+
+export function calendarProviderEnabled(env: Env): boolean {
+  return env.CALENDAR_SYNC_ENABLED === 'true' && env.GOOGLE_CALENDAR_LIVE_ENABLED === 'true';
+}
+
+/** Calendar IDs are supplied by the owner as a server-side workspace map; none are embedded in code. */
+export function resolveWorkspaceCalendarId(env: Env, workspaceId: string): string {
+  let map: unknown;
+  try { map = JSON.parse(env.GOOGLE_CALENDAR_IDS_JSON ?? ''); } catch { throw new CalendarProviderError('WORKSPACE_CALENDAR_MISSING'); }
+  if (!map || typeof map !== 'object' || Array.isArray(map)) throw new CalendarProviderError('WORKSPACE_CALENDAR_MISSING');
+  const id = (map as Record<string, unknown>)[workspaceId];
+  if (typeof id !== 'string' || !id.trim()) throw new CalendarProviderError('WORKSPACE_CALENDAR_MISSING');
+  return id.trim();
+}
+
+function requireEnabled(env: Env) {
+  if (!calendarProviderEnabled(env)) throw new CalendarProviderError('DISABLED');
+  if (!env.GOOGLE_OAUTH_CLIENT_ID || !env.GOOGLE_OAUTH_CLIENT_SECRET || !env.GOOGLE_OAUTH_REFRESH_TOKEN) {
+    throw new CalendarProviderError('NOT_CONFIGURED');
+  }
+}
+
+async function accessToken(env: Env, transport: typeof fetch): Promise<string> {
+  requireEnabled(env);
+  const body = new URLSearchParams({
+    client_id: env.GOOGLE_OAUTH_CLIENT_ID!,
+    client_secret: env.GOOGLE_OAUTH_CLIENT_SECRET!,
+    refresh_token: env.GOOGLE_OAUTH_REFRESH_TOKEN!,
+    grant_type: 'refresh_token',
+  });
+  const response = await transport(TOKEN_URL, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+  if (!response.ok) throw new CalendarProviderError('OAUTH_FAILED');
+  const result = await response.json() as { access_token?: unknown };
+  if (typeof result.access_token !== 'string' || !result.access_token) throw new CalendarProviderError('OAUTH_FAILED');
+  return result.access_token;
+}
+
+/**
+ * Minimal Google Calendar REST transport. Callers must first apply application RBAC
+ * and provide owner-approved event fields; writes require a separate runtime gate.
+ */
+export async function googleCalendarRequest(
+  env: Env,
+  workspaceId: string,
+  resource: string,
+  init: RequestInit = {},
+  transport: typeof fetch = fetch,
+): Promise<Response> {
+  requireEnabled(env);
+  if (!/^[A-Za-z0-9_/-]+$/.test(resource) || resource.startsWith('/') || resource.includes('..')) {
+    throw new CalendarProviderError('INVALID_RESOURCE');
+  }
+  const method = (init.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD' && env.GOOGLE_CALENDAR_WRITES_ENABLED !== 'true') {
+    throw new CalendarProviderError('DISABLED');
+  }
+  const calendarId = resolveWorkspaceCalendarId(env, workspaceId);
+  const token = await accessToken(env, transport);
+  const url = `${API_ROOT}/calendars/${encodeURIComponent(calendarId)}/${resource}`;
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  const response = await transport(url, { ...init, method, headers });
+  if (!response.ok) throw new CalendarProviderError('PROVIDER_FAILED');
+  return response;
+}

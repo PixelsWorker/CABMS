@@ -42,6 +42,8 @@ class CABMS_Schema_Upgrade_Test_DB {
     public $submission = null;
     public $corrections = array();
     public $insert_id = 0;
+    public $idempotency_collation = 'utf8mb4_unicode_520_ci';
+    public $fail_collation_upgrade = false;
 
     public function get_charset_collate() { return ''; }
     public function prepare($query, ...$args) {
@@ -53,6 +55,7 @@ class CABMS_Schema_Upgrade_Test_DB {
         }, $query);
     }
     public function get_var($query) {
+        if (strpos($query, "SHOW COLLATION LIKE 'utf8mb4_bin'") !== false) return 'utf8mb4_bin';
         if (strpos($query, 'SHOW TABLES LIKE') !== false) {
             preg_match("/SHOW TABLES LIKE '([^']+)'/", $query, $matches);
             $table = $matches[1] ?? '';
@@ -67,6 +70,11 @@ class CABMS_Schema_Upgrade_Test_DB {
     }
     public function query($query) {
         $this->query_calls++;
+        if (strpos($query, 'ALTER TABLE') !== false && strpos($query, 'idempotency_key') !== false) {
+            if ($this->fail_collation_upgrade) return false;
+            $this->idempotency_collation = 'utf8mb4_bin';
+            return 0;
+        }
         if (strpos($query, "SET sync_status = 'correction_in_progress'") !== false) {
             preg_match('/WHERE id = (\d+)/', $query, $id_match);
             $required_id = (int) ($id_match[1] ?? 0);
@@ -116,6 +124,12 @@ class CABMS_Schema_Upgrade_Test_DB {
             preg_match("/Name = '([^']+)'/", $query, $matches);
             $table = $matches[1] ?? '';
             return isset($this->table_engines[$table]) ? (object) array('Engine' => $this->table_engines[$table]) : null;
+        }
+        if (strpos($query, 'SHOW FULL COLUMNS') !== false && strpos($query, 'idempotency_key') !== false) {
+            return (object) array('Field' => 'idempotency_key', 'Type' => 'varchar(128)', 'Null' => 'NO', 'Collation' => $this->idempotency_collation);
+        }
+        if (strpos($query, 'SHOW INDEX') !== false && strpos($query, 'uk_idempotency') !== false) {
+            return (object) array('Key_name' => 'uk_idempotency', 'Column_name' => 'idempotency_key', 'Non_unique' => 0);
         }
         if (preg_match("/SHOW COLUMNS FROM [^ ]+ LIKE '([^']+)'/", $query, $matches)) {
             $column = $matches[1];
@@ -213,9 +227,19 @@ check(array_map('strlen', array($GLOBALS['wpdb']->submission->customer_name, $GL
 check($GLOBALS['wpdb']->indexes['wp_cabms_lead_submissions'] === array('uk_idempotency', 'idx_sync_status', 'idx_workspace', 'idx_created_at'), 'Existing idempotency and queue indexes remain intact');
 check(!empty($GLOBALS['wpdb']->tables['wp_cabms_lead_corrections']), 'Upgrade creates the append-only correction audit table');
 check(get_option('cabms_lead_relay_schema_version') === CABMS_Lead_DB::SCHEMA_VERSION, 'Schema version is recorded only after the column is verified');
+check($GLOBALS['wpdb']->idempotency_collation === 'utf8mb4_bin', 'Schema v5 upgrades idempotency collation to utf8mb4_bin');
 $dbdelta_after_upgrade = $GLOBALS['wpdb']->dbdelta_calls;
 check(CABMS_Lead_DB::ensure_schema(), 'Current schema version is accepted without another upgrade');
 check($GLOBALS['wpdb']->dbdelta_calls === $dbdelta_after_upgrade, 'Current schema does not rerun dbDelta');
+
+$GLOBALS['wpdb']->idempotency_collation = 'utf8mb4_unicode_520_ci';
+$GLOBALS['wpdb']->fail_collation_upgrade = true;
+update_option('cabms_lead_relay_schema_version', '4', false);
+check(!CABMS_Lead_DB::ensure_schema(), 'Failed idempotency collation change keeps the schema unavailable');
+check(get_option('cabms_lead_relay_schema_version') === '4', 'Failed collation change does not advance schema version');
+$GLOBALS['wpdb']->fail_collation_upgrade = false;
+check(CABMS_Lead_DB::ensure_schema(), 'Retry completes collation migration from version 4');
+check(get_option('cabms_lead_relay_schema_version') === CABMS_Lead_DB::SCHEMA_VERSION, 'Schema version advances after verified collation retry');
 
 $before_nontransactional_check = $GLOBALS['wpdb']->dbdelta_calls;
 $GLOBALS['wpdb']->table_engines['wp_cabms_lead_submissions'] = 'MyISAM';

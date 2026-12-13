@@ -15,6 +15,7 @@
 
 import type { D1Database } from '../db/d1.ts';
 import type { Env } from '../types.ts';
+import { dispatchViaGoogleGmail, gmailLiveSendingEnabled, gmailWorkspaceOptedIn } from './googleGmailAdapter.ts';
 
 export type EmailTransportMode = 'SANDBOX_SYNTHETIC' | 'HTTPS_RELAY' | 'SMTP_TCP';
 export type EmailDeliveryStatus = 'QUEUED' | 'SENT' | 'FAILED' | 'UNCERTAIN';
@@ -39,6 +40,12 @@ export interface EmailEnv extends Env {
   SMTP_USE_TLS?: string;
   EMAIL_SANDBOX_ONLY?: string;
   EMAIL_FETCH_OVERRIDE?: typeof fetch;
+  GOOGLE_OAUTH_CLIENT_ID?: string;
+  GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  GOOGLE_GMAIL_LIVE_ENABLED?: string;
+  GOOGLE_GMAIL_WORKSPACES_JSON?: string;
+  GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN?: string;
+  GOOGLE_GMAIL_DELIVERY_SCHEMA_READY?: string;
 }
 
 export interface EmailTransportStatus {
@@ -46,6 +53,7 @@ export interface EmailTransportStatus {
   is_synthetic: boolean;
   configured_providers: EmailTransportMode[];
   reason: string;
+  provider_name?: 'GOOGLE_GMAIL_API';
 }
 
 export interface SenderIdentity {
@@ -100,6 +108,7 @@ export interface EmailDeliveryRecord {
   body_text: string;
   body_html: string | null;
   transport_mode: EmailTransportMode;
+  provider_name?: 'LEGACY' | 'GOOGLE_GMAIL_API';
   status: EmailDeliveryStatus;
   provider_message_id: string | null;
   error_code: string | null;
@@ -147,6 +156,7 @@ export interface ReviewRequestRecord {
 export interface EmailDeliveryResult {
   delivery: EmailDeliveryRecord;
   transport_mode: EmailTransportMode;
+  provider_name?: 'GOOGLE_GMAIL_API';
   is_synthetic: boolean;
   audit_event_id: string;
   review_request?: ReviewRequestRecord;
@@ -274,6 +284,16 @@ async function hasProviderConfigTables(db: D1Database): Promise<boolean> {
   return Boolean(row);
 }
 
+async function hasEmailProviderNameColumn(db: D1Database): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='email_deliveries' AND instr(sql,'provider_name')>0 LIMIT 1").first<{ ok: number }>();
+  return Boolean(row);
+}
+
+async function hasEmailAuditProviderNameColumn(db: D1Database): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='email_delivery_audit_events' AND instr(sql,'provider_name')>0 LIMIT 1").first<{ ok: number }>();
+  return Boolean(row);
+}
+
 async function resolveWorkspaceTransport(
   db: D1Database,
   workspaceId: string,
@@ -284,10 +304,13 @@ async function resolveWorkspaceTransport(
     return { status: getTransportStatus(env) };
   }
 
+  const deliverySchemaReady = await hasEmailProviderNameColumn(db);
+
   if (await hasProviderConfigTables(db)) {
     const cfg = await db
       .prepare(
         `SELECT c.smtp_host, c.smtp_port, c.smtp_username, c.smtp_use_tls, c.smtp_transport_mode,
+                c.sender_name, c.sender_email,
                 s.secret_value AS smtp_secret
          FROM workspace_provider_configs c
          LEFT JOIN workspace_provider_secrets s
@@ -301,10 +324,18 @@ async function resolveWorkspaceTransport(
         smtp_username: string | null;
         smtp_use_tls: number;
         smtp_transport_mode: string;
+        sender_name: string;
+        sender_email: string | null;
         smtp_secret: string | null;
       }>();
 
     if (cfg) {
+      if (gmailWorkspaceOptedIn(env ?? {}, workspaceId)) {
+        if (deliverySchemaReady && gmailLiveSendingEnabled(env ?? {}, workspaceId) && cfg.sender_email?.trim().toLowerCase() === 'admin@solarcell.au') {
+          return { status: { mode: 'HTTPS_RELAY', provider_name: 'GOOGLE_GMAIL_API', is_synthetic: false, configured_providers: ['HTTPS_RELAY', 'SANDBOX_SYNTHETIC'], reason: 'Owner-enabled Gmail API for this workspace using the approved shared sender.' } };
+        }
+        return { status: { mode: 'SANDBOX_SYNTHETIC', is_synthetic: true, configured_providers: ['SANDBOX_SYNTHETIC'], reason: 'Gmail is selected for this workspace but its consent, delivery schema, or approved sender configuration is incomplete; live delivery remains disabled.' } };
+      }
       if (cfg.smtp_transport_mode === 'sandbox') {
         return {
           status: {
@@ -366,6 +397,10 @@ async function resolveWorkspaceTransport(
         };
       }
     }
+  }
+
+  if (gmailWorkspaceOptedIn(env ?? {}, workspaceId)) {
+    return { status: { mode: 'SANDBOX_SYNTHETIC', is_synthetic: true, configured_providers: ['SANDBOX_SYNTHETIC'], reason: 'Gmail is selected for this workspace but workspace sender configuration is unavailable; live delivery remains disabled.' } };
   }
 
   const envStatus = getTransportStatus(env);
@@ -855,12 +890,13 @@ async function writeAuditEvent(
 ): Promise<string> {
   const id = `ema_${crypto.randomUUID()}`;
   const safeJson = JSON.stringify(redactEmailAuditDetails(params.details));
+  const providerNameColumnReady = await hasEmailAuditProviderNameColumn(db);
   await db
     .prepare(
       `INSERT INTO email_delivery_audit_events (
-        id, workspace_id, delivery_id, event_type, transport_mode,
+        id, workspace_id, delivery_id, event_type, transport_mode, ${providerNameColumnReady ? 'provider_name, ' : ''}
         actor_user_id, request_id, details_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ${providerNameColumnReady ? '?, ' : ''}?, ?, ?, ?)`
     )
     .bind(
       id,
@@ -868,6 +904,7 @@ async function writeAuditEvent(
       params.deliveryId,
       params.eventType,
       params.transportMode,
+      ...(providerNameColumnReady ? [typeof params.details.provider_name === 'string' ? params.details.provider_name : 'LEGACY'] : []),
       params.actorUserId,
       params.requestId,
       safeJson,
@@ -881,6 +918,7 @@ async function executeTransportDispatch(
   env: EmailEnv | undefined,
   resolvedTransport: { status: EmailTransportStatus; smtpConfig?: ResolvedSmtpConfig },
   payload: {
+    workspaceId: string;
     fromName: string;
     fromEmail: string;
     replyTo: string | null;
@@ -893,6 +931,18 @@ async function executeTransportDispatch(
     simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
   }
 ): Promise<TransportDispatchOutcome> {
+  if (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' && env) {
+    return dispatchViaGoogleGmail(env, payload.workspaceId, {
+      fromName: payload.fromName,
+      fromEmail: payload.fromEmail,
+      replyTo: payload.replyTo,
+      toEmail: payload.toEmail,
+      toName: payload.toName,
+      subject: payload.subject,
+      bodyText: payload.bodyText,
+      bodyHtml: payload.bodyHtml,
+    }, env.EMAIL_FETCH_OVERRIDE ?? fetch);
+  }
   if (resolvedTransport.status.mode === 'HTTPS_RELAY' && env) {
     return dispatchViaHttpsRelay(env, {
       fromName: payload.fromName,
@@ -947,23 +997,27 @@ export async function prepareEmailDelivery(
 
   const resolvedTransport = await resolveWorkspaceTransport(db, input.workspaceId, env);
   const transport = resolvedTransport.status;
-  const sender = await resolveSenderIdentity(db, input.workspaceId, {
+  const sender = await resolveSenderIdentity(db, input.workspaceId, resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' ? undefined : {
     fromEmail: input.fromEmailOverride,
     fromName: input.fromNameOverride,
   });
+  if (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' && sender.sender_email.toLowerCase() !== 'admin@solarcell.au') {
+    throw new Error('Approved shared Gmail sender is not configured for this workspace.');
+  }
 
   const now = new Date().toISOString();
   const deliveryId = `em_${crypto.randomUUID()}`;
+  const providerNameColumnReady = await hasEmailProviderNameColumn(db);
 
   const insert = db
     .prepare(
       `INSERT INTO email_deliveries (
         id, workspace_id, category, job_id, recipient_email, recipient_name,
         sender_name, sender_email, reply_to_email, subject, body_text, body_html,
-        transport_mode, status, provider_message_id, error_code, error_message,
+        transport_mode, ${providerNameColumnReady ? 'provider_name, ' : ''}status, provider_message_id, error_code, error_message,
         attempt_count, last_attempt_at, sent_at, created_by_user_id, request_id,
         created_at, updated_at
-      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', NULL, NULL, NULL, 1, ?, NULL, ?, ?, ?, ?${afterClaim ? ' WHERE changes() = 1' : ''}`
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${providerNameColumnReady ? '?, ' : ''}'QUEUED', NULL, NULL, NULL, 1, ?, NULL, ?, ?, ?, ?${afterClaim ? ' WHERE changes() = 1' : ''}`
     )
     .bind(
       deliveryId,
@@ -979,6 +1033,7 @@ export async function prepareEmailDelivery(
       input.category === 'QUOTE' ? input.bodyText.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]') : input.bodyText,
       input.category === 'QUOTE' ? (input.bodyHtml?.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]') ?? null) : (input.bodyHtml ?? null),
       transport.mode,
+      ...(providerNameColumnReady ? [transport.provider_name ?? 'LEGACY'] : []),
       now,
       input.actorUserId ?? null,
       input.requestId,
@@ -988,6 +1043,7 @@ export async function prepareEmailDelivery(
 
   async function dispatch(): Promise<EmailDeliveryResult> {
     const transportOutcome = await executeTransportDispatch(env, resolvedTransport, {
+      workspaceId: input.workspaceId,
       fromName: sender.sender_name,
       fromEmail: sender.sender_email,
       replyTo: sender.reply_to_email,
@@ -1001,7 +1057,7 @@ export async function prepareEmailDelivery(
     });
     // A non-synthetic quotation transport failure does not itself prove that
     // the provider rejected the message before accepting responsibility for it.
-    const outcome = (input.category === 'QUOTE' || input.category === 'ENQUIRY_REPLY') &&
+    const outcome = (input.category === 'QUOTE' || input.category === 'ENQUIRY_REPLY') && transport.provider_name !== 'GOOGLE_GMAIL_API' &&
       !transport.is_synthetic && transportOutcome.status === 'FAILED'
       ? { ...transportOutcome, status: 'UNCERTAIN' as const }
       : transportOutcome;
@@ -1050,6 +1106,7 @@ export async function prepareEmailDelivery(
         category: input.category,
         recipient_email: toEmail,
         sender_email: sender.sender_email,
+        ...(providerNameColumnReady ? { provider_name: transport.provider_name ?? 'LEGACY' } : {}),
         status: outcome.status,
         error_code: outcome.errorCode,
         error_message: outcome.errorMessage,
@@ -1070,6 +1127,7 @@ export async function prepareEmailDelivery(
     return {
       delivery,
       transport_mode: transport.mode,
+      ...(transport.provider_name ? { provider_name: transport.provider_name } : {}),
       is_synthetic: transport.is_synthetic,
       audit_event_id: auditEventId,
     };
@@ -1264,7 +1322,7 @@ export async function retryEmailDelivery(
       transportMode: resolvedTransport.status.mode,
       actorUserId,
       requestId,
-      details: { previous_attempt_count: existing.attempt_count },
+      details: { previous_attempt_count: existing.attempt_count, provider_name: resolvedTransport.status.provider_name ?? existing.provider_name ?? 'LEGACY' },
       now: new Date().toISOString(),
     });
   } catch (error) {
@@ -1287,6 +1345,7 @@ export async function retryEmailDelivery(
   let outcome: TransportDispatchOutcome;
   try {
     outcome = await executeTransportDispatch(env, resolvedTransport, {
+      workspaceId,
       fromName: existing.sender_name,
       fromEmail: existing.sender_email,
       replyTo: existing.reply_to_email,
@@ -1449,6 +1508,7 @@ export async function retryEmailDelivery(
     result: {
       delivery: updated,
       transport_mode: transport.mode,
+      ...(transport.provider_name ? { provider_name: transport.provider_name } : {}),
       is_synthetic: transport.is_synthetic,
       audit_event_id: auditEventId,
       ...(updatedReview ? { review_request: updatedReview } : {}),

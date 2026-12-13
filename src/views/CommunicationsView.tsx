@@ -40,6 +40,7 @@ interface DeliveryHistoryItem {
   sender_email: string;
   subject: string;
   transport_mode: 'SANDBOX_SYNTHETIC' | 'HTTPS_RELAY' | 'SMTP_TCP';
+  provider_name?: 'LEGACY' | 'GOOGLE_GMAIL_API';
   status: 'QUEUED' | 'SENT' | 'FAILED' | 'UNCERTAIN';
   error_message: string | null;
   attempt_count: number;
@@ -49,6 +50,7 @@ interface DeliveryHistoryItem {
 
 interface TransportStatusSummary {
   mode: 'SANDBOX_SYNTHETIC' | 'HTTPS_RELAY' | 'SMTP_TCP';
+  provider_name?: 'GOOGLE_GMAIL_API';
   is_synthetic: boolean;
   reason: string;
 }
@@ -82,11 +84,11 @@ function SignedInTestEmail({session, workspace, onDelivery}: {
           method:'POST', headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
           body:JSON.stringify({recipient_email:recipient.trim(), ...(subject.trim() ? {subject:subject.trim()} : {})}),
         });
-        const data = await res.json().catch(() => ({})) as {delivery?:DeliveryHistoryItem; detail?:string; transport_mode?:string; is_synthetic?:boolean};
+        const data = await res.json().catch(() => ({})) as {delivery?:DeliveryHistoryItem; detail?:string; transport_mode?:string; provider_name?:string; is_synthetic?:boolean};
         if (!live.current) return;
         if (!res.ok || !data.delivery) { setFeedback(data.detail || 'Test email dispatch failed.'); return; }
         onDelivery(data.delivery);
-        setFeedback(`Test email ${data.delivery.status} via ${data.transport_mode ?? 'configured transport'}${data.is_synthetic ? ' (Sandbox/Synthetic)' : ''}.`);
+        setFeedback(`Test email ${data.delivery.status} via ${data.provider_name ?? data.transport_mode ?? 'configured transport'}${data.is_synthetic ? ' (Sandbox/Synthetic)' : ''}.`);
       } catch { if (live.current) setFeedback('Network error while dispatching test email.'); }
       finally { inFlight.current = false; if (live.current) setBusy(false); }
     }}>
@@ -905,7 +907,7 @@ export const CommunicationsView: React.FC = () => {
                     : 'bg-emerald-950/60 border-emerald-700 text-emerald-300'
                 }`}
               >
-                {transportStatus.is_synthetic ? 'SANDBOX / SYNTHETIC' : `LIVE (${transportStatus.mode})`}
+                {transportStatus.is_synthetic ? 'SANDBOX / SYNTHETIC' : `LIVE (${transportStatus.provider_name === 'GOOGLE_GMAIL_API' ? 'GOOGLE GMAIL API' : transportStatus.mode})`}
               </span>
             </div>
           </div>
@@ -965,6 +967,7 @@ export const CommunicationsView: React.FC = () => {
                   const data = (await res.json()) as {
                     delivery?: DeliveryHistoryItem;
                     transport_mode?: string;
+                    provider_name?: string;
                     is_synthetic?: boolean;
                     detail?: string;
                   };
@@ -977,7 +980,7 @@ export const CommunicationsView: React.FC = () => {
                   }
                   setTestFeedback({
                     ok: data.delivery?.status === 'SENT',
-                    message: `Test email ${data.delivery?.status || 'PROCESSED'} via ${data.transport_mode}${
+                    message: `Test email ${data.delivery?.status || 'PROCESSED'} via ${data.provider_name ?? data.transport_mode}${
                       data.is_synthetic ? ' (Sandbox/Synthetic)' : ''
                     }.`,
                   });
@@ -1078,7 +1081,7 @@ export const CommunicationsView: React.FC = () => {
                         <span className="font-semibold text-(--cabms-text-primary)">{item.subject}</span>
                       </div>
                       <div className="text-[11px] text-(--cabms-text-secondary) mt-0.5">
-                        To: {item.recipient_email} • From: {item.sender_email} • Mode: {item.transport_mode} • Attempts: {item.attempt_count}
+                        To: {item.recipient_email} • From: {item.sender_email} • Provider: {item.provider_name === 'GOOGLE_GMAIL_API' ? 'Google Gmail' : item.transport_mode} • Attempts: {item.attempt_count}
                       </div>
                       {item.error_message && (
                         <div className="text-[11px] text-red-400 mt-1">{item.error_message}</div>

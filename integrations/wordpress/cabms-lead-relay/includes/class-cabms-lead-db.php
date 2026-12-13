@@ -11,7 +11,7 @@ if (!defined('ABSPATH')) {
 }
 
 class CABMS_Lead_DB {
-    const SCHEMA_VERSION = '4';
+    const SCHEMA_VERSION = '5';
     const REVIEW_CORRECTION_STALE_AFTER_SECONDS = 600;
 
     /**
@@ -117,7 +117,13 @@ class CABMS_Lead_DB {
                 return false;
             }
         }
-        if (version_compare((string) $installed_version, self::SCHEMA_VERSION, '>=')) return true;
+        if (version_compare((string) $installed_version, self::SCHEMA_VERSION, '>=')) {
+            if (!self::idempotency_key_collation_is_ready($table_name)) {
+                error_log('[CABMS Lead Relay] Idempotency-key collation does not match the case-sensitive schema; intake remains unavailable.');
+                return false;
+            }
+            return true;
+        }
         $column = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM $table_name LIKE %s", 'dispatch_claim_token'));
         if (!is_string($column) || $column !== 'dispatch_claim_token') {
             error_log('[CABMS Lead Relay] Queue schema upgrade did not complete; dispatch remains unavailable.');
@@ -139,8 +145,49 @@ class CABMS_Lead_DB {
             return false;
         }
 
+        // Schema version 5 aligns WordPress key equality with the Worker's
+        // case-sensitive idempotency contract. Upgrade only after the queue's
+        // shape, engine, and unique-key index have been verified.
+        if (!self::upgrade_idempotency_key_collation($table_name)) {
+            error_log('[CABMS Lead Relay] Idempotency-key collation upgrade did not complete; intake remains unavailable.');
+            return false;
+        }
+
         update_option('cabms_lead_relay_schema_version', self::SCHEMA_VERSION, false);
         return true;
+    }
+
+    /** Verify the exact key type, binary collation, and unique index. */
+    private static function idempotency_key_collation_is_ready($table_name) {
+        global $wpdb;
+        if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $table_name)) return false;
+        $column = $wpdb->get_row($wpdb->prepare("SHOW FULL COLUMNS FROM `$table_name` LIKE %s", 'idempotency_key'));
+        if (!is_object($column) || strtolower((string) ($column->Type ?? '')) !== 'varchar(128)'
+            || strtoupper((string) ($column->Null ?? '')) !== 'NO'
+            || (string) ($column->Collation ?? '') !== 'utf8mb4_bin') return false;
+        $index = $wpdb->get_row($wpdb->prepare("SHOW INDEX FROM `$table_name` WHERE Key_name = %s AND Column_name = %s", 'uk_idempotency', 'idempotency_key'));
+        return is_object($index) && isset($index->Non_unique) && (int) $index->Non_unique === 0;
+    }
+
+    /** Apply the version-5 collation change without changing key bytes. */
+    private static function upgrade_idempotency_key_collation($table_name) {
+        global $wpdb;
+        if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $table_name)) return false;
+        if (self::idempotency_key_collation_is_ready($table_name)) return true;
+
+        $column = $wpdb->get_row($wpdb->prepare("SHOW FULL COLUMNS FROM `$table_name` LIKE %s", 'idempotency_key'));
+        if (!is_object($column) || strtolower((string) ($column->Type ?? '')) !== 'varchar(128)'
+            || strtoupper((string) ($column->Null ?? '')) !== 'NO'
+            || strpos((string) ($column->Collation ?? ''), 'utf8mb4_') !== 0) return false;
+        $index = $wpdb->get_row($wpdb->prepare("SHOW INDEX FROM `$table_name` WHERE Key_name = %s AND Column_name = %s", 'uk_idempotency', 'idempotency_key'));
+        if (!is_object($index) || !isset($index->Non_unique) || (int) $index->Non_unique !== 0) return false;
+        $target = $wpdb->get_var("SHOW COLLATION LIKE 'utf8mb4_bin'");
+        if (!is_string($target) || $target !== 'utf8mb4_bin') return false;
+
+        // DDL may complete while its acknowledgement is lost. Re-read exact
+        // metadata after either outcome; never advance the version on guesswork.
+        $wpdb->query("ALTER TABLE `$table_name` MODIFY `idempotency_key` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL");
+        return self::idempotency_key_collation_is_ready($table_name);
     }
 
     /**

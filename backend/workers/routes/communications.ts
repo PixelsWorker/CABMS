@@ -254,6 +254,7 @@ export async function handleCommunications(
       {
         delivery: result.delivery,
         transport_mode: result.transport_mode,
+        ...(result.provider_name ? { provider_name: result.provider_name } : {}),
         is_synthetic: result.is_synthetic,
         audit_event_id: result.audit_event_id,
         sender_identity: sender,

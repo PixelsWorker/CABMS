@@ -14,6 +14,20 @@ export interface Env {
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_API_KEY?: string;
   ENVIRONMENT?: string;
+  /** Scheduled quotation follow-ups remain disabled unless explicitly enabled with sandbox-only email. */
+  QUOTE_FOLLOWUP_AUTOMATION_ENABLED?: string;
+  EMAIL_SANDBOX_ONLY?: string;
+  CALENDAR_SYNC_ENABLED?: string;
+  GOOGLE_CALENDAR_LIVE_ENABLED?: string;
+  GOOGLE_CALENDAR_WRITES_ENABLED?: string;
+  GOOGLE_CALENDAR_IDS_JSON?: string;
+  GOOGLE_OAUTH_CLIENT_ID?: string;
+  GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  GOOGLE_OAUTH_REFRESH_TOKEN?: string;
+  GOOGLE_GMAIL_LIVE_ENABLED?: string;
+  GOOGLE_GMAIL_WORKSPACES_JSON?: string;
+  GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN?: string;
+  GOOGLE_GMAIL_DELIVERY_SCHEMA_READY?: string;
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
 }
 

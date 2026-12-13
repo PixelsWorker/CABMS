@@ -1843,10 +1843,6 @@ export async function handleQuotations(
         return quoteTerminalConflict(String(currentRow.acceptance_status), requestId);
       }
       const stage = body.stage === 'STAGE_2_EXPIRY' ? 'STAGE_2_EXPIRY' : 'STAGE_1_COURTESY';
-      const recipientEmail = typeof body.recipient_email === 'string' ? body.recipient_email.trim() : '';
-      if (!recipientEmail || !isValidEmailAddress(recipientEmail)) {
-        return validationErrorResponse('A valid recipient_email is required to dispatch a follow-up', [{ pointer: '/recipient_email', code: 'INVALID', message: 'Valid email required' }], requestId);
-      }
 
       if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) {
         return accessDeniedResponse('Permission changed', requestId);
@@ -1860,6 +1856,40 @@ export async function handleQuotations(
       if (!fu) return resourceNotFoundResponse('Follow-up stage not found', requestId);
       if (fu.status !== 'SCHEDULED') {
         return createProblemResponse(409, 'FOLLOW_UP_NOT_SCHEDULED', 'conflict', 'Conflict', `Follow-up ${stage} is already ${fu.status}`, requestId);
+      }
+
+      // Follow-up dates are stored as Brisbane business dates. Use the same
+      // serialized business instant as quote issuance so UTC midnight cannot
+      // make an early dispatch eligible (or delay an eligible one).
+      const businessDate = serializeBusinessInstant(nowFn()).slice(0, 10);
+      if (fu.scheduled_date > businessDate) {
+        return createProblemResponse(409, 'FOLLOW_UP_NOT_DUE', 'conflict', 'Conflict',
+          `Follow-up ${stage} is scheduled for ${fu.scheduled_date}`, requestId);
+      }
+
+      // The caller cannot redirect a scheduled quote communication. Use one
+      // unique successful initial quote-send event as the persisted address
+      // source, and fail closed if history is missing or ambiguous.
+      const successfulSends = await env.DB.prepare(`SELECT e.details_json FROM quotation_events e
+        JOIN quotation_dispatch_operations d ON d.workspace_id=e.workspace_id AND d.quote_id=e.quote_id
+          AND d.request_id=e.request_id AND d.action='SEND' AND d.phase='SENT'
+        WHERE e.workspace_id=? AND e.quote_id=? AND e.event_type='EMAIL_DISPATCHED'
+          AND json_valid(e.details_json) AND json_extract(e.details_json,'$.category')='QUOTE_SENT'
+          AND json_extract(e.details_json,'$.status') IN ('SENT','SANDBOX_LOGGED')
+        ORDER BY e.created_at,e.rowid`)
+        .bind(workspaceId, quoteId).all<{ details_json: string }>();
+      if (successfulSends.results.length !== 1) {
+        return createProblemResponse(409, 'FOLLOW_UP_RECIPIENT_UNAVAILABLE', 'conflict', 'Conflict',
+          'A unique successful initial quote delivery is required', requestId);
+      }
+      let recipientEmail = '';
+      try {
+        const details = JSON.parse(successfulSends.results[0].details_json) as Record<string, unknown>;
+        recipientEmail = typeof details.recipient_email === 'string' ? details.recipient_email.trim().toLowerCase() : '';
+      } catch { /* malformed persisted history fails closed */ }
+      if (!isValidEmailAddress(recipientEmail)) {
+        return createProblemResponse(409, 'FOLLOW_UP_RECIPIENT_UNAVAILABLE', 'conflict', 'Conflict',
+          'The successful initial quote delivery has no valid recipient', requestId);
       }
 
       const claimToken = `CLAIM:${requestId}`;

@@ -76,6 +76,8 @@ test('README Google Forms CONFIG example parses and setup documents the gated di
   assert.match(readme, /retryStoredRelayAttempt/);
   assert.match(readme, /high-entropy value of at least 32 characters/);
   assert.match(readme, /Secret loss or rotation requires manual reconciliation/);
+  assert.match(readme, /installRelayAgingTrigger\(\).*daily time-based scan/s);
+  assert.match(source, /function installRelayAgingTrigger\(\)/);
   assert.match(source, /ALLOW_DISPOSABLE_TEST_ENQUIRY !== true/);
   assert.match(source, /confirmation !== 'I_APPROVE_DISPOSABLE_TEST'/);
 });
@@ -160,7 +162,7 @@ test('Google Forms does not send Worker-invalid data directly', () => {
   assert.match(alerts[0], /gform_solarcell_[A-Za-z0-9_-]{43}/);
   responseId = 'missing-name-response';
   context.onFormSubmit(event);
-  assert.equal(Object.keys(properties.getProperties()).filter(key => key.startsWith('cabms_pending_')).length, 2, 'missing-name fixture has a distinct immutable response identity');
+  assert.equal(Object.keys(properties.getProperties()).filter(key => key.startsWith('cabms_pending_')).length, 0, 'locally invalid direct Form responses do not consume pending capacity');
   assert.match(logs.join('\n'), /no request was sent/i);
   assert.doesNotMatch(logs.join('\n'), /may have reached|could have persisted/i, 'pre-send validation is not reported as ambiguous dispatch');
 });
@@ -195,6 +197,95 @@ test('Google Forms keeps telephone classification precise, normalizes email, and
   assert.match(sent[0].notes, /Hotel type: Apartment/);
   assert.match(sent[0].notes, /Synthetic detail/);
   assert.equal(sent[0].source_website, 'https://docs.google.com/forms/d/synthetic/viewform');
+});
+
+test('Respondent email fills only an unmapped email and redirect following is disabled in both modes', () => {
+  const calls = [];
+  const properties = makeProperties();
+  const context = {
+    FormApp: { getActiveForm: () => ({ getId: () => 'respondent-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: (_url, options) => { calls.push(options); return { getResponseCode: () => 200, getContentText: () => JSON.stringify({ success: true, local_saved: true, submission_id: '17' }) }; } },
+    Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  context.onFormSubmit({ response: {
+    getId: () => 'respondent-email', getTimestamp: () => new Date(), getRespondentEmail: () => 'COLLECTED@EXAMPLE.INVALID',
+    getItemResponses: () => [
+      { getItem: () => ({ getTitle: () => 'Name' }), getResponse: () => 'Synthetic Person' },
+      { getItem: () => ({ getTitle: () => 'Phone' }), getResponse: () => '0412345678' },
+      { getItem: () => ({ getTitle: () => 'Service Required' }), getResponse: () => 'Synthetic service' },
+    ],
+  } });
+  assert.equal(JSON.parse(calls[0].payload).email, 'collected@example.invalid');
+  assert.equal(calls[0].followRedirects, false);
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://site.invalid/wp-json/cabms/v1/google-form-webhook'; CONFIG.WEBHOOK_SECRET='synthetic-secret';", context);
+  context.onFormSubmit(makeFormEvent('redirect-off-wp'));
+  assert.equal(calls[1].followRedirects, false);
+});
+
+test('Aging trigger installer creates one daily maintenance trigger and is idempotent', () => {
+  const triggers = []; let created = 0;
+  const context = { ScriptApp: {
+    getProjectTriggers: () => triggers,
+    newTrigger: name => ({ timeBased: () => ({ everyDays: days => ({ create: () => { created++; triggers.push({ getHandlerFunction: () => name, days }); } }) }) }),
+  } };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  context.installRelayAgingTrigger(); context.installRelayAgingTrigger();
+  assert.equal(created, 1);
+  assert.equal(triggers[0].days, 1);
+  assert.equal(triggers[0].getHandlerFunction(), 'reviewAgingRelayRecords');
+});
+
+test('Explicit abandoned-record closure requires age and confirmation without claiming delivery', () => {
+  const properties = makeProperties();
+  const context = { Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties }, Logger: { log: () => {} } };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.WORKSPACE_ID='solarcell';", context);
+  const identity = 'gform_solarcell_' + context.relayIdentityHash('old-form:old-response');
+  const payload = { workspace_id: 'solarcell', customer_name: 'Synthetic', email: 'person@example.invalid', phone: '0412345678', service_requested: 'Synthetic', notes: '' };
+  const record = { submission_id: identity, digest_version: 2, payload_digest: context.relayPayloadDigest(identity, payload), payload,
+    status: 'uncertain', response_timestamp: new Date(Date.now() - 91 * 24 * 60 * 60 * 1000).toISOString() };
+  const pendingKey = context.relayPendingKey(identity);
+  properties.setProperty(pendingKey, JSON.stringify(record));
+  assert.throws(() => context.manuallyCloseAbandonedRelayAttempt('old-form', 'old-response', 'wrong'), /exact no-receipt confirmation/);
+  assert.equal(properties.getProperty(pendingKey) !== null, true, 'failed confirmation preserves the unresolved record');
+  assert.equal(context.manuallyCloseAbandonedRelayAttempt('old-form', 'old-response', 'I_CONFIRM_ABANDON_NO_RECEIPT'), true);
+  const receiptKey = context.relayTombstoneKey(identity);
+  assert.equal(properties.getProperty(pendingKey), null, 'verified aged payload PII is removed after explicit closure');
+  assert.equal(JSON.parse(properties.getProperty(receiptKey)).s, 'a', 'compact tombstone records abandoned-without-receipt outcome');
+});
+
+test('Aging notice is skipped when a verified receipt appears before send', () => {
+  const properties = makeProperties();
+  const context = { Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties } };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.WORKSPACE_ID='solarcell';", context);
+  const id = 'gform_solarcell_' + context.relayIdentityHash('aging-form:aging-response');
+  const pendingKey = context.relayPendingKey(id);
+  const payload = { workspace_id: 'solarcell', customer_name: 'Synthetic', email: 'person@example.invalid', phone: '0412345678', service_requested: 'Synthetic' };
+  const record = { submission_id: id, digest_version: 2, payload_digest: context.relayPayloadDigest(id, payload), payload,
+    status: 'uncertain', created_at_ms: Date.now() - 8 * 24 * 60 * 60 * 1000,
+    review_notice_claim_token: 'notice-token', review_notice_claimed_at_ms: Date.now() };
+  properties.setProperty(pendingKey, JSON.stringify(record));
+  const receiptKey = context.relayTombstoneKey(id);
+  properties.setProperty(receiptKey, JSON.stringify(context.relayMakeReceipt(record.payload_digest, 'WP-17', 'accepted_by_wordpress', Date.now() + 90 * 24 * 60 * 60 * 1000)));
+  assert.equal(context.relayNoticeIsCurrent({ pending_key: pendingKey, kind: 'review', notice_token: 'notice-token' }), false);
+});
+
+test('Disposable enquiry confirmation must bind the current workspace and endpoint', () => {
+  let fetches = 0; const logs = [];
+  const context = {
+    FormApp: { getActiveForm: () => ({ getId: () => 'synthetic-test-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => makeProperties() },
+    UrlFetchApp: { fetch: () => { fetches++; } }, Logger: { log: value => logs.push(String(value)) }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ALLOW_DISPOSABLE_TEST_ENQUIRY=true; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.INTAKE_TOKEN='synthetic';", context);
+  context.testFormRelay('I_APPROVE_DISPOSABLE_TEST', 'solarcell', 'https://other.invalid/api/v1/public/enquiries');
+  assert.equal(fetches, 0, 'a target different from the reviewed endpoint cannot send the disposable enquiry');
+  assert.match(logs.join('\n'), /No enquiry sent/);
 });
 
 test('Google Forms ambiguous fetch failure reports the original idempotency key', () => {
@@ -383,6 +474,24 @@ test('WordPress webhook retries preserve the same deterministic identity and pay
   assert.equal(receipts[0].v, 2);
   assert.equal(receipts[0].s, 'p');
   assert.ok(!JSON.stringify(receipts[0]).match(/Synthetic Person|person@example|0412345678|"payload":/));
+});
+
+test('Workspace mismatch response never settles a WordPress acceptance receipt', () => {
+  const properties = makeProperties(); const calls = []; const logs = [];
+  const context = {
+    FormApp: { getActiveForm: () => ({ getId: () => 'solar-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => properties },
+    UrlFetchApp: { fetch: (_url, options) => { calls.push(options); return { getResponseCode: () => 422, getContentText: () => JSON.stringify({ success: false, local_saved: false, error: 'workspace mismatch' }) }; } },
+    Logger: { log: value => logs.push(String(value)) }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://site.invalid/wp-json/cabms/v1/google-form-webhook'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.WEBHOOK_SECRET='synthetic-secret';", context);
+  context.onFormSubmit(makeFormEvent('workspace-mismatch'));
+  assert.equal(JSON.parse(calls[0].payload).workspace_id, 'solarcell');
+  const keys = Object.keys(properties.getProperties());
+  assert.equal(keys.filter(key => key.startsWith('cabms_receipt_')).length, 0, 'a mismatch cannot create an accepted receipt');
+  assert.equal(getRelayRecords(properties).filter(record => record.status === 'uncertain').length, 1, 'the original event stays recoverable under its original key');
+  assert.match(logs.join('\n'), /did not confirm durable local acceptance/i);
 });
 
 test('Concurrent duplicate Form events claim once while the first network request is active', () => {
@@ -790,6 +899,42 @@ test('Maintenance reconciles only exact digest receipts before aging and expiry;
   assert.ok(base.getProperty(context.relayTombstoneKey(key)));
 });
 
+test('Repeated PII cleanup failures retain an expired receipt until cleanup succeeds', () => {
+  let clock = Date.UTC(2026, 0, 1); let failDelete = true; let sends = 0;
+  class TestDate extends Date { static now() { return clock; } }
+  const base = makeProperties();
+  const wrapped = {
+    getProperty: key => base.getProperty(key),
+    setProperty: (key, value) => base.setProperty(key, value),
+    deleteProperty: key => { if (failDelete && key.startsWith('cabms_pending_')) throw new Error('synthetic repeated cleanup interruption'); return base.deleteProperty(key); },
+    getProperties: () => base.getProperties(),
+  };
+  const context = {
+    Date: TestDate,
+    FormApp: { getActiveForm: () => ({ getId: () => 'cleanup-expiry-form', getTitle: () => 'Synthetic' }) },
+    Utilities: makeUtilities(), LockService: makeLockService(), PropertiesService: { getScriptProperties: () => wrapped },
+    UrlFetchApp: { fetch: () => { sends++; return { getResponseCode: () => 201, getContentText: () => JSON.stringify({ enquiry: { id: 'ENQ-CLEANUP-EXPIRY' } }) }; } },
+    Logger: { log: () => {} }, MailApp: { sendEmail: () => {} },
+  };
+  vm.createContext(context); vm.runInContext(source, context, { filename: sourcePath });
+  vm.runInContext("CONFIG.ENDPOINT_URL='https://worker.invalid/api/v1/public/enquiries'; CONFIG.WORKSPACE_ID='solarcell'; CONFIG.INTAKE_TOKEN='synthetic-token';", context);
+  const event = makeFormEvent('cleanup-expiry-response', { timestamp: new Date(clock).toISOString() });
+  context.onFormSubmit(event);
+  const key = 'gform_solarcell_' + context.relayIdentityHash('cleanup-expiry-form:cleanup-expiry-response');
+  const pendingKey = context.relayPendingKey(key); const receiptKey = context.relayTombstoneKey(key);
+  assert.ok(base.getProperty(pendingKey), 'first cleanup failure preserves original payload');
+  clock += 90 * 24 * 60 * 60 * 1000 + 1;
+  context.reviewAgingRelayRecords();
+  assert.ok(base.getProperty(pendingKey), 'repeated cleanup failure retains pending payload for exact reconciliation');
+  assert.ok(base.getProperty(receiptKey), 'expired receipt remains while matching PII is still present');
+  context.onFormSubmit(event);
+  assert.equal(sends, 1, 'expired replay cannot create a second Worker request while cleanup is blocked');
+  failDelete = false;
+  context.reviewAgingRelayRecords();
+  assert.equal(base.getProperty(pendingKey), null, 'later maintenance removes PII after exact digest receipt matches');
+  assert.equal(base.getProperty(receiptKey), null, 'receipt expires after successful PII cleanup');
+});
+
 test('Admission reserves receipt outcomes across churn and settlement replaces one reserved pending slot', () => {
   const properties = makeProperties(); let mode = 'success'; let fetches = 0;
   const context = {
@@ -954,22 +1099,26 @@ test('Google Forms blank service reaches local WordPress review_required persist
       { getItem: () => ({ getTitle: () => 'Contact Number' }), getResponse: () => '0412345678' },
     ],
   } };
-  const setupPhp = `require '/var/www/html/wp-load.php'; update_option('cabms_lead_relay_settings', array('workspace_id'=>'solarcell','intake_token'=>'synthetic-unused','intake_token_workspace_id'=>'solarcell','webhook_secret'=>'${secret}','enable_relay'=>true,'enable_email_backup'=>false));`;
-  execFileSync('docker', ['exec', container, 'php', '-r', setupPhp], { stdio: 'pipe' });
-  context.onFormSubmit(event);
-  assert.equal(sentRequests.length, 1);
-  const { url, options } = sentRequests[0];
+  const settingsSnapshotPhp = `require '/var/www/html/wp-load.php'; global $wpdb; $name='cabms_lead_relay_settings'; $exists=(bool)$wpdb->get_var($wpdb->prepare('SELECT option_id FROM '.$wpdb->options.' WHERE option_name = %s', $name)); echo base64_encode(serialize(array('exists'=>$exists,'value'=>get_option($name, false))));`;
+  const originalSettings = execFileSync('docker', ['exec', container, 'php', '-r', settingsSnapshotPhp], { encoding: 'utf8', timeout: 10_000 }).trim();
   let rowId = 0;
   try {
+    const setupPhp = `require '/var/www/html/wp-load.php'; update_option('cabms_lead_relay_settings', array('workspace_id'=>'solarcell','intake_token'=>'synthetic-unused','intake_token_workspace_id'=>'solarcell','webhook_secret'=>'${secret}','enable_relay'=>true,'enable_email_backup'=>false));`;
+    execFileSync('docker', ['exec', container, 'php', '-r', setupPhp], { stdio: 'pipe' });
+    context.onFormSubmit(event);
+    assert.equal(sentRequests.length, 1);
+    const { url, options } = sentRequests[0];
+    const signedTimestamp = options.headers['X-CABMS-Timestamp'];
+    assert.equal(options.headers['X-CABMS-Signature'], crypto.createHmac('sha256', secret).update(signedTimestamp + '.' + options.payload).digest('hex'), 'request signature matches the WordPress verifier input');
     const response = await fetch(url, { method: 'POST', headers: options.headers, body: options.payload, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
     const responseText = await response.text();
     assert.match(response.headers.get('content-type') || '', /application\/json/, responseText.slice(0, 500));
     const receipt = JSON.parse(responseText);
+    rowId = Number(receipt.submission_id);
     assert.equal(response.status, 200);
     assert.equal(receipt.local_saved, true, JSON.stringify(receipt));
     assert.equal(receipt.manual_review, true);
 
-    rowId = Number(receipt.submission_id);
     assert.ok(Number.isInteger(rowId) && rowId > 0);
     const inspectPhp = `require '/var/www/html/wp-load.php'; require_once '/var/www/html/wp-content/plugins/cabms-lead-relay/includes/class-cabms-lead-db.php'; $row=CABMS_Lead_DB::get_by_id(${rowId}); if (!$row) { fwrite(STDERR, 'row missing'); exit(2); } echo json_encode(array('customer_name'=>$row->customer_name,'service_requested'=>$row->service_requested,'sync_status'=>$row->sync_status));`;
     const stored = JSON.parse(execFileSync('docker', ['exec', container, 'php', '-r', inspectPhp], { encoding: 'utf8', timeout: 10_000 }));
@@ -979,5 +1128,7 @@ test('Google Forms blank service reaches local WordPress review_required persist
       const cleanupPhp = `require '/var/www/html/wp-load.php'; require_once '/var/www/html/wp-content/plugins/cabms-lead-relay/includes/class-cabms-lead-db.php'; global $wpdb; $wpdb->delete(CABMS_Lead_DB::get_table_name(), array('id'=>${rowId}), array('%d'));`;
       execFileSync('docker', ['exec', container, 'php', '-r', cleanupPhp], { stdio: 'pipe', timeout: 10_000 });
     }
+    const restorePhp = `require '/var/www/html/wp-load.php'; $saved=unserialize(base64_decode('${originalSettings}')); if (!empty($saved['exists'])) { update_option('cabms_lead_relay_settings', $saved['value']); } else { delete_option('cabms_lead_relay_settings'); }`;
+    execFileSync('docker', ['exec', container, 'php', '-r', restorePhp], { stdio: 'pipe', timeout: 10_000 });
   }
 });

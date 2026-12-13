@@ -236,6 +236,11 @@ if (!class_exists('CABMS_Lead_DB')) {
         }
         public static function insert_submission($lead_data, $idempotency_key, $worker_payload_json = null, $initial_status = 'pending', $last_error = '') {
             if (!empty($GLOBALS['WP_FAIL_INSERT_SUBMISSION'])) return false;
+            if (!empty($GLOBALS['WP_SIMULATE_INSERT_RACE'])) {
+                unset($GLOBALS['WP_SIMULATE_INSERT_RACE']);
+                self::insert_submission($lead_data, $idempotency_key, $worker_payload_json, $initial_status, $last_error);
+                return false;
+            }
             $id = self::$next_id++;
             if (!is_string($worker_payload_json)) {
                 $payload = array(
@@ -301,6 +306,7 @@ if (!class_exists('CABMS_Lead_DB')) {
                 $eligible = ($status === 'pending' && ($s['retry_count'] ?? 0) === 0)
                     || ($status === 'retryable' && ($s['retry_count'] ?? 0) < 5
                         && !empty($s['retry_after']) && strtotime($s['retry_after']) <= time())
+                    || ($status === 'configuration_blocked' && !empty($s['workspace_id']))
                     || ($status === 'dispatching' && strtotime($s['updated_at']) <= time() - (20 * 60));
                 $status_allows_retry = ($s['http_status'] ?? null) === null || $status === 'retryable';
                 if ($eligible && $status_allows_retry && empty($s['cabms_enquiry_id'])
@@ -329,11 +335,11 @@ if (!class_exists('CABMS_Lead_DB')) {
             }
             return false;
         }
-        public static function mark_configuration_blocked($id, $message, $expected_status = 'pending') {
+        public static function mark_configuration_blocked($id, $message, $expected_status = 'pending', $expected_http_status = null) {
             $GLOBALS['WP_MARK_CONFIG_BLOCKED_CALLS'] = ($GLOBALS['WP_MARK_CONFIG_BLOCKED_CALLS'] ?? 0) + 1;
             foreach (self::$submissions as &$s) if ($s['id'] == $id && $s['sync_status'] === $expected_status
                 && in_array($expected_status, array('pending', 'retryable'), true)
-                && empty($s['http_status']) && empty($s['cabms_enquiry_id']) && empty($s['dispatch_claim_token'])) {
+                && ($s['http_status'] ?? null) === $expected_http_status && empty($s['cabms_enquiry_id']) && empty($s['dispatch_claim_token'])) {
                 $s['sync_status'] = 'configuration_blocked'; $s['last_error'] = $message; $s['retry_after'] = null; return 1;
             }
             return 0;
@@ -500,6 +506,21 @@ assert_eq(0, count(CABMS_Lead_DB::$submissions), 'No usable contact is not persi
 assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'No usable contact never reaches Worker dispatch');
 $_POST = array();
 
+echo "\n=== Canonical shortcode address limit ===\n";
+CABMS_Lead_DB::reset();
+set_test_options(array('workspace_id' => 'smart_home', 'enable_relay' => true, 'enable_email_backup' => false));
+$_POST = array(
+    'brand' => 'smart_home', 'cabms_lead_nonce' => 'nonce:cabms_lead_form_action_smart_home',
+    'customer_name' => 'Address Limit Fixture', 'email' => 'address@example.invalid',
+    'phone' => '0412345678', 'address' => str_repeat('A', 501),
+    'service_requested' => 'Synthetic service',
+);
+try { CABMS_Form_Hooks::ajax_handle_shortcode_submit(); $address_response = null; }
+catch (WP_Ajax_Test_Response $response) { $address_response = $response; }
+assert_true($address_response instanceof WP_Ajax_Test_Response && !$address_response->success && $address_response->status_code === 422, 'Shortcode overlong address is rejected before queueing');
+assert_eq(0, count(CABMS_Lead_DB::$submissions), 'Overlong shortcode address creates no local row');
+$_POST = array();
+
 // --- Exact provider form allow-list and field mapping ---
 echo "\n=== Exact Elementor / Contact Form 7 allow-list ===\n";
 $configured_form_mappings = array(
@@ -601,6 +622,21 @@ try { CABMS_Form_Hooks::ajax_issue_cctv_mirror_nonce(); $wrong_cctv_nonce_respon
 catch (WP_Ajax_Test_Response $response) { $wrong_cctv_nonce_response = $response; }
 assert_true($wrong_cctv_nonce_response instanceof WP_Ajax_Test_Response && !$wrong_cctv_nonce_response->success && $wrong_cctv_nonce_response->status_code === 403, 'Wrong CCTV form ID cannot obtain a nonce');
 assert_eq(false, $GLOBALS['WP_NOCACHE_HEADERS_CALLED'], 'Rejected CCTV form does not receive nonce headers or a nonce');
+
+echo "\n=== CCTV custom POST shares canonical contact and address validation ===\n";
+$_SERVER['REQUEST_METHOD'] = 'POST';
+set_test_options(array('workspace_id' => 'cctv', 'cctv_form_id' => 'verified-cctv-form', 'enable_relay' => true, 'enable_email_backup' => false));
+CABMS_Lead_DB::reset(); $GLOBALS['WP_REMOTE_CALLS'] = array();
+$_POST = array('cabms_cctv_form_id' => 'verified-cctv-form', 'name' => 'CCTV Review', 'email' => 'review@example.invalid', 'phone' => '1', 'suburb' => 'Southport', 'property_type' => 'Security');
+CABMS_Form_Hooks::handle_custom_post_forms();
+$custom_review = CABMS_Lead_DB::get_by_id(1);
+assert_eq('review_required', $custom_review ? $custom_review->sync_status : null, 'CCTV custom POST with a short phone is preserved for review');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'CCTV custom POST with an incomplete contact is not dispatched');
+CABMS_Lead_DB::reset();
+$_POST['phone'] = '0412345678'; $_POST['suburb'] = str_repeat('A', 501);
+CABMS_Form_Hooks::handle_custom_post_forms();
+assert_eq(0, count(CABMS_Lead_DB::$submissions), 'CCTV custom POST overlong canonical address is rejected before persistence');
+$_POST = array(); unset($_SERVER['REQUEST_METHOD']);
 
 CABMS_Lead_DB::reset();
 $GLOBALS['WP_REMOTE_CALLS'] = array();
@@ -758,7 +794,7 @@ $_POST = array();
 $invalid_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, array(
     'customer_name' => 'Blank Service Visitor', 'email' => 'not-an-email', 'phone' => '0412345678',
     'service_requested' => 'Home security', 'site_address' => 'Southport', 'notes' => 'Please contact me.',
-), 17);
+), 17, false, 'smart_home');
 assert_eq(false, $invalid_correction['success'], 'Invalid staff correction is rejected before audit or dispatch');
 assert_eq(0, count(CABMS_Lead_DB::$corrections), 'Invalid correction does not append audit history');
 $stale_workspace_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, array(
@@ -783,6 +819,17 @@ $locked_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1
 ), 17, false, 'smart_home');
 assert_eq(false, $locked_correction['success'], 'Correction is locked after leaving review_required');
 assert_eq(1, count(CABMS_Lead_DB::$corrections), 'Locked correction cannot alter append-only audit history');
+set_test_options(array('workspace_id' => 'smart_home', 'enable_relay' => true, 'enable_email_backup' => false));
+$unicode_original = array('workspace_id' => 'smart_home', 'customer_name' => 'Unicode Correction', 'email' => 'unicode@example.invalid',
+    'phone' => '123', 'service_requested' => 'Fixture');
+$unicode_original_json = json_encode($unicode_original);
+$unicode_correction_id = CABMS_Lead_DB::insert_submission($unicode_original, 'unicode-correction-worker-length', $unicode_original_json, 'review_required', 'Synthetic review');
+$unicode_correction = CABMS_Lead_Dispatcher::correct_review_required_submission($unicode_correction_id, array(
+    'customer_name' => 'Unicode Correction', 'email' => 'unicode@example.invalid', 'phone' => '0412345678',
+    'service_requested' => 'Fixture', 'site_address' => str_repeat('é', 300), 'notes' => '',
+), 17, false, 'smart_home');
+assert_eq(true, $unicode_correction['success'], 'Correction uses Worker UTF-16 length rules for multibyte text');
+assert_eq(300, CABMS_Form_Mapping::worker_string_length(str_repeat('é', 300)), 'Unicode BMP text length matches Worker character count');
 set_test_options(array(
     'workspace_id' => 'smart_home', 'intake_token' => 'fixture-home-token', 'intake_token_workspace_id' => 'smart_home',
     'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries', 'enable_relay' => true, 'enable_email_backup' => false,
@@ -1008,6 +1055,27 @@ assert_eq(true, $read_failure_result['blocked'], 'Correction-history read failur
 assert_eq('configuration_blocked', $read_failure_row->sync_status, 'Correction-history read failure clears automatic retry eligibility');
 assert_eq(null, $read_failure_row->dispatch_claim_token, 'Correction-history read failure happens before dispatch claim');
 assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Correction-history read failure sends no Worker request');
+CABMS_Lead_DB::$correction_read_result_override = null;
+
+$due_read_failure_id = CABMS_Lead_DB::insert_submission(array(
+    'workspace_id' => 'solarcell', 'customer_name' => 'Due audit read fixture', 'email' => 'due-audit@example.invalid',
+    'phone' => '0412345678', 'service_requested' => 'Fixture',
+), 'correction-read-due-fixture', json_encode(array(
+    'workspace_id' => 'solarcell', 'customer_name' => 'Due audit read fixture', 'email' => 'due-audit@example.invalid',
+    'phone' => '0412345678', 'service_requested' => 'Fixture',
+)));
+$due_claim = CABMS_Lead_DB::claim_submission($due_read_failure_id);
+CABMS_Lead_DB::mark_failed($due_read_failure_id, 503, 'Synthetic prior transport failure', '', true, $due_claim);
+foreach (CABMS_Lead_DB::$submissions as &$due_row) if ($due_row['id'] === $due_read_failure_id) $due_row['retry_after'] = gmdate('Y-m-d H:i:s', time() - 1);
+unset($due_row);
+CABMS_Lead_DB::$correction_read_result_override = array('status' => 'error', 'correction' => null, 'error' => 'Synthetic SQL read error');
+$GLOBALS['WP_REMOTE_CALLS'] = [];
+$due_read_result = CABMS_Lead_Dispatcher::retry_submission($due_read_failure_id);
+$due_read_row = CABMS_Lead_DB::get_by_id($due_read_failure_id);
+assert_eq(true, $due_read_result['blocked'], 'Due retry with an audit read error is durably blocked');
+assert_eq('configuration_blocked', $due_read_row->sync_status, 'Audit read error removes due retry from automatic sweep');
+assert_eq(503, $due_read_row->http_status, 'Blocking audit read failure preserves the previous HTTP diagnostic');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Due retry audit read failure does not issue another request');
 CABMS_Lead_DB::$correction_read_result_override = null;
 
 CABMS_Lead_DB::reset();
@@ -1351,6 +1419,11 @@ $result = CABMS_Lead_Dispatcher::retry_submission($result['submission_id']);
 assert_eq(false, $result['success'], 'Process lead returns failure');
 assert_eq(413, $result['http_status'], 'HTTP status is 413');
 assert_eq(false, $result['retryable'], '413 is not retryable');
+$oversized_row = CABMS_Lead_DB::get_by_id($result['submission_id']);
+assert_eq(413, $oversized_row->http_status, 'Oversized request persists terminal 413 status');
+assert_contains($oversized_row->response_body, 'original_payload_preserved', '413 response diagnostic is bounded and references the retained original payload');
+assert_eq(json_decode($oversized_row->raw_payload, true)['notes'], $long_notes, 'Original oversized request remains available in raw_payload for review');
+assert_eq(null, $oversized_row->dispatch_claim_token, '413 completion clears the active dispatcher claim');
 
 // --- Test 10: Local idempotency â€” duplicate submission ignored ---
 echo "\n=== Test 10: Local idempotency â€” duplicate submission ignored ===\n";
@@ -1364,6 +1437,16 @@ set_test_options([
     'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
     'enable_relay' => true, 'enable_email_backup' => false,
 ]);
+$GLOBALS['WP_SIMULATE_INSERT_RACE'] = true;
+$race_result = CABMS_Lead_Dispatcher::process_lead([
+    'workspace_id' => 'solarcell', 'customer_name' => 'Concurrent Winner',
+    'email' => 'race@example.invalid', 'phone' => '0412345678',
+    'service_requested' => 'Synthetic service', 'idempotency_key' => 'dispatcher-insert-race-key',
+], 'shortcode', 'Race Form', 'https://solarcell.au/test');
+assert_eq(true, $race_result['success'] && $race_result['local_saved'], 'Unique-key insert race reconciles to the exact payload that won');
+assert_eq(1, count(CABMS_Lead_DB::$submissions), 'Concurrent insert winner remains a single durable row');
+assert_eq('dispatcher-insert-race-key', $race_result['idempotency_key'], 'Race reconciliation preserves the original idempotency key');
+CABMS_Lead_DB::reset();
 $result1 = CABMS_Lead_Dispatcher::process_lead([
     'workspace_id' => 'solarcell', 'customer_name' => 'Duplicate Test',
     'email' => 'dup@example.com', 'phone' => '0400123456',

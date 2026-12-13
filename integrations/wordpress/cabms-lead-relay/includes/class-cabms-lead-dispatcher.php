@@ -237,6 +237,23 @@ class CABMS_Lead_Dispatcher {
 
         // A failed insert means there is no durable receipt to reconcile; do not POST.
         if (!$sub_id) {
+            // A concurrent request may have won the unique-key insert after
+            // the initial lookup. Reconcile only an exact payload match; never
+            // claim this request is saved when the winner is different.
+            $winner = CABMS_Lead_DB::get_by_idempotency_key($idempotency_key);
+            if ($winner) {
+                $winner_payload = isset($winner->raw_payload) && is_string($winner->raw_payload) ? $winner->raw_payload : '';
+                if ($winner_payload !== $worker_payload_json) {
+                    return array('success' => false, 'submission_id' => (int) $winner->id,
+                        'idempotency_key' => $idempotency_key, 'http_status' => 409,
+                        'error' => 'Idempotency key is already associated with a different enquiry payload; the existing enquiry was preserved.',
+                        'retryable' => false);
+                }
+                return array('success' => true, 'submission_id' => (int) $winner->id,
+                    'idempotency_key' => $idempotency_key, 'local_saved' => true,
+                    'delivery_status' => (string) $winner->sync_status,
+                    'message' => 'Concurrent duplicate reconciled to the existing local submission.');
+            }
             return array('success' => false, 'submission_id' => null, 'error' => 'Lead could not be saved to the local delivery queue.', 'retryable' => false);
         }
 
@@ -401,7 +418,10 @@ class CABMS_Lead_Dispatcher {
         if (strlen($payload_json) > self::MAX_PAYLOAD_BYTES) {
             $error = 'Payload exceeds 64KB limit';
             if ($submission_id) {
-                self::mark_dispatch_failed($submission_id, 413, $error, $payload_json, false, $claim_token);
+                self::mark_dispatch_failed($submission_id, 413, $error, wp_json_encode(array(
+                    'diagnostic' => $error,
+                    'original_payload_preserved' => true,
+                )), false, $claim_token);
             }
             return array(
                 'success'       => false,
@@ -551,6 +571,7 @@ class CABMS_Lead_Dispatcher {
             case 413:
                 $error_detail = 'Payload too large (exceeds 64KB)';
                 $retryable = false; // Fatal
+                $response_body = wp_json_encode(array('diagnostic' => $error_detail, 'original_payload_preserved' => true));
                 break;
             case 422:
                 $error_detail = 'Validation failed: ' . $error_detail;
@@ -654,7 +675,8 @@ class CABMS_Lead_Dispatcher {
             // CAS helper. A stale dispatching row is still left unclaimed here;
             // its existing claim token remains the sole completion authority.
             $blocked = in_array($row->sync_status, array('pending', 'retryable'), true)
-                ? CABMS_Lead_DB::mark_configuration_blocked($row->id, $read_error, $row->sync_status)
+                ? CABMS_Lead_DB::mark_configuration_blocked($row->id, $read_error, $row->sync_status,
+                    isset($row->http_status) ? (int) $row->http_status : null)
                 : 0;
             return array('success' => false, 'submission_id' => (int) $row->id, 'error' => $read_error,
                 'blocked' => $blocked === 1, 'retryable' => false, 'request_sent' => false);
@@ -724,11 +746,11 @@ class CABMS_Lead_Dispatcher {
         if ($notes !== '') $corrected['notes'] = $notes;
         if ($source_website !== '') $corrected['source_website'] = $source_website;
 
-        $valid = strlen($corrected['customer_name']) >= 1 && strlen($corrected['customer_name']) <= 120
-            && is_email($corrected['email']) && strlen($corrected['email']) <= 254
-            && strlen($corrected['phone']) >= 4 && strlen($corrected['phone']) <= 40
-            && strlen($corrected['service_requested']) >= 1 && strlen($corrected['service_requested']) <= 500
-            && strlen($site_address) <= 500 && strlen($notes) <= 2000;
+        $valid = CABMS_Form_Mapping::worker_string_length($corrected['customer_name']) >= 1 && CABMS_Form_Mapping::worker_string_length($corrected['customer_name']) <= 120
+            && is_email($corrected['email']) && CABMS_Form_Mapping::worker_string_length($corrected['email']) <= 254
+            && CABMS_Form_Mapping::worker_string_length($corrected['phone']) >= 4 && CABMS_Form_Mapping::worker_string_length($corrected['phone']) <= 40
+            && CABMS_Form_Mapping::worker_string_length($corrected['service_requested']) >= 1 && CABMS_Form_Mapping::worker_string_length($corrected['service_requested']) <= 500
+            && CABMS_Form_Mapping::worker_string_length($site_address) <= 500 && CABMS_Form_Mapping::worker_string_length($notes) <= 2000;
         preg_match_all('~https?://~i', $notes, $urls);
         if (!$valid || count($urls[0]) > 3) {
             return array('success' => false, 'error' => 'Enter a name (1–120), valid email, phone (4–40), service (1–500), address (up to 500), and notes (up to 2000 characters; at most three URLs).');

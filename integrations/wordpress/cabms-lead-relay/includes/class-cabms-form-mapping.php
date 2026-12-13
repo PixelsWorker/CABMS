@@ -210,7 +210,7 @@ class CABMS_Form_Mapping {
     }
 
     /** Match JavaScript String.length used by the Worker (UTF-16 code units). */
-    private static function worker_string_length($value) {
+    public static function worker_string_length($value) {
         if (!is_string($value)) return PHP_INT_MAX;
         $code_points = preg_match_all('/./us', $value);
         $supplementary = preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $value);

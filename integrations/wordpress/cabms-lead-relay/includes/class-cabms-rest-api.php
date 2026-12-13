@@ -98,6 +98,14 @@ class CABMS_REST_API {
             if (!is_array($params) || !$params) $params = $request->get_params();
             if (!is_array($params)) return self::validation_error('The request payload must be an object.');
 
+            $site_options = get_option('cabms_lead_relay_settings', array());
+            $site_workspace = is_array($site_options) && isset($site_options['workspace_id']) && is_string($site_options['workspace_id'])
+                ? trim($site_options['workspace_id']) : '';
+            $requested_workspace = $params['workspace_id'] ?? null;
+            if ($site_workspace === '' || !is_string($requested_workspace) || trim($requested_workspace) !== $site_workspace) {
+                return self::validation_error('The requested workspace does not match this WordPress site.');
+            }
+
             $allowed_keys = array('workspace_id', 'brand_id', 'customer_name', 'name', 'email', 'phone', 'tel', 'service_requested', 'site_address', 'address', 'notes', 'source_website', 'source_page_url', 'source_form_name', 'idempotency_key');
             if (array_diff(array_keys($params), $allowed_keys)) return self::validation_error('The request contains an unsupported field.');
 
@@ -116,6 +124,7 @@ class CABMS_REST_API {
             }
 
             $lead_data = array(
+                'workspace_id' => $site_workspace,
                 'customer_name' => sanitize_text_field($raw_fields['customer_name']),
                 // Classify using the same trim/lowercase/email contract as Worker.
                 // The dispatcher sanitizes its local display copy after review classification.

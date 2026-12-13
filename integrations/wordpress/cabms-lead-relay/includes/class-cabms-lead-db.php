@@ -64,7 +64,7 @@ class CABMS_Lead_DB {
             KEY idx_sync_status (sync_status),
             KEY idx_workspace (workspace_id),
             KEY idx_created_at (created_at)
-        ) $charset_collate;";
+        ) $charset_collate ENGINE=InnoDB;";
 
         require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
         dbDelta($sql);
@@ -82,7 +82,7 @@ class CABMS_Lead_DB {
             PRIMARY KEY (id),
             KEY idx_submission_id (submission_id),
             KEY idx_created_at (created_at)
-        ) $charset_collate;";
+        ) $charset_collate ENGINE=InnoDB;";
         dbDelta($correction_sql);
     }
 
@@ -92,13 +92,32 @@ class CABMS_Lead_DB {
      */
     public static function ensure_schema() {
         $installed_version = get_option('cabms_lead_relay_schema_version', '0');
-        if (version_compare((string) $installed_version, self::SCHEMA_VERSION, '>=')) {
-            return true;
-        }
-
-        self::create_table();
         global $wpdb;
         $table_name = self::get_table_name();
+        $audit_table = self::get_correction_table_name();
+        // Do not let dbDelta touch an existing nontransactional installation.
+        // Correction reservation and audit persistence require both tables to
+        // support transactions; conversion is an operator migration decision.
+        foreach (array($table_name, $audit_table) as $transaction_table) {
+            $status = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $transaction_table));
+            if (is_object($status) && isset($status->Engine) && strcasecmp((string) $status->Engine, 'InnoDB') !== 0) {
+                error_log('[CABMS Lead Relay] Correction transactions require InnoDB for both tables; existing tables were not converted. Manual database review is required.');
+                return false;
+            }
+            if (!$status && !empty($wpdb->last_error)) {
+                error_log('[CABMS Lead Relay] Could not verify transaction table engines; schema work remains unavailable.');
+                return false;
+            }
+        }
+        if (version_compare((string) $installed_version, self::SCHEMA_VERSION, '<')) self::create_table();
+        foreach (array($table_name, $audit_table) as $transaction_table) {
+            $status = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $transaction_table));
+            if (!is_object($status) || !isset($status->Engine) || strcasecmp((string) $status->Engine, 'InnoDB') !== 0) {
+                error_log('[CABMS Lead Relay] Correction transactions require InnoDB for both tables; existing tables were not converted. Manual database review is required.');
+                return false;
+            }
+        }
+        if (version_compare((string) $installed_version, self::SCHEMA_VERSION, '>=')) return true;
         $column = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM $table_name LIKE %s", 'dispatch_claim_token'));
         if (!is_string($column) || $column !== 'dispatch_claim_token') {
             error_log('[CABMS Lead Relay] Queue schema upgrade did not complete; dispatch remains unavailable.');
@@ -268,7 +287,7 @@ class CABMS_Lead_DB {
     }
 
     /** Mark a durable enquiry as blocked pending site-configuration correction. */
-    public static function mark_configuration_blocked($id, $message, $expected_status = 'pending') {
+    public static function mark_configuration_blocked($id, $message, $expected_status = 'pending', $expected_http_status = null) {
         if (!in_array($expected_status, array('pending', 'retryable'), true)) {
             return 0;
         }
@@ -283,7 +302,7 @@ class CABMS_Lead_DB {
                 'updated_at' => current_time('mysql', 1),
             ),
             array('id' => intval($id), 'sync_status' => $expected_status,
-                'http_status' => null, 'cabms_enquiry_id' => null, 'dispatch_claim_token' => null),
+                'http_status' => $expected_http_status, 'cabms_enquiry_id' => null, 'dispatch_claim_token' => null),
             array('%s', '%s', '%s', '%s'),
             array('%d', '%s', '%s', '%s', '%s')
         );
@@ -415,6 +434,19 @@ class CABMS_Lead_DB {
             return false;
         }
         if ($wpdb->query('COMMIT') === false) {
+            // COMMIT may have succeeded despite a lost acknowledgement. Verify
+            // the exact immutable audit entry and activated row before claiming
+            // success; otherwise fail closed for manual recovery.
+            $saved_row = self::get_by_id($submission_id);
+            $saved_audit = $wpdb->get_row($wpdb->prepare(
+                "SELECT id, corrected_payload_sha256 FROM $audit_table WHERE id = %d AND submission_id = %d",
+                $correction_id,
+                (int) $submission_id
+            ));
+            if ($saved_row && $saved_row->sync_status === 'pending'
+                && (string) $saved_row->workspace_id === $workspace_id
+                && is_object($saved_audit) && (int) $saved_audit->id === $correction_id
+                && hash_equals($corrected_hash, (string) $saved_audit->corrected_payload_sha256)) return $correction_id;
             $wpdb->query('ROLLBACK');
             return false;
         }
@@ -514,6 +546,7 @@ class CABMS_Lead_DB {
                    AND cabms_enquiry_id IS NULL AND (
                    (sync_status = 'pending' AND retry_count = 0)
                     OR (sync_status = 'retryable' AND retry_count < 5 AND retry_after IS NOT NULL AND retry_after <= UTC_TIMESTAMP())
+                    OR (sync_status = 'configuration_blocked' AND workspace_id <> '')
                     OR (sync_status = 'dispatching' AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 MINUTE))
                  )
                  ORDER BY created_at ASC

@@ -32,7 +32,7 @@ integrations/wordpress/
 3. Configure the three `X-Enquiry-Intake-Token` values in **CABMS Connect > Settings**.
 4. Set the **CABMS API Base URL** (default: `https://cabms.workers.dev/api/v1/public/enquiries`).
 5. Configure per-site staff notification emails.
-6. Click **Send Test Lead to CABMS** to verify the connection.
+6. Run the disposable test lead only after the owner approves the exact synthetic payload, workspace, and destination; otherwise leave it unused.
 
 ## Development Testing
 
@@ -51,13 +51,14 @@ integrations/wordpress/
 6. Run CABMS Worker tests (requires Wrangler):
    ```bash
    CABMS_DISPOSABLE_D1_TEST=1 npm run test:workerd
+   npx tsx --test tests/workerd/wp05_intake_identity.test.ts
    ```
 
 ## Building the Installable ZIP
 
 ```bash
 cd integrations/wordpress/scripts
-./package-plugin.sh
+bash package-plugin.sh
 ```
 
 Output: `cabms-lead-relay.zip` with SHA-256 checksum.

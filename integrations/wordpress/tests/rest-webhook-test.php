@@ -1,7 +1,7 @@
 <?php
 // Isolated behavioral harness for the real CABMS_REST_API class. No WordPress/database/network.
 define('ABSPATH', __DIR__);
-$GLOBALS['options'] = array('cabms_lead_relay_settings' => array('webhook_secret' => 'synthetic-webhook-secret'));
+$GLOBALS['options'] = array('cabms_lead_relay_settings' => array('webhook_secret' => 'synthetic-webhook-secret', 'workspace_id' => 'solarcell'));
 function add_action($hook, $callback) {}
 function register_rest_route($namespace, $route, $args) { $GLOBALS['route'] = array($namespace, $route, $args); }
 function get_option($key, $default = false) { return $GLOBALS['options'][$key] ?? $default; }
@@ -60,7 +60,11 @@ $wrongBearer=new SyntheticRequest(array('x-cabms-timestamp'=>(string)time(),'x-c
 $r=CABMS_REST_API::verify_webhook_permission($wrongBearer); check($r instanceof WP_Error,'invalid HMAC plus invalid Bearer is rejected');
 
 CABMS_Lead_Dispatcher::$handler=function($data){return array('success'=>true,'submission_id'=>17,'idempotency_key'=>$data['idempotency_key'],'local_saved'=>true,'relay_queued'=>true,'delivery_status'=>'queued');};
-$validBody=array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','idempotency_key'=>'google-row-42');
+$validBody=array('workspace_id'=>'solarcell','customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','idempotency_key'=>'google-row-42');
+$wrongWorkspace=$validBody; $wrongWorkspace['workspace_id']='cctv';
+$before=count(CABMS_Lead_Dispatcher::$calls);
+$wrongWorkspaceResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($wrongWorkspace),$wrongWorkspace));
+check($wrongWorkspaceResponse instanceof WP_REST_Response && $wrongWorkspaceResponse->status===422 && count(CABMS_Lead_Dispatcher::$calls)===$before, 'workspace mismatch is rejected before local persistence');
 $missingKeyBody=$validBody; unset($missingKeyBody['idempotency_key']);
 $before=count(CABMS_Lead_Dispatcher::$calls);
 $missingKeyResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($missingKeyBody),$missingKeyBody));
@@ -98,10 +102,10 @@ CABMS_Lead_Dispatcher::$handler=function($data,$source,$form,$url,$manualReview)
   return array('success'=>true,'submission_id'=>32,'idempotency_key'=>$data['idempotency_key']??'','local_saved'=>true,'relay_queued'=>true,'delivery_status'=>'queued');
 };
 $reviewCases=array(
-  'missing name'=>array('email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','idempotency_key'=>'review-name'),
-  'missing service'=>array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','idempotency_key'=>'review-service'),
-  'email-only contact'=>array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'','service_requested'=>'Solar repair','idempotency_key'=>'review-email'),
-  'phone-only contact'=>array('customer_name'=>'Ada Example','email'=>'','phone'=>'0412345678','service_requested'=>'Solar repair','idempotency_key'=>'review-phone'),
+  'missing name'=>array('workspace_id'=>'solarcell','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','idempotency_key'=>'review-name'),
+  'missing service'=>array('workspace_id'=>'solarcell','customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','idempotency_key'=>'review-service'),
+  'email-only contact'=>array('workspace_id'=>'solarcell','customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'','service_requested'=>'Solar repair','idempotency_key'=>'review-email'),
+  'phone-only contact'=>array('workspace_id'=>'solarcell','customer_name'=>'Ada Example','email'=>'','phone'=>'0412345678','service_requested'=>'Solar repair','idempotency_key'=>'review-phone'),
 );
 foreach ($reviewCases as $case=>$casePayload) {
   $before=count(CABMS_Lead_Dispatcher::$calls);
@@ -113,24 +117,24 @@ foreach ($reviewCases as $case=>$casePayload) {
   check(is_array($caseCall) && trim((string)$caseCall[4])!=='', 'POST-FIX: '.$case.' is explicitly sent to local review');
   check($caseResponse instanceof WP_REST_Response && $caseResponse->status===200 && ($caseResponse->data['local_saved']??false)===true && ($caseResponse->data['manual_review']??false)===true, 'POST-FIX: '.$case.' is locally accepted as review_required');
 }
-$noContact=array('customer_name'=>'Ada Example','email'=>'','phone'=>'','service_requested'=>'Solar repair','idempotency_key'=>'no-contact');
+$noContact=array('workspace_id'=>'solarcell','customer_name'=>'Ada Example','email'=>'','phone'=>'','service_requested'=>'Solar repair','idempotency_key'=>'no-contact');
 $before=count(CABMS_Lead_Dispatcher::$calls);
 $noContactResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($noContact),$noContact));
 check(count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: no-usable-contact is rejected before persistence (no row)');
 check($noContactResponse instanceof WP_REST_Response && $noContactResponse->status===422 && !empty($noContactResponse->data['error']), 'POST-FIX: no-usable-contact returns clear HTTP 422');
-$overLimit=array('customer_name'=>str_repeat('N',121),'email'=>str_repeat('e',245).'@x.invalid','phone'=>'0412345678','service_requested'=>str_repeat('S',501),'idempotency_key'=>'over-limit');
+$overLimit=array('workspace_id'=>'solarcell','customer_name'=>str_repeat('N',121),'email'=>str_repeat('e',245).'@x.invalid','phone'=>'0412345678','service_requested'=>str_repeat('S',501),'idempotency_key'=>'over-limit');
 $before=count(CABMS_Lead_Dispatcher::$calls);
 $overResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($overLimit),$overLimit));
 check(count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: over-contract payload is rejected before local persistence');
 check($overResponse instanceof WP_REST_Response && $overResponse->status>=400 && $overResponse->status<500, 'POST-FIX: over-contract payload maps to 4xx');
-$malformed=array('customer_name'=>array('unexpected'),'email'=>'malformed@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair');
+$malformed=array('workspace_id'=>'solarcell','customer_name'=>array('unexpected'),'email'=>'malformed@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair');
 $before=count(CABMS_Lead_Dispatcher::$calls);
 $malformedResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($malformed),$malformed));
 check(count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: malformed field types are rejected before persistence');
 check($malformedResponse instanceof WP_REST_Response && $malformedResponse->status===422, 'POST-FIX: malformed field type returns HTTP 422');
 $fieldLimits=array('customer_name'=>120,'email'=>254,'phone'=>40,'service_requested'=>500,'site_address'=>500,'notes'=>2000);
 foreach ($fieldLimits as $field=>$limit) {
-  $boundary=array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','site_address'=>'Southport','notes'=>'Please contact me.','idempotency_key'=>'field-boundary-'.$field);
+  $boundary=array('workspace_id'=>'solarcell','customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','site_address'=>'Southport','notes'=>'Please contact me.','idempotency_key'=>'field-boundary-'.$field);
   if ($field==='email') $boundary[$field]=str_repeat('a',244).'@x.invalid';
   else $boundary[$field]=str_repeat($field==='phone'?'4':($field==='customer_name'?'N':($field==='site_address'?'A':($field==='notes'?'n':'S'))),$limit);
   $before=count(CABMS_Lead_Dispatcher::$calls);
@@ -141,7 +145,7 @@ foreach ($fieldLimits as $field=>$limit) {
   $rejected=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($boundary),$boundary));
   check($rejected instanceof WP_REST_Response && $rejected->status===422 && count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: '.$field.' over its independent Worker limit is rejected before persistence');
 }
-$threeUrls=array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','notes'=>'https://one.invalid,https://two.invalid https://three.invalid','idempotency_key'=>'three-urls');
+$threeUrls=array('workspace_id'=>'solarcell','customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','notes'=>'https://one.invalid,https://two.invalid https://three.invalid','idempotency_key'=>'three-urls');
 $before=count(CABMS_Lead_Dispatcher::$calls);
 $threeResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($threeUrls),$threeUrls));
 check($threeResponse instanceof WP_REST_Response && $threeResponse->status===200 && count(CABMS_Lead_Dispatcher::$calls)===$before+1, 'POST-FIX: three URL prefixes are accepted');

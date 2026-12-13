@@ -4,7 +4,7 @@
  *
  * Run from the workspace with the approved disposable WordPress container:
  *   Get-Content -Raw integrations/wordpress/tests/wp-mysql-review-correction.test.php |
- *     docker exec -i cabms-wp-test-wordpress php -
+ *     docker exec -i cabms-wp-test-wordpress php
  *
  * Uses one uniquely keyed synthetic row and removes that row and its audit
  * record in finally. No Worker request or external provider call is made.
@@ -46,6 +46,10 @@ $corrected_json = wp_json_encode($corrected_payload);
 
 try {
     mysql_check(CABMS_Lead_DB::ensure_schema(), 'WordPress plugin schema is available in MySQL');
+    foreach (array($submission_table, $audit_table) as $transaction_table) {
+        $table_status = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $transaction_table));
+        mysql_check($table_status && strcasecmp((string) $table_status->Engine, 'InnoDB') === 0, 'Correction transaction table uses InnoDB: ' . $transaction_table);
+    }
     $submission_id = CABMS_Lead_DB::insert_submission(
         $original_payload,
         $idempotency_key,
@@ -259,6 +263,22 @@ try {
     $bound_blocked = CABMS_Lead_DB::get_by_id($blocked_id);
     mysql_check($bound_blocked && $bound_blocked->workspace_id === 'solarcell', 'Assigned workspace persists with the blocked row');
     mysql_check(json_decode($bound_blocked->raw_payload, true)['workspace_id'] === 'solarcell', 'Assigned workspace is added to the original dispatch snapshot');
+    mysql_check(in_array($blocked_id, array_map(function ($row) { return (int) $row->id; }, CABMS_Lead_DB::get_retryable_submissions(100, 'solarcell')), true), 'Confirmed workspace assignment is recoverable by the hourly retry sweep');
+
+    $audit_retry_payload = array('workspace_id' => 'solarcell', 'customer_name' => 'Synthetic Audit Retry', 'email' => 'audit-retry@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Security');
+    $audit_retry_id = CABMS_Lead_DB::insert_submission($audit_retry_payload, 'pr43_mysql_audit_retry_' . bin2hex(random_bytes(12)), wp_json_encode($audit_retry_payload));
+    if (is_int($audit_retry_id) && $audit_retry_id > 0) $extra_ids[] = $audit_retry_id;
+    $audit_retry_claim = CABMS_Lead_DB::claim_submission($audit_retry_id);
+    mysql_check(is_string($audit_retry_claim) && CABMS_Lead_DB::mark_failed($audit_retry_id, 503, 'Synthetic due retry', '', true, $audit_retry_claim) === 1,
+        'Retry fixture records an HTTP failure under its current owner');
+    $wpdb->update($submission_table, array('retry_after' => gmdate('Y-m-d H:i:s', time() - 1)), array('id' => $audit_retry_id), array('%s'), array('%d'));
+    mysql_check(CABMS_Lead_DB::mark_configuration_blocked($audit_retry_id, 'Correction audit read failed.', 'retryable', 503) === 1,
+        'Correction audit read failure can block a due retry with its recorded HTTP status');
+    $audit_retry_row = CABMS_Lead_DB::get_by_id($audit_retry_id);
+    mysql_check($audit_retry_row->sync_status === 'configuration_blocked' && (int) $audit_retry_row->http_status === 503
+        && $audit_retry_row->retry_after === null, 'Audit-read block preserves diagnostics and clears automatic retry eligibility');
+    mysql_check(!in_array($audit_retry_id, array_map(function ($row) { return (int) $row->id; }, CABMS_Lead_DB::get_retryable_submissions(100, 'solarcell')), true),
+        'Audit-read blocked row is excluded from the hourly retry sweep');
 
     $receipt_payload = array('workspace_id' => 'solarcell', 'customer_name' => 'Synthetic Receipt Contact', 'email' => 'receipt@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Security');
     $receipt_id = CABMS_Lead_DB::insert_submission($receipt_payload, 'pr43_mysql_receipt_' . bin2hex(random_bytes(12)), wp_json_encode($receipt_payload));
@@ -275,7 +295,12 @@ try {
     mysql_check(CABMS_Lead_DB::mark_synced($receipt_id, 200, 'ENQ-OVERWRITE', '', $claim_token) !== 1, 'Duplicate completion cannot overwrite an existing persistence receipt');
     $receipt_row = CABMS_Lead_DB::get_by_id($receipt_id);
     mysql_check($receipt_row && $receipt_row->cabms_enquiry_id === 'ENQ-PR43-SYNTHETIC' && (int) $receipt_row->http_status === 201, 'Existing Worker receipt remains intact');
-    mysql_check(!in_array($receipt_id, array_map(function ($row) { return (int) $row->id; }, CABMS_Lead_DB::get_retryable_submissions(100)), true), 'Receipt-bearing row is excluded from automatic retry sweep');
+    $eligible_id = CABMS_Lead_DB::insert_submission($receipt_payload, 'pr43_mysql_eligible_' . bin2hex(random_bytes(12)), wp_json_encode($receipt_payload));
+    if (is_int($eligible_id) && $eligible_id > 0) $extra_ids[] = $eligible_id;
+    mysql_check(is_int($eligible_id) && $eligible_id > 0, 'Eligible retry control fixture is stored');
+    $eligible_ids = array_map(function ($row) { return (int) $row->id; }, CABMS_Lead_DB::get_retryable_submissions(100, 'solarcell'));
+    mysql_check(in_array($eligible_id, $eligible_ids, true), 'Workspace-scoped retry sweep returns the eligible pending control row');
+    mysql_check(!in_array($receipt_id, $eligible_ids, true), 'Receipt-bearing row is excluded while the eligible control proves the sweep ran');
     $wpdb->update($submission_table, array('sync_status' => 'correction_in_progress', 'dispatch_claim_token' => null,
         'updated_at' => gmdate('Y-m-d H:i:s', time() - CABMS_Lead_DB::REVIEW_CORRECTION_STALE_AFTER_SECONDS - 60)),
         array('id' => $receipt_id), array('%s', '%s', '%s'), array('%d'));

@@ -54,7 +54,7 @@ MySQL will be available at `127.0.0.1:3307`.
    - X-Enquiry-Intake-Token for each workspace
    - Staff Notification Emails
 5. Click **Save Configuration**.
-6. Click **Send Test Lead to CABMS** to verify the connection.
+6. Run the disposable test lead only after the owner approves the exact synthetic payload, workspace, and destination; otherwise leave it unused.
 
 ### 4. Run the Dispatcher Tests
 
@@ -63,7 +63,7 @@ cd integrations/wordpress/tests
 php dispatcher-test.php
 ```
 
-All 12 tests should pass. The test harness validates:
+All dispatcher regression assertions should pass. The test harness validates:
 - Successful dispatch (HTTP 201)
 - Invalid token rejection (HTTP 401)
 - Workspace mismatch rejection (HTTP 403)
@@ -81,8 +81,9 @@ All 12 tests should pass. The test harness validates:
 The CABMS Worker backend tests validate the `/api/v1/public/enquiries` endpoint:
 
 ```bash
-cd /home/rockson/Projects/Projects/CABMS
+cd "$(git rev-parse --show-toplevel)"
 CABMS_DISPOSABLE_D1_TEST=1 npm run test:workerd
+npx tsx --test tests/workerd/wp05_intake_identity.test.ts
 ```
 
 This runs:
@@ -95,7 +96,7 @@ This runs:
 ```bash
 cd integrations/wordpress/scripts
 chmod +x package-plugin.sh
-./package-plugin.sh
+bash package-plugin.sh
 ```
 
 Output: `cabms-lead-relay.zip` with SHA-256 checksum printed to stdout.
@@ -114,7 +115,7 @@ The plugin supports the following form sources:
 | Custom CCTV POST | POST interceptor | Hardcoded `cctv` | Honeypot fields |
 | `[cabms_contact_form]` | Shortcode AJAX | Shortcode `brand` attr | CSRF nonce + honeypot |
 | `[cabms_cctv_quote_form]` | Shortcode AJAX | Hardcoded `cctv` | CSRF nonce + honeypot |
-| Google Forms (Apps Script) | Fuzzy classification | Script `WORKSPACE_ID` | N/A (trusted source) |
+| Google Forms (Apps Script) | Form question-title classification heuristics | Script `WORKSPACE_ID` | N/A (trusted source) |
 
 ## API Contract
 

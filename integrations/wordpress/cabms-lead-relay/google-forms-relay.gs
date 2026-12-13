@@ -23,7 +23,8 @@
  * 8. Save and authorize permissions.
  * 9. Do not run the test function without written owner approval for the exact
  *    destination/workspace. After approval only, set the disposable flag to
- *    true and call testFormRelay('I_APPROVE_DISPOSABLE_TEST'); then turn it off.
+ *    true and pass the exact approved workspace and endpoint to testFormRelay;
+ *    then turn the flag off.
  *
  * Alternative: To relay via WordPress plugin (keeps HMAC inbound auth), set
  * ENDPOINT_URL to your WordPress site's /wp-json/cabms/v1/google-form-webhook
@@ -155,6 +156,20 @@ function onFormSubmit(e) {
       if (sourceWebsite) payload.source_website = String(sourceWebsite).trim().slice(0, 200);
     }
 
+    // Reject locally invalid direct Worker submissions before reserving a
+    // pending slot. No outbound request has started, so these are not uncertain
+    // deliveries and can be corrected at the source without poisoning identity.
+    const isWpWebhook = CONFIG.ENDPOINT_URL.includes('/wp-json/cabms/v1/google-form-webhook');
+    if (!isWpWebhook) {
+      const validationError = workerIntakeValidationError(payload);
+      if (validationError) {
+        const errorMsg = 'Worker intake validation failed locally; no request was sent. ' + validationError + ' Idempotency-Key: ' + idempotencyKey;
+        Logger.log(errorMsg);
+        notifyFailure(errorMsg, null, idempotencyKey);
+        return;
+      }
+    }
+
     if (!pendingPropertyKey) pendingPropertyKey = relayPendingKey(idempotencyKey);
     const state = beginRelayAttempt(idempotencyKey, pendingPropertyKey, payload, timestampIso, relayIdentityHash(CONFIG.ENDPOINT_URL));
     if (state.action === 'already_received') {
@@ -182,17 +197,6 @@ function onFormSubmit(e) {
     const payloadJson = JSON.stringify(payload);
 
     // 4. Determine authentication mode based on endpoint
-    const isWpWebhook = CONFIG.ENDPOINT_URL.includes('/wp-json/cabms/v1/google-form-webhook');
-    if (!isWpWebhook) {
-      const validationError = workerIntakeValidationError(payload);
-      if (validationError) {
-        markRelayUncertain(pendingPropertyKey, attemptToken, 'pending');
-        const errorMsg = 'Worker intake validation failed locally; no request was sent. ' + validationError + ' Idempotency-Key: ' + idempotencyKey;
-        Logger.log(errorMsg);
-        notifyFailure(errorMsg, null, idempotencyKey);
-        return;
-      }
-    }
     const headers = {
       'Content-Type': 'application/json',
       'Idempotency-Key': idempotencyKey,
@@ -216,8 +220,8 @@ function onFormSubmit(e) {
       headers: headers,
       payload: payloadJson,
       muteHttpExceptions: true,
-      // Follow redirects? No - security requirement for Worker API
-      followRedirects: isWpWebhook
+      // The configured endpoint must be the final approved HTTPS destination.
+      followRedirects: false
     };
 
     requestDispatchStarted = true;
@@ -308,7 +312,7 @@ function relayReceiptMatches(receipt, idempotencyKey, digest, allowLegacy) {
   return allowLegacy === true && receipt.submission_id === idempotencyKey && receipt.payload_digest === digest;
 }
 function relayMakeReceipt(digest, receiptId, status, expiresAt) {
-  const statusCode = status === 'confirmed_by_worker' ? 'w' : status === 'accepted_by_wordpress' ? 'p' : 'm';
+  const statusCode = status === 'confirmed_by_worker' ? 'w' : status === 'accepted_by_wordpress' ? 'p' : status === 'abandoned' ? 'a' : 'm';
   return { v: 2, d: digest, r: String(receiptId || '').slice(0, 40), s: statusCode, x: expiresAt };
 }
 
@@ -320,13 +324,18 @@ function withRelayLock(callback) {
 
 function relayStoreSnapshot(properties) {
   const all = properties.getProperties();
-  const snapshot = { allBytes: 0, pendingCount: 0, pendingBytes: 0, tombstoneCount: 0, tombstoneBytes: 0, oversizedValues: 0 };
+  const snapshot = { allBytes: 0, pendingCount: 0, pendingBytes: 0, pendingReservedBytes: 0, tombstoneCount: 0, tombstoneBytes: 0, oversizedValues: 0 };
   Object.keys(all).forEach(key => {
     const valueBytes = relayUtf8Bytes(all[key]);
     const pairBytes = relayUtf8Bytes(key) + valueBytes;
     if (valueBytes > RELAY_STATE.MAX_VALUE_BYTES) snapshot.oversizedValues++;
     snapshot.allBytes += pairBytes;
-    if (key.indexOf(RELAY_STATE.PENDING_PREFIX) === 0) { snapshot.pendingCount++; snapshot.pendingBytes += pairBytes; }
+    if (key.indexOf(RELAY_STATE.PENDING_PREFIX) === 0) {
+      snapshot.pendingCount++;
+      snapshot.pendingBytes += pairBytes;
+      try { snapshot.pendingReservedBytes += relayUtf8Bytes(key) + relayReservedPendingBytes(JSON.parse(all[key])); }
+      catch (error) { snapshot.pendingReservedBytes += RELAY_STATE.MAX_VALUE_BYTES + 1; }
+    }
     if (key.indexOf(RELAY_STATE.TOMBSTONE_PREFIX) === 0) { snapshot.tombstoneCount++; snapshot.tombstoneBytes += pairBytes; }
   });
   return snapshot;
@@ -339,7 +348,12 @@ function purgeExpiredRelayTombstones(properties, nowMs) {
     try {
       const tombstone = JSON.parse(all[key]);
       const expiry = relayReceiptExpiry(tombstone);
-      if (Number.isFinite(expiry) && expiry <= nowMs) properties.deleteProperty(key);
+      const identityHash = key.substring(RELAY_STATE.TOMBSTONE_PREFIX.length);
+      const matchingPendingKey = RELAY_STATE.PENDING_PREFIX + identityHash;
+      // If PII cleanup repeatedly failed, retain its receipt past expiry until
+      // the pending record can be removed. Otherwise a later maintenance pass
+      // could expose the still-present payload to an unsafe replay path.
+      if (Number.isFinite(expiry) && expiry <= nowMs && properties.getProperty(matchingPendingKey) === null) properties.deleteProperty(key);
     } catch (error) {
       // Malformed state is retained for manual reconciliation, never dispatched over.
     }
@@ -438,21 +452,42 @@ function completeRelayNotice(pendingKey, token, kind, delivered) {
   } catch (error) { return false; }
 }
 
+function relayNoticeIsCurrent(notice) {
+  return withRelayLock(() => {
+    const properties = PropertiesService.getScriptProperties();
+    const raw = properties.getProperty(notice.pending_key);
+    if (raw === null) return false;
+    const record = JSON.parse(raw);
+    if (record[relayNoticeField(notice.kind, 'claim_token')] !== notice.notice_token
+        || record[relayNoticeField(notice.kind, 'sent_at_ms')]
+        || relayPendingHasReceipt(properties, notice.pending_key, record)) return false;
+    const threshold = notice.kind === 'escalated' ? RELAY_STATE.ESCALATE_AFTER_MS : RELAY_STATE.REVIEW_AFTER_MS;
+    return Date.now() - Number(record.created_at_ms || Date.now()) >= threshold;
+  });
+}
+
 function ensureRelayAdmission(properties, key, value) {
-  const pairBytes = relayUtf8Bytes(key) + relayUtf8Bytes(value);
   const record = JSON.parse(value);
-  if (relayUtf8Bytes(value) > RELAY_STATE.MAX_VALUE_BYTES || relayReservedPendingBytes(record) > RELAY_STATE.MAX_VALUE_BYTES) throw new Error('Submission exceeds the Apps Script relay record size limit, including claim and aging metadata; no request was sent.');
+  const reservedValueBytes = relayReservedPendingBytes(record);
+  if (relayUtf8Bytes(value) > RELAY_STATE.MAX_VALUE_BYTES || reservedValueBytes > RELAY_STATE.MAX_VALUE_BYTES) throw new Error('Submission exceeds the Apps Script relay record size limit, including claim and aging metadata; no request was sent.');
   const snapshot = relayStoreSnapshot(properties);
   if (snapshot.oversizedValues > 0) throw new Error('ScriptProperties contains a value above the relay safety limit; no new request was sent.');
   const isReplacement = properties.getProperty(key) !== null;
   const pendingCount = snapshot.pendingCount - (isReplacement ? 1 : 0);
-  const pendingBytes = snapshot.pendingBytes - (isReplacement ? relayUtf8Bytes(key) + relayUtf8Bytes(properties.getProperty(key)) : 0);
-  if (pendingCount >= RELAY_STATE.MAX_PENDING_COUNT || pendingBytes + pairBytes > RELAY_STATE.MAX_PENDING_BYTES) throw new Error('Pending relay capacity is full; no request was sent. The original Form response remains available for reconciliation.');
+  let replacedReservedBytes = 0;
+  if (isReplacement) {
+    const previousValue = properties.getProperty(key);
+    replacedReservedBytes = relayUtf8Bytes(key) + relayReservedPendingBytes(JSON.parse(previousValue));
+  }
+  const projectedPendingReservedBytes = snapshot.pendingReservedBytes - replacedReservedBytes + relayUtf8Bytes(key) + reservedValueBytes;
+  if (pendingCount >= RELAY_STATE.MAX_PENDING_COUNT || projectedPendingReservedBytes > RELAY_STATE.MAX_PENDING_BYTES) throw new Error('Pending relay capacity is full; no request was sent. The original Form response remains available for reconciliation.');
   if (!isReplacement && snapshot.tombstoneCount + snapshot.pendingCount >= RELAY_STATE.MAX_TOMBSTONE_COUNT) throw new Error('Relay receipt capacity is reserved for existing submissions; no request was sent.');
-  const projectedPendingCount = pendingCount + (isReplacement ? 0 : 1);
+  // The replacement continues to reserve one final receipt just like a new
+  // record; only the existing outcome reservation is being reused.
+  const projectedPendingCount = pendingCount + 1;
   if (snapshot.tombstoneBytes + projectedPendingCount * RELAY_STATE.TOMBSTONE_RESERVATION_BYTES > RELAY_STATE.MAX_TOMBSTONE_BYTES) throw new Error('Relay receipt storage is full; no request was sent. The original Form response remains available for reconciliation.');
-  const replacedBytes = isReplacement ? relayUtf8Bytes(key) + relayUtf8Bytes(properties.getProperty(key)) : 0;
-  if (snapshot.allBytes - replacedBytes + pairBytes + projectedPendingCount * RELAY_STATE.TOMBSTONE_RESERVATION_BYTES > RELAY_STATE.MAX_TOTAL_BYTES) throw new Error('Combined relay storage capacity is full; no request was sent. The original Form response remains available for reconciliation.');
+  const fixedBytes = snapshot.allBytes - snapshot.pendingBytes;
+  if (fixedBytes + projectedPendingReservedBytes + projectedPendingCount * RELAY_STATE.TOMBSTONE_RESERVATION_BYTES > RELAY_STATE.MAX_TOTAL_BYTES) throw new Error('Combined relay storage capacity is full; no request was sent. The original Form response remains available for reconciliation.');
 }
 
 function beginRelayAttempt(idempotencyKey, pendingKey, submittedPayload, responseTimestamp) {
@@ -628,6 +663,44 @@ function manuallyReconcileRelayReceipt(formId, responseId, receiptId, confirmati
   });
 }
 
+/** Explicitly close an unresolved event only after its 90-day replay window. */
+function manuallyCloseAbandonedRelayAttempt(formId, responseId, confirmation) {
+  if (confirmation !== 'I_CONFIRM_ABANDON_NO_RECEIPT') throw new Error('Closing an abandoned relay record requires the exact no-receipt confirmation.');
+  const idempotencyKey = 'gform_' + CONFIG.WORKSPACE_ID + '_' + relayIdentityHash(String(formId) + ':' + String(responseId));
+  const pendingKey = relayPendingKey(idempotencyKey);
+  return withRelayLock(() => {
+    const properties = PropertiesService.getScriptProperties();
+    const raw = properties.getProperty(pendingKey);
+    if (raw === null) throw new Error('No unresolved relay record exists for this Form response.');
+    const record = JSON.parse(raw);
+    const now = Date.now();
+    const responseMs = Date.parse(record.response_timestamp);
+    const digest = record.digest_version === 2
+      ? relayPayloadDigest(idempotencyKey, record.payload)
+      : relayLegacyPayloadDigest(record.payload);
+    if (record.status === 'dispatching' || record.submission_id !== idempotencyKey
+        || !record.payload || digest !== record.payload_digest
+        || !Number.isFinite(responseMs) || now - responseMs < RELAY_STATE.TOMBSTONE_TTL_MS) {
+      throw new Error('Only a verified unresolved record older than 90 days can be explicitly closed; no delivery receipt will be claimed.');
+    }
+    const receiptKey = relayTombstoneKey(idempotencyKey);
+    if (properties.getProperty(receiptKey) !== null) throw new Error('A receipt or prior closure already exists for this event.');
+    const value = JSON.stringify(relayMakeReceipt(relayPayloadDigest(idempotencyKey, record.payload), '', 'abandoned', now + RELAY_STATE.TOMBSTONE_TTL_MS));
+    const pairBytes = relayUtf8Bytes(receiptKey) + relayUtf8Bytes(value);
+    const pendingBytes = relayUtf8Bytes(pendingKey) + relayUtf8Bytes(raw);
+    const snapshot = relayStoreSnapshot(properties);
+    if (relayUtf8Bytes(value) > RELAY_STATE.MAX_VALUE_BYTES || pairBytes > RELAY_STATE.TOMBSTONE_RESERVATION_BYTES
+        || snapshot.tombstoneCount + snapshot.pendingCount > RELAY_STATE.MAX_TOMBSTONE_COUNT
+        || snapshot.tombstoneBytes + pairBytes > RELAY_STATE.MAX_TOMBSTONE_BYTES
+        || snapshot.allBytes - pendingBytes + pairBytes > RELAY_STATE.MAX_TOTAL_BYTES) {
+      throw new Error('Relay storage has no reserved space to close this record; the unresolved payload remains preserved.');
+    }
+    properties.setProperty(receiptKey, value);
+    properties.deleteProperty(pendingKey);
+    return true;
+  });
+}
+
 function reviewAgingRelayRecords() {
   const notices = withRelayLock(() => {
     const properties = PropertiesService.getScriptProperties();
@@ -666,6 +739,7 @@ function reviewAgingRelayRecords() {
     return due;
   });
   notices.forEach(notice => {
+    if (!relayNoticeIsCurrent(notice)) return;
     const message = notice.kind === 'escalated'
       ? 'An unresolved CABMS relay is at least 30 days old and needs owner escalation.'
       : 'An unresolved CABMS relay is at least 7 days old and needs review.';
@@ -674,6 +748,13 @@ function reviewAgingRelayRecords() {
     completeRelayNotice(notice.pending_key, notice.notice_token, notice.kind, delivered);
   });
   return notices.length;
+}
+
+/** Run once during operator setup to install the daily 7/30-day review scan. */
+function installRelayAgingTrigger() {
+  const existing = ScriptApp.getProjectTriggers().some(trigger =>
+    trigger.getHandlerFunction() === 'reviewAgingRelayRecords');
+  if (!existing) ScriptApp.newTrigger('reviewAgingRelayRecords').timeBased().everyDays(1).create();
 }
 
 
@@ -703,6 +784,10 @@ function extractAndNormalizeFields(e) {
       const stringValue = Array.isArray(value) ? value.join(', ') : (value ? String(value).trim() : '');
 
       classifyField(title, stringValue, result, extraNotes);
+    }
+    if (!result.email && typeof e.response.getRespondentEmail === 'function') {
+      const respondentEmail = String(e.response.getRespondentEmail() || '').trim();
+      if (respondentEmail) result.email = respondentEmail.toLowerCase();
     }
   } else if (e.namedValues) {
     // Process SpreadsheetApp namedValues
@@ -802,8 +887,9 @@ function notifyFailure(errorMessage, unusedPayload, idempotencyKey) {
 /**
  * Test function to verify connection from Apps Script editor
  */
-function testFormRelay(confirmation) {
-  if (CONFIG.ALLOW_DISPOSABLE_TEST_ENQUIRY !== true || confirmation !== 'I_APPROVE_DISPOSABLE_TEST') {
+function testFormRelay(confirmation, approvedWorkspace, approvedEndpoint) {
+  if (CONFIG.ALLOW_DISPOSABLE_TEST_ENQUIRY !== true || confirmation !== 'I_APPROVE_DISPOSABLE_TEST'
+      || approvedWorkspace !== CONFIG.WORKSPACE_ID || approvedEndpoint !== CONFIG.ENDPOINT_URL) {
     Logger.log('No enquiry sent. Enable the disposable test flag and pass the exact per-run confirmation only after owner approval for this workspace and destination.');
     return;
   }

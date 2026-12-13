@@ -219,18 +219,25 @@ class CABMS_Form_Hooks {
                 'customer_name'     => sanitize_text_field(wp_unslash($name)),
                 'email'             => is_string($email) ? strtolower(trim(wp_unslash($email))) : '',
                 'phone'             => is_string($phone) ? trim(sanitize_text_field(wp_unslash($phone))) : '',
-                'address'           => sanitize_text_field(wp_unslash($suburb)),
+                'site_address'      => sanitize_text_field(wp_unslash($suburb)),
                 'service_requested' => $requested_service,
                 'notes'             => sanitize_textarea_field(wp_unslash($_POST['project_details'] ?? $_POST['security_priorities'] ?? $_POST['message'] ?? $_POST['notes'] ?? '')),
                 'workspace_id'      => $configured_workspace,
             );
 
+            $validation = CABMS_Form_Mapping::classify_for_dispatch($extracted);
+            if (($validation['status'] ?? '') === 'invalid') {
+                return;
+            }
+            $manual_review_reason = ($validation['status'] ?? '') === 'review_required'
+                ? (string) ($validation['reason'] ?? 'Manual review required: visitor contact details need verification.')
+                : '';
             CABMS_Lead_Dispatcher::process_lead(
                 $extracted,
                 'custom_cctv_form',
                 'Gold Coast CCTV Quote Form',
                 wp_get_referer(),
-                $requested_service === '' ? 'Manual review required: the visitor left the service selection blank.' : ''
+                $manual_review_reason
             );
         }
     }
@@ -616,7 +623,7 @@ class CABMS_Form_Hooks {
             'customer_name'     => $customer_name,
             'email'             => $email,
             'phone'             => $phone,
-            'address'           => sanitize_text_field(wp_unslash($_POST['address'] ?? '')),
+            'site_address'      => sanitize_text_field(wp_unslash($_POST['address'] ?? '')),
             'service_requested' => sanitize_text_field(wp_unslash($_POST['service_requested'] ?? '')),
             'notes'             => sanitize_textarea_field(wp_unslash($_POST['notes'] ?? '')),
         );

@@ -33,6 +33,7 @@ class CABMS_Schema_Upgrade_Test_DB {
         'customer_name' => 'varchar(255)', 'email' => 'varchar(255)', 'phone' => 'varchar(64)', 'service_requested' => 'varchar(255)',
     );
     public $tables = array();
+    public $table_engines = array('wp_cabms_lead_submissions' => 'InnoDB');
     public $indexes = array('wp_cabms_lead_submissions' => array('uk_idempotency', 'idx_sync_status', 'idx_workspace', 'idx_created_at'));
     public $dbdelta_calls = 0;
     public $query_calls = 0;
@@ -44,15 +45,12 @@ class CABMS_Schema_Upgrade_Test_DB {
 
     public function get_charset_collate() { return ''; }
     public function prepare($query, ...$args) {
-        foreach ($args as $arg) {
-            if (strpos($query, '%s') !== false) {
-                $quoted = "'" . str_replace("'", "''", (string) $arg) . "'";
-                $query = preg_replace('/%s/', $quoted, $query, 1);
-            } else {
-                $query = preg_replace('/%d/', (string) (int) $arg, $query, 1);
-            }
-        }
-        return $query;
+        $index = 0;
+        return preg_replace_callback('/%[sd]/', function ($placeholder) use (&$index, $args) {
+            $argument = $args[$index++] ?? null;
+            if ($placeholder[0] === '%s') return "'" . str_replace("'", "''", (string) $argument) . "'";
+            return (string) (int) $argument;
+        }, $query);
     }
     public function get_var($query) {
         if (strpos($query, 'SHOW TABLES LIKE') !== false) {
@@ -69,6 +67,17 @@ class CABMS_Schema_Upgrade_Test_DB {
     }
     public function query($query) {
         $this->query_calls++;
+        if (strpos($query, "SET sync_status = 'correction_in_progress'") !== false) {
+            preg_match('/WHERE id = (\d+)/', $query, $id_match);
+            $required_id = (int) ($id_match[1] ?? 0);
+            if (!$this->submission || $this->submission->id !== $required_id
+                || $this->submission->sync_status !== 'review_required' || $this->submission->retry_count !== 0
+                || $this->submission->http_status !== null || $this->submission->cabms_enquiry_id !== null
+                || $this->submission->dispatch_claim_token !== null) return 0;
+            $this->submission->sync_status = 'correction_in_progress';
+            $this->submission->updated_at = gmdate('Y-m-d H:i:s');
+            return 1;
+        }
         if (strpos($query, "SET sync_status = 'dispatching'") !== false) {
             preg_match('/WHERE id = (\d+)/', $query, $id_match);
             preg_match("/dispatch_claim_token = '([^']+)'/", $query, $token_match);
@@ -103,6 +112,11 @@ class CABMS_Schema_Upgrade_Test_DB {
         return 1;
     }
     public function get_row($query) {
+        if (strpos($query, 'SHOW TABLE STATUS') !== false) {
+            preg_match("/Name = '([^']+)'/", $query, $matches);
+            $table = $matches[1] ?? '';
+            return isset($this->table_engines[$table]) ? (object) array('Engine' => $this->table_engines[$table]) : null;
+        }
         if (preg_match("/SHOW COLUMNS FROM [^ ]+ LIKE '([^']+)'/", $query, $matches)) {
             $column = $matches[1];
             if (!isset($this->columns[$column])) return null;
@@ -168,12 +182,14 @@ function dbDelta($sql) {
     }
     if (!$db->fail_upgrade && preg_match('/CREATE TABLE\s+(wp_cabms_lead_corrections)/i', $sql, $matches)) {
         $db->tables[$matches[1]] = true;
+        $db->table_engines[$matches[1]] = 'InnoDB';
     }
     return array();
 }
 
 require_once __DIR__ . '/../cabms-lead-relay/includes/class-cabms-lead-db.php';
 
+$GLOBALS['wpdb']->tables['wp_cabms_lead_submissions'] = true;
 $passed = 0;
 $failed = 0;
 function check($condition, $message) {
@@ -200,6 +216,14 @@ check(get_option('cabms_lead_relay_schema_version') === CABMS_Lead_DB::SCHEMA_VE
 $dbdelta_after_upgrade = $GLOBALS['wpdb']->dbdelta_calls;
 check(CABMS_Lead_DB::ensure_schema(), 'Current schema version is accepted without another upgrade');
 check($GLOBALS['wpdb']->dbdelta_calls === $dbdelta_after_upgrade, 'Current schema does not rerun dbDelta');
+
+$before_nontransactional_check = $GLOBALS['wpdb']->dbdelta_calls;
+$GLOBALS['wpdb']->table_engines['wp_cabms_lead_submissions'] = 'MyISAM';
+update_option('cabms_lead_relay_schema_version', '0', false);
+check(!CABMS_Lead_DB::ensure_schema(), 'Existing nontransactional table fails schema check closed');
+check($GLOBALS['wpdb']->dbdelta_calls === $before_nontransactional_check, 'Nontransactional existing table is rejected before dbDelta can alter it');
+$GLOBALS['wpdb']->table_engines['wp_cabms_lead_submissions'] = 'InnoDB';
+update_option('cabms_lead_relay_schema_version', CABMS_Lead_DB::SCHEMA_VERSION, false);
 
 update_option('cabms_lead_relay_schema_version', '0', false);
 unset($GLOBALS['wpdb']->columns['dispatch_claim_token']);

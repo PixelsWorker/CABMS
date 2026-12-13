@@ -19,6 +19,7 @@ import {
   faInbox,
   faGear,
   faSliders,
+  faFilePdf,
   faBars,
   faXmark,
   faRightFromBracket,
@@ -46,6 +47,7 @@ export const CORE_DESTINATIONS: readonly Destination[] = [
   { id: 'communications', label: 'Communications & Reviews', icon: faComment, roles: office, section: 'Operations' },
   { id: 'website_inbox', label: 'Website Enquiries', icon: faInbox, roles: office, section: 'Operations' },
   { id: 'templates', label: 'Templates & Content', icon: faSliders, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
+  { id: 'synthetic_documents', label: 'Compliance Document Previews', icon: faFilePdf, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
   { id: 'super_admin_setup', label: 'System & Workspace Settings', icon: faGear, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
 ];
 

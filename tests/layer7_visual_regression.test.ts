@@ -108,7 +108,7 @@ test('LAYER 7: SSR markup — default compliance form in a labelled mobile fixtu
 test('LAYER 7: Mounted persona matrix exercises four actual roles and denied views', async () => {
   await mountView(React.createElement(React.Fragment, null, React.createElement(Navigation), React.createElement(QuotesAcceptanceView)), async (ctx, container, window) => {
     const states = new Set<string>();
-    const expectedVisible = { super_admin: 10, owner_admin: 10, office_staff: 8, technician: 4 };
+    const expectedVisible = { super_admin: 11, owner_admin: 11, office_staff: 8, technician: 4 };
     for (const persona of ['super_admin', 'owner_admin', 'office_staff', 'technician'] as Persona[]) {
       await act(async () => { ctx.simulateSignIn(persona); });
       assert.equal(ctx.persona, persona);

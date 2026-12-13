@@ -35,7 +35,9 @@ import { handleFormOperation } from './workers/routes/formOperation.ts';
 import { handleEvidence } from './workers/routes/evidence.ts';
 import { handleComplianceJobs, handleJobBillingCustomer } from './workers/routes/complianceJobs.ts';
 import { handleDocumentTypes } from './workers/routes/documentTypes.ts';
+import { handleSyntheticDocumentPreviews } from './workers/routes/syntheticDocumentPreviews.ts';
 import { handleSettingsProviders } from './workers/routes/settingsProviders.ts';
+import { dispatchCalendarOutbox } from './modules/calendar/sync.ts';
 import { handleCommunications } from './workers/routes/communications.ts';
 import { handleCustomers } from './workers/routes/customers.ts';
 import {
@@ -220,6 +222,11 @@ export function createWorker(
       const documentTypesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/document-types(?:\/([^/]+)(?:\/(review|publish))?)?$/.exec(pathname);
       if (documentTypesMatch) return addCors(await handleDocumentTypes(request,env,documentTypesMatch[1],documentTypesMatch[2],documentTypesMatch[3],requestId,authentication),env);
 
+      const syntheticPreviewsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/documents\/previews(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(pathname);
+      if (syntheticPreviewsMatch) return addCors(await handleSyntheticDocumentPreviews(
+        request, env, syntheticPreviewsMatch[1], syntheticPreviewsMatch[2], syntheticPreviewsMatch[3], requestId, authentication,
+      ), env);
+
       // Job Types & Compliance Policies
       const jobTypesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/job-types(?:\/([^/]+)(?:\/(policies)(?:\/([^/]+)(?:\/(review|approve))?)?)?)?$/.exec(pathname);
       if (jobTypesMatch) {
@@ -325,11 +332,15 @@ export function createWorker(
   },
   async scheduled(_controller:{scheduledTime:number;cron:string},env:Env,context:{waitUntil(promise:Promise<unknown>):void}):Promise<void> {
     const store=env.PRIVATE_EVIDENCE;
-    if(!store?.list)return;
-    context.waitUntil(cleanStagedEvidence(env.DB,store as NonNullable<typeof store> & {list:NonNullable<typeof store.list>}).catch(error=>{
+    if(store?.list) context.waitUntil(cleanStagedEvidence(env.DB,store as NonNullable<typeof store> & {list:NonNullable<typeof store.list>}).catch(error=>{
       // Keep the scheduled invocation retryable. Do not log object keys or user data.
       console.error('STAGED_EVIDENCE_CLEANUP_FAILED',error instanceof Error?error.message:'unknown');
     }));
+    if(env.CALENDAR_SYNC_ENABLED==='true' && env.GOOGLE_CALENDAR_LIVE_ENABLED==='true' && env.GOOGLE_CALENDAR_WRITES_ENABLED==='true') {
+      context.waitUntil(dispatchCalendarOutbox(env).catch(error=>{
+        console.error('CALENDAR_SYNC_DISPATCH_FAILED',error instanceof Error?error.message:'unknown');
+      }));
+    }
   },
   };
 }

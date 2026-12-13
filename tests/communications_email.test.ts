@@ -221,6 +221,92 @@ test('Gmail service integration records provider receipts and enforces workspace
   assert.equal(calls.length, 8, 'uncertain acceptance is never silently resent');
 });
 
+test('communications route records synthetic Gmail receipts for each approved workspace and fails closed on every missing gate', async () => {
+  const db = await setupCommunicationsDb();
+  const now = '2026-12-13T00:00:00.000Z';
+  await db.exec(`
+    INSERT INTO workspaces(id,name,slug,created_at,updated_at) VALUES('cctv','CCTV','cctv','${now}','${now}');
+    INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at) VALUES('wm_cctv_admin','cctv','usr_admin','owner_admin','${now}','${now}');
+    INSERT INTO privileged_identity_approvals(id,user_id,provider_id,provider_subject_id,workspace_id,role,granted_at,granted_by)
+      VALUES('pia_cctv_admin','usr_admin','firebase','sub_admin','cctv','owner_admin','${now}','usr_admin');
+    CREATE TABLE workspace_provider_configs(workspace_id TEXT PRIMARY KEY,sender_name TEXT NOT NULL,sender_email TEXT,reply_to_email TEXT,
+      smtp_host TEXT,smtp_port INTEGER,smtp_username TEXT,smtp_use_tls INTEGER,smtp_transport_mode TEXT,version INTEGER,updated_by_user_id TEXT);
+    CREATE TABLE workspace_provider_secrets(workspace_id TEXT,secret_key TEXT,secret_value TEXT);
+    INSERT INTO workspace_provider_configs VALUES('solarcell','SolarCell Display','admin@solarcell.au',NULL,NULL,587,NULL,1,'sandbox',1,'usr_admin');
+    INSERT INTO workspace_provider_configs VALUES('smart_home','Smart Home Display','admin@solarcell.au',NULL,NULL,587,NULL,1,'sandbox',1,'usr_admin');
+    INSERT INTO workspace_provider_configs VALUES('cctv','CCTV Display','admin@solarcell.au',NULL,NULL,587,NULL,1,'sandbox',1,'usr_admin');`);
+
+  const proposal = readFileSync(resolve('proposals/0033_google_gmail_transport.proposed.sql'), 'utf8');
+  await db.exec(proposal);
+  const scope = 'https://www.googleapis.com/auth/gmail.send';
+  const calls: string[] = [];
+  const env: EmailEnv = {
+    DB: db,
+    GOOGLE_GMAIL_LIVE_ENABLED: 'true',
+    GOOGLE_GMAIL_DELIVERY_SCHEMA_READY: 'true',
+    GOOGLE_GMAIL_WORKSPACES_JSON: JSON.stringify({ solarcell: true, smart_home: true, cctv: true }),
+    GOOGLE_OAUTH_CLIENT_ID: 'fixture-client',
+    GOOGLE_OAUTH_CLIENT_SECRET: 'fixture-secret',
+    GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN: 'fixture-gmail-consent',
+    EMAIL_FETCH_OVERRIDE: (async input => {
+      const url = String(input); calls.push(url);
+      if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'fixture-token', scope });
+      return Response.json({ id: `fixture-gmail-${calls.length}` });
+    }) as typeof fetch,
+  };
+
+  const routeSend = async (workspace: string, requestId: string, routeEnv: EmailEnv = env) => {
+    const response = await handleCommunications(new Request(`http://localhost/api/v1/workspaces/${workspace}/communications/deliveries`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recipient_email: 'synthetic-recipient@example.invalid', subject: 'Synthetic receipt', body_text: 'Fixture only', category: 'GENERAL' }),
+    }), routeEnv as Env, workspace, 'deliveries', requestId, makeAuth(ADMIN_AUTH));
+    return { status: response.status, body: await response.json() as any };
+  };
+
+  for (const [workspace, displayName] of [['solarcell','SolarCell Display'],['smart_home','Smart Home Display'],['cctv','CCTV Display']] as const) {
+    const response = await routeSend(workspace, `gmail-route-${workspace}`);
+    assert.equal(response.status, 201);
+    assert.equal(response.body.delivery.status, 'SENT');
+    assert.equal(response.body.delivery.provider_name, 'GOOGLE_GMAIL_API');
+    assert.equal(response.body.delivery.sender_email, 'admin@solarcell.au');
+    assert.equal(response.body.delivery.sender_name, displayName);
+  }
+  assert.equal(calls.length, 6, 'each workspace uses synthetic OAuth + API fixtures only');
+  assert.equal(await db.prepare("SELECT count(*) FROM email_deliveries WHERE provider_name='GOOGLE_GMAIL_API' AND status='SENT'").first('count(*)'), 3);
+  assert.equal(await db.prepare("SELECT count(*) FROM email_delivery_audit_events WHERE provider_name='GOOGLE_GMAIL_API'").first('count(*)'), 3);
+
+  const missingExplicitLive = await routeSend('solarcell', 'gmail-route-no-live-flag', { ...env, GOOGLE_GMAIL_LIVE_ENABLED: undefined });
+  assert.equal(missingExplicitLive.body.transport_mode, 'SANDBOX_SYNTHETIC');
+  const missingWorkspaceOptIn = await routeSend('smart_home', 'gmail-route-no-workspace-optin', { ...env, GOOGLE_GMAIL_WORKSPACES_JSON: JSON.stringify({ solarcell: true }) });
+  assert.equal(missingWorkspaceOptIn.body.transport_mode, 'SANDBOX_SYNTHETIC');
+  const missingSchemaGate = await routeSend('cctv', 'gmail-route-no-schema-gate', { ...env, GOOGLE_GMAIL_DELIVERY_SCHEMA_READY: undefined });
+  assert.equal(missingSchemaGate.body.transport_mode, 'SANDBOX_SYNTHETIC');
+  assert.equal(calls.length, 6, 'missing live, workspace opt-in, or schema gates never reach OAuth');
+
+  const noSchemaDb = await setupCommunicationsDb();
+  await noSchemaDb.exec(`CREATE TABLE workspace_provider_configs(workspace_id TEXT PRIMARY KEY,sender_name TEXT NOT NULL,sender_email TEXT,reply_to_email TEXT,
+    smtp_host TEXT,smtp_port INTEGER,smtp_username TEXT,smtp_use_tls INTEGER,smtp_transport_mode TEXT,version INTEGER,updated_by_user_id TEXT);
+    CREATE TABLE workspace_provider_secrets(workspace_id TEXT,secret_key TEXT,secret_value TEXT);
+    INSERT INTO workspace_provider_configs VALUES('solarcell','SolarCell Display','admin@solarcell.au',NULL,NULL,587,NULL,1,'sandbox',1,'usr_admin');`);
+  let noSchemaCalls = 0;
+  const noSchemaEnv: EmailEnv = { ...env, DB: noSchemaDb, EMAIL_FETCH_OVERRIDE: (async () => { noSchemaCalls++; throw new Error('schema-missing route must remain synthetic'); }) as typeof fetch };
+  const actualSchemaMissing = await routeSend('solarcell', 'gmail-route-no-provider-columns', noSchemaEnv);
+  assert.equal(actualSchemaMissing.body.transport_mode, 'SANDBOX_SYNTHETIC');
+  assert.equal(noSchemaCalls, 0, 'missing Gmail provider receipt columns prevent OAuth and dispatch');
+
+  const wrongScopeEnv: EmailEnv = { ...env, EMAIL_FETCH_OVERRIDE: (async input => {
+    const url = String(input); calls.push(url);
+    return url === 'https://oauth2.googleapis.com/token'
+      ? Response.json({ access_token: 'fixture-token', scope: 'https://www.googleapis.com/auth/calendar.events' })
+      : Response.json({ id: 'should-not-be-sent' });
+  }) as typeof fetch };
+  const wrongScope = await routeSend('solarcell', 'gmail-route-wrong-scope', wrongScopeEnv);
+  assert.equal(wrongScope.body.delivery.status, 'FAILED');
+  assert.equal(wrongScope.body.delivery.error_code, 'GMAIL_SEND_CONSENT_REQUIRED');
+  assert.equal(calls.length, 7, 'wrong Gmail scope may exchange token but cannot call Gmail send');
+  assert.equal(await db.prepare("SELECT count(*) FROM email_delivery_audit_events WHERE request_id='gmail-route-wrong-scope' AND provider_name='GOOGLE_GMAIL_API'").first('count(*)'), 1);
+});
+
 test('emailService uses HTTPS_RELAY when configured and never persists or leaks secrets', async () => {
   const db = await setupCommunicationsDb();
   const captured: Array<{ url: string; authHeader: string | null; body: string }> = [];

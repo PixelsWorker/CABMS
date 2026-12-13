@@ -29,6 +29,7 @@ import { EnquiriesView } from './views/EnquiriesView.tsx';
 import { TemplatesSettingsView } from './views/TemplatesSettingsView.tsx';
 import { SystemWorkspaceSettingsView } from './views/SystemWorkspaceSettingsView.tsx';
 import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
+import { SyntheticDocumentPreviewsView } from './views/SyntheticDocumentPreviewsView.tsx';
 
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
@@ -122,6 +123,9 @@ export const AppContent: React.FC = () => {
           {permitted && activeTab === 'communications' && <CommunicationsView />}
           {permitted && activeTab === 'website_inbox' && (session ? <EnquiriesView key={identityScopeKey} /> : <WebsiteInboxView />)}
           {permitted && activeTab === 'templates' && <TemplatesSettingsView />}
+          {session && permitted && activeTab === 'synthetic_documents' && <SyntheticDocumentPreviewsView
+            workspaceId={activeBrandId} role={session.profile?.memberships.find(m => m.workspace_id === activeBrandId)?.role}
+            token={session.token} key={`${session.profile?.user.id}-${activeBrandId}`} />}
           {session ? canAccessDestination(persona, 'super_admin_setup') && <div hidden={activeTab !== 'super_admin_setup'}><SystemWorkspaceSettingsView key={identityScopeKey} isActive={activeTab === 'super_admin_setup'} /></div> : permitted && activeTab === 'super_admin_setup' && <SystemWorkspaceSettingsView />}
         </main>
 

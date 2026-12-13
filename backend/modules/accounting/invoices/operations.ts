@@ -1,5 +1,5 @@
 import type { D1Database } from '../../../db/d1.ts';
-import { actorBindings, InvoiceProblem, invoiceRow, membershipGuard, providerIdentityMatches, requireSandboxAuthorization,
+import { actorBindings, assertAccountingModeReady, InvoiceProblem, invoiceRow, membershipGuard, providerIdentityMatches, requireSandboxAuthorization,
   type Actor, type InvoiceDependencies, type InvoiceRow, type Snapshot } from './repository.ts';
 import type { InvoiceProviderResult } from '../provider.ts';
 import { validateInvoiceReceipt, type InvoiceReceiptSnapshot } from './pricing.ts';
@@ -87,6 +87,7 @@ async function recordResult(db: D1Database, row: InvoiceRow, actor: Actor, resul
 }
 
 export async function issueInvoice(db: D1Database, row: InvoiceRow, actor: Actor, dependencies: InvoiceDependencies, now: Date) {
+  assertAccountingModeReady(dependencies);
   if (row.status !== 'DRAFT') return row;
   await checkedIdentity(db, row, actor, dependencies);
   // A refresh failure before dispatch must leave the existing draft available.
@@ -148,6 +149,7 @@ export async function issueInvoice(db: D1Database, row: InvoiceRow, actor: Actor
 }
 
 export async function refreshInvoice(db: D1Database, row: InvoiceRow, actor: Actor, dependencies: InvoiceDependencies, now: Date) {
+  assertAccountingModeReady(dependencies);
   if (row.status !== 'ISSUED' && row.status !== 'UNCERTAIN' &&
       !(row.status === 'SUBMITTING' && now.getTime() - Date.parse(row.claimed_at!) >= RECONCILE_DELAY_MS)) {
     throw new InvoiceProblem('INVOICE_LOOKUP_NOT_AVAILABLE', 409);

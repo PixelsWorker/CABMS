@@ -14,6 +14,8 @@ export interface Env {
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_API_KEY?: string;
   ENVIRONMENT?: string;
+  /** Enables synthetic compliance document previews only in test/development/sandbox deployments. */
+  SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED?: string;
   /** Scheduled quotation follow-ups remain disabled unless explicitly enabled with sandbox-only email. */
   QUOTE_FOLLOWUP_AUTOMATION_ENABLED?: string;
   EMAIL_SANDBOX_ONLY?: string;
@@ -21,6 +23,7 @@ export interface Env {
   GOOGLE_CALENDAR_LIVE_ENABLED?: string;
   GOOGLE_CALENDAR_WRITES_ENABLED?: string;
   GOOGLE_CALENDAR_IDS_JSON?: string;
+  GOOGLE_CALENDAR_OAUTH_SCOPE?: string;
   GOOGLE_OAUTH_CLIENT_ID?: string;
   GOOGLE_OAUTH_CLIENT_SECRET?: string;
   GOOGLE_OAUTH_REFRESH_TOKEN?: string;

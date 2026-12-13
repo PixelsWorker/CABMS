@@ -6,6 +6,8 @@ import { MyobCompanyCustomers } from './companyCustomers.ts';
 import { MyobError, MyobTokenVault, providerRecord, assertSandboxSettings } from './security.ts';
 
 export interface MyobSandboxEnvironment extends Env {
+  /** Explicitly selected by isolated Worker deployments; legacy local fixtures may omit it. */
+  MYOB_ACCOUNTING_MODE?: 'sandbox' | 'production' | 'synthetic';
   MYOB_SANDBOX_WORKSPACE?: string;
   MYOB_SANDBOX_COMPANY_GUID?: string;
   MYOB_FORBIDDEN_PRODUCTION_GUID?: string;
@@ -20,6 +22,8 @@ export interface MyobSandboxEnvironment extends Env {
 }
 
 export function createWorkspaceMyobConnection(env: MyobSandboxEnvironment, workspace: string, fetcher: typeof fetch = fetch) {
+  // A production Worker must never inherit sandbox credentials or transport.
+  if (env.MYOB_ACCOUNTING_MODE === 'production') return null;
   if (!env.MYOB_SANDBOX_WORKSPACE || env.MYOB_SANDBOX_WORKSPACE !== workspace) return null;
   if (!env.MYOB_SANDBOX_COMPANY_GUID || !env.MYOB_FORBIDDEN_PRODUCTION_GUID || !env.MYOB_CLIENT_ID ||
       !env.MYOB_CLIENT_SECRET || !env.MYOB_CALLBACK_URI || !env.MYOB_TOKEN_ENCRYPTION_KEY) return null;

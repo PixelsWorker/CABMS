@@ -8,6 +8,8 @@ import type { AccountingInvoiceProvider, AccountingProviderMode, InvoiceLineInpu
 export type Actor = {userId: string; providerSubjectId: string; role: string};
 export type InvoiceDependencies = {
   provider: AccountingInvoiceProvider;
+  executionMode?: 'sandbox' | 'production';
+  productionReadiness?: {schema: boolean; identity: boolean; mappings: boolean; writeAuthorization: boolean};
   resolveCustomerIdentity(workspaceId: string, customerId: string): Promise<VerifiedAccountingCustomer | null>;
   now?: () => Date;
   allowSandboxMutation?(workspaceId: string, jobId: string, customerId: string): boolean | Promise<boolean>;
@@ -52,6 +54,14 @@ export class InvoiceProblem extends Error {
   constructor(readonly code: string, readonly status: number) {
     super(code);
   }
+}
+
+export function assertAccountingModeReady(dependencies: InvoiceDependencies) {
+  if (dependencies.executionMode !== 'production') return;
+  const readiness = dependencies.productionReadiness;
+  const ready = dependencies.provider.mode === 'production' && readiness?.schema === true && readiness.identity === true &&
+    readiness.mappings === true && readiness.writeAuthorization === true;
+  if (!ready) throw new InvoiceProblem('PRODUCTION_ACCOUNTING_NOT_PROVISIONED', 503);
 }
 
 export async function requireSandboxAuthorization(dependencies: InvoiceDependencies, workspace: string, job: string, customer: string) {
@@ -160,6 +170,7 @@ export async function calculateDraft(db: D1Database, workspace: string, jobId: s
 }
 
 export async function createDraft(db: D1Database, workspace: string, jobId: string, actor: Actor, dependencies: InvoiceDependencies, now: Date) {
+  assertAccountingModeReady(dependencies);
   const existing = await invoiceRow(db, workspace, jobId);
   if (existing) return existing;
   const {source, config, identity, quote, priceVersion, snapshot} = await calculateDraft(db, workspace, jobId, dependencies, now);

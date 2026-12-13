@@ -43,7 +43,7 @@ export function routeAccounting(
   connectionFactory: typeof createWorkspaceMyobConnection = createWorkspaceMyobConnection,
 ): Promise<Response> | null {
   const connectionFor = (scope: AccountingEnvironment, workspace: string) =>
-    connectionFactory(scope, workspace);
+    scope.MYOB_ACCOUNTING_MODE === 'production' ? null : connectionFactory(scope, workspace);
   const connection = /^\/api\/v1\/workspaces\/([\w-]+)\/myob\/(status|authorize|callback)$/.exec(pathname);
   if (connection) {
     const action = connection[2] as 'status' | 'authorize' | 'callback';
@@ -69,6 +69,7 @@ export function routeAccounting(
   const customers = sandbox ? new MyobCustomerOperations(env.DB, sandbox) : null;
   return handleInvoices(request, env, workspace, jobId, requestId, authentication, {
     provider: sandbox?.transport ?? disconnectedProvider,
+    executionMode: env.MYOB_ACCOUNTING_MODE === 'production' ? 'production' : 'sandbox',
     allowSandboxMutation: (workspaceId, operationJobId) => allowsTestInvoice(env, workspaceId, operationJobId),
     resolveCustomerIdentity: (workspaceId, customerId) =>
       customers?.resolveCustomerIdentity(workspaceId, customerId) ?? Promise.resolve(null),

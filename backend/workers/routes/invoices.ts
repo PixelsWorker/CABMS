@@ -1,6 +1,6 @@
 import type { Env } from '../../types.ts';
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
-import { createDraft, InvoiceProblem, invoiceRow, type InvoiceDependencies } from '../../modules/accounting/invoices/repository.ts';
+import { assertAccountingModeReady, createDraft, InvoiceProblem, invoiceRow, type InvoiceDependencies } from '../../modules/accounting/invoices/repository.ts';
 import { invoiceResponse, issueInvoice, refreshInvoice } from '../../modules/accounting/invoices/operations.ts';
 import { canRebuildStaleDraft, invoiceRecoveryReason, rebuildStaleDraft, recoverRejectedInvoice } from '../../modules/accounting/invoices/recovery.ts';
 
@@ -20,6 +20,10 @@ export async function handleInvoices(request: Request, env: Env, workspace: stri
     if (!member || !browseRoles.has(member.role)) return problem('ACTION_DENIED', 403);
     if (request.method !== 'GET' && request.method !== 'POST') return problem('METHOD_NOT_ALLOWED', 405);
     if (request.method === 'POST' && !mutationRoles.has(member.role)) return problem('ACTION_DENIED', 403);
+    if (request.method === 'POST') {
+      try { assertAccountingModeReady(dependencies); }
+      catch (error) { if (error instanceof InvoiceProblem) return problem(error.code, error.status); throw error; }
+    }
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(jobId)) return problem('JOB_UNAVAILABLE', 404);
     const job = await env.DB.prepare('SELECT status FROM compliance_jobs WHERE workspace_id=? AND id=?')
       .bind(workspace, jobId).first<{status: string}>();

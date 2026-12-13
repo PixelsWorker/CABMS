@@ -1,5 +1,5 @@
 import type { D1Database } from '../../../db/d1.ts';
-import { actorBindings, calculateDraft, invoicePolicy, InvoiceProblem, membershipGuard, providerIdentityMatches,
+import { actorBindings, assertAccountingModeReady, calculateDraft, invoicePolicy, InvoiceProblem, membershipGuard, providerIdentityMatches,
   type Actor, type InvoiceDependencies, type InvoiceRow, type Snapshot } from './repository.ts';
 import { billingStorageReady } from '../billingCustomer.ts';
 
@@ -41,6 +41,7 @@ export async function invoiceRecoveryReason(request: Request) {
 
 export async function recoverRejectedInvoice(db: D1Database, row: InvoiceRow, actor: Actor,
   dependencies: InvoiceDependencies, reason: string, now: Date) {
+  assertAccountingModeReady(dependencies);
   if (!hasInvoiceRejectionProof(row)) throw new InvoiceProblem('INVOICE_RECOVERY_NOT_AVAILABLE', 409);
   const {source,config,identity,quote,priceVersion,snapshot} =
     await calculateDraft(db, row.workspace_id, row.job_id, dependencies, now);
@@ -93,6 +94,7 @@ export async function canRebuildStaleDraft(db: D1Database, row: InvoiceRow) {
 
 export async function rebuildStaleDraft(db: D1Database, row: InvoiceRow, actor: Actor,
   dependencies: InvoiceDependencies, reason: string, now: Date) {
+  assertAccountingModeReady(dependencies);
   if (row.status !== 'DRAFT' || row.provider_receipt_json !== null ||
       !await hasOnlyDefinitiveLocalNonDispatchAttempts(db, row)) {
     throw new InvoiceProblem('INVOICE_REBUILD_NOT_AVAILABLE', 409);

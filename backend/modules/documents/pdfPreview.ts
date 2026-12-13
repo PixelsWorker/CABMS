@@ -26,7 +26,7 @@ export interface StoredSyntheticPdfPreview {
 }
 
 export class PdfPreviewError extends Error {
-  constructor(readonly code: 'INVALID_INPUT' | 'STORAGE_DISABLED' | 'STORAGE_UNAVAILABLE' | 'STORAGE_VERIFY_FAILED' | 'PDF_TOO_LARGE') {
+  constructor(readonly code: 'INVALID_INPUT' | 'STORAGE_DISABLED' | 'STORAGE_UNAVAILABLE' | 'STORAGE_VERIFY_FAILED' | 'PDF_TOO_LARGE' | 'ACCESS_DENIED' | 'REVISION_UNAVAILABLE' | 'SIGNOFF_REQUIRED' | 'RECEIPT_UNAVAILABLE' | 'IDEMPOTENCY_CONFLICT') {
     super(code);
     this.name = 'PdfPreviewError';
   }
@@ -66,6 +66,10 @@ function wrapLine(line: string, limit = 84): string[] {
 export async function renderSyntheticPdfPreview(input: SyntheticPdfPreviewInput): Promise<Uint8Array> {
   validateInput(input);
   const doc = await PDFDocument.create();
+  // Stable metadata keeps identical preview content byte-for-byte replayable
+  // when a retry occurs at a different wall-clock time.
+  doc.setCreationDate(new Date(0));
+  doc.setModificationDate(new Date(0));
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
   doc.setTitle(`Synthetic preview - ${input.title}`);

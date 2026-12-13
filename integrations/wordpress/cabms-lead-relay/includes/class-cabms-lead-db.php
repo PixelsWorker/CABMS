@@ -424,10 +424,32 @@ class CABMS_Lead_DB {
 
         global $wpdb;
         $table = self::get_table_name();
-        if ($wpdb->query('START TRANSACTION') === false) {
+        // wpdb::query() reconnects and replays a failed statement after MySQL
+        // error 2006. Replaying one statement on a new session would silently
+        // move it outside this transaction, so keep every transaction command
+        // on the original mysqli handle and fail closed if that session dies.
+        $transaction_connection = $wpdb->dbh;
+        if (!($transaction_connection instanceof mysqli)) {
             return false;
         }
-        $reserved = $wpdb->query($wpdb->prepare(
+        $transaction_query = static function ($query) use ($transaction_connection) {
+            $query = apply_filters('query', $query);
+            if (!is_string($query) || $query === '') {
+                return false;
+            }
+            try {
+                return @mysqli_query($transaction_connection, $query);
+            } catch (Throwable $error) {
+                return false;
+            }
+        };
+        $transaction_rollback = static function () use ($transaction_query) {
+            $transaction_query('ROLLBACK');
+        };
+        if ($transaction_query('START TRANSACTION') === false) {
+            return false;
+        }
+        $reservation_query = $wpdb->prepare(
             "UPDATE $table
              SET sync_status = %s, updated_at = %s
              WHERE id = %d AND sync_status = %s AND retry_count = 0
@@ -442,45 +464,53 @@ class CABMS_Lead_DB {
             (string) $row->raw_payload,
             $expected_workspace_id,
             $workspace_id
-        ));
-        if ($reserved !== 1) {
-            $wpdb->query('ROLLBACK');
+        );
+        $reserved = $transaction_query($reservation_query);
+        if ($reserved === false || mysqli_affected_rows($transaction_connection) !== 1) {
+            $transaction_rollback();
             return false;
         }
 
         $audit_table = self::get_correction_table_name();
-        $inserted = $wpdb->insert($audit_table, array(
-            'submission_id' => (int) $submission_id,
-            'actor_user_id' => (int) $actor_user_id,
-            'changed_fields' => $changed_fields_json,
-            'original_payload_sha256' => $original_hash,
-            'corrected_payload_sha256' => $corrected_hash,
-            'corrected_payload' => $corrected_payload_json,
-            'created_at' => current_time('mysql', 1),
-        ), array('%d', '%d', '%s', '%s', '%s', '%s', '%s'));
-        if (!$inserted) {
-            $wpdb->query('ROLLBACK');
+        $audit_query = $wpdb->prepare(
+            "INSERT INTO $audit_table
+             (submission_id, actor_user_id, changed_fields, original_payload_sha256, corrected_payload_sha256, corrected_payload, created_at)
+             VALUES (%d, %d, %s, %s, %s, %s, %s)",
+            (int) $submission_id,
+            (int) $actor_user_id,
+            $changed_fields_json,
+            $original_hash,
+            $corrected_hash,
+            $corrected_payload_json,
+            current_time('mysql', 1)
+        );
+        $inserted = $transaction_query($audit_query);
+        if ($inserted === false || mysqli_affected_rows($transaction_connection) !== 1) {
+            $transaction_rollback();
             return false;
         }
-        $correction_id = (int) $wpdb->insert_id;
+        $correction_id = (int) mysqli_insert_id($transaction_connection);
 
-        $activated = $wpdb->update($table, array(
-            'workspace_id' => $workspace_id,
-            'sync_status' => 'pending',
-            'last_error' => 'Authorized staff corrected this enquiry before its first dispatch.'
+        $activation_query = $wpdb->prepare(
+            "UPDATE $table
+             SET workspace_id = %s, sync_status = %s, last_error = %s, updated_at = %s
+             WHERE id = %d AND sync_status = %s AND workspace_id = %s AND raw_payload = %s",
+            $workspace_id,
+            'pending',
+            'Authorized staff corrected this enquiry before its first dispatch.'
                 . (!empty($row->last_error) ? ' Original review: ' . sanitize_textarea_field((string) $row->last_error) : ''),
-            'updated_at' => current_time('mysql', 1),
-        ), array(
-            'id' => (int) $submission_id,
-            'sync_status' => 'correction_in_progress',
-            'workspace_id' => $saved_workspace,
-            'raw_payload' => (string) $row->raw_payload,
-        ), array('%s', '%s', '%s', '%s'), array('%d', '%s', '%s', '%s'));
-        if ($activated !== 1) {
-            $wpdb->query('ROLLBACK');
+            current_time('mysql', 1),
+            (int) $submission_id,
+            'correction_in_progress',
+            $saved_workspace,
+            (string) $row->raw_payload
+        );
+        $activated = $transaction_query($activation_query);
+        if ($activated === false || mysqli_affected_rows($transaction_connection) !== 1) {
+            $transaction_rollback();
             return false;
         }
-        if ($wpdb->query('COMMIT') === false) {
+        if ($transaction_query('COMMIT') === false) {
             // COMMIT may have succeeded despite a lost acknowledgement. Verify
             // the exact immutable audit entry and activated row before claiming
             // success; otherwise fail closed for manual recovery.
@@ -494,7 +524,7 @@ class CABMS_Lead_DB {
                 && (string) $saved_row->workspace_id === $workspace_id
                 && is_object($saved_audit) && (int) $saved_audit->id === $correction_id
                 && hash_equals($corrected_hash, (string) $saved_audit->corrected_payload_sha256)) return $correction_id;
-            $wpdb->query('ROLLBACK');
+            $transaction_rollback();
             return false;
         }
         return $correction_id;

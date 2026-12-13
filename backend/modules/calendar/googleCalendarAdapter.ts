@@ -4,7 +4,7 @@ const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const API_ROOT = 'https://www.googleapis.com/calendar/v3';
 
 export class CalendarProviderError extends Error {
-  constructor(readonly code: 'DISABLED' | 'NOT_CONFIGURED' | 'WORKSPACE_CALENDAR_MISSING' | 'INVALID_RESOURCE' | 'OAUTH_FAILED' | 'PROVIDER_FAILED') {
+  constructor(readonly code: 'DISABLED' | 'NOT_CONFIGURED' | 'WORKSPACE_CALENDAR_MISSING' | 'WORKSPACE_CALENDAR_INVALID' | 'INVALID_RESOURCE' | 'OAUTH_FAILED' | 'PROVIDER_FAILED', readonly providerStatus?: number) {
     super(code);
     this.name = 'CalendarProviderError';
   }
@@ -19,6 +19,13 @@ export function resolveWorkspaceCalendarId(env: Env, workspaceId: string): strin
   let map: unknown;
   try { map = JSON.parse(env.GOOGLE_CALENDAR_IDS_JSON ?? ''); } catch { throw new CalendarProviderError('WORKSPACE_CALENDAR_MISSING'); }
   if (!map || typeof map !== 'object' || Array.isArray(map)) throw new CalendarProviderError('WORKSPACE_CALENDAR_MISSING');
+  const entries = Object.entries(map as Record<string, unknown>);
+  const ids: string[] = [];
+  for (const [workspace, value] of entries) {
+    if (!workspace.trim() || typeof value !== 'string' || !value.trim()) throw new CalendarProviderError('WORKSPACE_CALENDAR_INVALID');
+    ids.push(value.trim());
+  }
+  if (new Set(ids).size !== ids.length) throw new CalendarProviderError('WORKSPACE_CALENDAR_INVALID');
   const id = (map as Record<string, unknown>)[workspaceId];
   if (typeof id !== 'string' || !id.trim()) throw new CalendarProviderError('WORKSPACE_CALENDAR_MISSING');
   return id.trim();
@@ -27,6 +34,9 @@ export function resolveWorkspaceCalendarId(env: Env, workspaceId: string): strin
 function requireEnabled(env: Env) {
   if (!calendarProviderEnabled(env)) throw new CalendarProviderError('DISABLED');
   if (!env.GOOGLE_OAUTH_CLIENT_ID || !env.GOOGLE_OAUTH_CLIENT_SECRET || !env.GOOGLE_OAUTH_REFRESH_TOKEN) {
+    throw new CalendarProviderError('NOT_CONFIGURED');
+  }
+  if (!['https://www.googleapis.com/auth/calendar.events.owned', 'https://www.googleapis.com/auth/calendar.events'].includes(env.GOOGLE_CALENDAR_OAUTH_SCOPE ?? '')) {
     throw new CalendarProviderError('NOT_CONFIGURED');
   }
 }
@@ -41,8 +51,9 @@ async function accessToken(env: Env, transport: typeof fetch): Promise<string> {
   });
   const response = await transport(TOKEN_URL, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
   if (!response.ok) throw new CalendarProviderError('OAUTH_FAILED');
-  const result = await response.json() as { access_token?: unknown };
-  if (typeof result.access_token !== 'string' || !result.access_token) throw new CalendarProviderError('OAUTH_FAILED');
+  const result = await response.json() as { access_token?: unknown; scope?: unknown };
+  if (typeof result.access_token !== 'string' || !result.access_token || typeof result.scope !== 'string' ||
+      !result.scope.split(/\s+/).includes(env.GOOGLE_CALENDAR_OAUTH_SCOPE!)) throw new CalendarProviderError('OAUTH_FAILED');
   return result.access_token;
 }
 
@@ -71,6 +82,8 @@ export async function googleCalendarRequest(
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   const response = await transport(url, { ...init, method, headers });
-  if (!response.ok) throw new CalendarProviderError('PROVIDER_FAILED');
+  if (!response.ok && !((method === 'GET' && response.status === 404) || (method === 'DELETE' && response.status === 404) || (method === 'POST' && response.status === 409))) {
+    throw new CalendarProviderError('PROVIDER_FAILED', response.status);
+  }
   return response;
 }

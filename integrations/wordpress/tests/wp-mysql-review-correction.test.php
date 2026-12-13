@@ -196,6 +196,136 @@ try {
     mysql_check(CABMS_Lead_DB::get_by_id($rollback_id)->sync_status === 'review_required', 'Audit failure rolls back the correction reservation');
     mysql_check((int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $audit_table WHERE submission_id = %d", $rollback_id)) === 0, 'Failed correction leaves no partial audit event');
 
+    // WordPress wpdb automatically reconnects and retries the current SQL after
+    // MySQL error 2006. Kill its session at the audit INSERT to verify that a
+    // transaction is not accidentally resumed as independent autocommit writes.
+    $reconnect_payload = $original_payload;
+    $reconnect_payload['customer_name'] = 'Synthetic Reconnect Contact';
+    $reconnect_json = wp_json_encode($reconnect_payload);
+    $reconnect_id = CABMS_Lead_DB::insert_submission(
+        $reconnect_payload,
+        'pr43_mysql_reconnect_' . bin2hex(random_bytes(12)),
+        $reconnect_json,
+        'review_required',
+        'Synthetic transaction reconnect regression.'
+    );
+    if (is_int($reconnect_id) && $reconnect_id > 0) $extra_ids[] = $reconnect_id;
+    mysql_check(is_int($reconnect_id) && $reconnect_id > 0, 'Reconnect transaction fixture is stored');
+    $control_host = DB_HOST;
+    $control_port = (int) ini_get('mysqli.default_port');
+    if (preg_match('/^([^:]+):(\d+)$/', DB_HOST, $host_parts)) {
+        $control_host = $host_parts[1];
+        $control_port = (int) $host_parts[2];
+    }
+    $control = mysqli_init();
+    mysql_check($control && mysqli_real_connect($control, $control_host, DB_USER, DB_PASSWORD, DB_NAME, $control_port),
+        'Second disposable MySQL connection is available for deterministic session interruption');
+    $original_thread_id = mysqli_thread_id($wpdb->dbh);
+    $reconnect_interruption_injected = false;
+    $kill_transaction_connection = function ($query) use (&$reconnect_interruption_injected, $audit_table, $control, $original_thread_id) {
+        if (!$reconnect_interruption_injected && stripos($query, 'INSERT INTO') === 0 && strpos($query, $audit_table) !== false) {
+            $kill_result = mysqli_query($control, 'KILL CONNECTION ' . (int) $original_thread_id);
+            if ($kill_result === false) {
+                throw new RuntimeException('Could not interrupt the disposable transaction connection: ' . mysqli_error($control));
+            }
+            $reconnect_interruption_injected = true;
+        }
+        return $query;
+    };
+    $previous_suppression = $wpdb->suppress_errors(true);
+    add_filter('query', $kill_transaction_connection, 10, 1);
+    $reconnect_result = CABMS_Lead_DB::append_review_correction(
+        $reconnect_id,
+        1,
+        wp_json_encode(array('phone')),
+        hash('sha256', $reconnect_json),
+        $corrected_json,
+        hash('sha256', $corrected_json),
+        'smart_home', 'smart_home'
+    );
+    remove_filter('query', $kill_transaction_connection, 10);
+    $wpdb->suppress_errors($previous_suppression);
+    $reconnect_row = CABMS_Lead_DB::get_by_id($reconnect_id);
+    $reconnect_audit_count = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $audit_table WHERE submission_id = %d", $reconnect_id));
+    $reconnect_replay_observed = $reconnect_audit_count > 0;
+    mysql_check($reconnect_interruption_injected,
+        'Lost connection was injected immediately before the correction audit INSERT');
+    mysql_check(!$reconnect_replay_observed,
+        'wpdb reconnect replay was measured by durable audit state; observed replay=' . ($reconnect_replay_observed ? 'yes' : 'no'));
+    mysql_check($reconnect_row && $reconnect_row->sync_status === 'review_required'
+        && $reconnect_row->raw_payload === $reconnect_json && $reconnect_audit_count === 0,
+        'Reconnect interruption leaves original review row and no orphan audit event; observed status='
+            . ($reconnect_row->sync_status ?? 'missing') . ', audit_count=' . $reconnect_audit_count
+            . ', return=' . var_export($reconnect_result, true));
+    $commit_payload = $original_payload;
+    $commit_payload['customer_name'] = 'Synthetic Ambiguous Commit Contact';
+    $commit_json = wp_json_encode($commit_payload);
+    $commit_id = CABMS_Lead_DB::insert_submission(
+        $commit_payload,
+        'pr43_mysql_commit_ack_' . bin2hex(random_bytes(12)),
+        $commit_json,
+        'review_required',
+        'Synthetic ambiguous commit recovery regression.'
+    );
+    if (is_int($commit_id) && $commit_id > 0) $extra_ids[] = $commit_id;
+    mysql_check(is_int($commit_id) && $commit_id > 0, 'Ambiguous-commit fixture is stored');
+    $commit_control = mysqli_init();
+    mysql_check($commit_control && mysqli_real_connect($commit_control, $control_host, DB_USER, DB_PASSWORD, DB_NAME, $control_port),
+        'Second disposable MySQL connection is available for commit acknowledgment loss');
+    $commit_connection = $wpdb->dbh;
+    $commit_thread_id = mysqli_thread_id($commit_connection);
+    $commit_landed = false;
+    $commit_ack_lost = false;
+    $ambiguous_commit_verification_observed = false;
+    $lose_commit_acknowledgment = function ($query) use (&$commit_landed, &$commit_ack_lost, &$ambiguous_commit_verification_observed,
+        $audit_table, $commit_control, $commit_connection, $commit_thread_id) {
+        if (!$commit_ack_lost && strtoupper(trim($query)) === 'COMMIT') {
+            $commit_landed = mysqli_query($commit_connection, 'COMMIT') !== false;
+            if (!$commit_landed) {
+                throw new RuntimeException('Could not commit the disposable transaction before injecting lost acknowledgment: ' . mysqli_error($commit_connection));
+            }
+            $kill_result = mysqli_query($commit_control, 'KILL CONNECTION ' . (int) $commit_thread_id);
+            if ($kill_result === false) {
+                throw new RuntimeException('Could not interrupt the committed disposable connection: ' . mysqli_error($commit_control));
+            }
+            $commit_ack_lost = true;
+        } elseif ($commit_ack_lost && stripos($query, 'SELECT') === 0 && strpos($query, $audit_table) !== false) {
+            $ambiguous_commit_verification_observed = true;
+        }
+        return $query;
+    };
+    add_filter('query', $lose_commit_acknowledgment, 10, 1);
+    $ambiguous_result = CABMS_Lead_DB::append_review_correction(
+        $commit_id,
+        1,
+        wp_json_encode(array('phone')),
+        hash('sha256', $commit_json),
+        $corrected_json,
+        hash('sha256', $corrected_json),
+        'smart_home', 'smart_home'
+    );
+    remove_filter('query', $lose_commit_acknowledgment, 10);
+    $ambiguous_row = CABMS_Lead_DB::get_by_id($commit_id);
+    $ambiguous_audit_count = (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $audit_table WHERE submission_id = %d", $commit_id));
+    $ambiguous_audit = is_int($ambiguous_result) ? $wpdb->get_row($wpdb->prepare(
+        "SELECT id, corrected_payload_sha256 FROM $audit_table WHERE id = %d AND submission_id = %d",
+        $ambiguous_result,
+        $commit_id
+    )) : null;
+    mysql_check($commit_landed && $commit_ack_lost && $ambiguous_commit_verification_observed,
+        'COMMIT landed, its connection was killed, and the ambiguous-commit verification query ran');
+    mysql_check(is_int($ambiguous_result) && $ambiguous_result > 0 && $ambiguous_row
+        && $ambiguous_row->sync_status === 'pending' && $ambiguous_row->workspace_id === 'smart_home'
+        && is_object($ambiguous_audit) && (int) $ambiguous_audit->id === $ambiguous_result
+        && hash_equals(hash('sha256', $corrected_json), (string) $ambiguous_audit->corrected_payload_sha256)
+        && $ambiguous_audit_count === 1,
+        'Ambiguous commit recovery recognizes the exact committed row and matching single audit receipt');
+    mysql_check(CABMS_Lead_DB::append_review_correction(
+        $commit_id, 1, wp_json_encode(array('phone')), hash('sha256', $commit_json),
+        $corrected_json, hash('sha256', $corrected_json), 'smart_home', 'smart_home'
+    ) === false && (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $audit_table WHERE submission_id = %d", $commit_id)) === 1,
+        'Ambiguous commit retry cannot append a duplicate audit event or report a false success');
+
     $blocked_payload = array('workspace_id' => '', 'customer_name' => 'Synthetic Blocked Contact', 'email' => 'blocked@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Security');
     $blocked_json = wp_json_encode($blocked_payload);
     $atomic_blocked_id = CABMS_Lead_DB::insert_submission($blocked_payload, 'pr43_mysql_atomic_blocked_' . bin2hex(random_bytes(12)), $blocked_json, 'configuration_blocked', 'Synthetic missing workspace configuration.');
@@ -362,6 +492,12 @@ try {
         'Retry success receipt excludes the row from future sweeps');
 } finally {
     wp_set_current_user($original_user_id);
+    if (isset($control) && $control instanceof mysqli) {
+        mysqli_close($control);
+    }
+    if (isset($commit_control) && $commit_control instanceof mysqli) {
+        mysqli_close($commit_control);
+    }
     foreach ($extra_ids as $extra_id) {
         $wpdb->delete($audit_table, array('submission_id' => $extra_id), array('%d'));
         $wpdb->delete($submission_table, array('id' => $extra_id), array('%d'));

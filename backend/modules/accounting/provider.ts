@@ -1,4 +1,4 @@
-export type AccountingProviderMode = 'synthetic' | 'sandbox';
+export type AccountingProviderMode = 'synthetic' | 'sandbox' | 'production';
 export type InvoicePaymentState = 'unpaid' | 'partially_paid' | 'paid' | 'credit';
 
 export interface VerifiedAccountingCustomer {

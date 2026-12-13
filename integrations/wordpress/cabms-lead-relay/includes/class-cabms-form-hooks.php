@@ -16,6 +16,16 @@ if (!defined('ABSPATH')) {
 
 class CABMS_Form_Hooks {
 
+    public static function verify_shortcode_workspace_nonce($workspace_id, $nonce) {
+        $allowed_workspaces = array('solarcell', 'smart_home', 'cctv');
+        $action = $workspace_id === '' ? 'cabms_lead_form_action_unconfigured' : 'cabms_lead_form_action_' . $workspace_id;
+        return is_string($workspace_id)
+            && ($workspace_id === '' || in_array($workspace_id, $allowed_workspaces, true))
+            && is_string($nonce)
+            && $nonce !== ''
+            && wp_verify_nonce($nonce, $action);
+    }
+
     public static function init() {
         // 1. Elementor Pro Forms hook
         add_action('elementor_pro/forms/new_record', array(__CLASS__, 'handle_elementor_pro'), 10, 2);
@@ -38,6 +48,10 @@ class CABMS_Form_Hooks {
         // AJAX handlers for the shortcode form
         add_action('wp_ajax_cabms_submit_lead', array(__CLASS__, 'ajax_handle_shortcode_submit'));
         add_action('wp_ajax_nopriv_cabms_submit_lead', array(__CLASS__, 'ajax_handle_shortcode_submit'));
+        add_action('wp_ajax_cabms_get_cctv_mirror_nonce', array(__CLASS__, 'ajax_issue_cctv_mirror_nonce'));
+        add_action('wp_ajax_nopriv_cabms_get_cctv_mirror_nonce', array(__CLASS__, 'ajax_issue_cctv_mirror_nonce'));
+        add_action('wp_ajax_cabms_submit_cctv_mirror', array(__CLASS__, 'ajax_handle_cctv_mirror'));
+        add_action('wp_ajax_nopriv_cabms_submit_cctv_mirror', array(__CLASS__, 'ajax_handle_cctv_mirror'));
 
         // Enqueue scripts & styles for shortcode form
         add_action('wp_enqueue_scripts', array(__CLASS__, 'enqueue_assets'));
@@ -53,113 +67,104 @@ class CABMS_Form_Hooks {
             array(),
             CABMS_LEAD_RELAY_VERSION
         );
+
+        $options = get_option('cabms_lead_relay_settings', array());
+        $form_id = isset($options['cctv_form_id']) && is_string($options['cctv_form_id']) ? $options['cctv_form_id'] : '';
+        if (defined('CABMS_CCTV_STANDALONE_MIRROR_APPROVED') && CABMS_CCTV_STANDALONE_MIRROR_APPROVED === true
+            && CABMS_Lead_Dispatcher::get_configured_workspace_id($options) === 'cctv'
+            && CABMS_Form_Mapping::cctv_form_id_matches($options, $form_id)) {
+            wp_register_script('cabms-cctv-standalone-mirror', CABMS_LEAD_RELAY_URL . 'assets/js/cctv-standalone-mirror.js', array(), CABMS_LEAD_RELAY_VERSION, true);
+            wp_localize_script('cabms-cctv-standalone-mirror', 'CABMSCCTVMirror', array(
+                'ajaxUrl' => admin_url('admin-ajax.php'),
+                'formId' => $form_id,
+            ));
+            wp_enqueue_script('cabms-cctv-standalone-mirror');
+        }
+    }
+
+    /** Issue a short-lived-form nonce on a noncached AJAX response, not in cached HTML. */
+    public static function ajax_issue_cctv_mirror_nonce() {
+        if (!defined('CABMS_CCTV_STANDALONE_MIRROR_APPROVED') || CABMS_CCTV_STANDALONE_MIRROR_APPROVED !== true) {
+            wp_send_json_error('CCTV mirroring is disabled pending explicit architecture and site approval.', 403);
+        }
+        $options = get_option('cabms_lead_relay_settings', array());
+        $form_id = isset($_POST['cctv_form_id']) ? sanitize_text_field(wp_unslash($_POST['cctv_form_id'])) : '';
+        if (CABMS_Lead_Dispatcher::get_configured_workspace_id($options) !== 'cctv'
+            || !CABMS_Form_Mapping::cctv_form_id_matches($options, $form_id)) {
+            wp_send_json_error('CCTV integration is not configured for this form.', 403);
+        }
+        send_nocache_headers();
+        wp_send_json_success(array('nonce' => wp_create_nonce('cabms_cctv_mirror_' . $form_id)));
+    }
+
+    /** Mirror the live standalone CCTV mailer form to the local queue; native mailer is untouched. */
+    public static function ajax_handle_cctv_mirror() {
+        if (!defined('CABMS_CCTV_STANDALONE_MIRROR_APPROVED') || CABMS_CCTV_STANDALONE_MIRROR_APPROVED !== true) {
+            wp_send_json_error('CCTV mirroring is disabled pending explicit architecture and site approval.', 403);
+        }
+        try {
+            $options = get_option('cabms_lead_relay_settings', array());
+            $form_id = isset($_POST['cctv_form_id']) ? sanitize_text_field(wp_unslash($_POST['cctv_form_id'])) : '';
+            $nonce = isset($_POST['cabms_mirror_nonce']) ? sanitize_text_field(wp_unslash($_POST['cabms_mirror_nonce'])) : '';
+            if (CABMS_Lead_Dispatcher::get_configured_workspace_id($options) !== 'cctv'
+                || !CABMS_Form_Mapping::cctv_form_id_matches($options, $form_id)
+                || !wp_verify_nonce($nonce, 'cabms_cctv_mirror_' . $form_id)) {
+                wp_send_json_error('CCTV form verification failed.', 403);
+            }
+            if (!empty($_POST['website_address_hp'])) {
+                wp_send_json_success(array('message' => 'received'));
+            }
+            $data = CABMS_Form_Mapping::map_cctv_standalone_fields(wp_unslash($_POST));
+            if (!$data) {
+                wp_send_json_error('Required CCTV enquiry fields are missing or invalid.', 400);
+            }
+            if (!empty($_POST['cabms_idempotency_key']) && is_string($_POST['cabms_idempotency_key'])) {
+                $data['idempotency_key'] = sanitize_text_field(wp_unslash($_POST['cabms_idempotency_key']));
+            }
+            CABMS_Lead_Dispatcher::process_lead($data, 'custom_cctv_form', $form_id, isset($_POST['page_url']) ? esc_url_raw(wp_unslash($_POST['page_url'])) : '');
+            wp_send_json_success(array('message' => 'received'));
+        } catch (Throwable $error) {
+            error_log('[CABMS Lead Relay] CCTV mirror skipped after an integration error.');
+            wp_send_json_error('The original website form is still being processed.', 500);
+        }
     }
 
     /**
      * 1. Elementor Pro Form Submission Hook
      */
     public static function handle_elementor_pro($record, $handler) {
-        try {
-            $raw_fields = $record->get('fields');
-            $form_name  = $record->get_form_settings('form_name') ?: 'Elementor Form';
-
-            $extracted = array();
-            foreach ($raw_fields as $field_id => $field_info) {
-                $id    = strtolower($field_id);
-                $title = isset($field_info['title']) ? strtolower($field_info['title']) : '';
-                $val   = isset($field_info['value']) ? $field_info['value'] : '';
-
-                if (is_array($val)) {
-                    $val = implode(', ', $val);
-                }
-
-                if (preg_match('/name/i', $id) || preg_match('/name/i', $title)) {
-                    $extracted['customer_name'] = $val;
-                } elseif (preg_match('/email/i', $id) || preg_match('/email/i', $title)) {
-                    $extracted['email'] = $val;
-                } elseif (preg_match('/phone|tel|mobile/i', $id) || preg_match('/phone|tel|mobile/i', $title)) {
-                    $extracted['phone'] = $val;
-                } elseif (preg_match('/address|suburb|street|location/i', $id) || preg_match('/address|suburb|street|location/i', $title)) {
-                    $extracted['address'] = isset($extracted['address']) ? $extracted['address'] . ', ' . $val : $val;
-                } elseif (preg_match('/service|type|system|request/i', $id) || preg_match('/service|type|system|request/i', $title)) {
-                    $extracted['service_requested'] = $val;
-                } elseif (preg_match('/message|note|comment|detail/i', $id) || preg_match('/message|note|comment|detail/i', $title)) {
-                    $extracted['notes'] = isset($extracted['notes']) ? $extracted['notes'] . "\n" . $val : $val;
-                } else {
-                    $extracted['notes'] = (isset($extracted['notes']) ? $extracted['notes'] . "\n" : '') . ($field_info['title'] ?? $field_id) . ': ' . $val;
-                }
-            }
-
-            CABMS_Lead_Dispatcher::process_lead(
-                $extracted,
-                'elementor_pro',
-                $form_name,
-                wp_get_referer()
-            );
-        } catch (Exception $e) {
-            error_log('[CABMS Lead Relay] Error in handle_elementor_pro: ' . $e->getMessage());
-        }
+        // This callback runs after Elementor's actions. Missing mapping or an
+        // adapter error skips CABMS only; Elementor retains its own result.
+        CABMS_Form_Mapping::handle_elementor($record);
     }
 
     /**
      * 2. Contact Form 7 Submission Hook
      */
     public static function handle_cf7($contact_form) {
-        try {
-            if (!class_exists('WPCF7_Submission')) {
-                return;
-            }
-
-            $submission = WPCF7_Submission::get_instance();
-            if (!$submission) {
-                return;
-            }
-
-            // Filter out spam submissions detected by CF7 / Akismet / reCAPTCHA
-            if (method_exists($submission, 'is') && $submission->is('spam')) {
-                return;
-            }
-
-            $posted_data = $submission->get_posted_data();
-            $form_title  = method_exists($contact_form, 'title') ? $contact_form->title() : 'Contact Form 7';
-
-            $extracted = array();
-            foreach ($posted_data as $key => $val) {
-                if (strpos($key, '_wpcf7') === 0) continue;
-                $k = strtolower($key);
-                $str_val = is_array($val) ? implode(', ', $val) : (string)$val;
-
-                if (preg_match('/name/i', $k)) {
-                    $extracted['customer_name'] = $str_val;
-                } elseif (preg_match('/email/i', $k)) {
-                    $extracted['email'] = $str_val;
-                } elseif (preg_match('/phone|tel|mobile/i', $k)) {
-                    $extracted['phone'] = $str_val;
-                } elseif (preg_match('/address|suburb|street|location/i', $k)) {
-                    $extracted['address'] = isset($extracted['address']) ? $extracted['address'] . ', ' . $str_val : $str_val;
-                } elseif (preg_match('/service|type|subject/i', $k)) {
-                    $extracted['service_requested'] = $str_val;
-                } elseif (preg_match('/message|note|body/i', $k)) {
-                    $extracted['notes'] = isset($extracted['notes']) ? $extracted['notes'] . "\n" . $str_val : $str_val;
-                }
-            }
-
-            CABMS_Lead_Dispatcher::process_lead(
-                $extracted,
-                'contact_form_7',
-                $form_title,
-                wp_get_referer()
-            );
-        } catch (Exception $e) {
-            error_log('[CABMS Lead Relay] Error in handle_cf7: ' . $e->getMessage());
-        }
+        CABMS_Form_Mapping::handle_cf7($contact_form);
     }
 
     /**
      * 3. CCTV Custom Quote Form / Standard POST Interceptor
      */
     public static function handle_custom_post_forms() {
+        if (!defined('CABMS_CCTV_STANDALONE_MIRROR_APPROVED') || CABMS_CCTV_STANDALONE_MIRROR_APPROVED !== true) {
+            return;
+        }
         if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || is_admin()) {
+            return;
+        }
+
+        $options = get_option('cabms_lead_relay_settings', array());
+        $configured_workspace = CABMS_Lead_Dispatcher::get_configured_workspace_id($options);
+        $configured_form_id = isset($options['cctv_form_id']) && is_string($options['cctv_form_id'])
+            ? trim($options['cctv_form_id'])
+            : '';
+        $posted_form_id = isset($_POST['cabms_cctv_form_id']) && is_string($_POST['cabms_cctv_form_id'])
+            ? sanitize_text_field(wp_unslash($_POST['cabms_cctv_form_id']))
+            : '';
+        if (!CABMS_Form_Mapping::cctv_form_id_matches($options, $posted_form_id)) {
             return;
         }
 
@@ -186,21 +191,23 @@ class CABMS_Form_Hooks {
                 return;
             }
 
+            $requested_service = sanitize_text_field(wp_unslash($_POST['property_type'] ?? $_POST['service'] ?? ''));
             $extracted = array(
                 'customer_name'     => sanitize_text_field(wp_unslash($name)),
                 'email'             => sanitize_email(wp_unslash($email)),
                 'phone'             => sanitize_text_field(wp_unslash($phone)),
                 'address'           => sanitize_text_field(wp_unslash($suburb)),
-                'service_requested' => sanitize_text_field(wp_unslash($_POST['property_type'] ?? $_POST['service'] ?? 'Residential Home')),
+                'service_requested' => $requested_service,
                 'notes'             => sanitize_textarea_field(wp_unslash($_POST['project_details'] ?? $_POST['security_priorities'] ?? $_POST['message'] ?? $_POST['notes'] ?? '')),
-                'workspace_id'      => 'cctv',
+                'workspace_id'      => $configured_workspace,
             );
 
             CABMS_Lead_Dispatcher::process_lead(
                 $extracted,
                 'custom_cctv_form',
                 'Gold Coast CCTV Quote Form',
-                wp_get_referer()
+                wp_get_referer(),
+                $requested_service === '' ? 'Manual review required: the visitor left the service selection blank.' : ''
             );
         }
     }
@@ -216,7 +223,7 @@ class CABMS_Form_Hooks {
         wp_enqueue_style('cabms-forms-css');
 
         $options = get_option('cabms_lead_relay_settings', array());
-        $workspace_id = !empty($options['workspace_id']) ? $options['workspace_id'] : 'solarcell';
+        $workspace_id = CABMS_Lead_Dispatcher::get_configured_workspace_id($options);
 
         $defaults = array(
             'title'        => 'Request a Free Quote & Inspection',
@@ -224,8 +231,10 @@ class CABMS_Form_Hooks {
             'brand'        => $workspace_id,
         );
         $atts = shortcode_atts($defaults, $atts, 'cabms_contact_form');
+        $atts['brand'] = $workspace_id;
 
-        $nonce = wp_create_nonce('cabms_lead_form_action');
+        $nonce_action = $workspace_id === '' ? 'cabms_lead_form_action_unconfigured' : 'cabms_lead_form_action_' . $workspace_id;
+        $nonce = wp_create_nonce($nonce_action);
         $ajax_url = admin_url('admin-ajax.php');
 
         ob_start();
@@ -354,13 +363,16 @@ class CABMS_Form_Hooks {
             'title'        => 'Request an On–Site CCTV Quote',
             'kicker'       => 'FAST ONLINE REQUEST',
             'subtitle'     => 'Fill out the details below and we will get back to you promptly with tailored advice and transparent pricing.',
-            'image'        => 'https://aqua-swallow-710312.hostingersite.com/wp-content/uploads/2026/10/Installing-a-Security-Camera-Under-the-Eaves-1.png',
+            'image'        => '',
             'licence'      => 'QLD Lic #4911274',
             'brand'        => 'cctv',
         );
         $atts = shortcode_atts($defaults, $atts, 'cabms_cctv_quote_form');
+        // This form is specifically for the CCTV workspace; do not let a
+        // shortcode attribute or a visitor-submitted field change its route.
+        $atts['brand'] = 'cctv';
 
-        $nonce = wp_create_nonce('cabms_lead_form_action');
+        $nonce = wp_create_nonce('cabms_lead_form_action_cctv');
         $ajax_url = admin_url('admin-ajax.php');
 
         ob_start();
@@ -408,10 +420,11 @@ class CABMS_Form_Hooks {
                         </div>
 
                         <div class="cabms-form-group">
-                            <label>Property Type</label>
+                            <label>Property Type <span class="required">*</span></label>
+                            <p class="description">Select a property type</p>
                             <div class="cabms-pill-selector">
                                 <label class="cabms-pill-item">
-                                    <input type="radio" name="service_requested" value="Residential Home" checked />
+                                    <input type="radio" name="service_requested" value="Residential Home" required />
                                     <span class="cabms-pill-btn">Residential Home</span>
                                 </label>
                                 <label class="cabms-pill-item">
@@ -543,8 +556,18 @@ class CABMS_Form_Hooks {
      * AJAX handler for [cabms_contact_form]
      */
     public static function ajax_handle_shortcode_submit() {
-        // Nonce check
-        if (!isset($_POST['cabms_lead_nonce']) || !wp_verify_nonce($_POST['cabms_lead_nonce'], 'cabms_lead_form_action')) {
+        $options = get_option('cabms_lead_relay_settings', array());
+        $configured_workspace = CABMS_Lead_Dispatcher::get_configured_workspace_id($options);
+        $requested_workspace = isset($_POST['brand']) && is_string($_POST['brand'])
+            ? sanitize_text_field(wp_unslash($_POST['brand']))
+            : '';
+        $nonce = isset($_POST['cabms_lead_nonce']) && is_string($_POST['cabms_lead_nonce'])
+            ? sanitize_text_field(wp_unslash($_POST['cabms_lead_nonce']))
+            : '';
+
+        // The hidden brand must match this site's server-side workspace and its nonce.
+        if ($requested_workspace !== $configured_workspace
+            || !self::verify_shortcode_workspace_nonce($requested_workspace, $nonce)) {
             wp_send_json_error('Security validation failed. Please refresh the page and try again.', 403);
         }
 
@@ -562,12 +585,12 @@ class CABMS_Form_Hooks {
         }
 
         $lead = array(
-            'workspace_id'      => sanitize_text_field(wp_unslash($_POST['brand'] ?? 'solarcell')),
+            'workspace_id'      => $requested_workspace,
             'customer_name'     => $customer_name,
             'email'             => $email,
             'phone'             => $phone,
             'address'           => sanitize_text_field(wp_unslash($_POST['address'] ?? '')),
-            'service_requested' => sanitize_text_field(wp_unslash($_POST['service_requested'] ?? 'Quote Request')),
+            'service_requested' => sanitize_text_field(wp_unslash($_POST['service_requested'] ?? '')),
             'notes'             => sanitize_textarea_field(wp_unslash($_POST['notes'] ?? '')),
         );
 
@@ -575,7 +598,8 @@ class CABMS_Form_Hooks {
             $lead,
             'shortcode',
             'CABMS Standard Contact Shortcode',
-            wp_get_referer()
+            wp_get_referer(),
+            trim((string) $lead['service_requested']) === '' ? 'Manual review required: the visitor left the service selection blank.' : ''
         );
 
         if (!empty($result['success']) || !empty($result['submission_id'])) {

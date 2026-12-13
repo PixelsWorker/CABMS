@@ -84,37 +84,160 @@ class CABMS_REST_API {
      * Webhook request handler
      */
     public static function handle_google_form_webhook($request) {
-        $params = $request->get_json_params();
-        if (empty($params)) {
-            $params = $request->get_params();
+        try {
+            $params = $request->get_json_params();
+            if (!is_array($params) || !$params) $params = $request->get_params();
+            if (!is_array($params)) return self::validation_error('The request payload must be an object.');
+
+            $raw_fields = array(
+                'customer_name' => $params['customer_name'] ?? $params['name'] ?? '',
+                'email' => $params['email'] ?? '',
+                'phone' => $params['phone'] ?? $params['tel'] ?? '',
+                'service_requested' => $params['service_requested'] ?? '',
+                'site_address' => $params['site_address'] ?? $params['address'] ?? '',
+                'notes' => $params['notes'] ?? '',
+            );
+            foreach ($raw_fields as $field => $value) {
+                if (!is_scalar($value)) return self::validation_error('The request contains a malformed field.');
+                $raw_fields[$field] = (string) $value;
+                if (strlen($raw_fields[$field]) > 8192) return self::validation_error('The request contains a field that exceeds the accepted size.');
+            }
+
+            $lead_data = array(
+                'customer_name' => sanitize_text_field($raw_fields['customer_name']),
+                'email' => sanitize_email($raw_fields['email']),
+                'phone' => sanitize_text_field($raw_fields['phone']),
+                'site_address' => sanitize_textarea_field($raw_fields['site_address']),
+                'service_requested' => sanitize_text_field($raw_fields['service_requested']),
+                'notes' => sanitize_textarea_field($raw_fields['notes']),
+            );
+
+            if (!self::worker_fields_within_contract($lead_data)) {
+                return self::validation_error('The request contains a field outside the accepted CABMS limits.');
+            }
+
+            $email_usable = is_email($lead_data['email']);
+            $phone_usable = self::worker_string_length($lead_data['phone']) >= 4;
+            if (!$email_usable && !$phone_usable) {
+                return self::validation_error('Provide at least one valid email address or phone number.');
+            }
+
+            $manual_review_issues = array();
+            if (trim($lead_data['customer_name']) === '') $manual_review_issues[] = 'customer name is blank';
+            if (!$email_usable) $manual_review_issues[] = 'email is invalid or blank';
+            if (!$phone_usable) $manual_review_issues[] = 'phone is incomplete';
+            if (trim($lead_data['service_requested']) === '') $manual_review_issues[] = 'service selection is blank';
+            $manual_review_reason = $manual_review_issues
+                ? 'Manual review required: Worker intake validation failed for ' . implode(', ', $manual_review_issues) . '.'
+                : '';
+
+            $header_key = $request->get_header('idempotency-key');
+            $body_key = $params['idempotency_key'] ?? '';
+            if (!is_scalar($header_key)) $header_key = '';
+            if (!is_scalar($body_key)) return self::validation_error('The idempotency key is malformed.');
+            $idempotency_key = sanitize_text_field((string) ($header_key !== '' ? $header_key : $body_key));
+            $lead_data['idempotency_key'] = $idempotency_key;
+
+            $source_name = $params['source_form_name'] ?? 'Google Form Submission';
+            $source_url = $params['source_page_url'] ?? '';
+            if (!is_scalar($source_name) || !is_scalar($source_url)) {
+                return self::validation_error('The request metadata is malformed.');
+            }
+
+            $result = CABMS_Lead_Dispatcher::process_lead(
+                $lead_data,
+                'google_forms',
+                sanitize_text_field((string) $source_name),
+                esc_url_raw((string) $source_url),
+                $manual_review_reason
+            );
+
+            if (!is_array($result)) {
+                error_log('[CABMS Lead Relay] Google Forms webhook processing returned no durable result.');
+                return self::operational_error();
+            }
+
+            if (!empty($result['success'])) {
+                $has_receipt = !empty($result['local_saved'])
+                    || (isset($result['submission_id']) && is_numeric($result['submission_id']) && (int) $result['submission_id'] > 0);
+                if (!$has_receipt) {
+                    error_log('[CABMS Lead Relay] Google Forms webhook processing returned no durable receipt.');
+                    return self::operational_error();
+                }
+                return new WP_REST_Response($result, 200);
+            }
+
+            $status = isset($result['http_status']) ? (int) $result['http_status'] : 0;
+            $retryable = !empty($result['retryable']);
+            $has_existing_row = isset($result['submission_id'])
+                && is_numeric($result['submission_id']) && (int) $result['submission_id'] > 0;
+            if (!$retryable && $status === 422) {
+                return new WP_REST_Response(array(
+                    'success' => false,
+                    'local_saved' => !empty($result['local_saved']),
+                    'delivery_status' => !empty($result['local_saved']) ? 'pending' : 'rejected',
+                    'error' => 'The enquiry could not be accepted because its data did not pass validation.',
+                ), 422);
+            }
+
+            $local_idempotency_conflict = $status === 0 && $has_existing_row
+                && !empty($result['idempotency_key']);
+            if (!$retryable && ($status === 409 || $local_idempotency_conflict)) {
+                return new WP_REST_Response(array(
+                    'success' => false,
+                    'local_saved' => $has_existing_row || !empty($result['local_saved']),
+                    'delivery_status' => 'rejected',
+                    'error' => 'This idempotency key is already associated with a different enquiry.',
+                ), 409);
+            }
+
+            error_log('[CABMS Lead Relay] Google Forms webhook processing failed before confirmed acceptance.');
+            return self::operational_error();
+        } catch (Throwable $error) {
+            error_log('[CABMS Lead Relay] Google Forms webhook processing failed unexpectedly.');
+            return self::operational_error();
         }
+    }
 
-        $idempotency_key = $request->get_header('idempotency-key') ?: ($params['idempotency_key'] ?? '');
+    private static function validation_error($message) {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'local_saved' => false,
+            'delivery_status' => 'rejected',
+            'error' => $message,
+        ), 422);
+    }
 
-        $lead_data = array(
-            'customer_name'     => sanitize_text_field($params['customer_name'] ?? $params['name'] ?? 'Google Form Lead'),
-            'email'             => sanitize_email($params['email'] ?? ''),
-            'phone'             => sanitize_text_field($params['phone'] ?? $params['tel'] ?? ''),
-            'address'           => sanitize_textarea_field($params['address'] ?? ''),
-            'service_requested' => sanitize_text_field($params['service_requested'] ?? 'Google Form Inquiry'),
-            'notes'             => sanitize_textarea_field($params['notes'] ?? ''),
-            'idempotency_key'   => sanitize_text_field($idempotency_key),
+    private static function operational_error() {
+        return new WP_REST_Response(array(
+            'success' => false,
+            'local_saved' => false,
+            'delivery_status' => 'unconfirmed',
+            'error' => 'The submission could not be confirmed as saved. Retry using the original idempotency key.',
+        ), 503);
+    }
+
+    private static function worker_fields_within_contract($data) {
+        $limits = array(
+            'customer_name' => 120,
+            'email' => 254,
+            'phone' => 40,
+            'service_requested' => 500,
+            'site_address' => 500,
+            'notes' => 2000,
         );
-
-        $source_form_name = sanitize_text_field($params['source_form_name'] ?? 'Google Form Submission');
-        $source_page_url  = esc_url_raw($params['source_page_url'] ?? '');
-
-        $result = CABMS_Lead_Dispatcher::process_lead(
-            $lead_data,
-            'google_forms',
-            $source_form_name,
-            $source_page_url
-        );
-
-        if (!empty($result['success'])) {
-            return new WP_REST_Response($result, 200);
-        } else {
-            return new WP_REST_Response($result, 500);
+        foreach ($limits as $field => $limit) {
+            if (self::worker_string_length($data[$field]) > $limit) return false;
         }
+        preg_match_all('~https?://\S+~i', $data['notes'], $urls);
+        return count($urls[0]) <= 3;
+    }
+
+    private static function worker_string_length($value) {
+        if (!is_string($value)) return PHP_INT_MAX;
+        $code_points = preg_match_all('/./us', $value);
+        $supplementary = preg_match_all('/[\x{10000}-\x{10FFFF}]/u', $value);
+        if ($code_points === false || $supplementary === false) return PHP_INT_MAX;
+        return $code_points + $supplementary;
     }
 }

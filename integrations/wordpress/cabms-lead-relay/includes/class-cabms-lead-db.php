@@ -11,6 +11,8 @@ if (!defined('ABSPATH')) {
 }
 
 class CABMS_Lead_DB {
+    const SCHEMA_VERSION = '4';
+    const REVIEW_CORRECTION_STALE_AFTER_SECONDS = 600;
 
     /**
      * Get table name with WordPress prefix
@@ -18,6 +20,11 @@ class CABMS_Lead_DB {
     public static function get_table_name() {
         global $wpdb;
         return $wpdb->prefix . 'cabms_lead_submissions';
+    }
+
+    public static function get_correction_table_name() {
+        global $wpdb;
+        return $wpdb->prefix . 'cabms_lead_corrections';
     }
 
     /**
@@ -30,13 +37,13 @@ class CABMS_Lead_DB {
 
         $sql = "CREATE TABLE $table_name (
             id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-            workspace_id varchar(64) NOT NULL DEFAULT 'solarcell',
+            workspace_id varchar(64) NOT NULL DEFAULT '',
             idempotency_key varchar(128) NOT NULL,
-            customer_name varchar(255) NOT NULL,
-            email varchar(255) NOT NULL DEFAULT '',
-            phone varchar(64) NOT NULL DEFAULT '',
+            customer_name text NOT NULL,
+            email text NOT NULL,
+            phone text NOT NULL,
             address text,
-            service_requested varchar(255) NOT NULL DEFAULT '',
+            service_requested text NOT NULL,
             notes text,
             source_type varchar(64) NOT NULL DEFAULT 'unknown',
             source_form_name varchar(255) NOT NULL DEFAULT '',
@@ -47,6 +54,8 @@ class CABMS_Lead_DB {
             cabms_enquiry_id varchar(128) DEFAULT NULL,
             response_body text DEFAULT NULL,
             retry_count tinyint(3) unsigned NOT NULL DEFAULT 0,
+            retry_after datetime DEFAULT NULL,
+            dispatch_claim_token varchar(64) DEFAULT NULL,
             last_error text DEFAULT NULL,
             created_at datetime NOT NULL,
             updated_at datetime NOT NULL,
@@ -59,23 +68,79 @@ class CABMS_Lead_DB {
 
         require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
         dbDelta($sql);
+
+        $corrections = self::get_correction_table_name();
+        $correction_sql = "CREATE TABLE $corrections (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            submission_id bigint(20) unsigned NOT NULL,
+            actor_user_id bigint(20) unsigned NOT NULL,
+            changed_fields text NOT NULL,
+            original_payload_sha256 char(64) NOT NULL,
+            corrected_payload_sha256 char(64) NOT NULL,
+            corrected_payload longtext NOT NULL,
+            created_at datetime NOT NULL,
+            PRIMARY KEY (id),
+            KEY idx_submission_id (submission_id),
+            KEY idx_created_at (created_at)
+        ) $charset_collate;";
+        dbDelta($correction_sql);
+    }
+
+    /**
+     * Apply a versioned schema upgrade before queue dispatch queries run.
+     * Existing installations have no version option and are upgraded once.
+     */
+    public static function ensure_schema() {
+        $installed_version = get_option('cabms_lead_relay_schema_version', '0');
+        if (version_compare((string) $installed_version, self::SCHEMA_VERSION, '>=')) {
+            return true;
+        }
+
+        self::create_table();
+        global $wpdb;
+        $table_name = self::get_table_name();
+        $column = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM $table_name LIKE %s", 'dispatch_claim_token'));
+        if (!is_string($column) || $column !== 'dispatch_claim_token') {
+            error_log('[CABMS Lead Relay] Queue schema upgrade did not complete; dispatch remains unavailable.');
+            return false;
+        }
+        foreach (array('customer_name', 'email', 'phone', 'service_requested') as $field) {
+            $column = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM $table_name LIKE %s", $field));
+            $field_type = is_object($column) && isset($column->Type) ? $column->Type : null;
+            if (!is_string($field_type) || strtolower($field_type) !== 'text') {
+                error_log('[CABMS Lead Relay] Bounded enquiry field schema upgrade did not complete; dispatch remains unavailable.');
+                return false;
+            }
+        }
+
+        $correction_table = self::get_correction_table_name();
+        $exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $correction_table));
+        if (!is_string($exists) || $exists !== $correction_table) {
+            error_log('[CABMS Lead Relay] Correction audit schema upgrade did not complete; manual review dispatch remains unavailable.');
+            return false;
+        }
+
+        update_option('cabms_lead_relay_schema_version', self::SCHEMA_VERSION, false);
+        return true;
     }
 
     /**
      * Insert a new submission in 'pending' status
      *
-     * @param array $lead_data Normalized lead data
-     * @param string $idempotency_key Deterministic unique key
+     * @param array $lead_data Normalized lead data for local display columns
+     * @param string $idempotency_key Unique key stored with the queued request
+     * @param string $worker_payload_json Exact serialized Worker request body
      * @return int|false Inserted ID or false if failed
      */
-    public static function insert_submission($lead_data, $idempotency_key) {
+    public static function insert_submission($lead_data, $idempotency_key, $worker_payload_json, $initial_status = 'pending', $last_error = '') {
         global $wpdb;
         $table_name = self::get_table_name();
 
-        // Check for duplicate idempotency key
-        $existing = self::get_by_idempotency_key($idempotency_key);
-        if ($existing) {
-            return $existing->id;
+        // A unique-key race is a queue failure for this caller. Never return an
+        // existing row as if this request had created a durable delivery record.
+        if (!is_string($worker_payload_json) || $worker_payload_json === ''
+            || !in_array($initial_status, array('pending', 'review_required'), true)) {
+            return false;
         }
 
         $now = current_time('mysql', 1); // UTC
@@ -83,24 +148,25 @@ class CABMS_Lead_DB {
         $inserted = $wpdb->insert(
             $table_name,
             array(
-                'workspace_id'      => sanitize_text_field($lead_data['workspace_id'] ?? 'solarcell'),
+                'workspace_id'      => sanitize_text_field($lead_data['workspace_id'] ?? ''),
                 'idempotency_key'   => sanitize_text_field($idempotency_key),
                 'customer_name'     => sanitize_text_field($lead_data['customer_name'] ?? 'Website Customer'),
                 'email'             => sanitize_email($lead_data['email'] ?? ''),
                 'phone'             => sanitize_text_field($lead_data['phone'] ?? ''),
-                'address'           => sanitize_textarea_field($lead_data['address'] ?? ''),
+                'address'           => sanitize_textarea_field($lead_data['site_address'] ?? $lead_data['address'] ?? ''),
                 'service_requested' => sanitize_text_field($lead_data['service_requested'] ?? ''),
                 'notes'             => sanitize_textarea_field($lead_data['notes'] ?? ''),
                 'source_type'       => sanitize_text_field($lead_data['source_type'] ?? 'unknown'),
                 'source_form_name'  => sanitize_text_field($lead_data['source_form_name'] ?? ''),
                 'source_page_url'   => esc_url_raw($lead_data['source_page_url'] ?? ''),
-                'raw_payload'       => wp_json_encode($lead_data),
-                'sync_status'       => 'pending',
+                'raw_payload'       => $worker_payload_json,
+                'sync_status'       => $initial_status,
                 'retry_count'       => 0,
+                'last_error'        => $last_error !== '' ? sanitize_textarea_field($last_error) : null,
                 'created_at'        => $now,
                 'updated_at'        => $now,
             ),
-            array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s')
+            array('%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s')
         );
 
         return $inserted ? $wpdb->insert_id : false;
@@ -109,9 +175,12 @@ class CABMS_Lead_DB {
     /**
      * Mark submission as successfully synced
      */
-    public static function mark_synced($id, $http_status, $cabms_enquiry_id, $response_body = '') {
+    public static function mark_synced($id, $http_status, $cabms_enquiry_id, $response_body = '', $claim_token = '') {
         global $wpdb;
         $table_name = self::get_table_name();
+        if (!is_string($cabms_enquiry_id) || trim($cabms_enquiry_id) === '' || !is_string($claim_token) || $claim_token === '') {
+            return false;
+        }
 
         return $wpdb->update(
             $table_name,
@@ -121,38 +190,256 @@ class CABMS_Lead_DB {
                 'cabms_enquiry_id' => sanitize_text_field($cabms_enquiry_id),
                 'response_body'    => is_string($response_body) ? $response_body : wp_json_encode($response_body),
                 'last_error'       => null,
+                'dispatch_claim_token' => null,
                 'updated_at'       => current_time('mysql', 1),
             ),
-            array('id' => intval($id)),
-            array('%s', '%d', '%s', '%s', '%s', '%s'),
-            array('%d')
+            array('id' => intval($id), 'sync_status' => 'dispatching', 'dispatch_claim_token' => $claim_token),
+            array('%s', '%d', '%s', '%s', '%s', '%s', '%s'),
+            array('%d', '%s', '%s')
         );
     }
 
     /**
      * Mark submission as failed
      */
-    public static function mark_failed($id, $http_status, $error_message, $response_body = '') {
+    public static function mark_failed($id, $http_status, $error_message, $response_body = '', $retryable = false, $claim_token = '') {
         global $wpdb;
         $table_name = self::get_table_name();
+        $row = self::get_by_id($id);
+        if (!$row || $row->sync_status !== 'dispatching' || !is_string($claim_token) || $claim_token === '' || !hash_equals((string) ($row->dispatch_claim_token ?? ''), $claim_token)) {
+            return false;
+        }
 
-        return $wpdb->query(
+        // Claim ownership guarantees one completion writer. Backoff is 60, 120,
+        // 240, 480 seconds, then capped at one hour; attempts stop at five.
+        $next_attempt = (int) $row->retry_count + 1;
+        $can_retry = $retryable && $next_attempt < 5;
+        $delay_seconds = min(3600, 60 * (2 ** max(0, $next_attempt - 1)));
+        $retry_after = $can_retry ? gmdate('Y-m-d H:i:s', time() + $delay_seconds) : null;
+
+        return $wpdb->update(
+            $table_name,
+            array(
+                'sync_status'   => $can_retry ? 'retryable' : 'failed',
+                'http_status'   => intval($http_status),
+                'last_error'    => sanitize_textarea_field($error_message),
+                'response_body' => is_string($response_body) ? $response_body : wp_json_encode($response_body),
+                'retry_count'   => $next_attempt,
+                'retry_after'   => $retry_after,
+                'dispatch_claim_token' => null,
+                'updated_at'    => current_time('mysql', 1),
+            ),
+            array('id' => intval($id), 'sync_status' => 'dispatching', 'dispatch_claim_token' => $claim_token),
+            array('%s', '%d', '%s', '%s', '%d', '%s', '%s', '%s'),
+            array('%d', '%s', '%s')
+        );
+    }
+
+    /**
+     * Atomically assign one process ownership of a delivery. The conditional
+     * UPDATE is the lock; no transaction remains open during the network call.
+     */
+    public static function claim_submission($id) {
+        if (!self::ensure_schema()) {
+            return false;
+        }
+        global $wpdb;
+        $table_name = self::get_table_name();
+        $claim_token = str_replace('-', '', wp_generate_uuid4());
+        $changed = $wpdb->query(
             $wpdb->prepare(
-                "UPDATE $table_name 
-                 SET sync_status = 'failed',
-                     http_status = %d,
-                     last_error = %s,
-                     response_body = %s,
-                     retry_count = retry_count + 1,
-                     updated_at = %s
-                 WHERE id = %d",
-                intval($http_status),
-                sanitize_textarea_field($error_message),
-                is_string($response_body) ? $response_body : wp_json_encode($response_body),
-                current_time('mysql', 1),
+                "UPDATE $table_name
+                 SET sync_status = 'dispatching', dispatch_claim_token = %s, updated_at = UTC_TIMESTAMP()
+                 WHERE id = %d AND (
+                    (sync_status = 'pending' AND retry_count = 0)
+                    OR (sync_status = 'configuration_blocked')
+                    OR (sync_status = 'retryable' AND retry_count < 5 AND retry_after IS NOT NULL AND retry_after <= UTC_TIMESTAMP())
+                    OR (sync_status = 'dispatching' AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 MINUTE))
+                 )",
+                $claim_token,
                 intval($id)
             )
         );
+        return $changed === 1 ? $claim_token : false;
+    }
+
+    /** Mark a durable enquiry as blocked pending site-configuration correction. */
+    public static function mark_configuration_blocked($id, $message) {
+        global $wpdb;
+        $table_name = self::get_table_name();
+        return $wpdb->update(
+            $table_name,
+            array(
+                'sync_status' => 'configuration_blocked',
+                'last_error' => sanitize_textarea_field($message),
+                'updated_at' => current_time('mysql', 1),
+            ),
+            array('id' => intval($id), 'sync_status' => 'pending'),
+            array('%s', '%s', '%s'),
+            array('%d', '%s')
+        );
+    }
+
+    /** Latest immutable correction snapshot is reused for the initial request and every retry. */
+    public static function get_latest_correction($submission_id) {
+        if (!self::ensure_schema()) return null;
+        global $wpdb;
+        $table = self::get_correction_table_name();
+        return $wpdb->get_row($wpdb->prepare(
+            "SELECT * FROM $table WHERE submission_id = %d ORDER BY id DESC LIMIT 1",
+            intval($submission_id)
+        ));
+    }
+
+    /** Return append-only correction metadata in creation order; payloads stay server-side. */
+    public static function get_corrections($submission_id) {
+        if (!self::ensure_schema()) return array();
+        global $wpdb;
+        $table = self::get_correction_table_name();
+        return $wpdb->get_results($wpdb->prepare(
+            "SELECT id, submission_id, actor_user_id, changed_fields, original_payload_sha256, corrected_payload_sha256, created_at FROM $table WHERE submission_id = %d ORDER BY id ASC",
+            intval($submission_id)
+        ));
+    }
+
+    /**
+     * Append the correction event before moving the untouched original row to
+     * pending. This method never updates or deletes an audit event.
+     */
+    public static function append_review_correction($submission_id, $actor_user_id, $changed_fields_json, $original_hash, $corrected_payload_json, $corrected_hash, $workspace_id) {
+        if (!self::ensure_schema()
+            || !is_string($changed_fields_json) || $changed_fields_json === ''
+            || !is_string($original_hash) || !preg_match('/^[a-f0-9]{64}$/', $original_hash)
+            || !is_string($corrected_payload_json) || $corrected_payload_json === ''
+            || !is_string($corrected_hash) || !preg_match('/^[a-f0-9]{64}$/', $corrected_hash)
+            || !in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)) {
+            return false;
+        }
+        $row = self::get_by_id($submission_id);
+        if (!$row || $row->sync_status !== 'review_required' || (int) $row->retry_count !== 0
+            || !empty($row->http_status) || !empty($row->cabms_enquiry_id) || !empty($row->dispatch_claim_token)
+            || !hash_equals(hash('sha256', (string) $row->raw_payload), $original_hash)) {
+            return false;
+        }
+        $original_payload = json_decode((string) $row->raw_payload, true);
+        $corrected_payload = json_decode($corrected_payload_json, true);
+        $saved_workspace = (string) $row->workspace_id;
+        if (!is_array($original_payload) || !is_array($corrected_payload)
+            || ($corrected_payload['workspace_id'] ?? '') !== $workspace_id
+            || ($saved_workspace !== '' && ($saved_workspace !== $workspace_id || ($original_payload['workspace_id'] ?? '') !== $workspace_id))
+            || ($saved_workspace === '' && ($original_payload['workspace_id'] ?? '') !== '')) {
+            return false;
+        }
+
+        global $wpdb;
+        $table = self::get_table_name();
+        $reserved = $wpdb->update($table, array(
+            'sync_status' => 'correction_in_progress',
+            'updated_at' => current_time('mysql', 1),
+        ), array(
+            'id' => (int) $submission_id,
+            'sync_status' => 'review_required',
+            'retry_count' => 0,
+            'workspace_id' => $saved_workspace,
+            'http_status' => null,
+            'cabms_enquiry_id' => null,
+            'dispatch_claim_token' => null,
+            'raw_payload' => (string) $row->raw_payload,
+        ), array('%s', '%s'), array('%d', '%s', '%d', '%d', '%s', '%s', '%s'));
+        if ($reserved !== 1) {
+            return false;
+        }
+
+        $audit_table = self::get_correction_table_name();
+        $inserted = $wpdb->insert($audit_table, array(
+            'submission_id' => (int) $submission_id,
+            'actor_user_id' => (int) $actor_user_id,
+            'changed_fields' => $changed_fields_json,
+            'original_payload_sha256' => $original_hash,
+            'corrected_payload_sha256' => $corrected_hash,
+            'corrected_payload' => $corrected_payload_json,
+            'created_at' => current_time('mysql', 1),
+        ), array('%d', '%d', '%s', '%s', '%s', '%s', '%s'));
+        if (!$inserted) {
+            $wpdb->update($table, array('sync_status' => 'review_required', 'updated_at' => current_time('mysql', 1)),
+                array('id' => (int) $submission_id, 'sync_status' => 'correction_in_progress'), array('%s', '%s'), array('%d', '%s'));
+            return false;
+        }
+
+        $activated = $wpdb->update($table, array(
+            'workspace_id' => $workspace_id,
+            'sync_status' => 'pending',
+            'last_error' => 'Authorized staff corrected this enquiry before its first dispatch.'
+                . (!empty($row->last_error) ? ' Original review: ' . sanitize_textarea_field((string) $row->last_error) : ''),
+            'updated_at' => current_time('mysql', 1),
+        ), array(
+            'id' => (int) $submission_id,
+            'sync_status' => 'correction_in_progress',
+            'workspace_id' => $saved_workspace,
+            'raw_payload' => (string) $row->raw_payload,
+        ), array('%s', '%s', '%s', '%s'), array('%d', '%s', '%s', '%s'));
+        if ($activated !== 1) {
+            $wpdb->update($table, array('sync_status' => 'review_required', 'updated_at' => current_time('mysql', 1)),
+                array('id' => (int) $submission_id, 'sync_status' => 'correction_in_progress'), array('%s', '%s'), array('%d', '%s'));
+            return false;
+        }
+        return $activated === 1 ? (int) $wpdb->insert_id : false;
+    }
+
+    /** Explicitly release an interrupted correction reservation after a ten-minute safety window. */
+    public static function recover_stale_review_correction($submission_id) {
+        if (!self::ensure_schema()) return false;
+        global $wpdb;
+        $table = self::get_table_name();
+        $changed = $wpdb->query($wpdb->prepare(
+            "UPDATE $table
+             SET sync_status = 'review_required',
+                 last_error = 'A prior correction save was interrupted. Inspect the correction audit and original submission before resubmitting.',
+                 updated_at = UTC_TIMESTAMP()
+             WHERE id = %d AND sync_status = 'correction_in_progress' AND retry_count = 0
+               AND http_status IS NULL AND cabms_enquiry_id IS NULL AND dispatch_claim_token IS NULL
+               AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL %d SECOND)",
+            intval($submission_id),
+            self::REVIEW_CORRECTION_STALE_AFTER_SECONDS
+        ));
+        return $changed === 1;
+    }
+
+    /** UI eligibility check; the update method repeats every guard in SQL. */
+    public static function is_stale_review_correction($row) {
+        if (!is_object($row) || ($row->sync_status ?? '') !== 'correction_in_progress'
+            || (int) ($row->retry_count ?? -1) !== 0 || !empty($row->http_status)
+            || !empty($row->cabms_enquiry_id) || !empty($row->dispatch_claim_token)
+            || !isset($row->updated_at) || !is_string($row->updated_at)) {
+            return false;
+        }
+        $updated_at = strtotime($row->updated_at . ' UTC');
+        return $updated_at !== false && $updated_at <= time() - self::REVIEW_CORRECTION_STALE_AFTER_SECONDS;
+    }
+
+    /** Bind a workspace-less blocked enquiry only after an administrator's explicit action. */
+    public static function assign_blocked_submission_workspace($id, $workspace_id) {
+        global $wpdb;
+        if (!in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)) {
+            return false;
+        }
+        $row = self::get_by_id($id);
+        if (!$row || $row->sync_status !== 'configuration_blocked' || (string) $row->workspace_id !== '') {
+            return false;
+        }
+        $payload = json_decode((string) $row->raw_payload, true);
+        if (!is_array($payload) || (string) ($payload['workspace_id'] ?? '') !== '') {
+            return false;
+        }
+        $payload['workspace_id'] = $workspace_id;
+        $updated = $wpdb->update(
+            self::get_table_name(),
+            array('workspace_id' => $workspace_id, 'raw_payload' => wp_json_encode($payload), 'last_error' => 'Workspace assigned by an administrator; verify the enquiry before retrying.', 'updated_at' => current_time('mysql', 1)),
+            array('id' => intval($id), 'sync_status' => 'configuration_blocked', 'workspace_id' => ''),
+            array('%s', '%s', '%s', '%s'),
+            array('%d', '%s', '%s')
+        );
+        return $updated === 1;
     }
 
     /**
@@ -181,9 +468,11 @@ class CABMS_Lead_DB {
         $table_name = self::get_table_name();
         return $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT * FROM $table_name 
-                 WHERE sync_status IN ('pending', 'failed') AND retry_count < 5
-                 ORDER BY created_at ASC 
+                "SELECT * FROM $table_name
+                 WHERE (sync_status = 'pending' AND retry_count = 0)
+                    OR (sync_status = 'retryable' AND retry_count < 5 AND retry_after IS NOT NULL AND retry_after <= UTC_TIMESTAMP())
+                    OR (sync_status = 'dispatching' AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 MINUTE))
+                 ORDER BY created_at ASC
                  LIMIT %d",
                 intval($limit)
             )

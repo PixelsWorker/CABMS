@@ -16,6 +16,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_DIR="$(cd "${SCRIPT_DIR}/../cabms-lead-relay" && pwd)"
 OUTPUT="${1:-${SCRIPT_DIR}/../cabms-lead-relay.zip}"
+PLUGIN_NAME="cabms-lead-relay"
 
 echo "=== CABMS Connect v2.0.0 Plugin Packaging ==="
 echo "Plugin source: ${PLUGIN_DIR}"
@@ -33,12 +34,17 @@ if [ ! -f "${PLUGIN_DIR}/cabms-lead-relay.php" ]; then
     exit 1
 fi
 
-# Remove existing output if present
-rm -f "${OUTPUT}"
+# Do not replace an earlier delivery artifact without an explicit new path.
+if [ -e "${OUTPUT}" ]; then
+    echo "ERROR: Output already exists; choose a fresh output path: ${OUTPUT}" >&2
+    exit 1
+fi
+mkdir -p "$(dirname "${OUTPUT}")"
+OUTPUT="$(cd "$(dirname "${OUTPUT}")" && pwd)/$(basename "${OUTPUT}")"
 
-# Create ZIP, excluding sensitive/development files
-cd "${PLUGIN_DIR}"
-zip -r "${OUTPUT}" . \
+# Create a WordPress-installable ZIP with one top-level plugin directory.
+cd "$(dirname "${PLUGIN_DIR}")"
+zip -r "${OUTPUT}" "${PLUGIN_NAME}" \
     -x '*/\.*' \
     -x '*__pycache__*' \
     -x '*node_modules*' \
@@ -47,11 +53,11 @@ zip -r "${OUTPUT}" . \
     -x '*.env' \
     -x '*.env.*' \
     -x 'wp-config*' \
-    -x 'tests/*' \
-    -x 'docker/*' \
-    -x 'scripts/*' \
-    -x 'docs/*' \
-    -x 'config.example.php' 2>&1 | tail -20
+    -x "${PLUGIN_NAME}/tests/*" \
+    -x "${PLUGIN_NAME}/docker/*" \
+    -x "${PLUGIN_NAME}/scripts/*" \
+    -x "${PLUGIN_NAME}/docs/*" \
+    -x "${PLUGIN_NAME}/config.example.php" 2>&1 | tail -20
 
 echo ""
 echo "=== Package Complete ==="

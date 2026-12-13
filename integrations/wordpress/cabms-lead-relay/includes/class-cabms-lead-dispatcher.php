@@ -18,6 +18,98 @@ class CABMS_Lead_Dispatcher {
      */
     private const MAX_PAYLOAD_BYTES = 64 * 1024;
 
+    public static function get_configured_workspace_id($options = null) {
+        if (!is_array($options)) {
+            $options = get_option('cabms_lead_relay_settings', array());
+        }
+
+        $allowed_workspaces = array('solarcell', 'smart_home', 'cctv');
+        $workspace_id = isset($options['workspace_id']) && is_string($options['workspace_id'])
+            ? sanitize_text_field($options['workspace_id'])
+            : '';
+
+        return in_array($workspace_id, $allowed_workspaces, true) ? $workspace_id : '';
+    }
+
+    public static function get_workspace_intake_token($options, $workspace_id) {
+        if (!is_array($options)
+            || !in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)
+            || $workspace_id !== self::get_configured_workspace_id($options)) {
+            return '';
+        }
+
+        $token = isset($options['intake_token']) && is_string($options['intake_token'])
+            ? trim($options['intake_token'])
+            : '';
+        $token_workspace = isset($options['intake_token_workspace_id']) && is_string($options['intake_token_workspace_id'])
+            ? $options['intake_token_workspace_id']
+            : '';
+
+        if ($token !== '' && $token_workspace === $workspace_id) {
+            return $token;
+        }
+
+        // Compatibility for existing installations until the settings are next saved.
+        if ($token === '' && $token_workspace === '') {
+            $legacy_key = 'intake_token_' . $workspace_id;
+            return isset($options[$legacy_key]) && is_string($options[$legacy_key])
+                ? trim($options[$legacy_key])
+                : '';
+        }
+
+        return '';
+    }
+
+    public static function get_configured_api_url($options = null) {
+        if (!is_array($options)) {
+            $options = get_option('cabms_lead_relay_settings', array());
+        }
+
+        $url = isset($options['base_api_url']) && is_string($options['base_api_url'])
+            ? trim($options['base_api_url'])
+            : '';
+
+        return self::is_allowed_api_url($url) ? rtrim($url, '/') : '';
+    }
+
+    /**
+     * Accept only the documented CABMS intake endpoint. Operators can add a
+     * separately reviewed HTTPS host for a private development environment
+     * with the cabms_lead_relay_allowed_api_hosts filter.
+     */
+    public static function is_allowed_api_url($url) {
+        if (!is_string($url) || $url === '' || preg_match('/[\x00-\x20\\\\]/', $url)) {
+            return false;
+        }
+
+        $parts = parse_url($url);
+        if (!is_array($parts)
+            || strtolower($parts['scheme'] ?? '') !== 'https'
+            || empty($parts['host'])
+            || isset($parts['user'])
+            || isset($parts['pass'])
+            || (isset($parts['port']) && (int) $parts['port'] !== 443)
+            || isset($parts['query'])
+            || isset($parts['fragment'])
+            || !in_array($parts['path'] ?? '', array('/api/v1/public/enquiries', '/api/v1/public/enquiries/'), true)) {
+            return false;
+        }
+
+        // No public destination is approved by default. Deployment must add the
+        // verified CABMS Worker host through this code-level allow-list.
+        $allowed_hosts = array();
+        if (function_exists('apply_filters')) {
+            $allowed_hosts = apply_filters('cabms_lead_relay_allowed_api_hosts', $allowed_hosts);
+        }
+        if (!is_array($allowed_hosts)) {
+            return false;
+        }
+
+        $host = strtolower($parts['host']);
+        $allowed_hosts = array_map('strtolower', array_filter($allowed_hosts, 'is_string'));
+        return in_array($host, $allowed_hosts, true);
+    }
+
     /**
      * Process an incoming lead from any form source
      *
@@ -27,38 +119,38 @@ class CABMS_Lead_Dispatcher {
      * @param string $page_url URL where form was submitted
      * @return array Result status array
      */
-    public static function process_lead($raw_data, $source_type = 'unknown', $form_name = '', $page_url = '') {
+    public static function process_lead($raw_data, $source_type = 'unknown', $form_name = '', $page_url = '', $manual_review_reason = '') {
         $options = get_option('cabms_lead_relay_settings', array());
 
-        $default_workspace = !empty($options['workspace_id']) ? $options['workspace_id'] : 'solarcell';
-        $allowed_workspaces = array('solarcell', 'cctv', 'smart_home');
-        if (!empty($raw_data['workspace_id']) && in_array($raw_data['workspace_id'], $allowed_workspaces, true)) {
-            $workspace_id = $raw_data['workspace_id'];
-        } else {
-            $workspace_id = $default_workspace;
-        }
-
-        // Per-workspace intake tokens (server-side only)
-        $intake_tokens = array(
-            'solarcell'    => !empty($options['intake_token_solarcell'])    ? $options['intake_token_solarcell']    : '',
-            'smart_home'   => !empty($options['intake_token_smart_home'])   ? $options['intake_token_smart_home']   : '',
-            'cctv'         => !empty($options['intake_token_cctv'])         ? $options['intake_token_cctv']         : '',
-        );
-        $intake_token = $intake_tokens[$workspace_id] ?? '';
-
-        $base_api_url   = !empty($options['base_api_url']) ? rtrim($options['base_api_url'], '/') : 'https://cabms.workers.dev/api/v1/public/enquiries';
+        $workspace_id = self::get_configured_workspace_id($options);
+        // Workspace routing and credentials come only from saved site settings.
+        $intake_token = self::get_workspace_intake_token($options, $workspace_id);
+        $base_api_url = self::get_configured_api_url($options);
         $enable_relay   = isset($options['enable_relay']) ? (bool) $options['enable_relay'] : true;
         $enable_email   = isset($options['enable_email_backup']) ? (bool) $options['enable_email_backup'] : true;
-        $admin_emails   = !empty($options['notification_emails']) ? $options['notification_emails'] : get_option('admin_email');
+        $admin_emails = isset($options['notification_emails']) && is_string($options['notification_emails'])
+            ? $options['notification_emails']
+            : '';
+        $configuration_error = '';
+        if ($workspace_id === '') {
+            $configuration_error = 'Choose one approved workspace for this website. The enquiry is saved locally and will not be sent to CABMS.';
+        } elseif (!$enable_relay) {
+            $configuration_error = 'Remote dispatch is disabled. The enquiry is saved locally only.';
+        } elseif ($intake_token === '') {
+            $configuration_error = 'The workspace-bound intake token is missing. The enquiry is saved locally and will not be sent to CABMS.';
+        } elseif ($base_api_url === '') {
+            $configuration_error = 'The Worker endpoint is missing or not on the approved host list. The enquiry is saved locally and will not be sent to CABMS.';
+        }
+        $manual_review_reason = is_string($manual_review_reason) ? sanitize_textarea_field($manual_review_reason) : '';
 
         // 1. Normalize fields into canonical snake_case schema (matches Worker contract)
         $lead = array(
             'workspace_id'      => $workspace_id,
-            'customer_name'     => sanitize_text_field($raw_data['customer_name'] ?? $raw_data['name'] ?? 'Website Customer'),
+            'customer_name'     => sanitize_text_field($raw_data['customer_name'] ?? $raw_data['name'] ?? ''),
             'email'             => sanitize_email($raw_data['email'] ?? ''),
             'phone'             => sanitize_text_field($raw_data['phone'] ?? $raw_data['tel'] ?? $raw_data['mobile'] ?? ''),
-            'site_address'      => sanitize_textarea_field($raw_data['address'] ?? $raw_data['suburb'] ?? ''),
-            'service_requested' => sanitize_text_field($raw_data['service_requested'] ?? $raw_data['service'] ?? 'General Inquiry'),
+            'site_address'      => sanitize_textarea_field($raw_data['site_address'] ?? $raw_data['address'] ?? $raw_data['suburb'] ?? ''),
+            'service_requested' => sanitize_text_field($raw_data['service_requested'] ?? $raw_data['service'] ?? ''),
             'notes'             => sanitize_textarea_field($raw_data['notes'] ?? $raw_data['message'] ?? ''),
             'source_type'       => sanitize_text_field($source_type),
             'source_form_name'  => sanitize_text_field($form_name),
@@ -66,20 +158,23 @@ class CABMS_Lead_Dispatcher {
             'submitted_at'      => gmdate('Y-m-d\TH:i:s\Z'),
         );
 
-        // 2. Generate deterministic Idempotency-Key (stable across retries)
-        // Hash: workspace, contact identity, form fields, notes hash, minute bucket
-        $hash_basis = implode('|', array(
-            $workspace_id,
-            $lead['email'],
-            $lead['phone'],
-            $lead['customer_name'],
-            $lead['source_type'],
-            $lead['source_form_name'],
-            $lead['service_requested'],
-            md5($lead['notes']),
-            gmdate('Y-m-d-H-i'),
-        ));
-        $idempotency_key = 'wp_' . $workspace_id . '_' . substr(hash('sha256', $hash_basis), 0, 32);
+        $missing_required_fields = array();
+        if ($lead['customer_name'] === '') {
+            $missing_required_fields[] = 'customer name';
+        }
+        if ($lead['service_requested'] === '') {
+            $missing_required_fields[] = 'service selection';
+        }
+        if ($missing_required_fields && $manual_review_reason === '') {
+            $manual_review_reason = 'Manual review required: ' . implode(' and ', $missing_required_fields) . ' is blank.';
+        }
+        $review_required = $manual_review_reason !== '';
+        if ($review_required && $configuration_error !== '') {
+            $manual_review_reason .= ' ' . $configuration_error;
+        }
+
+        // 2. Generate a per-submission key. Once inserted, it is reused unchanged.
+        $idempotency_key = 'wp_' . $workspace_id . '_' . str_replace('-', '', wp_generate_uuid4());
 
         // Allow explicit idempotency key if passed (e.g. from Google Forms relay)
         if (!empty($raw_data['idempotency_key'])) {
@@ -88,13 +183,29 @@ class CABMS_Lead_Dispatcher {
 
         // Validate idempotency key format (Worker regex: ^[A-Za-z0-9._:-]{1,128}$)
         if (!preg_match('/^[A-Za-z0-9._:-]{1,128}$/', $idempotency_key)) {
-            error_log('[CABMS Lead Relay] Invalid idempotency key format: ' . $idempotency_key);
-            $idempotency_key = 'wp_' . $workspace_id . '_' . substr(hash('sha256', $hash_basis . microtime(true)), 0, 32);
+            error_log('[CABMS Lead Relay] Invalid idempotency key format; generated a replacement key.');
+            $idempotency_key = 'wp_' . $workspace_id . '_' . str_replace('-', '', wp_generate_uuid4());
+        }
+
+        $worker_payload = self::build_worker_payload($lead, $workspace_id);
+        $worker_payload_json = wp_json_encode($worker_payload);
+        if (!is_string($worker_payload_json) || $worker_payload_json === '') {
+            return array('success' => false, 'submission_id' => null, 'error' => 'Unable to encode the CABMS request.', 'retryable' => false);
         }
 
         // 3. Deduplication: if idempotency key already exists locally, ignore duplicate
         $existing = CABMS_Lead_DB::get_by_idempotency_key($idempotency_key);
         if ($existing) {
+            $existing_payload = isset($existing->raw_payload) && is_string($existing->raw_payload) ? $existing->raw_payload : '';
+            if ($existing_payload !== $worker_payload_json) {
+                return array(
+                    'success' => false,
+                    'submission_id' => (int) $existing->id,
+                    'idempotency_key' => $idempotency_key,
+                    'error' => 'Idempotency key is already bound to a different enquiry payload; the existing enquiry was preserved.',
+                    'retryable' => false,
+                );
+            }
             return array(
                 'success'         => true,
                 'submission_id'   => (int) $existing->id,
@@ -104,27 +215,107 @@ class CABMS_Lead_Dispatcher {
         }
 
         // 4. Save to local WordPress database first (dual-write local logging)
-        $sub_id = CABMS_Lead_DB::insert_submission($lead, $idempotency_key);
+        $initial_status = $review_required ? 'review_required' : 'pending';
+        $sub_id = CABMS_Lead_DB::insert_submission(
+            $lead,
+            $idempotency_key,
+            $worker_payload_json,
+            $initial_status,
+            $review_required ? $manual_review_reason : ''
+        );
         if (!$sub_id) {
             error_log('[CABMS Lead Relay] Failed to save submission to local database.');
         }
 
-        // 5. Send standard WordPress email notification to business staff
-        if ($enable_email) {
+        // Send only to valid, explicitly configured recipients. Never fall back
+        // to the WordPress administrator address.
+        if ($enable_email && $admin_emails !== '') {
             self::send_staff_email($lead, $admin_emails);
         }
 
-        // 6. Forward to CABMS Worker API
-        if ($enable_relay && !empty($intake_token)) {
-            return self::dispatch_to_cabms($sub_id, $lead, $idempotency_key, $base_api_url, $intake_token, $workspace_id);
+        // A failed insert means there is no durable receipt to reconcile; do not POST.
+        if (!$sub_id) {
+            return array('success' => false, 'submission_id' => null, 'error' => 'Lead could not be saved to the local delivery queue.', 'retryable' => false);
         }
 
-        return array(
-            'success'         => true,
-            'submission_id'   => $sub_id,
-            'idempotency_key' => $idempotency_key,
-            'message'         => 'Lead saved locally. CABMS remote dispatch is disabled or intake token not configured.',
-        );
+        // Provider forms can accept a legitimate visitor submission while a
+        // required Worker field is blank in the optional form UI. Persist it
+        // atomically as review-only; never schedule or transmit an incomplete
+        // Worker payload, and never invent the missing business classification.
+        if ($review_required) {
+            return array(
+                'success' => true,
+                'submission_id' => $sub_id,
+                'idempotency_key' => $idempotency_key,
+                'local_saved' => true,
+                'relay_blocked' => true,
+                'manual_review' => true,
+                'error' => $manual_review_reason,
+            );
+        }
+
+        if ($configuration_error !== '') {
+            CABMS_Lead_DB::mark_configuration_blocked($sub_id, $configuration_error);
+            return array('success' => true, 'submission_id' => $sub_id, 'idempotency_key' => $idempotency_key,
+                'local_saved' => true, 'relay_blocked' => true, 'error' => $configuration_error);
+        }
+
+        // Persist first, then enqueue. The form request never waits on Worker HTTP.
+        $dispatch_queued = self::schedule_submission_dispatch($sub_id, time() + 1);
+        return array('success' => true, 'submission_id' => $sub_id, 'idempotency_key' => $idempotency_key,
+            'local_saved' => true, 'relay_queued' => $dispatch_queued,
+            'delivery_status' => $dispatch_queued ? 'queued' : 'pending',
+            'message' => $dispatch_queued
+                ? 'Saved locally; WordPress Cron has a dispatch event scheduled. CABMS receipt is still pending.'
+                : 'Saved locally; dispatch remains pending because WordPress could not confirm a Cron event.');
+    }
+
+    /**
+     * Queue a best-effort WP-Cron event. A scheduled event is not a CABMS receipt;
+     * WP-Cron still depends on the host's cron/loopback execution.
+     */
+    private static function schedule_submission_dispatch($submission_id, $timestamp = null) {
+        if (!function_exists('wp_schedule_single_event')) {
+            return false;
+        }
+        $hook = 'cabms_lead_relay_dispatch_submission';
+        $args = array((int) $submission_id);
+        $timestamp = is_numeric($timestamp) ? max(time() + 1, (int) $timestamp) : time() + 1;
+        $existing = function_exists('wp_next_scheduled') ? wp_next_scheduled($hook, $args) : false;
+        if ($existing !== false && (int) $existing === $timestamp) {
+            return true;
+        }
+        if ($existing !== false) {
+            if (!function_exists('wp_unschedule_event') || wp_unschedule_event((int) $existing, $hook, $args) !== true) {
+                return false;
+            }
+        }
+        $scheduled = wp_schedule_single_event($timestamp, $hook, $args);
+        if ($scheduled === true) {
+            return true;
+        }
+        $confirmed = function_exists('wp_next_scheduled') ? wp_next_scheduled($hook, $args) : false;
+        return $confirmed !== false && (int) $confirmed === $timestamp;
+    }
+
+    /** Shared admin wrapper for confirming the existing one-shot dispatch event. */
+    public static function queue_admin_dispatch($submission_id) {
+        return self::schedule_submission_dispatch((int) $submission_id, time() + 1);
+    }
+
+    /** Persist failure, then schedule only a retryable row for its stored due time. */
+    private static function mark_dispatch_failed($submission_id, $http_status, $error, $response_body, $retryable, $claim_token) {
+        $saved = CABMS_Lead_DB::mark_failed($submission_id, $http_status, $error, $response_body, $retryable, $claim_token);
+        if ($retryable && $saved !== false) {
+            $row = CABMS_Lead_DB::get_by_id($submission_id);
+            if ($row && $row->sync_status === 'retryable' && is_string($row->retry_after) && $row->retry_after !== '') {
+                $retry_at = strtotime($row->retry_after . ' UTC');
+                if ($retry_at !== false) {
+                    self::schedule_submission_dispatch($submission_id, max(time() + 1, $retry_at + 5));
+                }
+            }
+        }
+        return $saved;
     }
 
     /**
@@ -133,12 +324,36 @@ class CABMS_Lead_Dispatcher {
      * @param int    $submission_id Local DB submission ID
      * @param array  $lead          Normalized lead data
      * @param string $idempotency_key Deterministic idempotency key
-     * @param string $base_api_url  Base API URL (e.g. https://cabms.workers.dev/api/v1/public/enquiries)
+     * @param string $base_api_url  Base API URL (e.g. https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries)
      * @param string $intake_token  X-Enquiry-Intake-Token for the workspace
      * @param string $workspace_id  Workspace ID for explicit routing
      * @return array Result status array
      */
-    public static function dispatch_to_cabms($submission_id, $lead, $idempotency_key, $base_api_url, $intake_token, $workspace_id) {
+    public static function dispatch_to_cabms($submission_id, $lead, $idempotency_key, $base_api_url, $intake_token, $workspace_id, $exact_payload_json = null, $claim_token = null) {
+        $options = get_option('cabms_lead_relay_settings', array());
+        $configured_workspace = self::get_configured_workspace_id($options);
+        $configured_token = self::get_workspace_intake_token($options, $configured_workspace);
+        $configured_url = self::get_configured_api_url($options);
+        if ($configured_workspace === ''
+            || $workspace_id !== $configured_workspace
+            || $configured_token === ''
+            || !hash_equals($configured_token, is_string($intake_token) ? $intake_token : '')
+            || $configured_url === ''
+            || $configured_url !== rtrim((string) $base_api_url, '/')
+            || !self::is_allowed_api_url($base_api_url)) {
+            $error = 'CABMS API endpoint is not an approved HTTPS intake URL';
+            if ($submission_id) {
+                self::mark_dispatch_failed($submission_id, 0, $error, '', false, $claim_token);
+            }
+            return array(
+                'success'       => false,
+                'submission_id' => $submission_id,
+                'http_status'   => 0,
+                'error'         => $error,
+                'retryable'     => false,
+            );
+        }
+
         // Build payload matching Worker contract exactly
         $payload = array(
             'workspace_id'      => $workspace_id,
@@ -159,13 +374,20 @@ class CABMS_Lead_Dispatcher {
             $payload['source_website'] = $lead['source_page_url'];
         }
 
-        $payload_json = wp_json_encode($payload);
+        $payload_json = is_string($exact_payload_json) ? $exact_payload_json : wp_json_encode($payload);
+        $decoded_payload = json_decode($payload_json, true);
+        if (!is_array($decoded_payload)) {
+            if ($submission_id) {
+                self::mark_dispatch_failed($submission_id, 0, 'Stored CABMS request payload is invalid JSON.', '', false, $claim_token);
+            }
+            return array('success' => false, 'submission_id' => $submission_id, 'error' => 'Stored CABMS request payload is invalid JSON.', 'retryable' => false);
+        }
 
         // Enforce payload size limit (Worker enforces 64KB)
         if (strlen($payload_json) > self::MAX_PAYLOAD_BYTES) {
             $error = 'Payload exceeds 64KB limit';
             if ($submission_id) {
-                CABMS_Lead_DB::mark_failed($submission_id, 413, $error, $payload_json);
+                self::mark_dispatch_failed($submission_id, 413, $error, $payload_json, false, $claim_token);
             }
             return array(
                 'success'       => false,
@@ -195,13 +417,10 @@ class CABMS_Lead_Dispatcher {
 
         // Transport-level failure (timeout, DNS, connection refused, SSL error)
         if (is_wp_error($response)) {
-            $error_message = $response->get_error_message();
-            // Redact potential credentials from error logs
-            $safe_error = self::redact_credentials($error_message);
-            error_log('[CABMS Lead Relay] Transport error: ' . $safe_error);
+            error_log('[CABMS Lead Relay] Transport error during remote intake.');
 
             if ($submission_id) {
-                CABMS_Lead_DB::mark_failed($submission_id, 0, 'Transport error: ' . $safe_error, '');
+                self::mark_dispatch_failed($submission_id, 0, 'Transport error during remote intake.', '', true, $claim_token);
             }
             return array(
                 'success'       => false,
@@ -217,22 +436,39 @@ class CABMS_Lead_Dispatcher {
         $body_data = json_decode($body_raw, true);
 
         // Handle response per Worker contract
-        return self::handle_cabms_response($submission_id, $idempotency_key, $http_code, $body_raw, $body_data, $payload_json);
+        return self::handle_cabms_response($submission_id, $idempotency_key, $http_code, $body_raw, $body_data, $payload_json, $claim_token);
     }
 
     /**
      * Handle CABMS Worker API response
      */
-    private static function handle_cabms_response($submission_id, $idempotency_key, $http_code, $body_raw, $body_data, $original_payload) {
+    private static function handle_cabms_response($submission_id, $idempotency_key, $http_code, $body_raw, $body_data, $original_payload, $claim_token = null) {
         // Success: 201 Created or 200 Replay
         if ($http_code === 201 || $http_code === 200) {
             $enquiry_id = '';
             if (is_array($body_data)) {
-                $enquiry = $body_data['enquiry'] ?? $body_data;
-                $enquiry_id = $enquiry['id'] ?? $enquiry['enquiry_id'] ?? '';
+                $enquiry = $body_data['enquiry'] ?? array();
+                $enquiry_id = $enquiry['id'] ?? '';
+            }
+            if (!is_string($enquiry_id) || trim($enquiry_id) === '') {
+                $error = 'Worker returned success without a valid persistence receipt.';
+                if ($submission_id) {
+                    self::mark_dispatch_failed($submission_id, $http_code, $error, '', true, $claim_token);
+                }
+                return array(
+                    'success'       => false,
+                    'submission_id' => $submission_id,
+                    'http_status'   => $http_code,
+                    'error'         => $error,
+                    'retryable'     => true,
+                );
             }
             if ($submission_id) {
-                CABMS_Lead_DB::mark_synced($submission_id, $http_code, $enquiry_id, $body_raw);
+                $saved = CABMS_Lead_DB::mark_synced($submission_id, $http_code, $enquiry_id, $body_raw, $claim_token);
+                if ($saved !== 1) {
+                    // A stale dispatching row can be reclaimed safely using the same Worker key/body.
+                    return array('success' => false, 'submission_id' => $submission_id, 'http_status' => $http_code, 'error' => 'Worker receipt could not be persisted locally; retry will reconcile with the same idempotency key.', 'retryable' => true);
+                }
             }
             return array(
                 'success'          => true,
@@ -249,8 +485,31 @@ class CABMS_Lead_Dispatcher {
         $retryable     = false;
 
         if (is_array($body_data)) {
-            $error_code   = $body_data['type'] ?? $body_data['code'] ?? $error_code;
-            $error_detail = $body_data['detail'] ?? $body_data['title'] ?? $body_data['message'] ?? $error_detail;
+            $code = self::read_problem_string($body_data, 'code');
+            $type = self::read_problem_string($body_data, 'type');
+            $detail = self::read_problem_string($body_data, 'detail');
+            $title = self::read_problem_string($body_data, 'title');
+            $legacy_message = self::read_problem_string($body_data, 'message');
+            $error_code = $code !== '' ? $code : ($type !== '' ? $type : $error_code);
+            $error_detail = $detail !== '' ? $detail : ($title !== '' ? $title : ($legacy_message !== '' ? $legacy_message : $error_detail));
+
+            $validation_errors = array();
+            if (isset($body_data['errors']) && is_array($body_data['errors'])) {
+                foreach ($body_data['errors'] as $entry) {
+                    if (!is_array($entry)) continue;
+                    $pointer = self::read_problem_string($entry, 'pointer');
+                    $message = self::read_problem_string($entry, 'message');
+                    if ($message !== '') {
+                        $validation_errors[] = ($pointer !== '' ? $pointer . ': ' : '') . $message;
+                    }
+                    if (count($validation_errors) >= 5) break;
+                }
+            }
+            if ($validation_errors) {
+                $error_detail .= ' ' . implode(' ', $validation_errors);
+            }
+        } else {
+            $error_detail = 'HTTP ' . $http_code . ' with an unreadable Worker problem response.';
         }
 
         // Classify error per Worker contract
@@ -283,9 +542,13 @@ class CABMS_Lead_Dispatcher {
                 $error_detail = 'Validation failed: ' . $error_detail;
                 $retryable = false; // Fatal - payload invalid
                 break;
+            case 408:
+                $error_detail = 'Worker request timed out';
+                $retryable = true;
+                break;
             case 429:
                 $error_detail = 'Rate limited';
-                $retryable = true; // Retry with backoff
+                $retryable = true; // Retry with bounded backoff
                 break;
             case 503:
                 $error_detail = 'Service unavailable (storage not ready)';
@@ -304,7 +567,7 @@ class CABMS_Lead_Dispatcher {
         // Redact sensitive data from logged error
         $safe_error = self::redact_credentials($error_detail);
         if ($submission_id) {
-            CABMS_Lead_DB::mark_failed($submission_id, $http_code, $safe_error, $body_raw);
+            self::mark_dispatch_failed($submission_id, $http_code, $safe_error, $body_raw, $retryable, $claim_token);
         }
 
         return array(
@@ -315,6 +578,14 @@ class CABMS_Lead_Dispatcher {
             'error_code'    => $error_code,
             'retryable'     => $retryable,
         );
+    }
+
+    /** Return only scalar text fields from the Worker RFC 9457 problem body. */
+    private static function read_problem_string($body, $key) {
+        if (!is_array($body) || !isset($body[$key]) || !is_string($body[$key])) {
+            return '';
+        }
+        return trim($body[$key]);
     }
 
     /**
@@ -328,7 +599,7 @@ class CABMS_Lead_Dispatcher {
         }
 
         // Only retry if status allows
-        if (!in_array($row->sync_status, array('pending', 'failed'), true)) {
+        if (!in_array($row->sync_status, array('pending', 'retryable', 'dispatching', 'configuration_blocked'), true)) {
             return array('success' => false, 'error' => 'Submission not eligible for retry (status: ' . $row->sync_status . ')');
         }
 
@@ -344,44 +615,138 @@ class CABMS_Lead_Dispatcher {
             return array('success' => false, 'error' => 'Remote relay is disabled in settings.');
         }
 
-        // Per-workspace intake tokens
-        $intake_tokens = array(
-            'solarcell'    => !empty($options['intake_token_solarcell'])    ? $options['intake_token_solarcell']    : '',
-            'smart_home'   => !empty($options['intake_token_smart_home'])   ? $options['intake_token_smart_home']   : '',
-            'cctv'         => !empty($options['intake_token_cctv'])         ? $options['intake_token_cctv']         : '',
-        );
-        $workspace_id = $row->workspace_id;
-        $intake_token = $intake_tokens[$workspace_id] ?? '';
+        $workspace_id = self::get_configured_workspace_id($options);
+        if ($workspace_id === '' || $workspace_id !== $row->workspace_id) {
+            return array('success' => false, 'error' => 'Submission workspace does not match this site configuration.');
+        }
+        $intake_token = self::get_workspace_intake_token($options, $workspace_id);
 
         if (empty($intake_token)) {
             return array('success' => false, 'error' => 'Intake token not configured for workspace: ' . $workspace_id);
         }
 
-        $base_api_url = !empty($options['base_api_url']) ? rtrim($options['base_api_url'], '/') : 'https://cabms.workers.dev/api/v1/public/enquiries';
+        $base_api_url = self::get_configured_api_url($options);
+        if ($base_api_url === '') {
+            return array('success' => false, 'error' => 'An approved CABMS API destination is not configured.');
+        }
 
-        // Reconstruct ORIGINAL lead payload from stored raw_payload
-        $lead = json_decode($row->raw_payload, true);
-        if (!is_array($lead)) {
-            // Fallback to column data
-            $lead = array(
-                'customer_name'     => $row->customer_name,
-                'email'             => $row->email,
-                'phone'             => $row->phone,
-                'site_address'      => $row->address,
-                'service_requested' => $row->service_requested,
-                'notes'             => $row->notes,
-                'source_type'       => $row->source_type,
-                'source_form_name'  => $row->source_form_name,
-                'source_page_url'   => $row->source_page_url,
-                'submitted_at'      => $row->created_at,
-                'workspace_id'      => $row->workspace_id,
-            );
+        // The original row remains immutable. The latest correction event, when
+        // present, is the exact dispatch snapshot for the first attempt and retries.
+        $correction = CABMS_Lead_DB::get_latest_correction($row->id);
+        $dispatch_json = $correction
+            ? (string) $correction->corrected_payload
+            : (string) $row->raw_payload;
+        $payload = json_decode($dispatch_json, true);
+        $allowed_keys = array('workspace_id', 'customer_name', 'email', 'phone', 'service_requested', 'site_address', 'notes', 'source_website');
+        if (!is_array($payload) || array_diff(array_keys($payload), $allowed_keys) || ($payload['workspace_id'] ?? '') !== $workspace_id) {
+            return array('success' => false, 'error' => 'Stored request payload is invalid or does not match the configured workspace.');
+        }
+
+        $claim_token = CABMS_Lead_DB::claim_submission($row->id);
+        if (!is_string($claim_token) || $claim_token === '') {
+            return array('success' => false, 'error' => 'Submission is already claimed or its retry backoff has not elapsed.');
         }
 
         // Use SAME idempotency key (critical for Worker deduplication)
         $idempotency_key = $row->idempotency_key;
 
-        return self::dispatch_to_cabms($row->id, $lead, $idempotency_key, $base_api_url, $intake_token, $workspace_id);
+        return self::dispatch_to_cabms($row->id, $payload, $idempotency_key, $base_api_url, $intake_token, $workspace_id, $dispatch_json, $claim_token);
+    }
+
+    /** Apply an authorized correction to a pristine review row, then queue first dispatch. */
+    public static function correct_review_required_submission($submission_id, $input, $actor_user_id, $confirm_workspace_assignment = false) {
+        $row = CABMS_Lead_DB::get_by_id($submission_id);
+        if (!$row || $row->sync_status !== 'review_required' || (int) $row->retry_count !== 0
+            || !empty($row->http_status) || !empty($row->cabms_enquiry_id) || !empty($row->dispatch_claim_token)) {
+            return array('success' => false, 'error' => 'This enquiry has already left review status or may have been dispatched; its payload cannot be edited.');
+        }
+        if (!is_array($input)) {
+            return array('success' => false, 'error' => 'Corrected enquiry fields are missing.');
+        }
+        $options = get_option('cabms_lead_relay_settings', array());
+        $workspace_id = self::get_configured_workspace_id($options);
+        $original = json_decode((string) $row->raw_payload, true);
+        $saved_workspace = (string) $row->workspace_id;
+        $payload_workspace = is_array($original) ? (string) ($original['workspace_id'] ?? '') : '';
+        $assign_workspace = $saved_workspace === '' && $payload_workspace === '';
+        if ($workspace_id === '' || !is_array($original)
+            || ($assign_workspace && $confirm_workspace_assignment !== true)
+            || (!$assign_workspace && ($workspace_id !== $saved_workspace || $payload_workspace !== $workspace_id))) {
+            return array('success' => false, 'error' => 'Correct this enquiry only from its configured workspace site.');
+        }
+        $allowed_fields = array('customer_name', 'email', 'phone', 'service_requested', 'site_address', 'notes');
+        foreach (array_keys($input) as $field) {
+            if (!in_array($field, $allowed_fields, true)) {
+                return array('success' => false, 'error' => 'Workspace, source, and idempotency fields cannot be edited.');
+            }
+            if (!is_scalar($input[$field])) {
+                return array('success' => false, 'error' => 'Correction fields must contain plain text values.');
+            }
+        }
+        $corrected = array(
+            'workspace_id' => $workspace_id,
+            'customer_name' => sanitize_text_field($input['customer_name'] ?? ''),
+            'email' => sanitize_email($input['email'] ?? ''),
+            'phone' => sanitize_text_field($input['phone'] ?? ''),
+            'service_requested' => sanitize_text_field($input['service_requested'] ?? ''),
+        );
+        $site_address = sanitize_textarea_field($input['site_address'] ?? '');
+        $notes = sanitize_textarea_field($input['notes'] ?? '');
+        $source_website = isset($original['source_website']) && is_string($original['source_website']) ? $original['source_website'] : '';
+        if ($site_address !== '') $corrected['site_address'] = $site_address;
+        if ($notes !== '') $corrected['notes'] = $notes;
+        if ($source_website !== '') $corrected['source_website'] = $source_website;
+
+        $valid = strlen($corrected['customer_name']) >= 1 && strlen($corrected['customer_name']) <= 120
+            && is_email($corrected['email']) && strlen($corrected['email']) <= 254
+            && strlen($corrected['phone']) >= 4 && strlen($corrected['phone']) <= 40
+            && strlen($corrected['service_requested']) >= 1 && strlen($corrected['service_requested']) <= 500
+            && strlen($site_address) <= 500 && strlen($notes) <= 2000;
+        preg_match_all('~https?://\S+~i', $notes, $urls);
+        if (!$valid || count($urls[0]) > 3) {
+            return array('success' => false, 'error' => 'Enter a name (1–120), valid email, phone (4–40), service (1–500), address (up to 500), and notes (up to 2000 characters; at most three URLs).');
+        }
+
+        $changed_fields = array();
+        foreach (array('workspace_id', 'customer_name', 'email', 'phone', 'service_requested', 'site_address', 'notes') as $field) {
+            $old = (string) ($original[$field] ?? '');
+            $new = (string) ($corrected[$field] ?? '');
+            if ($old !== $new) $changed_fields[] = $field;
+        }
+        if (empty($changed_fields)) {
+            return array('success' => false, 'error' => 'No correction was made. Change a field before saving.');
+        }
+        $corrected_json = wp_json_encode($corrected);
+        if (!is_string($corrected_json) || $corrected_json === '') {
+            return array('success' => false, 'error' => 'The corrected enquiry could not be encoded safely.');
+        }
+        $correction_id = CABMS_Lead_DB::append_review_correction(
+            $row->id,
+            (int) $actor_user_id,
+            wp_json_encode($changed_fields),
+            hash('sha256', (string) $row->raw_payload),
+            $corrected_json,
+            hash('sha256', $corrected_json),
+            $workspace_id
+        );
+        if (!$correction_id) {
+            return array('success' => false, 'error' => 'The enquiry changed state or the correction audit could not be saved; nothing was queued for dispatch.');
+        }
+        return array('success' => true, 'correction_id' => $correction_id, 'submission_id' => (int) $row->id, 'idempotency_key' => (string) $row->idempotency_key);
+    }
+
+    private static function build_worker_payload($lead, $workspace_id) {
+        $payload = array(
+            'workspace_id'      => $workspace_id,
+            'customer_name'     => $lead['customer_name'],
+            'email'             => $lead['email'],
+            'phone'             => $lead['phone'],
+            'service_requested' => $lead['service_requested'],
+        );
+        if ($lead['site_address'] !== '') $payload['site_address'] = $lead['site_address'];
+        if ($lead['notes'] !== '') $payload['notes'] = $lead['notes'];
+        if ($lead['source_page_url'] !== '') $payload['source_website'] = $lead['source_page_url'];
+        return $payload;
     }
 
     /**
@@ -404,10 +769,10 @@ class CABMS_Lead_Dispatcher {
      * Per-business email configuration to avoid cross-business PII disclosure
      */
     private static function send_staff_email($lead, $recipients_str) {
-        $recipients = array_map('trim', explode(',', $recipients_str));
-        $to = array_filter($recipients, 'is_email');
+        $recipients = array_map('trim', explode(',', (string) $recipients_str));
+        $to = array_values(array_unique(array_filter($recipients, 'is_email')));
         if (empty($to)) {
-            $to = array(get_option('admin_email'));
+            return false;
         }
 
         $subject = sprintf('[New Lead] %s — %s (%s)', $lead['service_requested'] ?: 'Website Lead', $lead['customer_name'], strtoupper($lead['workspace_id']));

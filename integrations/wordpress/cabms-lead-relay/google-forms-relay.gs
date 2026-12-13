@@ -25,23 +25,25 @@
  */
 
 const CONFIG = {
-  // Target CABMS Cloudflare Worker API base URL (single endpoint for all workspaces)
-  // e.g. "https://cabms.workers.dev/api/v1/public/enquiries"
-  ENDPOINT_URL: 'https://cabms.workers.dev/api/v1/public/enquiries',
+  // Set only after approving the exact endpoint and workspace for this form.
+  ENDPOINT_URL: '',
 
   // Target CABMS Workspace ID: 'solarcell' | 'cctv' | 'smart_home'
-  WORKSPACE_ID: 'solarcell',
+  WORKSPACE_ID: '',
 
   // X-Enquiry-Intake-Token for the workspace (server-side credential, never exposed to frontend)
   // Obtain from CABMS Connect plugin settings in WordPress admin
-  INTAKE_TOKEN: 'cabms_intake_replace_with_your_workspace_token',
+  INTAKE_TOKEN: '',
 
   // Legacy HMAC-SHA256 secret for WordPress inbound webhook (if relaying via WP)
   // Only used if ENDPOINT_URL points to a WordPress /wp-json/cabms/v1/google-form-webhook
   WEBHOOK_SECRET: '',
 
   // Fallback notification email on delivery failure
-  ALERT_EMAIL: 'admin@solarcell.au',
+  ALERT_EMAIL: '',
+
+  // A real enquiry is created by this explicit diagnostic; default stays off.
+  ALLOW_DISPOSABLE_TEST_ENQUIRY: false,
 
   // Source identifier label
   SOURCE_LABEL: 'Google Forms Relay'
@@ -66,8 +68,13 @@ function onFormSubmit(e) {
       const form = FormApp.getActiveForm();
       if (form) formTitle = form.getTitle();
     } else if (e && e.namedValues) {
-      // Spreadsheet Trigger (SpreadsheetApp)
-      responseId = 'sheet_' + Utilities.getUuid();
+      // Spreadsheet Trigger (SpreadsheetApp): keep retries for this row on the same Worker key.
+      const eventRange = e.range;
+      const eventSheet = eventRange && typeof eventRange.getSheet === 'function' ? eventRange.getSheet() : null;
+      if (!eventRange || typeof eventRange.getRow !== 'function' || !eventSheet || typeof eventSheet.getSheetId !== 'function') {
+        throw new Error('Spreadsheet event has no stable row identity; no CABMS request was sent.');
+      }
+      responseId = 'sheet_' + eventSheet.getSheetId() + '_' + eventRange.getRow();
       formTitle = SpreadsheetApp.getActiveSpreadsheet().getName();
     } else {
       throw new Error('Invalid trigger event: Neither e.response nor e.namedValues was provided.');
@@ -83,10 +90,10 @@ function onFormSubmit(e) {
     // 3. Assemble canonical CABMS payload (snake_case) matching Worker contract
     const payload = {
       workspace_id: CONFIG.WORKSPACE_ID,
-      customer_name: normalizedData.customer_name || 'Website Customer',
+      customer_name: normalizedData.customer_name || '',
       email: normalizedData.email || '',
       phone: normalizedData.phone || '',
-      service_requested: normalizedData.service_requested || 'General Inquiry',
+      service_requested: normalizedData.service_requested || '',
     };
 
     // Optional fields
@@ -136,15 +143,42 @@ function onFormSubmit(e) {
     const responseBody = response.getContentText();
 
     Logger.log('CABMS Relay Response Code: ' + statusCode);
-    Logger.log('CABMS Relay Response Body: ' + responseBody);
+    let responseData = null;
+    try {
+      responseData = JSON.parse(responseBody);
+    } catch (parseError) {
+      responseData = null;
+    }
 
-    if (statusCode >= 200 && statusCode < 300) {
-      Logger.log('Form submission successfully relayed to CABMS. Idempotency-Key: ' + idempotencyKey);
+    if (isWpWebhook) {
+      if (statusCode >= 200 && statusCode < 300 && responseData && responseData.success === true
+          && (responseData.local_saved === true || responseData.submission_id)) {
+        if (responseData.delivery_status === 'delivered' && responseData.cabms_enquiry_id) {
+          Logger.log('CABMS delivery was already confirmed. Enquiry ID: ' + responseData.cabms_enquiry_id);
+        } else if (responseData.relay_queued === true) {
+          Logger.log('Google Form response is saved locally and a WordPress Cron dispatch is scheduled. CABMS receipt is pending. Local row: ' + responseData.submission_id + '. Idempotency-Key: ' + idempotencyKey);
+        } else if (responseData.relay_blocked === true || responseData.manual_review === true) {
+          Logger.log('Google Form response is saved locally but was not sent to CABMS. Review the WordPress queue row: ' + responseData.submission_id + '. Idempotency-Key: ' + idempotencyKey);
+        } else {
+          Logger.log('WordPress accepted or found this local submission, but CABMS delivery is not confirmed. Review local row: ' + responseData.submission_id + '. Idempotency-Key: ' + idempotencyKey);
+        }
+      } else {
+        const errorMsg = 'WordPress did not confirm durable local acceptance (HTTP ' + statusCode + '). The Google Form response remains available for recovery. Idempotency-Key: ' + idempotencyKey;
+        Logger.log(errorMsg);
+        notifyFailure(errorMsg, null, idempotencyKey);
+      }
+    } else if ((statusCode === 201 || statusCode === 200) && responseData && responseData.enquiry
+        && typeof responseData.enquiry.id === 'string' && responseData.enquiry.id.trim() !== '') {
+      Logger.log((statusCode === 200 ? 'CABMS confirmed an existing enquiry. ' : 'CABMS created an enquiry. ')
+        + 'Enquiry ID: ' + responseData.enquiry.id + '. Idempotency-Key: ' + idempotencyKey);
     } else {
-      // Delivery failed - send alert email to staff
-      const errorMsg = 'CABMS Relay failed with HTTP status ' + statusCode + ': ' + responseBody;
+      const problemCode = responseData && typeof responseData.code === 'string' ? responseData.code : '';
+      const problemDetail = responseData && typeof responseData.detail === 'string' ? responseData.detail : '';
+      const errorMsg = problemCode === 'INTAKE_UNCONFIRMED'
+        ? 'CABMS returned INTAKE_UNCONFIRMED. Reconcile or retry using the same original idempotency key: ' + idempotencyKey
+        : 'CABMS delivery is unconfirmed (HTTP ' + statusCode + '). ' + problemCode + ' ' + problemDetail + ' Idempotency-Key: ' + idempotencyKey;
       Logger.log(errorMsg);
-      notifyFailure(errorMsg, payload, idempotencyKey);
+      notifyFailure(errorMsg, null, idempotencyKey);
     }
   } catch (err) {
     Logger.log('Critical error in onFormSubmit: ' + err.toString());
@@ -258,7 +292,7 @@ function notifyFailure(errorMessage, payload, idempotencyKey) {
 
     body += 'Please manually enter this lead into CABMS or review your webhook connection.\n';
 
-    MailApp.sendEmail(CONFIG.ALERT_EMAIL, subject, body);
+    if (CONFIG.ALERT_EMAIL) MailApp.sendEmail(CONFIG.ALERT_EMAIL, subject, body);
   } catch (mailErr) {
     Logger.log('Failed to send failure notification email: ' + mailErr.toString());
   }
@@ -267,7 +301,11 @@ function notifyFailure(errorMessage, payload, idempotencyKey) {
 /**
  * Test function to verify connection from Apps Script editor
  */
-function testFormRelay() {
+function testFormRelay(confirmation) {
+  if (CONFIG.ALLOW_DISPOSABLE_TEST_ENQUIRY !== true || confirmation !== 'I_APPROVE_DISPOSABLE_TEST') {
+    Logger.log('No enquiry sent. Enable the disposable test flag and pass the exact per-run confirmation only after owner approval for this workspace and destination.');
+    return;
+  }
   Logger.log('Running testFormRelay...');
   const fakeEvent = {
     response: {
@@ -277,27 +315,27 @@ function testFormRelay() {
         return [
           {
             getItem: function() { return { getTitle: function() { return 'Your Name'; } }; },
-            getResponse: function() { return 'Mark Test Customer'; }
+            getResponse: function() { return 'CABMS Disposable QA'; }
           },
           {
             getItem: function() { return { getTitle: function() { return 'Email Address'; } }; },
-            getResponse: function() { return 'customer@example.com'; }
+            getResponse: function() { return 'cabms-qa@example.invalid'; }
           },
           {
             getItem: function() { return { getTitle: function() { return 'Contact Number'; } }; },
-            getResponse: function() { return '0448 765 274'; }
+            getResponse: function() { return '0000000000'; }
           },
           {
             getItem: function() { return { getTitle: function() { return 'Site Address'; } }; },
-            getResponse: function() { return '1/18 Paradise Island, Surfers Paradise QLD 4217'; }
+            getResponse: function() { return 'Synthetic test address'; }
           },
           {
             getItem: function() { return { getTitle: function() { return 'Service Required'; } }; },
-            getResponse: function() { return 'Fronius Inverter Error 417 Repair'; }
+            getResponse: function() { return 'Synthetic test service'; }
           },
           {
             getItem: function() { return { getTitle: function() { return 'Detailed Notes'; } }; },
-            getResponse: function() { return 'Solar inverter stopped generating power after yesterday storm.'; }
+            getResponse: function() { return 'Synthetic verification enquiry.'; }
           }
         ];
       }

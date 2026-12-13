@@ -20,6 +20,7 @@ define('CABMS_LEAD_RELAY_URL', plugin_dir_url(__FILE__));
 // Require Core Classes
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-lead-db.php';
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-lead-dispatcher.php';
+require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-form-mapping.php';
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-form-hooks.php';
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-rest-api.php';
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-lead-admin.php';
@@ -29,8 +30,8 @@ require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-lead-admin.php';
  */
 register_activation_hook(__FILE__, 'cabms_lead_relay_activate');
 function cabms_lead_relay_activate() {
-    // 1. Create or update local submissions database table
-    CABMS_Lead_DB::create_table();
+    // 1. Create or update the versioned local submissions schema
+    CABMS_Lead_DB::ensure_schema();
 
     // 2. Schedule hourly retry cron for failed submissions
     if (!wp_next_scheduled('cabms_lead_relay_cron_retry')) {
@@ -51,6 +52,9 @@ function cabms_lead_relay_deactivate() {
  * Initialize Plugin Components
  */
 function cabms_lead_relay_init() {
+    // Plugin updates do not run the activation hook. Upgrade legacy tables
+    // before registering any queue-facing components or processing retries.
+    CABMS_Lead_DB::ensure_schema();
     CABMS_Form_Hooks::init();
     CABMS_REST_API::init();
     if (is_admin()) {
@@ -64,6 +68,11 @@ add_action('plugins_loaded', 'cabms_lead_relay_init');
  * Attempts re-dispatch of up to 10 pending/failed submissions
  */
 add_action('cabms_lead_relay_cron_retry', 'cabms_run_scheduled_retries');
+add_action('cabms_lead_relay_dispatch_submission', 'cabms_dispatch_scheduled_submission');
+function cabms_dispatch_scheduled_submission($submission_id) {
+    CABMS_Lead_Dispatcher::retry_submission((int) $submission_id);
+}
+
 function cabms_run_scheduled_retries() {
     $retryable = CABMS_Lead_DB::get_retryable_submissions(10);
     if (empty($retryable)) {

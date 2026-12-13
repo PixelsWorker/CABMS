@@ -753,10 +753,17 @@ $invalid_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(
 ), 17);
 assert_eq(false, $invalid_correction['success'], 'Invalid staff correction is rejected before audit or dispatch');
 assert_eq(0, count(CABMS_Lead_DB::$corrections), 'Invalid correction does not append audit history');
+$stale_workspace_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, array(
+    'customer_name' => 'Blank Service Visitor', 'email' => 'blank-service@example.invalid', 'phone' => '0412345678',
+    'service_requested' => 'Home security', 'site_address' => 'Southport', 'notes' => 'Please contact me.',
+), 17, false, 'cctv');
+assert_eq(false, $stale_workspace_correction['success'], 'Correction operation rejects a stale displayed workspace');
+assert_eq($original_review_payload, CABMS_Lead_DB::get_by_id(1)->raw_payload, 'Stale workspace denial preserves original payload');
+assert_eq(0, count(CABMS_Lead_DB::$corrections), 'Stale workspace denial leaves audit history unchanged');
 $valid_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, array(
     'customer_name' => 'Blank Service Visitor', 'email' => 'blank-service@example.invalid', 'phone' => '0412345678',
     'service_requested' => 'Home security', 'site_address' => 'Southport', 'notes' => 'Please contact me.',
-), 17);
+), 17, false, 'smart_home');
 assert_eq(true, $valid_correction['success'], 'Authorized correction moves pristine review row to first-dispatch queue');
 assert_eq($original_review_payload, CABMS_Lead_DB::get_by_id(1)->raw_payload, 'Correction leaves original submission payload immutable');
 assert_eq($original_review_key, CABMS_Lead_DB::get_by_id(1)->idempotency_key, 'Correction preserves original idempotency key');
@@ -765,7 +772,7 @@ assert_eq(array('service_requested'), json_decode(CABMS_Lead_DB::$corrections[0]
 $locked_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, array(
     'customer_name' => 'Changed again', 'email' => 'blank-service@example.invalid', 'phone' => '0412345678',
     'service_requested' => 'Other', 'site_address' => 'Southport', 'notes' => 'Please contact me.',
-), 17);
+), 17, false, 'smart_home');
 assert_eq(false, $locked_correction['success'], 'Correction is locked after leaving review_required');
 assert_eq(1, count(CABMS_Lead_DB::$corrections), 'Locked correction cannot alter append-only audit history');
 set_test_options(array(
@@ -779,7 +786,7 @@ assert_eq('retryable', CABMS_Lead_DB::get_by_id(1)->sync_status, 'Uncertain atte
 $after_attempt_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, array(
     'customer_name' => 'Blank Service Visitor', 'email' => 'blank-service@example.invalid', 'phone' => '0412345678',
     'service_requested' => 'Changed after attempt', 'site_address' => 'Southport', 'notes' => 'Please contact me.',
-), 17);
+), 17, false, 'smart_home');
 assert_eq(false, $after_attempt_correction['success'], 'Correction is denied after an uncertain dispatch attempt');
 $GLOBALS['WP_REMOTE_POST_HANDLER'] = function($url, $args) { return array('code' => 200, 'body' => json_encode(array('enquiry' => array('id' => 'ENQ-CORRECTED')))); };
 CABMS_Lead_DB::$submissions[0]['retry_after'] = gmdate('Y-m-d H:i:s', time() - 1);
@@ -831,10 +838,10 @@ assert_eq('', $unconfigured_review->workspace_id, 'Missing settings do not inven
 assert_eq(0, count($GLOBALS['WP_SCHEDULED_EVENTS']), 'Unconfigured review row is never scheduled for dispatch');
 $unconfigured_original = $unconfigured_review->raw_payload;
 $unconfigured_correction = array('customer_name' => 'Unconfigured Fixture', 'email' => 'unconfigured@example.invalid', 'phone' => '0412345678', 'service_requested' => 'Home security');
-assert_eq(false, CABMS_Lead_Dispatcher::correct_review_required_submission(1, $unconfigured_correction, 17, true)['success'], 'Correction waits until a valid site workspace is configured');
+assert_eq(false, CABMS_Lead_Dispatcher::correct_review_required_submission(1, $unconfigured_correction, 17, true, '')['success'], 'Correction waits until a valid site workspace is configured');
 set_test_options(array('workspace_id' => 'solarcell', 'intake_token' => 'fixture-solar-token', 'intake_token_workspace_id' => 'solarcell', 'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries', 'enable_relay' => true));
-assert_eq(false, CABMS_Lead_Dispatcher::correct_review_required_submission(1, $unconfigured_correction, 17, false)['success'], 'Blank-workspace enquiry requires explicit staff confirmation');
-$bound_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, $unconfigured_correction, 17, true);
+assert_eq(false, CABMS_Lead_Dispatcher::correct_review_required_submission(1, $unconfigured_correction, 17, false, 'solarcell')['success'], 'Blank-workspace enquiry requires explicit staff confirmation');
+$bound_correction = CABMS_Lead_Dispatcher::correct_review_required_submission(1, $unconfigured_correction, 17, true, 'solarcell');
 assert_eq(true, $bound_correction['success'], 'Confirmed correction binds only to the configured site workspace');
 assert_eq('solarcell', CABMS_Lead_DB::get_by_id(1)->workspace_id, 'Database workspace binding follows the saved site setting');
 assert_eq($unconfigured_original, CABMS_Lead_DB::get_by_id(1)->raw_payload, 'Workspace binding leaves the original submission bytes immutable');
@@ -1492,6 +1499,7 @@ $valid_google_payload = array(
     'email' => 'VISITOR@EXAMPLE.INVALID', 'phone' => '0412345678', 'service_requested' => 'Fixture service',
     'source_website' => 'https://forms.google.invalid/published',
     'source_page_url' => 'https://solarcell.invalid/contact',
+    'idempotency_key' => 'google-page-url-1',
 );
 $google_response = CABMS_REST_API::handle_google_form_webhook(new WP_REST_Request($valid_google_payload, array('Idempotency-Key' => 'google-page-url-1')));
 $google_row = CABMS_Lead_DB::get_by_id(1);

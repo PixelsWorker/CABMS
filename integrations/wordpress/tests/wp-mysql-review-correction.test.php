@@ -54,6 +54,26 @@ try {
         'Synthetic review correction SQL regression.'
     );
     mysql_check(is_int($submission_id) && $submission_id > 0, 'Synthetic review row is stored in MySQL');
+    $stale_id = CABMS_Lead_DB::insert_submission(
+        $original_payload,
+        'pr43_mysql_stale_workspace_' . bin2hex(random_bytes(12)),
+        $original_json,
+        'review_required',
+        'Synthetic stale workspace consent regression.'
+    );
+    if (is_int($stale_id) && $stale_id > 0) $extra_ids[] = $stale_id;
+    mysql_check(is_int($stale_id) && $stale_id > 0, 'Stale-consent fixture is stored');
+    $stale_corrected = $corrected_payload;
+    $stale_corrected_json = wp_json_encode($stale_corrected);
+    mysql_check(CABMS_Lead_DB::append_review_correction(
+        $stale_id, 1, wp_json_encode(array('phone')), hash('sha256', $original_json),
+        $stale_corrected_json, hash('sha256', $stale_corrected_json), 'smart_home', 'cctv'
+    ) === false, 'Stale displayed workspace is rejected at correction reservation');
+    $stale_row = CABMS_Lead_DB::get_by_id($stale_id);
+    mysql_check($stale_row && $stale_row->sync_status === 'review_required' && $stale_row->raw_payload === $original_json,
+        'Stale workspace denial leaves original payload and review state unchanged');
+    mysql_check((int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $audit_table WHERE submission_id = %d", $stale_id)) === 0,
+        'Stale workspace denial appends no correction audit event');
     $previous_suppression = $wpdb->suppress_errors(true);
     $duplicate_insert = CABMS_Lead_DB::insert_submission($original_payload, $idempotency_key, $original_json, 'review_required', 'Duplicate replay');
     mysql_check($duplicate_insert === false, 'MySQL idempotency unique key rejects a duplicate insert');
@@ -70,7 +90,7 @@ try {
     $query_filter = function ($query) use (&$reservation_sql, $submission_table) {
         if (stripos($query, 'UPDATE') === 0
             && strpos($query, $submission_table) !== false
-            && strpos($query, "SET `sync_status` = 'correction_in_progress'") !== false) {
+            && strpos($query, "SET sync_status = 'correction_in_progress'") !== false) {
             $reservation_sql = $query;
         }
         return $query;
@@ -83,12 +103,13 @@ try {
         hash('sha256', $original_json),
         $corrected_json,
         hash('sha256', $corrected_json),
-        'smart_home'
+        'smart_home', 'smart_home'
     );
     remove_filter('query', $query_filter, 10);
     mysql_check(is_int($correction_id) && $correction_id > 0, 'Correction reservation, audit insert, and activation succeed');
-    mysql_check(strpos($reservation_sql, "AND `workspace_id` = 'smart_home'") !== false, 'MySQL reservation compares workspace_id as text, not a numeric coercion');
-    mysql_check(strpos($reservation_sql, 'AND `raw_payload` =') !== false, 'MySQL reservation includes the original raw payload guard');
+    mysql_check(strpos($reservation_sql, "AND workspace_id = 'smart_home'") !== false, 'MySQL reservation compares workspace_id as text, not a numeric coercion');
+    mysql_check(strpos($reservation_sql, 'AND raw_payload =') !== false, 'MySQL reservation includes the original raw payload guard');
+    mysql_check(strpos($reservation_sql, "AND 'smart_home' = 'smart_home'") !== false, 'MySQL reservation compares displayed expected workspace in its CAS');
 
     $row = CABMS_Lead_DB::get_by_id($submission_id);
     mysql_check($row && $row->sync_status === 'pending', 'Corrected row becomes pending for first dispatch');
@@ -133,7 +154,7 @@ try {
         hash('sha256', $original_json),
         $corrected_json,
         hash('sha256', $corrected_json),
-        'smart_home'
+        'smart_home', 'smart_home'
     );
     mysql_check($repeat === false, 'A corrected row cannot be corrected or queued a second time');
 
@@ -163,7 +184,7 @@ try {
         hash('sha256', $rollback_json),
         $corrected_json,
         hash('sha256', $corrected_json),
-        'smart_home'
+        'smart_home', 'smart_home'
     );
     remove_filter('query', $reject_audit_insert, 10);
     $wpdb->suppress_errors($previous_suppression);

@@ -234,12 +234,12 @@ $GLOBALS['wpdb']->submission = (object) array(
 $original = $GLOBALS['wpdb']->submission->raw_payload;
 $corrected_payload = '{"workspace_id":"smart_home","service_requested":"Security"}';
 $corrected_hash = hash('sha256', $corrected_payload);
-$audit_id = CABMS_Lead_DB::append_review_correction(55, 8, '["service_requested"]', hash('sha256', $original), $corrected_payload, $corrected_hash, 'smart_home');
+$audit_id = CABMS_Lead_DB::append_review_correction(55, 8, '["service_requested"]', hash('sha256', $original), $corrected_payload, $corrected_hash, 'smart_home', 'smart_home');
 check(is_int($audit_id) && $audit_id > 0, 'Pristine review row accepts an append-only correction event');
 check($GLOBALS['wpdb']->submission->raw_payload === $original, 'Correction preserves original raw payload bytes');
 check($GLOBALS['wpdb']->submission->sync_status === 'pending', 'Successful correction atomically unlocks only first dispatch');
 check(count($GLOBALS['wpdb']->corrections) === 1, 'Correction event is appended to the separate audit table');
-check(CABMS_Lead_DB::append_review_correction(55, 8, '["service_requested"]', hash('sha256', $original), $corrected_payload, $corrected_hash, 'smart_home') === false, 'Row cannot be corrected again after leaving review_required');
+check(CABMS_Lead_DB::append_review_correction(55, 8, '["service_requested"]', hash('sha256', $original), $corrected_payload, $corrected_hash, 'smart_home', 'smart_home') === false, 'Row cannot be corrected again after leaving review_required');
 check(count($GLOBALS['wpdb']->corrections) === 1, 'Denied later correction does not mutate append-only history');
 $GLOBALS['wpdb']->submission = (object) array(
     'id' => 56, 'sync_status' => 'correction_in_progress', 'retry_count' => 0,

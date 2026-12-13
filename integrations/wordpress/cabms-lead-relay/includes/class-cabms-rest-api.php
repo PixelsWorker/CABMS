@@ -146,12 +146,13 @@ class CABMS_REST_API {
                 : '';
 
             $header_key = $request->get_header('idempotency-key');
-            $body_key_present = array_key_exists('idempotency_key', $params) && $params['idempotency_key'] !== null;
+            $body_key_present = array_key_exists('idempotency_key', $params);
             $body_key = $body_key_present ? $params['idempotency_key'] : null;
             $header_key_present = $header_key !== null;
             if ($header_key_present && !is_string($header_key)) return self::validation_error('The idempotency key is malformed.');
             if ($body_key_present && !is_string($body_key)) return self::validation_error('The idempotency key is malformed.');
             $key_supplied = $header_key_present || $body_key_present;
+            if (!$key_supplied) return self::validation_error('An idempotency key is required.');
             $idempotency_key = $header_key_present ? trim($header_key) : ($body_key_present ? trim($body_key) : '');
             if ($key_supplied && !preg_match('/^[A-Za-z0-9._:-]{1,128}$/', $idempotency_key)) {
                 return self::validation_error('The idempotency key is malformed.');
@@ -258,7 +259,7 @@ class CABMS_REST_API {
         foreach ($limits as $field => $limit) {
             if (self::worker_string_length($data[$field]) > $limit) return false;
         }
-        preg_match_all('~https?://\S+~i', $data['notes'], $urls);
+        preg_match_all('~https?://~i', $data['notes'], $urls);
         return count($urls[0]) <= 3;
     }
 

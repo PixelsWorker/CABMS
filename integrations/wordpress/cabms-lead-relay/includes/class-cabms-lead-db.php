@@ -329,13 +329,14 @@ class CABMS_Lead_DB {
      * Append the correction event before moving the untouched original row to
      * pending. This method never updates or deletes an audit event.
      */
-    public static function append_review_correction($submission_id, $actor_user_id, $changed_fields_json, $original_hash, $corrected_payload_json, $corrected_hash, $workspace_id) {
+    public static function append_review_correction($submission_id, $actor_user_id, $changed_fields_json, $original_hash, $corrected_payload_json, $corrected_hash, $workspace_id, $expected_workspace_id) {
         if (!self::ensure_schema()
             || !is_string($changed_fields_json) || $changed_fields_json === ''
             || !is_string($original_hash) || !preg_match('/^[a-f0-9]{64}$/', $original_hash)
             || !is_string($corrected_payload_json) || $corrected_payload_json === ''
             || !is_string($corrected_hash) || !preg_match('/^[a-f0-9]{64}$/', $corrected_hash)
-            || !in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)) {
+            || !in_array($workspace_id, array('solarcell', 'smart_home', 'cctv'), true)
+            || !is_string($expected_workspace_id) || $expected_workspace_id !== $workspace_id) {
             return false;
         }
         $row = self::get_by_id($submission_id);
@@ -359,19 +360,22 @@ class CABMS_Lead_DB {
         if ($wpdb->query('START TRANSACTION') === false) {
             return false;
         }
-        $reserved = $wpdb->update($table, array(
-            'sync_status' => 'correction_in_progress',
-            'updated_at' => current_time('mysql', 1),
-        ), array(
-            'id' => (int) $submission_id,
-            'sync_status' => 'review_required',
-            'retry_count' => 0,
-            'workspace_id' => $saved_workspace,
-            'http_status' => null,
-            'cabms_enquiry_id' => null,
-            'dispatch_claim_token' => null,
-            'raw_payload' => (string) $row->raw_payload,
-        ), array('%s', '%s'), array('%d', '%s', '%d', '%s', '%s', '%s', '%s', '%s'));
+        $reserved = $wpdb->query($wpdb->prepare(
+            "UPDATE $table
+             SET sync_status = %s, updated_at = %s
+             WHERE id = %d AND sync_status = %s AND retry_count = 0
+               AND workspace_id = %s AND http_status IS NULL AND cabms_enquiry_id IS NULL
+               AND dispatch_claim_token IS NULL AND raw_payload = %s
+               AND %s = %s",
+            'correction_in_progress',
+            current_time('mysql', 1),
+            (int) $submission_id,
+            'review_required',
+            $saved_workspace,
+            (string) $row->raw_payload,
+            $expected_workspace_id,
+            $workspace_id
+        ));
         if ($reserved !== 1) {
             $wpdb->query('ROLLBACK');
             return false;

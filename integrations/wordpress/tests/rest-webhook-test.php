@@ -61,6 +61,13 @@ $r=CABMS_REST_API::verify_webhook_permission($wrongBearer); check($r instanceof 
 
 CABMS_Lead_Dispatcher::$handler=function($data){return array('success'=>true,'submission_id'=>17,'idempotency_key'=>$data['idempotency_key'],'local_saved'=>true,'relay_queued'=>true,'delivery_status'=>'queued');};
 $validBody=array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','idempotency_key'=>'google-row-42');
+$missingKeyBody=$validBody; unset($missingKeyBody['idempotency_key']);
+$before=count(CABMS_Lead_Dispatcher::$calls);
+$missingKeyResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($missingKeyBody),$missingKeyBody));
+check($missingKeyResponse instanceof WP_REST_Response && $missingKeyResponse->status===422 && count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: missing idempotency key is clearly rejected before persistence');
+$zeroBody=$validBody; $zeroBody['idempotency_key']='0';
+$zeroResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($zeroBody),$zeroBody));
+check($zeroResponse instanceof WP_REST_Response && $zeroResponse->status===200 && CABMS_Lead_Dispatcher::$calls[count(CABMS_Lead_Dispatcher::$calls)-1][0]['idempotency_key']==='0', 'POST-FIX: explicit string zero is preserved as a valid idempotency key');
 $validResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array('idempotency-key'=>'google-row-42'),json_encode($validBody),$validBody));
 check($validResponse instanceof WP_REST_Response && $validResponse->status===200,'queued local persistence response uses HTTP 200');
 check(($validResponse->data['local_saved']??false)===true && ($validResponse->data['submission_id']??null)===17,'local persistence receipt fields pass through');
@@ -134,6 +141,14 @@ foreach ($fieldLimits as $field=>$limit) {
   $rejected=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($boundary),$boundary));
   check($rejected instanceof WP_REST_Response && $rejected->status===422 && count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: '.$field.' over its independent Worker limit is rejected before persistence');
 }
+$threeUrls=array('customer_name'=>'Ada Example','email'=>'ada@example.invalid','phone'=>'0412345678','service_requested'=>'Solar repair','notes'=>'https://one.invalid,https://two.invalid https://three.invalid','idempotency_key'=>'three-urls');
+$before=count(CABMS_Lead_Dispatcher::$calls);
+$threeResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($threeUrls),$threeUrls));
+check($threeResponse instanceof WP_REST_Response && $threeResponse->status===200 && count(CABMS_Lead_Dispatcher::$calls)===$before+1, 'POST-FIX: three URL prefixes are accepted');
+$fourUrls=$threeUrls; $fourUrls['notes']='https://one.invalid,https://two.invalid,https://three.invalid,https://four.invalid'; $fourUrls['idempotency_key']='four-urls';
+$before=count(CABMS_Lead_Dispatcher::$calls);
+$fourResponse=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($fourUrls),$fourUrls));
+check($fourResponse instanceof WP_REST_Response && $fourResponse->status===422 && count(CABMS_Lead_Dispatcher::$calls)===$before, 'POST-FIX: four comma-separated URL prefixes are rejected before persistence');
 CABMS_Lead_Dispatcher::$handler=function(){return array('success'=>false,'error'=>'Local persistence unavailable','retryable'=>false);};
 $operational=CABMS_REST_API::handle_google_form_webhook(new SyntheticRequest(array(),json_encode($validBody),$validBody));
 check($operational instanceof WP_REST_Response && $operational->status>=500, 'POST-FIX: operational persistence failure remains 5xx');

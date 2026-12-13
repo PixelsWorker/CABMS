@@ -681,7 +681,7 @@ class CABMS_Lead_Dispatcher {
     }
 
     /** Apply an authorized correction to a pristine review row, then queue first dispatch. */
-    public static function correct_review_required_submission($submission_id, $input, $actor_user_id, $confirm_workspace_assignment = false) {
+    public static function correct_review_required_submission($submission_id, $input, $actor_user_id, $confirm_workspace_assignment = false, $expected_workspace_id = '') {
         $row = CABMS_Lead_DB::get_by_id($submission_id);
         if (!$row || $row->sync_status !== 'review_required' || (int) $row->retry_count !== 0
             || !empty($row->http_status) || !empty($row->cabms_enquiry_id) || !empty($row->dispatch_claim_token)) {
@@ -696,7 +696,7 @@ class CABMS_Lead_Dispatcher {
         $saved_workspace = (string) $row->workspace_id;
         $payload_workspace = is_array($original) ? (string) ($original['workspace_id'] ?? '') : '';
         $assign_workspace = $saved_workspace === '' && $payload_workspace === '';
-        if ($workspace_id === '' || !is_array($original)
+        if ($workspace_id === '' || $expected_workspace_id !== $workspace_id || !is_array($original)
             || ($assign_workspace && $confirm_workspace_assignment !== true)
             || (!$assign_workspace && ($workspace_id !== $saved_workspace || $payload_workspace !== $workspace_id))) {
             return array('success' => false, 'error' => 'Correct this enquiry only from its configured workspace site.');
@@ -729,7 +729,7 @@ class CABMS_Lead_Dispatcher {
             && strlen($corrected['phone']) >= 4 && strlen($corrected['phone']) <= 40
             && strlen($corrected['service_requested']) >= 1 && strlen($corrected['service_requested']) <= 500
             && strlen($site_address) <= 500 && strlen($notes) <= 2000;
-        preg_match_all('~https?://\S+~i', $notes, $urls);
+        preg_match_all('~https?://~i', $notes, $urls);
         if (!$valid || count($urls[0]) > 3) {
             return array('success' => false, 'error' => 'Enter a name (1–120), valid email, phone (4–40), service (1–500), address (up to 500), and notes (up to 2000 characters; at most three URLs).');
         }
@@ -754,7 +754,8 @@ class CABMS_Lead_Dispatcher {
             hash('sha256', (string) $row->raw_payload),
             $corrected_json,
             hash('sha256', $corrected_json),
-            $workspace_id
+            $workspace_id,
+            $expected_workspace_id
         );
         if (!$correction_id) {
             return array('success' => false, 'error' => 'The enquiry changed state or the correction audit could not be saved; nothing was queued for dispatch.');

@@ -188,7 +188,7 @@ class CABMS_Form_Mapping {
         $service = trim((string) ($data['service_requested'] ?? ''));
         $address = (string) ($data['site_address'] ?? '');
         $notes = (string) ($data['notes'] ?? '');
-        preg_match_all('~https?://\S+~i', $notes, $urls);
+        preg_match_all('~https?://~i', $notes, $urls);
         // Bounded source inputs that still exceed Worker validation limits are
         // rejected; they are not converted into staff review records.
         if (self::worker_string_length($name) > 120 || self::worker_string_length($email) > 254
@@ -225,7 +225,7 @@ class CABMS_Form_Mapping {
         $service = trim((string) ($data['service_requested'] ?? ''));
         $address = (string) ($data['site_address'] ?? '');
         $notes = (string) ($data['notes'] ?? '');
-        preg_match_all('~https?://\S+~i', $notes, $urls);
+        preg_match_all('~https?://~i', $notes, $urls);
         return self::worker_string_length($name) >= 1 && self::worker_string_length($name) <= 120
             && self::worker_string_length($email) <= 254 && self::worker_email_is_valid($email)
             && self::worker_string_length($phone) >= 4 && self::worker_string_length($phone) <= 40

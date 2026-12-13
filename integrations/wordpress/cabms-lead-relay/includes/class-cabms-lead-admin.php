@@ -682,7 +682,7 @@ class CABMS_Lead_Admin {
             wp_safe_redirect(add_query_arg('review_correction_error', urlencode('Workspace configuration changed since this correction form was displayed. Review the current destination and confirm again.'), $redirect));
             exit;
         }
-        $result = CABMS_Lead_Dispatcher::correct_review_required_submission($id, $corrected, get_current_user_id(), $confirm_workspace_assignment);
+        $result = CABMS_Lead_Dispatcher::correct_review_required_submission($id, $corrected, get_current_user_id(), $confirm_workspace_assignment, $expected_workspace);
         if (!empty($result['success'])) {
             $scheduled = CABMS_Lead_Dispatcher::queue_admin_dispatch($id);
             $redirect = add_query_arg($scheduled ? 'review_correction_success' : 'review_correction_pending', '1', $redirect);

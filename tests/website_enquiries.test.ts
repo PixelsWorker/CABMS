@@ -788,6 +788,24 @@ test('public intake credentials bind each website to its workspace and fail clos
   const request=(body:Record<string,unknown>,token:string)=>new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','X-Enquiry-Intake-Token':token},body:JSON.stringify(body)});
   assert.equal((await handlePublicEnquiryIntake(request(payload,'fixture-cctv'),env,'cross-workspace')).status,403);
   assert.equal((await handlePublicEnquiryIntake(request({...payload,source_website:'goldcoastcctv.com.au'},'fixture-solar'),env,'cross-source')).status,403);
+  const domainOnly={customer_name:'Synthetic intake',email:'domain-intake@example.invalid',phone:'0400123456',service_requested:'Fixture service'};
+  const domainBindings=[
+    ['https://solarcell.com.au/contact-us/','fixture-cctv','solarcell.com.au'],
+    ['https://www.solarcell.com.au/contact-us/','fixture-cctv','www.solarcell.com.au'],
+    ['https://solarcell.au/contact-us/','fixture-cctv','solarcell.au'],
+    ['https://www.solarcell.au/contact-us/','fixture-cctv','www.solarcell.au'],
+    ['https://goldcoastsmarthomesolutions.com.au/contact-us/','fixture-cctv','goldcoastsmarthomesolutions.com.au'],
+    ['https://www.goldcoastsmarthomesolutions.com.au/contact-us/','fixture-cctv','www.goldcoastsmarthomesolutions.com.au'],
+    ['https://smarthomesolutions.com.au/contact-us/','fixture-cctv','smarthomesolutions.com.au'],
+    ['https://www.smarthomesolutions.com.au/contact-us/','fixture-cctv','www.smarthomesolutions.com.au'],
+    ['https://goldcoastcctvsecurity.com.au/contact-us/','fixture-solar','goldcoastcctvsecurity.com.au'],
+    ['https://www.goldcoastcctvsecurity.com.au/contact-us/','fixture-solar','www.goldcoastcctvsecurity.com.au'],
+    ['https://goldcoastcctv.com.au/contact-us/','fixture-solar','goldcoastcctv.com.au'],
+    ['https://www.goldcoastcctv.com.au/contact-us/','fixture-solar','www.goldcoastcctv.com.au'],
+  ] as const;
+  for (const [source_website,token,label] of domainBindings) {
+    assert.equal((await handlePublicEnquiryIntake(request({...domainOnly,source_website},token),env,`domain-binding-${label}`)).status,403,label);
+  }
   assert.equal((await handlePublicEnquiryIntake(request(payload,'fixture-solar'),env,'valid')).status,201);
   assert.notEqual((await handlePublicEnquiryIntake(request({...payload,email:'other@example.invalid'},''),{DB:db,ENVIRONMENT:'production'},'missing-config')).status,201);
   assert.notEqual((await handlePublicEnquiryIntake(request({...payload,email:'other@example.invalid'},'same'),{DB:db,ENVIRONMENT:'production',ENQUIRY_INTAKE_TOKEN_SOLARCELL:'same',ENQUIRY_INTAKE_TOKEN_CCTV:'same'},'ambiguous')).status,201);

@@ -29,8 +29,17 @@ const IDEMPOTENCY_KEY_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
 const DOMAIN_WORKSPACE_MAP: Record<string, string> = {
   'solarcell.com.au': 'solarcell',
   'www.solarcell.com.au': 'solarcell',
+  // Legacy Solarcell domain retained for existing plugin configurations.
+  'solarcell.au': 'solarcell',
+  'www.solarcell.au': 'solarcell',
+  // Current Smart Home domain plus legacy aliases.
+  'goldcoastsmarthomesolutions.com.au': 'smart_home',
+  'www.goldcoastsmarthomesolutions.com.au': 'smart_home',
   'smarthomesolutions.com.au': 'smart_home',
   'www.smarthomesolutions.com.au': 'smart_home',
+  // Current CCTV domain plus legacy aliases.
+  'goldcoastcctvsecurity.com.au': 'cctv',
+  'www.goldcoastcctvsecurity.com.au': 'cctv',
   'goldcoastcctv.com.au': 'cctv',
   'www.goldcoastcctv.com.au': 'cctv',
 };

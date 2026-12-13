@@ -15,17 +15,44 @@ test('public intake binds synthetic website identity to workspace through produc
   const name=`wp05-${randomUUID()}`,config=join(dir,'wrangler.json');
   writeFileSync(config,JSON.stringify({name,main:resolve('backend/index.ts'),compatibility_date:'2026-10-28',compatibility_flags:['nodejs_compat'],
     d1_databases:[{binding:'DB',database_name:'wp05-test',database_id:'wp05-test',migrations_dir:migrations}],
-    vars:{ENVIRONMENT:'production',EMAIL_SANDBOX_ONLY:'true',ENQUIRY_INTAKE_TOKEN_SOLARCELL:'fixture-solar',ENQUIRY_INTAKE_TOKEN_CCTV:'fixture-cctv'}}));
+    vars:{ENVIRONMENT:'production',EMAIL_SANDBOX_ONLY:'true',ENQUIRY_INTAKE_TOKEN_SOLARCELL:'fixture-solar',ENQUIRY_INTAKE_TOKEN_CCTV:'fixture-cctv',ENQUIRY_INTAKE_TOKEN_SMART_HOME:'fixture-home'}}));
   const harness=createTestHarness({workers:[{configPath:config}]});
   try {
     await harness.listen();const worker=harness.getWorker(name);await worker.applyD1Migrations('DB');
+    const db:D1Database=(await worker.getEnv()).DB;
     const body={workspace_id:'solarcell',customer_name:'Synthetic intake',email:'fixture@example.invalid',phone:'0400123456',service_requested:'Fixture service'};
-    const call=(token:string,payload:object)=>worker.fetch('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','X-Enquiry-Intake-Token':token},body:JSON.stringify(payload)});
-    assert.equal((await call('fixture-cctv',body)).status,403);
-    assert.equal((await call('fixture-solar',{...body,source_website:'goldcoastcctv.com.au'})).status,403);
-    assert.equal((await call('invalid',body)).status,401);
-    const accepted=await call('fixture-solar',body);assert.equal(accepted.status,201);
+    const call=(token:string,payload:object,key:string)=>worker.fetch('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','X-Enquiry-Intake-Token':token,'Idempotency-Key':key},body:JSON.stringify(payload)});
+    assert.equal((await call('fixture-cctv',body,'wrong-token-workspace')).status,403);
+    assert.equal((await call('fixture-solar',{...body,source_website:'https://goldcoastcctvsecurity.com.au/contact-us/'},'spoofed-cctv-domain')).status,403);
+    assert.equal((await call('invalid',body,'invalid-token')).status,401);
+    const websiteOnly={customer_name:'Synthetic website intake',email:'website-only@example.invalid',phone:'0400123456',service_requested:'Fixture service'};
+    for (const source_website of ['https://goldcoastsmarthomesolutions.com.au/contact-us/','https://www.goldcoastsmarthomesolutions.com.au/contact-us/']) {
+      assert.equal((await call('fixture-cctv',{...websiteOnly,source_website},`wrong-smart-home-${source_website.includes('www.')?'www':'apex'}`)).status,403,source_website);
+    }
+    for (const source_website of ['https://goldcoastcctvsecurity.com.au/contact-us/','https://www.goldcoastcctvsecurity.com.au/contact-us/']) {
+      assert.equal((await call('fixture-solar',{...websiteOnly,source_website},`wrong-cctv-${source_website.includes('www.')?'www':'apex'}`)).status,403,source_website);
+    }
+    const positiveCases=[
+      {workspace:'smart_home',token:'fixture-home',domain:'goldcoastsmarthomesolutions.com.au',email:'smart-home@example.invalid'},
+      {workspace:'cctv',token:'fixture-cctv',domain:'goldcoastcctvsecurity.com.au',email:'cctv@example.invalid'},
+    ];
+    for (const [index,item] of positiveCases.entries()) {
+      for (const prefix of ['', 'www.']) {
+        const source_website=`https://${prefix}${item.domain}/contact-us/`;
+        const response=await call(item.token,{...websiteOnly,email:`${item.workspace}-${prefix?'www':'apex'}@example.invalid`,source_website},`positive-${index}-${prefix||'apex'}`);
+        assert.equal(response.status,201,source_website);
+        const receipt=await response.json() as {enquiry:{id:string}};
+        assert.ok(receipt.enquiry.id);
+        const stored=await db.prepare('SELECT workspace_id FROM website_enquiries WHERE id=?').bind(receipt.enquiry.id).first<{workspace_id:string}>();
+        assert.equal(stored?.workspace_id,item.workspace,source_website);
+      }
+    }
+    const accepted=await call('fixture-solar',body,'positive-solar');assert.equal(accepted.status,201);
     const text=await accepted.text();assert.equal(text.includes('fixture-solar'),false);
+    const unknownDomain=await call('fixture-solar',{...websiteOnly,email:'unknown-domain@example.invalid',workspace_id:'solarcell',source_website:'https://unknown.example/contact'},'unknown-domain-explicit-solar');
+    assert.equal(unknownDomain.status,201,'Unknown host is not treated as another configured workspace');
+    const unknownReceipt=await unknownDomain.json() as {enquiry:{id:string}};
+    assert.equal((await db.prepare('SELECT workspace_id FROM website_enquiries WHERE id=?').bind(unknownReceipt.enquiry.id).first<{workspace_id:string}>())?.workspace_id,'solarcell');
   } finally {await harness.close();}
 });
 

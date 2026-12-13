@@ -90,6 +90,47 @@ test('ambiguous create and untrusted Location never retry or forward credentials
   }
 });
 
+test('invoice transport sends the exact workspace-pinned customer, terms, and rounded payload', async () => {
+  const accountUid = '44444444-4444-4444-8444-444444444444';
+  const taxCodeUid = '55555555-5555-4555-8555-555555555555';
+  const invoiceUid = '66666666-6666-4666-8666-666666666666';
+  const input = {
+    companyGuid, customerUid, reference: 'CABMS-QA-001', issueDate: '2026-12-02', dueDate: '2026-12-16',
+    currency: 'AUD' as const, subtotalMinor: 101, taxMinor: 10, totalMinor: 111,
+    lines: [{ description: 'Fixture service', quantity: 1.005, unitAmountMinor: 100, lineTotalMinor: 101,
+      taxTreatment: 'GST' as const, ledgerAccountUid: accountUid, taxCodeUid }],
+  };
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
+  const transport = new SandboxMyobTransport({ ...settings, enableSalesScope: true }, async () => 'fixture-access', async (url, init) => {
+    requests.push({ url: String(url), init });
+    const body = JSON.parse(String(init?.body));
+    assert.deepEqual(body.Customer, { UID: customerUid });
+    assert.deepEqual(body.Terms, { PaymentIsDue: 'InAGivenNumberOfDays', BalanceDueDate: 14 });
+    assert.equal(body.Lines[0].Total, 1.01);
+    assert.deepEqual(body.Lines[0].TaxCode, { UID: taxCodeUid });
+    assert.equal(body.OnlinePaymentMethod, 'None');
+    return Response.json({
+      UID: invoiceUid, Customer: { UID: customerUid }, Terms: { DueDate: '2026-12-16T00:00:00' },
+      Number: '0000000400001', CustomerPurchaseOrderNumber: input.reference, RowVersion: 'invoice-version',
+      Status: 'Open', Subtotal: 1.01, TotalTax: 0.1, TotalAmount: 1.11, BalanceDueAmount: 1.11,
+    });
+  });
+
+  const result = await transport.createInvoice('solarcell', 'fixture-invoice-operation', input);
+  assert.equal(result.kind, 'confirmed');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, `https://api.myob.com/accountright/${companyGuid}/Sale/Invoice/Service`);
+  assert.equal(requests[0].init?.method, 'POST');
+  assert.equal(requests[0].init?.redirect, 'error');
+  if (result.kind === 'confirmed') {
+    assert.deepEqual(result.receipt, {
+      uid: invoiceUid, rowVersion: 'invoice-version', number: '0000000400001', reference: input.reference,
+      customerUid, dueDate: input.dueDate, paymentState: 'unpaid', subtotalMinor: 101, taxMinor: 10,
+      totalMinor: 111, balanceDueMinor: 111,
+    });
+  }
+});
+
 
 test('rate-limit rejection is bounded and reports only a safe retry hint', async () => {
   const transport = new SandboxMyobTransport(settings, async () => 'fixture-access', async () =>

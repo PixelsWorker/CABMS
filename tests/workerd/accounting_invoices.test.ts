@@ -278,3 +278,104 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
     rmSync(dir, {recursive:true,force:true});
   }
 });
+
+test('failed payment lookup leaves the last confirmed invoice receipt unchanged', { timeout: 90_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cabms-payment-lookup-failure-'));
+  const migrations = join(dir, 'migrations');
+  mkdirSync(migrations);
+  const invoiceMigrationName = '0029_persistent_invoice_workflow.sql';
+  const verified = loadVerifiedMigrations();
+  for (const migration of verified) if (migration.name !== invoiceMigrationName)
+    writeFileSync(join(migrations, migration.name), migration.bytes);
+
+  const firebase = await createFirebaseFixture();
+  const config = join(dir, 'wrangler.json');
+  const name = 'cabms-payment-lookup-failure-fixture';
+  writeFileSync(config, JSON.stringify({
+    name, main: resolve('tests/support/accountingInvoiceWorker.ts'), compatibility_date: '2026-10-28',
+    compatibility_flags: ['nodejs_compat'],
+    d1_databases: [{ binding: 'DB', database_name: name, database_id: name, migrations_dir: migrations }],
+    vars: { ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test', TEST_PUBLIC_JWKS: JSON.stringify(firebase.jwks()) },
+  }));
+  const harness = createTestHarness({ workers: [{ configPath: config }] });
+  try {
+    await harness.listen();
+    const worker = harness.getWorker(name);
+    await worker.applyD1Migrations('DB');
+    let db: D1Database = (await worker.getEnv()).DB;
+    await installG01TestAuthFixtures(db);
+    const admin = await firebase.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email);
+    const actor = G01_TEST_AUTH.ownerAdmin.userId;
+    const now = '2026-12-02T01:00:00.000Z';
+    await db.batch([
+      db.prepare("INSERT INTO customers(id,workspace_id,myob_customer_id,name,contact_person,email,sync_status,created_at,updated_at) VALUES('invoice-test-customer','solarcell','fixture-card','Synthetic Payment Customer','Fixture','payment@example.invalid','SYNCED',?,?)").bind(now, now),
+      db.prepare("INSERT INTO customer_brand_affiliations VALUES('invoice-test-customer','solarcell','solarcell',?)").bind(now),
+      db.prepare("INSERT INTO compliance_operations VALUES('payment-fixture-create','solarcell',?,'CREATE','payment-fixture-job',0,?)").bind(actor, 'a'.repeat(64)),
+      db.prepare("INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address) VALUES('payment-fixture-job','solarcell','jt-solar-service','pol-solar-service-v1','Fixture invoice','payment-fixture-create','Synthetic Payment Customer','Synthetic site')"),
+      db.prepare("INSERT INTO compliance_operations VALUES('payment-fixture-complete','solarcell',?,'COMPLETE','payment-fixture-job',1,?)").bind(actor, 'b'.repeat(64)),
+      db.prepare("UPDATE compliance_jobs SET status='COMPLETED',version=2,operation_id='payment-fixture-complete' WHERE id='payment-fixture-job'"),
+    ]);
+
+    const invoiceMigration = verified.find(migration => migration.name === invoiceMigrationName);
+    if (!invoiceMigration) throw new Error('Verified 0029 migration is absent');
+    writeFileSync(join(migrations, invoiceMigrationName), invoiceMigration.bytes);
+    await worker.applyD1Migrations('DB');
+    db = (await worker.getEnv()).DB;
+    await db.prepare(`INSERT INTO accounting_job_billing_events
+      (workspace_id,job_id,version,customer_id,actor_id,reason,occurred_at)
+      VALUES('solarcell','payment-fixture-job',1,'invoice-test-customer',?,'Synthetic billing fixture',?)`).bind(actor, now).run();
+    await db.prepare('CREATE TABLE invoice_test_receipts(uid TEXT PRIMARY KEY,reference TEXT UNIQUE,receipt_json TEXT)').run();
+    await db.prepare("UPDATE legal_issuers SET legal_issuer_name='Synthetic Payment Issuer',abn='12 345 678 901' WHERE workspace_id='solarcell'").run();
+    await db.prepare(`INSERT INTO accounting_invoice_policy
+      VALUES('solarcell',?,'iss_solarcell',1,'12345678901','Australia/Brisbane',14,?,?,?,1,1,?,?)`)
+      .bind(COMPANY_GUID, '8f752571-be3e-400a-8b9e-d41442bc0011', '8f752571-be3e-400a-8b9e-d41442bc0012',
+        '8f752571-be3e-400a-8b9e-d41442bc0013', actor, now).run();
+    await db.prepare(`INSERT INTO accounting_direct_prices
+      VALUES('solarcell','pol-solar-service-v1','Synthetic service',36950,'GST_FREE',1,1,?,?)`).bind(actor, now).run();
+
+    const call = async (action?: string, version?: number) => {
+      const response = await worker.fetch('http://localhost/api/v1/workspaces/solarcell/compliance-jobs/payment-fixture-job/invoice' + (action ? '?action=' + action : ''), {
+        method: action ? 'POST' : 'GET', headers: {
+          Authorization: 'Bearer ' + admin,
+          ...(version === undefined ? {} : { 'If-Match': '"' + version + '"' }),
+        },
+      });
+      return { status: response.status, body: await response.json() as any };
+    };
+
+    const draft = await call('draft');
+    assert.equal(draft.status, 200, JSON.stringify(draft.body));
+    const issued = await call('issue', draft.body.invoice.version);
+    assert.equal(issued.status, 200, JSON.stringify(issued.body));
+    assert.equal(issued.body.invoice.status, 'ISSUED');
+    assert.equal(issued.body.invoice.payment_state, 'unpaid');
+    const uid = issued.body.invoice.id;
+
+    await db.prepare(`UPDATE invoice_test_receipts
+      SET receipt_json=json_set(receipt_json,'$.paymentState','paid','$.balanceDueMinor',0,'$.rowVersion','2')
+      WHERE uid=?`).bind(uid).run();
+    const paid = await call('refresh', issued.body.invoice.version);
+    assert.equal(paid.status, 200, JSON.stringify(paid.body));
+    assert.equal(paid.body.invoice.payment_state, 'paid');
+    assert.equal(paid.body.invoice.balance_due_cents, 0);
+
+    const before = await db.prepare(`SELECT status,provider_receipt_json,version FROM accounting_invoices
+      WHERE workspace_id='solarcell' AND job_id='payment-fixture-job'`).first<{status:string; provider_receipt_json:string; version:number}>();
+    assert.ok(before);
+    await db.prepare('DELETE FROM invoice_test_receipts WHERE uid=?').bind(uid).run();
+    const failedLookup = await call('refresh', paid.body.invoice.version);
+    assert.equal(failedLookup.status, 409, JSON.stringify(failedLookup.body));
+    assert.equal(failedLookup.body.code, 'INVOICE_REFRESH_UNVERIFIED');
+
+    const after = await db.prepare(`SELECT status,provider_receipt_json,version FROM accounting_invoices
+      WHERE workspace_id='solarcell' AND job_id='payment-fixture-job'`).first<{status:string; provider_receipt_json:string; version:number}>();
+    assert.deepEqual(after, before);
+    const current = await call();
+    assert.equal(current.body.invoice.status, 'ISSUED');
+    assert.equal(current.body.invoice.payment_state, 'paid');
+    assert.equal(current.body.invoice.balance_due_cents, 0);
+  } finally {
+    await harness.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

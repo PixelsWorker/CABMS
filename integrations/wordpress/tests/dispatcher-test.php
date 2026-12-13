@@ -297,7 +297,13 @@ if (!class_exists('CABMS_Lead_DB')) {
         public static function get_retryable_submissions($limit = 10, $workspace_id = null) {
             $result = [];
             foreach (self::$submissions as $s) {
-                if (in_array($s['sync_status'], ['pending', 'failed']) && ($s['retry_count'] ?? 0) < 5
+                $status = $s['sync_status'];
+                $eligible = ($status === 'pending' && ($s['retry_count'] ?? 0) === 0)
+                    || ($status === 'retryable' && ($s['retry_count'] ?? 0) < 5
+                        && !empty($s['retry_after']) && strtotime($s['retry_after']) <= time())
+                    || ($status === 'dispatching' && strtotime($s['updated_at']) <= time() - (20 * 60));
+                $status_allows_retry = ($s['http_status'] ?? null) === null || $status === 'retryable';
+                if ($eligible && $status_allows_retry && empty($s['cabms_enquiry_id'])
                     && is_string($workspace_id) && ($s['workspace_id'] ?? '') === $workspace_id) {
                     $result[] = (object) $s;
                     if (count($result) >= $limit) break;
@@ -311,10 +317,12 @@ if (!class_exists('CABMS_Lead_DB')) {
                     || $s['sync_status'] === 'configuration_blocked'
                     || ($s['sync_status'] === 'retryable' && !empty($s['retry_after']) && strtotime($s['retry_after']) <= time())
                     || ($s['sync_status'] === 'dispatching' && strtotime($s['updated_at']) <= time() - (20 * 60));
-                if ($s['id'] == $id && $eligible) {
+                $status_allows_claim = ($s['http_status'] ?? null) === null || $s['sync_status'] === 'retryable';
+                if ($s['id'] == $id && $eligible && $status_allows_claim && empty($s['cabms_enquiry_id'])) {
                     $claim_token = str_replace('-', '', wp_generate_uuid4());
                     $s['sync_status'] = 'dispatching';
                     $s['dispatch_claim_token'] = $claim_token;
+                    $s['http_status'] = null;
                     $s['updated_at'] = gmdate('Y-m-d H:i:s');
                     return $claim_token;
                 }

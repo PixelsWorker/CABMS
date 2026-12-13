@@ -251,14 +251,15 @@ class CABMS_Lead_DB {
         $changed = $wpdb->query(
             $wpdb->prepare(
                 "UPDATE $table_name
-                 SET sync_status = 'dispatching', dispatch_claim_token = %s, updated_at = UTC_TIMESTAMP()
+                 SET sync_status = 'dispatching', dispatch_claim_token = %s, http_status = NULL, updated_at = UTC_TIMESTAMP()
                  WHERE id = %d AND (
                     (sync_status = 'pending' AND retry_count = 0)
                     OR (sync_status = 'configuration_blocked')
                     OR (sync_status = 'retryable' AND retry_count < 5 AND retry_after IS NOT NULL AND retry_after <= UTC_TIMESTAMP())
                     OR (sync_status = 'dispatching' AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 MINUTE))
                  )
-                   AND http_status IS NULL AND cabms_enquiry_id IS NULL",
+                   AND (http_status IS NULL OR sync_status = 'retryable')
+                   AND cabms_enquiry_id IS NULL",
                 $claim_token,
                 intval($id)
             )
@@ -509,7 +510,8 @@ class CABMS_Lead_DB {
         return $wpdb->get_results(
             $wpdb->prepare(
                 "SELECT * FROM $table_name
-                 WHERE workspace_id = %s AND http_status IS NULL AND cabms_enquiry_id IS NULL AND (
+                 WHERE workspace_id = %s AND (http_status IS NULL OR sync_status = 'retryable')
+                   AND cabms_enquiry_id IS NULL AND (
                    (sync_status = 'pending' AND retry_count = 0)
                     OR (sync_status = 'retryable' AND retry_count < 5 AND retry_after IS NOT NULL AND retry_after <= UTC_TIMESTAMP())
                     OR (sync_status = 'dispatching' AND updated_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 20 MINUTE))

@@ -303,6 +303,38 @@ try {
     mysql_check(CABMS_Lead_DB::mark_synced($claim_id, 201, 'ENQ-PR43-CLAIMED', '{}', $second_token) === 1, 'Current owner can persist the Worker receipt');
     $claim_row = CABMS_Lead_DB::get_by_id($claim_id);
     mysql_check($claim_row && $claim_row->sync_status === 'synced' && $claim_row->cabms_enquiry_id === 'ENQ-PR43-CLAIMED', 'Current owner status and receipt persist together');
+
+    $retry_id = CABMS_Lead_DB::insert_submission($claim_payload, 'pr43_mysql_retry_' . bin2hex(random_bytes(12)), wp_json_encode($claim_payload));
+    if (is_int($retry_id) && $retry_id > 0) $extra_ids[] = $retry_id;
+    mysql_check(is_int($retry_id) && $retry_id > 0, 'Retryable-failure fixture is stored');
+    $initial_retry_claim = CABMS_Lead_DB::claim_submission($retry_id);
+    mysql_check(is_string($initial_retry_claim) && $initial_retry_claim !== '', 'Initial attempt acquires a MySQL claim');
+    mysql_check(CABMS_Lead_DB::mark_failed($retry_id, 503, 'Synthetic retryable failure', '', true, $initial_retry_claim) === 1,
+        'Current owner persists a retryable HTTP failure');
+    $failed_retry_row = CABMS_Lead_DB::get_by_id($retry_id);
+    mysql_check($failed_retry_row && $failed_retry_row->sync_status === 'retryable' && (int) $failed_retry_row->http_status === 503,
+        'Retryable row retains its failure status while waiting for backoff');
+    $wpdb->update($submission_table, array('retry_after' => gmdate('Y-m-d H:i:s', time() - 1)),
+        array('id' => $retry_id), array('%s'), array('%d'));
+    $retry_sweep = CABMS_Lead_DB::get_retryable_submissions(100, 'solarcell');
+    mysql_check(in_array($retry_id, array_map(function ($row) { return (int) $row->id; }, $retry_sweep), true),
+        'Due retryable row with recorded HTTP status is returned by the retry sweep');
+    $retry_claim = CABMS_Lead_DB::claim_submission($retry_id);
+    mysql_check(is_string($retry_claim) && $retry_claim !== '', 'Due retryable row with recorded HTTP status is atomically claimed');
+    $claimed_retry_row = CABMS_Lead_DB::get_by_id($retry_id);
+    mysql_check($claimed_retry_row && $claimed_retry_row->sync_status === 'dispatching'
+        && $claimed_retry_row->http_status === null && hash_equals((string) $claimed_retry_row->dispatch_claim_token, $retry_claim),
+        'Retry claim atomically clears the prior status and records its owner');
+    mysql_check(CABMS_Lead_DB::mark_synced($retry_id, 201, 'ENQ-PR43-RETRY', '{}', $retry_claim) === 1,
+        'Retry owner can persist successful completion after status reset');
+    $completed_retry_row = CABMS_Lead_DB::get_by_id($retry_id);
+    mysql_check($completed_retry_row && $completed_retry_row->sync_status === 'synced'
+        && (int) $completed_retry_row->http_status === 201 && $completed_retry_row->cabms_enquiry_id === 'ENQ-PR43-RETRY',
+        'Retry success persists its new status and Worker receipt');
+    mysql_check(CABMS_Lead_DB::claim_submission($retry_id) === false, 'Retry success receipt prevents another claim');
+    $completed_retry_sweep = CABMS_Lead_DB::get_retryable_submissions(100, 'solarcell');
+    mysql_check(!in_array($retry_id, array_map(function ($row) { return (int) $row->id; }, $completed_retry_sweep), true),
+        'Retry success receipt excludes the row from future sweeps');
 } finally {
     wp_set_current_user($original_user_id);
     foreach ($extra_ids as $extra_id) {

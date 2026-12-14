@@ -1,0 +1,266 @@
+﻿import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { randomUUID, createHash } from 'node:crypto';
+import { test } from 'node:test';
+import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
+import type { D1Database } from '../../backend/db/d1.ts';
+import type { Env } from '../../backend/types.ts';
+import { createFirebaseFixture } from '../support/firebaseTokens.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
+
+const { createTestHarness } = createRequire(import.meta.url)('wrangler');
+
+test('disposable Worker/D1/R2 acceptance: publish business forms and seven policies, complete signed jobs, generate and download private synthetic PDFs', { timeout: 180000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cabms-document-acceptance-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const migrationsDir = join(dir, 'migrations'); mkdirSync(migrationsDir);
+  for (const migration of loadVerifiedMigrations()) writeFileSync(join(migrationsDir, migration.name), migration.bytes);
+  const fixture = await createFirebaseFixture();
+  const workerName = `document-acceptance-${randomUUID()}`;
+  const configPath = join(dir, 'wrangler.json');
+  writeFileSync(configPath, JSON.stringify({
+    name: workerName,
+    main: resolve('tests/support/worker.ts'),
+    compatibility_date: '2026-10-28',
+    compatibility_flags: ['nodejs_compat'],
+    d1_databases: [{ binding: 'DB', database_name: workerName, database_id: workerName, migrations_dir: migrationsDir }],
+    r2_buckets: [{ binding: 'PRIVATE_EVIDENCE', bucket_name: 'cabms-private-evidence-test' }],
+    vars: { ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', FIREBASE_PROJECT_ID: 'cabms-test',
+      TEST_PUBLIC_JWKS: JSON.stringify(fixture.jwks()), TEST_RUN_ID: randomUUID(), TEST_SETUP_SECRET: randomUUID() },
+  }));
+  const harness = createTestHarness({ workers: [{ configPath }] });
+  try {
+    await harness.listen();
+    const worker = harness.getWorker(workerName);
+    await worker.applyD1Migrations('DB');
+    const env = await worker.getEnv() as Env;
+    const db: D1Database = env.DB;
+    await installG01TestAuthFixtures(db);
+    const superToken = `Bearer ${await fixture.token(G01_TEST_AUTH.superAdmin.uid, G01_TEST_AUTH.superAdmin.email)}`;
+    const officeToken = `Bearer ${await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email)}`;
+    const call = async (workspace: string, path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}, token = superToken) => {
+      const response = await worker.fetch(`http://localhost/api/v1/workspaces/${workspace}/${path}`, {
+        method, headers: { Authorization: token, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const text = await response.text(); let json: any = null;
+      try { json = text ? JSON.parse(text) : null; } catch { throw new Error(`Non-JSON response ${response.status} for ${method} ${workspace}/${path}`); }
+      return { status: response.status, headers: response.headers, json, bytes: text };
+    };
+    const must = (response: {status:number;json:any}, expected: number, operation: string) => {
+      assert.equal(response.status, expected, `${operation}: ${JSON.stringify(response.json)}`); return response.json;
+    };
+    const proposal = readFileSync(resolve('proposals/0035_synthetic_document_preview_receipts.proposed.sql'), 'utf8').replace(/^--.*$/gm, '').trim();
+    const statements = proposal.split(/;\s*(?=CREATE (?:TABLE|INDEX|TRIGGER))/).map(sql => sql.trim()).filter(Boolean);
+    await db.batch(statements.map(sql => db.prepare(sql)));
+
+    const workspaces = ['solarcell', 'smart_home', 'cctv'] as const;
+    const forms = new Map<string, { id:string; revision:string; code:string }>();
+    for (const workspace of workspaces) {
+      const wrongBrand = await call(workspace, 'form-definitions', 'POST', {
+        title: 'Rejected cross-brand test form', code: `BAD-${workspace}`, description: 'Must not cross business scope.', category: 'Inspection',
+        brand_id: workspaces[(workspaces.indexOf(workspace) + 1) % workspaces.length], schema: { sections: [{ title: 'Checks', fields: [{ key: 'result', label: 'Result', type: 'PASS_FAIL', required: true }] }] },
+      });
+      assert.equal(wrongBrand.status, 422, 'form creation must reject a brand/workspace mismatch');
+      const code = `SYN-${workspace.toUpperCase()}`;
+      const created = must(await call(workspace, 'form-definitions', 'POST', {
+        title: `Synthetic ${workspace} Commissioning Checks`, code, description: `Disposable acceptance form for ${workspace}; no legal record.`, category: 'Inspection', brand_id: workspace,
+        schema: { sections: [{ title: 'Commissioning measurements', description: 'Synthetic acceptance data only.', fields: [
+          { key: 'inspection_result', label: 'Inspection result', type: 'PASS_FAIL', required: true, instructions: 'Select PASS only after the synthetic checks below.' },
+          { key: 'measured_voltage', label: 'Measured voltage (V)', type: 'NUMBER', required: true, instructions: 'Enter the synthetic measured voltage.' },
+          { key: 'inspection_date', label: 'Inspection date', type: 'DATE', required: true },
+        ] }] },
+      }), 201, `create ${workspace} form`);
+      const detail = must(await call(workspace, `form-definitions/${created.id}`), 200, `read ${workspace} form`);
+      const revision = detail.revisions.find((item: any) => item.id === created.revision_id);
+      assert.equal(revision.status, 'DRAFT');
+      assert.deepEqual(revision.sections[0].fields.map((field: any) => field.key), ['inspection_result', 'measured_voltage', 'inspection_date']);
+      must(await call(workspace, `form-definitions/${created.id}/revisions/${created.revision_id}/review`, 'POST', { expected_updated_at: revision.updated_at }), 200, `submit ${workspace} form review`);
+      must(await call(workspace, `form-definitions/${created.id}/revisions/${created.revision_id}/approve`, 'POST', {}), 200, `publish ${workspace} form`);
+      const published = must(await call(workspace, `form-definitions?published=1`), 200, `list ${workspace} published forms`);
+      assert.ok(published.some((form: any) => form.id === created.id && form.brand_id === workspace && form.published_revision_id === created.revision_id));
+      forms.set(workspace, { id: created.id, revision: created.revision_id, code });
+    }
+
+    const legacyCodes: Record<string, string[]> = {
+      solarcell: ['JSA', 'ELECTRICAL', 'TCA2'], smart_home: ['JSA', 'ELECTRICAL', 'TCA1', 'SMOKE_ALARM'], cctv: ['JSA', 'TCA1', 'TCA2'],
+    };
+    const legacyForms = new Map<string, { id:string; revision:string; code:string }>();
+    for (const workspace of workspaces) for (const code of legacyCodes[workspace]) {
+      const fields = code === 'ELECTRICAL'
+        ? [{ key: 'test_result', label: 'Electrical test result', type: 'PASS_FAIL', required: true }, { key: 'measured_voltage', label: 'Measured voltage (V)', type: 'NUMBER', required: true }]
+        : code === 'SMOKE_ALARM'
+          ? [{ key: 'alarm_test', label: 'Alarm test result', type: 'PASS_FAIL', required: true }, { key: 'inspection_date', label: 'Inspection date', type: 'DATE', required: true }]
+          : [{ key: 'safety_check', label: `${code} safety check`, type: 'PASS_FAIL', required: true }, { key: 'inspection_date', label: 'Inspection date', type: 'DATE', required: true }];
+      const created = must(await call(workspace, 'form-definitions', 'POST', {
+        title: `Synthetic ${code} (${workspace})`, code, description: `Disposable ${code} acceptance form for ${workspace}.`, category: code === 'ELECTRICAL' ? 'Electrical' : 'Safety', brand_id: workspace,
+        schema: { sections: [{ title: `${code} inspection`, fields }] },
+      }), 201, `create legacy ${code} form for ${workspace}`);
+      const detail = must(await call(workspace, `form-definitions/${created.id}`), 200, `read legacy ${code} form`);
+      const revision = detail.revisions.find((item: any) => item.id === created.revision_id);
+      must(await call(workspace, `form-definitions/${created.id}/revisions/${revision.id}/review`, 'POST', { expected_updated_at: revision.updated_at }), 200, `review legacy ${code} form`);
+      must(await call(workspace, `form-definitions/${created.id}/revisions/${revision.id}/approve`, 'POST', {}), 200, `publish legacy ${code} form`);
+      legacyForms.set(`${workspace}:${code}`, { id: created.id, revision: created.revision_id, code });
+    }
+
+    const jobTypeSpecs = [
+      { workspace: 'solarcell', id: 'jt-solar-install', name: '10kW Commercial Solar PV System', legacy: ['JSA', 'ELECTRICAL', 'TCA2'] },
+      { workspace: 'solarcell', id: 'jt-inverter-rep', name: 'Inverter Replacement & Grid Recommissioning', legacy: ['JSA', 'ELECTRICAL'] },
+      { workspace: 'solarcell', id: 'jt-solar-service', name: 'Solar Panel Clean & Inspection', legacy: [] },
+      { workspace: 'smart_home', id: 'jt-automation-hub', name: 'Smart Automation Hub & Wiring Integration', legacy: ['JSA', 'ELECTRICAL', 'TCA1'] },
+      { workspace: 'smart_home', id: 'jt-smoke-safety', name: 'Interconnected Smoke Alarm Safety Cert', legacy: ['JSA', 'SMOKE_ALARM'] },
+      { workspace: 'cctv', id: 'jt-cctv-enterprise', name: 'Commercial IP CCTV & NVR Deployment', legacy: ['JSA', 'TCA1', 'TCA2'] },
+      { workspace: 'cctv', id: 'jt-intercom-access', name: 'Access Control & Video Intercom Setup', legacy: ['JSA', 'TCA1'] },
+    ];
+    const solarForm = legacyForms.get('solarcell:JSA')!;
+    const foreignMapping = await call('cctv', 'job-types/jt-cctv-enterprise/policies', 'POST', { formRules: [{ form_revision_id: solarForm.revision, required: true }] });
+    assert.equal(foreignMapping.status, 422, 'job policy must reject a form revision from another workspace/business');
+
+    const jobsByWorkspace = new Map<string, Array<{ id:string; occurrence:string; revision:string; signoffs:number; templateRevision?:string }>>();
+    const publishedTypes: Array<{ workspace:string; id:string; policyId:string; name:string; revision:string; legacy:string[] }> = [];
+    const customerIds = new Map<string, string>();
+    for (const workspace of workspaces) {
+      const customer = must(await call(workspace, 'customers', 'POST', {
+        name: `Synthetic Preview Customer ${workspace}`, email: `preview-${workspace}@example.invalid`, phone: `0400${String(workspaces.indexOf(workspace)).padStart(6, '0')}`,
+        billing_address: `Synthetic ${workspace} address`, brand_affiliations: [workspace], simulated_outcome: 'SUCCESS',
+      }, { 'Idempotency-Key': `synthetic-customer-${workspace}-${randomUUID()}` }), 201, `create synthetic billing customer ${workspace}`);
+      customerIds.set(workspace, customer.customer.id);
+    }
+    for (const [index, spec] of jobTypeSpecs.entries()) {
+      const workspace = spec.workspace;
+      const policyInput: any = {};
+      if (spec.id === 'jt-solar-service') {
+        policyInput.isDirectToInvoice = false;
+        policyInput.formRules = [{ form_revision_id: solarForm.revision, required: true }];
+      }
+      const created = must(await call(workspace, `job-types/${spec.id}/policies`, 'POST', policyInput), 201, `create successor policy ${spec.id}`);
+      assert.ok(created.id && created.version, `successor policy created for ${spec.id}`);
+      must(await call(workspace, `job-types/${spec.id}/policies/${created.id}/review`, 'POST', {}), 200, `review ${spec.id} policy`);
+      must(await call(workspace, `job-types/${spec.id}/policies/${created.id}/approve`, 'POST', {}), 200, `publish ${spec.id} policy`);
+      const details = must(await call(workspace, `job-types/${spec.id}`), 200, `read ${spec.id} policy`);
+      const publishedPolicy = details.policies.find((policy: any) => policy.id === created.id && policy.status === 'PUBLISHED');
+      assert.ok(publishedPolicy, `${spec.id} current policy is published`);
+      publishedTypes.push({ workspace, id: spec.id, policyId: created.id, name: spec.name, revision: spec.id === 'jt-solar-service' ? solarForm.revision : legacyForms.get(`${workspace}:${spec.legacy[0]}`)!.revision, legacy: spec.legacy });
+
+      const choices = must(await call(workspace, 'compliance-jobs?view=creation-options'), 200, `list ${spec.id} creation options`);
+      const choice = choices.find((item: any) => item.id === spec.id);
+      assert.ok(choice); assert.deepEqual(choice.missing_mandatory_forms, [], `${spec.id} has no missing mandatory legacy form mappings`);
+      const job = must(await call(workspace, 'compliance-jobs', 'POST', { job_type_id: spec.id, expected_policy_id: created.id, title: `${spec.name} Job`, customer_name: `Synthetic Customer ${index}`, site_address: `Fixture Site ${index}`, billing_customer_id: customerIds.get(workspace) }, { 'Idempotency-Key': `acceptance-create-${index}-${randomUUID()}` }), 201, `create ${spec.id} job`);
+      const detail = must(await call(workspace, `compliance-jobs/${job.job_id}`), 200, `read ${spec.id} job`);
+      assert.equal(detail.job.workspace_id, workspace); assert.equal(detail.job.job_type_id, spec.id);
+      const expectedRevisions = spec.id === 'jt-solar-service' ? [solarForm.revision] : spec.legacy.map(code => legacyForms.get(`${workspace}:${code}`)!.revision);
+      assert.equal(detail.requirements.length, expectedRevisions.length); assert.deepEqual(detail.requirements.map((item: any) => item.revision_id).sort(), [...expectedRevisions].sort());
+      for (const req of detail.requirements) {
+        const form = spec.id === 'jt-solar-service' ? solarForm : [...legacyForms.values()].find(item => item.revision === req.revision_id)!;
+        must(await call(workspace, `form-definitions/${form.id}/revisions/${form.revision}/signer-grants`, 'POST', { user_id: G01_TEST_AUTH.superAdmin.userId }), 201, `grant signer for ${spec.id}`);
+        const answersByKey: Record<string, unknown> = {};
+        for (const field of req.fields) {
+          if (field.type === 'PASS_FAIL') answersByKey[field.key] = 'PASS';
+          else if (field.type === 'NUMBER') answersByKey[field.key] = 230;
+          else if (field.type === 'DATE') answersByKey[field.key] = '2026-12-14';
+          else if (field.type === 'TEXT') answersByKey[field.key] = `Synthetic ${field.label}`;
+        }
+        const saved = must(await call(workspace, `compliance-jobs/${job.job_id}`, 'PATCH', {
+          occurrence_key: req.occurrence_key, expected_answer_version: 0, answers: answersByKey,
+        }, { 'Idempotency-Key': `acceptance-answer-${index}-${randomUUID()}`, 'If-Match': `\"${detail.job.version}\"` }), 200, `save ${spec.id} answers for ${req.occurrence_key}`);
+        assert.equal(saved.answer_version, 1);
+        const beforeSign = must(await call(workspace, `compliance-jobs/${job.job_id}`), 200, `read ${spec.id} before sign`);
+        must(await call(workspace, `compliance-jobs/${job.job_id}/forms/${encodeURIComponent(req.occurrence_key)}/sign`, 'POST', {
+          expected_job_version: beforeSign.job.version, answer_version: 1, intent_version: 'cabms-form-attestation-v1', evidence_by_field: {},
+        }, { 'Idempotency-Key': `acceptance-sign-${index}-${randomUUID()}` }), 200, `authorized sign ${spec.id} ${req.occurrence_key}`);
+      }
+      const occurrence = detail.requirements[0].occurrence_key;
+      const signedDetail = must(await call(workspace, `compliance-jobs/${job.job_id}`), 200, `read signed ${spec.id}`);
+      assert.equal(signedDetail.requirements.filter((item: any) => typeof item.signed_digest === 'string' && item.signed_digest.length === 64).length, detail.requirements.length);
+      const completed = must(await call(workspace, `compliance-jobs/${job.job_id}/complete`, 'POST', { expected_job_version: signedDetail.job.version }, { 'Idempotency-Key': `acceptance-complete-${index}-${randomUUID()}` }), 200, `complete ${spec.id}`);
+      assert.equal(completed.status, 'COMPLETED');
+      const entries = jobsByWorkspace.get(workspace) ?? [];
+      entries.push({ id: job.job_id, occurrence, revision: detail.requirements[0].revision_id, signoffs: detail.requirements.length }); jobsByWorkspace.set(workspace, entries);
+    }
+
+    for (const workspace of workspaces) {
+      const typeRows = must(await call(workspace, 'job-types'), 200, `list ${workspace} job types`);
+      const expectedTypes = publishedTypes.filter(type => type.workspace === workspace);
+      for (const expected of expectedTypes) assert.ok(typeRows.some((row: any) => row.id === expected.id));
+      const mappings = await db.prepare(`SELECT t.id AS job_type_id,t.workspace_id,t.brand_id,cr.form_revision_id
+        FROM job_types t JOIN job_type_compliance_policies p ON p.id=t.current_policy_version_id
+        JOIN policy_catalog_form_rules cr ON cr.policy_version_id=p.id AND cr.workspace_id=t.workspace_id
+        JOIN form_revisions r ON r.id=cr.form_revision_id AND r.workspace_id=cr.workspace_id
+        JOIN form_definitions f ON f.id=r.form_definition_id AND f.workspace_id=r.workspace_id
+        WHERE t.workspace_id=? AND t.id IN (${expectedTypes.map(()=>'?' ).join(',')}) AND p.status='PUBLISHED' AND cr.required=1
+          AND f.status='ACTIVE' AND f.published_revision_id=r.id AND f.brand_id=t.brand_id`).bind(workspace,...expectedTypes.map(type=>type.id)).all<{job_type_id:string;workspace_id:string;brand_id:string;form_revision_id:string}>();
+      assert.equal(mappings.results.length, workspace === 'solarcell' ? 1 : 0);
+      for (const row of mappings.results) { assert.equal(row.workspace_id, workspace); assert.equal(row.brand_id, workspace); assert.equal(row.form_revision_id, solarForm.revision); }
+      const legacyMappingCount = await db.prepare(`SELECT count(*) AS n FROM compliance_legacy_mappings m JOIN job_type_required_forms l ON l.id=m.legacy_rule_id JOIN job_type_compliance_policies p ON p.id=l.policy_version_id JOIN job_types t ON t.id=p.job_type_id WHERE t.workspace_id=? AND t.id IN (${expectedTypes.map(()=>'?' ).join(',')})`).bind(workspace,...expectedTypes.map(type=>type.id)).first<number>('n');
+      assert.equal(legacyMappingCount, expectedTypes.reduce((sum,type)=>sum+type.legacy.length,0), `${workspace} maps every required legacy rule`);
+      for (const type of expectedTypes) {
+        const jobChoices = must(await call(workspace, 'compliance-jobs?view=creation-options'), 200, `${type.id} readiness`);
+        assert.deepEqual(jobChoices.find((item: any)=>item.id===type.id)?.missing_mandatory_forms, []);
+      }
+      assert.equal((jobsByWorkspace.get(workspace) ?? []).length, expectedTypes.length);
+    }
+
+    const templates = new Map<string, string>();
+    for (const workspace of workspaces) {
+      const form = forms.get(workspace)!;
+      const docType = must(await call(workspace, 'document-types', 'POST', { code: `SYN-COTC-${workspace.toUpperCase()}`, title: `Synthetic CoTC Preview ${workspace}` }), 201, `create ${workspace} document type`);
+      must(await call(workspace, `document-types/${docType.id}/review`, 'POST', {}), 200, `review ${workspace} document type`);
+      must(await call(workspace, `document-types/${docType.id}/publish`, 'POST', {}), 200, `publish ${workspace} document type`);
+      const output = { category: 'Compliance', brand_id: workspace, document_type_id: docType.id,
+        linked_form_revision_id: form.revision, layout: { paper: 'A4', orientation: 'portrait' }, dynamic_fields: {} };
+      const template = must(await call(workspace, 'templates', 'POST', { name: `Synthetic ${workspace} CoTC Preview`, templateType: 'COMPLIANCE_DISCLAIMER',
+        content: `SYNTHETIC ACCEPTANCE TEMPLATE ${workspace}. NOT FOR ISSUE OR CUSTOMER DELIVERY.`, output }), 201, `create ${workspace} template`);
+      const detail = must(await call(workspace, `templates/${template.id}`), 200, `read ${workspace} template`);
+      const revision = detail.revisions.find((item: any) => item.id === template.revision_id) ?? detail.revisions[0];
+      assert.equal(revision.status, 'DRAFT');
+      assert.equal(revision.output.document_type_id, docType.id);
+      assert.equal(revision.output.linked_form_revision_id, form.revision);
+      must(await call(workspace, `templates/${template.id}/revisions/${revision.id}/review`, 'POST', {}), 200, `review ${workspace} template`);
+      must(await call(workspace, `templates/${template.id}/revisions/${revision.id}/approve`, 'POST', {}), 200, `publish ${workspace} template`);
+      templates.set(workspace, revision.id);
+    }
+
+    const receipts: Array<{workspace:string;receiptId:string;sha:string;length:number;filename:string}> = [];
+    for (const workspace of workspaces) {
+      const options = must(await call(workspace, 'documents/previews/options'), 200, `list ${workspace} preview options`);
+      assert.equal(options.status, 'SYNTHETIC_PREVIEW_MODE');
+      assert.equal(options.template_revisions.length, 1);
+      const workspaceJobs = jobsByWorkspace.get(workspace)!;
+      assert.equal(options.completed_signoffs.length, workspaceJobs.reduce((sum, job) => sum + job.signoffs, 0), `${workspace} presents every completed signed form occurrence`);
+      const first = workspaceJobs[0];
+      assert.ok(options.completed_signoffs.some((signoff: any) => signoff.job_id === first.id && signoff.occurrence_key === first.occurrence && signoff.answer_version === 1));
+      const preview = must(await call(workspace, 'documents/previews', 'POST', { job_id: first.id, occurrence_key: first.occurrence, answer_version: 1,
+        template_revision_id: templates.get(workspace), idempotency_key: `private-preview-${workspace}-${randomUUID()}` }), 201, `generate ${workspace} PDF preview`);
+      assert.equal(preview.status, 'PREVIEW_ONLY'); assert.equal(preview.issuer_label, 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)');
+      assert.equal('storage_key' in preview, false); assert.equal(preview.preview_state, 'READY_FOR_TEST_DELIVERY');
+      assert.match(preview.content_sha256, /^[0-9a-f]{64}$/); assert.ok(preview.byte_length > 500);
+      const receipt = await db.prepare(`SELECT private_object_key,content_sha256,byte_length,state FROM synthetic_document_preview_receipts WHERE workspace_id=? AND preview_id=?`).bind(workspace,preview.receipt_id).first<{private_object_key:string;content_sha256:string;byte_length:number;state:string}>();
+      assert.ok(receipt); assert.equal(receipt.state, 'READY_FOR_TEST_DELIVERY');
+      const object = await env.PRIVATE_EVIDENCE!.get(receipt.private_object_key); assert.ok(object);
+      const storedBytes = new Uint8Array(await object.arrayBuffer());
+      assert.equal(storedBytes.length, receipt.byte_length);
+      assert.equal(createHash('sha256').update(storedBytes).digest('hex'), receipt.content_sha256);
+    assert.equal(new TextDecoder().decode(storedBytes.subarray(0, 8)), '%PDF-1.7');
+      const download = await worker.fetch(`http://localhost${preview.content_path}`, { headers: { Authorization: superToken } });
+      assert.equal(download.status, 200); assert.equal(download.headers.get('Content-Type'), 'application/pdf');
+      assert.equal(download.headers.get('X-Preview-Status'), 'PREVIEW_ONLY'); assert.equal(download.headers.get('X-Preview-SHA256'), receipt.content_sha256);
+      assert.match(download.headers.get('Content-Disposition') ?? '', /filename=\"synthetic-preview\.pdf\"/);
+      const downloaded = new Uint8Array(await download.arrayBuffer());
+      assert.deepEqual(downloaded, storedBytes, 'authenticated download returns the same private R2 bytes verified from storage');
+      if (workspace !== 'solarcell') {
+        const foreign = await call(workspace, `documents/previews/${preview.receipt_id}/content`, 'GET', undefined, {}, officeToken);
+        assert.equal(foreign.status, 403, 'receipt content is isolated from a different workspace member');
+      }
+      receipts.push({ workspace, receiptId: preview.receipt_id, sha: receipt.content_sha256, length: receipt.byte_length, filename: download.headers.get('Content-Disposition') ?? '' });
+    }
+    assert.equal(receipts.length, 3);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM synthetic_document_preview_receipts WHERE state=\'READY_FOR_TEST_DELIVERY\'').first<number>('n')), 3);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_jobs WHERE status=\'COMPLETED\'').first<number>('n')), 7);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_signoffs WHERE length(digest)=64').first<number>('n')), 16);
+  } finally {
+    await harness.close();
+  }
+});

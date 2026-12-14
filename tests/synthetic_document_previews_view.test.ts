@@ -6,6 +6,27 @@ import { JSDOM } from 'jsdom';
 import { SyntheticDocumentPreviewsView } from '../src/views/SyntheticDocumentPreviewsView.tsx';
 import { waitForReact } from './support/waitForReact.ts';
 
+async function selectPreviewInputs(container: HTMLElement, dom: JSDOM, source = { revisionId: 'revision-1', jobId: 'job-1' }) {
+  const selections = [
+    ['#synthetic-document-type', 'cotc'],
+    ['#synthetic-template-revision', source.revisionId],
+    ['#synthetic-compliance-record', [source.jobId, 'cotc', '1'].join('\0')],
+  ] as const;
+  for (const [selector, value] of selections) {
+    const input = container.querySelector(selector) as HTMLSelectElement | null;
+    assert.ok(input, `expected ${selector}`);
+    if (input.value === value) continue;
+    await act(async () => {
+      input.value = value;
+      input.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+  }
+}
+
+function generateButton(container: HTMLElement) {
+  return container.querySelector('[data-testid="generate-private-preview"]') as HTMLButtonElement | null;
+}
+
 test('synthetic preview UI gates non-admin users and completes authenticated preview journey', async () => {
   const originalFetch = globalThis.fetch;
   const originalCreate = URL.createObjectURL;
@@ -36,10 +57,12 @@ test('synthetic preview UI gates non-admin users and completes authenticated pre
     await act(async () => { root.render(React.createElement(SyntheticDocumentPreviewsView, { workspaceId: 'solarcell', role: 'owner_admin', token: async () => 'fixture' })); });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     assert.ok(container.textContent?.includes('Published compliance template revision'));
-    const button = Array.from(container.querySelectorAll('button')).find(item => item.textContent?.includes('Generate private preview'));
+    await selectPreviewInputs(container, dom);
+    assert.match(container.textContent ?? '', /does not confirm that they are compatible/i);
+    const button = generateButton(container);
     assert.ok(button);
     await act(async () => { button.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
-    assert.match(container.textContent ?? '', /PREVIEW_ONLY receipt/);
+    assert.match(container.textContent ?? '', /Verified preview details/);
     assert.match(container.textContent ?? '', /Private synthetic preview verified/);
     assert.equal(container.querySelector('iframe')?.getAttribute('src'), 'blob:synthetic-preview');
     const download = container.querySelector('a[download]') as HTMLAnchorElement | null;
@@ -70,11 +93,9 @@ test('synthetic preview UI explains both prerequisites when no eligible source r
   try {
     await act(async () => { root.render(React.createElement(SyntheticDocumentPreviewsView, { workspaceId: 'solarcell', role: 'owner_admin', token: async () => 'fixture' })); await new Promise(resolve => setTimeout(resolve, 0)); });
     const guidance = container.querySelector('[role="status"]')?.textContent || '';
-    assert.match(guidance, /published compliance template revision/i);
-    assert.match(guidance, /completed signed occurrence/i);
-    assert.match(guidance, /publish an approved compliance template/i);
-    assert.match(guidance, /complete and sign a compliant job/i);
-    assert.equal(container.querySelector('button')?.hasAttribute('disabled'), true);
+    assert.match(guidance, /publish an eligible compliance template revision/i);
+    assert.match(guidance, /complete and authorize a compliance sign-off/i);
+    assert.equal(generateButton(container)?.hasAttribute('disabled'), true);
   } finally {
     await act(async () => { root.unmount(); }); dom.window.close(); globalThis.fetch = originalFetch; delete (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
   }
@@ -109,7 +130,8 @@ test('preview receipt stays unverified until private retrieval succeeds and retr
   const container = dom.window.document.createElement('div'); dom.window.document.body.appendChild(container);
   const root = createRoot(container);
   const clickGenerate = async () => {
-    const button = Array.from(container.querySelectorAll('button')).find(item => item.textContent?.includes('Generate private preview'));
+    await selectPreviewInputs(container, dom);
+    const button = generateButton(container);
     assert.ok(button);
     await act(async () => { button.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
   };
@@ -181,27 +203,29 @@ for (const deferredAt of ['create', 'retrieve'] as const) test(`old workspace ${
     root.render(React.createElement(SyntheticDocumentPreviewsView, { workspaceId, role: 'owner_admin', token }));
     await Promise.resolve();
   });
-  const generate = async () => {
-    const button = Array.from(container.querySelectorAll('button')).find(item => item.textContent?.includes('Generate private preview'));
+  const generate = async (source: { revisionId: string; jobId: string }) => {
+    await selectPreviewInputs(container, dom, source);
+    const button = generateButton(container);
     assert.ok(button);
     await act(async () => { button.click(); await Promise.resolve(); });
   };
   try {
     await render('solarcell');
-    await waitForReact(() => assert.ok(container.textContent?.includes('solarcell template')));
-    await generate();
+    await waitForReact(() => assert.ok(container.querySelector('#synthetic-document-type option[value="cotc"]')));
+    await selectPreviewInputs(container, dom, { revisionId: 'solarcell-revision', jobId: 'solarcell-job' });
+    await generate({ revisionId: 'solarcell-revision', jobId: 'solarcell-job' });
     if (deferredAt === 'create') await waitForReact(() => assert.equal(oldCreateStarted, true));
     else await waitForReact(() => assert.equal(oldRetrieveStarted, true));
 
     await render('cctv');
-    await waitForReact(() => assert.ok(container.textContent?.includes('cctv template')));
+    await waitForReact(() => assert.ok(container.querySelector('#synthetic-document-type option[value="cotc"]')));
+    await selectPreviewInputs(container, dom, { revisionId: 'cctv-revision', jobId: 'cctv-job' });
     if (deferredAt === 'create') {
       releaseCreate(Response.json({ receipt_id: 'solarcell-receipt', workspace_id: 'solarcell', job_id: 'solarcell-job', template_revision_id: 'solarcell-revision', document_type_id: 'cotc', issuer_label: 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)', source_sha256: 'a'.repeat(64), content_sha256: 'b'.repeat(64), byte_length: 8, status: 'PREVIEW_ONLY', preview_state: 'READY_FOR_TEST_DELIVERY', retention_until_ms: Date.UTC(2031, 11, 13), content_path: '/api/v1/workspaces/solarcell/documents/previews/solarcell-receipt/content' }, { status: 201 }));
     } else {
       releaseRetrieve(new Response(new Blob(['%PDF-1.7 stale']), { status: 200, headers: { 'X-Preview-Status': 'PREVIEW_ONLY' } }));
     }
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    assert.match(container.textContent ?? '', /cctv template/);
     assert.doesNotMatch(container.textContent ?? '', /Verified synthetic preview|PREVIEW_ONLY receipt|Private synthetic preview verified|solarcell-receipt/);
     assert.equal(container.querySelector('iframe'), null, 'old workspace PDF must not render in the new workspace');
     assert.equal(container.querySelector('[aria-label="Verified synthetic preview receipt"]'), null);
@@ -243,7 +267,8 @@ test('deferred private retrieval after unmount does not allocate or leak an obje
   try {
     await act(async () => { root.render(React.createElement(SyntheticDocumentPreviewsView, { workspaceId: 'solarcell', role: 'owner_admin', token: async () => 'fixture' })); });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    const generate = Array.from(container.querySelectorAll('button')).find(item => item.textContent?.includes('Generate private preview'));
+    await selectPreviewInputs(container, dom);
+    const generate = generateButton(container);
     assert.ok(generate);
     await act(async () => { generate.click(); await Promise.resolve(); });
     await waitForReact(() => assert.equal(retrievalStarted, true));

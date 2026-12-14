@@ -125,7 +125,7 @@ export const AppContent: React.FC = () => {
           {permitted && activeTab === 'templates' && <TemplatesSettingsView />}
           {session && permitted && activeTab === 'synthetic_documents' && <SyntheticDocumentPreviewsView
             workspaceId={activeBrandId} role={session.profile?.memberships.find(m => m.workspace_id === activeBrandId)?.role}
-            token={session.token} key={`${session.profile?.user.id}-${activeBrandId}`} />}
+            token={session.token} onNavigate={setActiveTab} key={`${session.profile?.user.id}-${activeBrandId}`} />}
           {session ? canAccessDestination(persona, 'super_admin_setup') && <div hidden={activeTab !== 'super_admin_setup'}><SystemWorkspaceSettingsView key={identityScopeKey} isActive={activeTab === 'super_admin_setup'} /></div> : permitted && activeTab === 'super_admin_setup' && <SystemWorkspaceSettingsView />}
         </main>
 

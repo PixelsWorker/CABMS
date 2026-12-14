@@ -81,7 +81,7 @@ export const getBrandBadgeConfig = (brandId: string) => {
 
 export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnquiries?: boolean }> = ({ children, showSavedDemoEnquiries = true }) => {
   const { activeTab, setActiveTab, activeBrand, activeBrandId, setActiveBrandId, brands, persona, websiteEnquiries,
-    demoNotification, clearDemoNotification, simulateSignOut } = useCabms();
+    demoNotification, clearDemoNotification, showDemoNotification, simulateSignOut } = useCabms();
   const session = useG01Session();
   const workspace = session?.workspaceId ?? null;
   const userId = session?.profile?.user.id ?? null;
@@ -437,7 +437,7 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
             <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1 rounded text-xs font-semibold text-(--cabms-text-primary) hover:border-(--cabms-border-focus) cursor-pointer"
               onClick={() => { void session.switchAccount?.().catch((err: unknown) => {
                 const msg = err instanceof Error ? err.message : 'Unable to switch Google account.';
-                if (typeof window !== 'undefined') window.alert(msg);
+                showDemoNotification(msg, 'error');
               }); }}>
               Switch account
             </button>

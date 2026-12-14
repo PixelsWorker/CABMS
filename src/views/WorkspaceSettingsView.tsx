@@ -7,6 +7,7 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { useG01Session } from '../context/G01Session.tsx';
+import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import { buildApiUrl } from '../services/g01Client.ts';
 import { useSettingsResource } from '../services/useSettingsResource.ts';
 import { MyobSandboxSettings } from './MyobSandbox.tsx';
@@ -90,10 +91,13 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const [clearMyobSecret, setClearMyobSecret] = useState(false);
   const [providerLoading, setProviderLoading] = useState(false);
   const [providerSaving, setProviderSaving] = useState(false);
+  const [providerSaveUncertain, setProviderSaveUncertain] = useState(false);
   const [providerTesting, setProviderTesting] = useState<'smtp' | 'myob' | 'calendar' | null>(null);
   const [providerMessage, setProviderMessage] = useState<{ text: string; error: boolean } | null>(null);
   const [providerTestOutput, setProviderTestOutput] = useState<ProviderTestResponse | null>(null);
   const [providerAudit, setProviderAudit] = useState<ProviderAuditEventRow[]>([]);
+  const [discardRequest, setDiscardRequest] = useState<{ kind: 'workspace' | 'provider'; scope: string } | null>(null);
+  const [workspaceDraftMessage, setWorkspaceDraftMessage] = useState('');
 
   useEffect(() => {
     setProviderDraft({});
@@ -101,9 +105,11 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
     setMyobSecretInput('');
     setClearSmtpSecret(false);
     setClearMyobSecret(false);
+    setProviderSaving(false);
+    setProviderSaveUncertain(false);
   }, [providerScope]);
 
-  const loadProviderConfig = useCallback(async () => {
+  const loadProviderConfig = useCallback(async (review = false) => {
     if (!isActive || !session?.workspaceId || !canEdit) {
       if (!session?.workspaceId || !canEdit) {
         setProviderConfig(null);
@@ -128,6 +134,8 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
         if (!providerRequestIsCurrent(generation)) return;
         setProviderConfig(data);
         setProviderEtag(res.headers.get('ETag') || `"${data.version}"`);
+        setProviderSaveUncertain(false);
+        if (review) setProviderMessage({ text: 'Latest server configuration loaded. Your local edits remain unsaved; compare them before discarding or retrying.', error: false });
         const auditRes = await fetch(buildApiUrl(`/api/v1/workspaces/${ws}/provider-settings/audit`), {
           method: 'GET',
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
@@ -163,7 +171,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
 
   const handleSaveProviders = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!session?.workspaceId || !providerConfig || !providerEtag || providerSaving) return;
+    if (!session?.workspaceId || !providerConfig || !providerEtag || providerSaving || providerSaveUncertain) return;
     const payload: Record<string, unknown> = { ...providerDraft };
     if (clearSmtpSecret) payload.smtp_secret = null;
     else if (smtpSecretInput) payload.smtp_secret = smtpSecretInput;
@@ -198,6 +206,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
         if (!providerRequestIsCurrent(generation)) return;
         setProviderConfig(updated);
         setProviderEtag(res.headers.get('ETag') || `"${updated.version}"`);
+        setProviderSaveUncertain(false);
         setProviderDraft(previous => Object.fromEntries(Object.entries(previous).filter(([key, value]) =>
           !Object.prototype.hasOwnProperty.call(payload, key) || !Object.is(payload[key], value))));
         setSmtpSecretInput(previous => previous === smtpSecretInput ? '' : previous);
@@ -209,10 +218,16 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
       } else {
         const prob = (await res.json().catch(() => null)) as { detail?: string } | null;
         if (!providerRequestIsCurrent(generation)) return;
-        setProviderMessage({ text: prob?.detail || `Failed to save provider settings (HTTP ${res.status}).`, error: true });
+        if (res.status >= 500) setProviderSaveUncertain(true);
+        setProviderMessage({ text: res.status >= 500
+          ? 'Save outcome is uncertain. Reload server settings before retrying or discarding these local edits.'
+          : prob?.detail || `Failed to save provider settings (HTTP ${res.status}).`, error: true });
       }
     } catch {
-      if (providerRequestIsCurrent(generation)) setProviderMessage({ text: 'Network error while saving provider settings.', error: true });
+      if (providerRequestIsCurrent(generation)) {
+        setProviderSaveUncertain(true);
+        setProviderMessage({ text: 'Save outcome is uncertain. Reload server settings before retrying or discarding these local edits.', error: true });
+      }
     } finally {
       if (providerRequestIsCurrent(generation)) setProviderSaving(false);
     }
@@ -271,6 +286,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   } : drafts[activeBrandId] ?? (currentBrand ? getBrandDefaults(currentBrand, visualPreset) : ({} as WorkspaceDraft));
 
   const updateDraftField = <K extends keyof WorkspaceDraft>(key: K, value: WorkspaceDraft[K]) => {
+    setWorkspaceDraftMessage('');
     if (resource.active) {
       const fields = { tagline: 'tagline', contactPhone: 'contact_phone', contactEmail: 'contact_email', operationalAddress: 'operational_address', operatingHours: 'operating_hours', preferredPreset: 'preferred_preset' };
       resource.setField(fields[key], value);
@@ -287,6 +303,47 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   };
 
   const [savedFeedback, setSavedFeedback] = useState(false);
+
+  const workspaceDraftScope = resource.active ? resource.scopeKey : `brand:${activeBrandId}`;
+  const hasLocalWorkspaceDraft = !!drafts[activeBrandId] && Object.keys(drafts[activeBrandId]).length > 0;
+  const canDiscardWorkspaceDraft = resource.active ? resource.canDiscard : hasLocalWorkspaceDraft;
+  const providerDraftDirty = Object.keys(providerDraft).length > 0 || smtpSecretInput !== '' || myobSecretInput !== '' || clearSmtpSecret || clearMyobSecret;
+  const canDiscardProviderDraft = providerDraftDirty && !providerSaving && !providerLoading && !providerSaveUncertain;
+
+  useEffect(() => { setDiscardRequest(null); }, [workspaceDraftScope, providerScope]);
+
+  const openDiscardConfirmation = (kind: 'workspace' | 'provider', scope: string) => {
+    setDiscardRequest({ kind, scope });
+  };
+
+  const closeDiscardConfirmation = () => {
+    setDiscardRequest(null);
+  };
+
+  const confirmDiscard = () => {
+    if (!discardRequest) return;
+    if (discardRequest.kind === 'workspace' && discardRequest.scope === workspaceDraftScope && canDiscardWorkspaceDraft) {
+      if (resource.active) {
+        resource.discardDraft();
+      } else {
+        setDrafts(previous => {
+          const next = { ...previous };
+          delete next[activeBrandId];
+          return next;
+        });
+        setWorkspaceDraftMessage('Local unsaved workspace changes discarded. This action only cleared the local draft.');
+      }
+      setSavedFeedback(false);
+    } else if (discardRequest.kind === 'provider' && discardRequest.scope === providerScope && canDiscardProviderDraft) {
+      setProviderDraft({});
+      setSmtpSecretInput('');
+      setMyobSecretInput('');
+      setClearSmtpSecret(false);
+      setClearMyobSecret(false);
+      setProviderMessage({ text: 'Local unsaved provider changes discarded. Saved server configuration was not changed.', error: false });
+    }
+    closeDiscardConfirmation();
+  };
 
   useEffect(() => {
     setSavedFeedback(false);
@@ -601,6 +658,16 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                 <FontAwesomeIcon icon={faCheck} />
                 Save Workspace Settings
               </button>
+              <button
+                type="button"
+                data-testid="discard-workspace-draft"
+                disabled={!canDiscardWorkspaceDraft}
+                onClick={() => openDiscardConfirmation('workspace', workspaceDraftScope)}
+                className="px-4 py-2 border border-(--cabms-border-base) rounded text-sm disabled:opacity-50"
+              >
+                Cancel changes
+              </button>
+              {!resource.active && workspaceDraftMessage && <span role="status" className="text-xs">{workspaceDraftMessage}</span>}
               {!resource.active && savedFeedback && (
                 <span className="text-xs text-emerald-400 font-medium flex items-center gap-1.5">
                   <FontAwesomeIcon icon={faCircleCheck} />
@@ -697,6 +764,15 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                   }`}
                 >
                   {providerMessage.text}
+                </div>
+              )}
+
+              {providerSaveUncertain && (
+                <div role="alert" className="text-xs space-y-2">
+                  <p>The provider save may have reached the server. Reload server settings to reconcile the result before discarding or retrying local edits.</p>
+                  <button type="button" data-testid="reload-provider-settings" disabled={providerLoading || providerSaving} onClick={() => void loadProviderConfig(true)} className="px-3 py-2 rounded border border-(--cabms-border-base)">
+                    Reload server settings
+                  </button>
                 </div>
               )}
 
@@ -1014,6 +1090,15 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                 >
                   {providerSaving ? 'Saving Provider Config...' : 'Save Provider Configuration'}
                 </button>
+                <button
+                  type="button"
+                  data-testid="reset-provider-draft"
+                  disabled={!canDiscardProviderDraft}
+                  onClick={() => openDiscardConfirmation('provider', providerScope)}
+                  className="px-4 py-2 border border-(--cabms-border-base) rounded text-sm disabled:opacity-50"
+                >
+                  Reset local changes
+                </button>
                 <span className="text-[11px] font-mono text-(--cabms-text-secondary)">
                   v{providerConfig?.version ?? 1}
                 </span>
@@ -1042,6 +1127,21 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
             </form>
           )}
       </div>
+      <AccessibleConfirmDialog
+        open={discardRequest !== null}
+        title="Discard local unsaved changes?"
+        confirmLabel="Discard local edits"
+        cancelLabel="Keep editing"
+        initialFocus="cancel"
+        confirmTone="danger"
+        confirmDisabled={!discardRequest || (discardRequest.kind === 'provider' ? !canDiscardProviderDraft : !canDiscardWorkspaceDraft)}
+        onConfirm={confirmDiscard}
+        onCancel={closeDiscardConfirmation}
+        description={<div>
+          <p>This clears only the draft for the workspace and form shown. It does not undo or roll back any changes already saved on the server.</p>
+          {discardRequest?.kind === 'provider' && providerSaveUncertain && <p className="mt-2 text-amber-300">The save result is uncertain. Reload the server settings before discarding.</p>}
+        </div>}
+      />
     </div>
   );
 };

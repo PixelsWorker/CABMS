@@ -44,6 +44,20 @@ interface WorkspaceDraft {
   preferredPreset: VisualPreset;
 }
 
+interface ProviderLocalDraftState {
+  providerDraft: Record<string, unknown>;
+  smtpSecretInput: string;
+  myobSecretInput: string;
+  clearSmtpSecret: boolean;
+  clearMyobSecret: boolean;
+  saveUncertain: boolean;
+}
+
+const EMPTY_PROVIDER_LOCAL_DRAFT: ProviderLocalDraftState = {
+  providerDraft: {}, smtpSecretInput: '', myobSecretInput: '',
+  clearSmtpSecret: false, clearMyobSecret: false, saveUncertain: false,
+};
+
 const getBrandDefaults = (brand: BrandConfig, fallbackPreset: VisualPreset): WorkspaceDraft => ({
   tagline: brand.tagline || '',
   contactPhone: brand.contactPhone || '',
@@ -71,6 +85,9 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const currentBrand = brands[activeBrandId];
   const canEdit = persona === 'super_admin' || persona === 'owner_admin';
   const providerScope = JSON.stringify([session?.workspaceId ?? null, session?.profile?.user.id ?? null]);
+  const providerDraftScopeRef = React.useRef(providerScope);
+  const providerDraftOwnerRef = React.useRef(session?.profile?.user.id ?? null);
+  const providerDraftsByScopeRef = React.useRef(new Map<string, ProviderLocalDraftState>());
   const providerScopeRef = React.useRef({ scope: providerScope, generation: 0, mounted: true });
   if (providerScopeRef.current.scope !== providerScope) {
     providerScopeRef.current = { ...providerScopeRef.current, scope: providerScope, generation: providerScopeRef.current.generation + 1 };
@@ -100,14 +117,38 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const [workspaceDraftMessage, setWorkspaceDraftMessage] = useState('');
 
   useEffect(() => {
-    setProviderDraft({});
-    setSmtpSecretInput('');
-    setMyobSecretInput('');
-    setClearSmtpSecret(false);
-    setClearMyobSecret(false);
-    setProviderSaving(false);
-    setProviderSaveUncertain(false);
-  }, [providerScope]);
+    if (providerDraftScopeRef.current !== providerScope) {
+      const previousScope = providerDraftScopeRef.current;
+      const ownerId = session?.profile?.user.id ?? null;
+      if (providerDraftOwnerRef.current !== ownerId) {
+        providerDraftsByScopeRef.current.clear();
+      } else {
+        providerDraftsByScopeRef.current.set(previousScope, {
+          providerDraft, smtpSecretInput, myobSecretInput,
+          clearSmtpSecret, clearMyobSecret,
+          // A request fenced by a workspace switch can no longer report its result.
+          saveUncertain: providerSaveUncertain || providerSaving,
+        });
+      }
+      providerDraftScopeRef.current = providerScope;
+      providerDraftOwnerRef.current = ownerId;
+      const restored = providerDraftsByScopeRef.current.get(providerScope) ?? EMPTY_PROVIDER_LOCAL_DRAFT;
+      setProviderDraft(restored.providerDraft);
+      setSmtpSecretInput(restored.smtpSecretInput);
+      setMyobSecretInput(restored.myobSecretInput);
+      setClearSmtpSecret(restored.clearSmtpSecret);
+      setClearMyobSecret(restored.clearMyobSecret);
+      setProviderSaveUncertain(restored.saveUncertain);
+      setProviderLoading(false);
+      setProviderSaving(false);
+      return;
+    }
+    providerDraftsByScopeRef.current.set(providerScope, {
+      providerDraft, smtpSecretInput, myobSecretInput,
+      clearSmtpSecret, clearMyobSecret, saveUncertain: providerSaveUncertain || providerSaving,
+    });
+  }, [providerScope, session?.profile?.user.id, providerDraft, smtpSecretInput, myobSecretInput,
+    clearSmtpSecret, clearMyobSecret, providerSaveUncertain, providerSaving]);
 
   const loadProviderConfig = useCallback(async (review = false) => {
     if (!isActive || !session?.workspaceId || !canEdit) {
@@ -134,8 +175,10 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
         if (!providerRequestIsCurrent(generation)) return;
         setProviderConfig(data);
         setProviderEtag(res.headers.get('ETag') || `"${data.version}"`);
-        setProviderSaveUncertain(false);
-        if (review) setProviderMessage({ text: 'Latest server configuration loaded. Your local edits remain unsaved; compare them before discarding or retrying.', error: false });
+        if (review) {
+          setProviderSaveUncertain(false);
+          setProviderMessage({ text: 'Latest server configuration loaded. Your local edits remain unsaved; compare them before discarding or retrying.', error: false });
+        }
         const auditRes = await fetch(buildApiUrl(`/api/v1/workspaces/${ws}/provider-settings/audit`), {
           method: 'GET',
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
@@ -768,7 +811,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
               )}
 
               {providerSaveUncertain && (
-                <div role="alert" className="text-xs space-y-2">
+                <div role="alert" data-testid="provider-save-uncertain" className="text-xs space-y-2">
                   <p>The provider save may have reached the server. Reload server settings to reconcile the result before discarding or retrying local edits.</p>
                   <button type="button" data-testid="reload-provider-settings" disabled={providerLoading || providerSaving} onClick={() => void loadProviderConfig(true)} className="px-3 py-2 rounded border border-(--cabms-border-base)">
                     Reload server settings

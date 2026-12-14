@@ -30,7 +30,7 @@ const serverSettings = (workspaceId: string, version = 1, phone = '0400000000') 
 
 const providerSettings = (workspaceId = 'solarcell', version = 1) => ({
   workspace_id: workspaceId, sender_name: 'CABMS', sender_email: null, reply_to_email: null,
-  smtp_host: 'smtp.example.invalid', smtp_port: 587, smtp_username: 'mailer', smtp_use_tls: true,
+  smtp_host: `${workspaceId}.smtp.example.invalid`, smtp_port: 587, smtp_username: 'mailer', smtp_use_tls: true,
   smtp_transport_mode: 'sandbox', has_smtp_secret: true, smtp_last_test_status: 'UNTESTED',
   smtp_last_test_at: null, smtp_last_test_message: null, myob_enabled: false, myob_environment: 'sandbox',
   myob_company_file_id: null, myob_company_file_name: null, myob_client_id: null, has_myob_secret: false,
@@ -114,7 +114,8 @@ test('workspace and provider forms confirm local-only discard; uncertain provide
       const url = new URL(request.url);
       if (url.pathname.endsWith('/provider-settings/audit')) return new Response(JSON.stringify({ events: [] }), { headers: { 'Content-Type': 'application/json' } });
       if (url.pathname.endsWith('/provider-settings') && request.method === 'GET') {
-        return new Response(JSON.stringify(providerSettings()), { headers: { 'Content-Type': 'application/json', ETag: '"1"' } });
+        const workspace = url.pathname.split('/').filter(Boolean).at(-2)!;
+        return new Response(JSON.stringify(providerSettings(workspace)), { headers: { 'Content-Type': 'application/json', ETag: '"1"' } });
       }
       if (url.pathname.endsWith('/provider-settings') && request.method === 'PATCH') {
         const body = await request.json() as Record<string, unknown>;
@@ -124,8 +125,9 @@ test('workspace and provider forms confirm local-only discard; uncertain provide
       }
       return new Response('', { status: 404 });
     }) as typeof fetch;
-    const session = makeSession('solarcell');
-    await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(WorkspaceSettingsView)))));
+    let session = makeSession('solarcell');
+    const render = async () => act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(WorkspaceSettingsView)))));
+    await render();
     await settle();
 
     const phone = dom.window.document.querySelector<HTMLInputElement>('#ws-phone')!;
@@ -150,20 +152,38 @@ test('workspace and provider forms confirm local-only discard; uncertain provide
     await act(async () => secretProps.onChange({ target: { value: 'write-only-test-secret' } }));
     await act(async () => dom.window.document.querySelector<HTMLButtonElement>('[data-testid="reset-provider-draft"]')!.click());
     await act(async () => dom.window.document.querySelector<HTMLButtonElement>('[role="alertdialog"] button:last-child')!.click());
-    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-host')!.value, 'smtp.example.invalid');
+    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-host')!.value, 'solarcell.smtp.example.invalid');
     assert.equal(dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-secret')!.value, '');
     assert.match(dom.window.document.querySelector('[data-testid="provider-settings-form"]')!.textContent || '', /Configured \(server-side only\)/);
     assert.equal(patchRequests.length, 0, 'resetting provider drafts sends no API request or secret clear');
 
     await act(async () => hostProps.onChange({ target: { value: 'uncertain.smtp.example.invalid' } }));
+    const secretInput = dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-secret')!;
+    const secretInputProps = (secretInput as any)[Object.keys(secretInput).find(key => key.startsWith('__reactProps$'))!];
+    await act(async () => secretInputProps.onChange({ target: { value: 'ambiguous-write-only-secret' } }));
     providerPatchMode = 'uncertain';
     await act(async () => dom.window.document.querySelector<HTMLButtonElement>('[data-testid="save-providers-btn"]')!.click());
     await settle();
-    assert.match(dom.window.document.querySelector('[role="alert"]')!.textContent || '', /may have reached the server/);
+    assert.match(dom.window.document.querySelector('[data-testid="provider-save-uncertain"]')!.textContent || '', /may have reached the server/);
     assert.match(dom.window.document.querySelector('[data-testid="provider-settings-form"] [role="status"]')!.textContent || '', /Save outcome is uncertain/);
     assert.equal(dom.window.document.querySelector<HTMLButtonElement>('[data-testid="reset-provider-draft"]')!.disabled, true);
     assert.equal(patchRequests.length, 1);
     assert.equal(patchRequests[0].ifMatch, '"1"');
+    assert.equal(patchRequests[0].body.smtp_secret, 'ambiguous-write-only-secret');
+    session = makeSession('smart_home');
+    await render();
+    await settle();
+    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-host')!.value, 'smart_home.smtp.example.invalid');
+    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-secret')!.value, '', 'Solarcell secret draft is not exposed in Smart Home');
+    assert.equal(dom.window.document.querySelector('[data-testid="provider-save-uncertain"]'), null, 'Solarcell uncertain-save state is not exposed in Smart Home');
+    assert.equal(dom.window.localStorage.getItem('ambiguous-write-only-secret'), null, 'secret drafts are not persisted to localStorage');
+    session = makeSession('solarcell');
+    await render();
+    await settle();
+    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-host')!.value, 'uncertain.smtp.example.invalid', 'Solarcell unsaved payload is preserved');
+    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-secret')!.value, 'ambiguous-write-only-secret', 'write-only secret remains only in Solarcell memory draft');
+    assert.match(dom.window.document.querySelector('[data-testid="provider-save-uncertain"]')!.textContent || '', /may have reached the server/, 'Solarcell uncertainty is restored');
+    assert.equal(dom.window.document.querySelector<HTMLButtonElement>('[data-testid="reset-provider-draft"]')!.disabled, true);
     providerPatchMode = 'success';
     await act(async () => dom.window.document.querySelector<HTMLButtonElement>('[data-testid="reload-provider-settings"]')!.click());
     await settle();

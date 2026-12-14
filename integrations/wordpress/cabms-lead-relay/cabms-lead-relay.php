@@ -3,7 +3,7 @@
  * Plugin Name: CABMS Connect
  * Plugin URI: https://github.com/PixelsWorker/CABMS
  * Description: Captures contact & quote form leads from Elementor Pro, Contact Form 7, custom forms, and Google Forms, logs them locally, and securely dispatches them to the CABMS Cloudflare Worker API via X-Enquiry-Intake-Token authentication.
- * Version: 2.1.0-dev.20261214.1
+ * Version: 2.1.0-dev.20261214.2
  * Author: PixelsWorker / CABMS Team
  * License: GPLv2 or later
  * Text Domain: cabms-lead-relay
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('CABMS_LEAD_RELAY_VERSION', '2.1.0-dev.20261214.1');
+define('CABMS_LEAD_RELAY_VERSION', '2.1.0-dev.20261214.2');
 define('CABMS_LEAD_RELAY_PATH', plugin_dir_path(__FILE__));
 define('CABMS_LEAD_RELAY_URL', plugin_dir_url(__FILE__));
 

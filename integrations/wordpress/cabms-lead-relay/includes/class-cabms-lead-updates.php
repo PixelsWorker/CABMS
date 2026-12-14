@@ -9,7 +9,6 @@ if (!defined('ABSPATH')) {
 
 class CABMS_Lead_Relay_Updates {
     const REPOSITORY = 'PixelsWorker/CABMS';
-    const RELEASE_ASSET = 'cabms-connect.zip';
 
     private $enabled;
     private $channel;
@@ -118,16 +117,17 @@ class CABMS_Lead_Relay_Updates {
             return false;
         }
         $version = $matches[1];
+        $asset_name = 'CABMS-Connect-' . $version . '.zip';
         $tag = rawurlencode($release['tag_name']);
         $expected_release_url = 'https://github.com/' . self::REPOSITORY . '/releases/tag/' . $tag;
         if ($release['html_url'] !== $expected_release_url) {
             return false;
         }
 
-        $expected_package_url = 'https://github.com/' . self::REPOSITORY . '/releases/download/' . $tag . '/' . self::RELEASE_ASSET;
+        $expected_package_url = 'https://github.com/' . self::REPOSITORY . '/releases/download/' . $tag . '/' . $asset_name;
         foreach ($release['assets'] as $asset) {
             if (is_array($asset) && isset($asset['name'], $asset['browser_download_url']) &&
-                $asset['name'] === self::RELEASE_ASSET && $asset['browser_download_url'] === $expected_package_url) {
+                $asset['name'] === $asset_name && $asset['browser_download_url'] === $expected_package_url) {
                 return array(
                     'version' => $version,
                     'release_url' => $expected_release_url,

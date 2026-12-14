@@ -1,6 +1,6 @@
 <?php
 /**
- * CABMS Connect 2.1.0-dev.20261214.1 â€” Dispatcher Test Harness
+ * CABMS Connect 2.1.0-dev.20261214.2 â€” Dispatcher Test Harness
  *
  * Standalone PHP test for CABMS_Lead_Dispatcher without WordPress.
  * Stubs WordPress functions to enable isolated testing of dispatcher logic.

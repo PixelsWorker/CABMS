@@ -2,7 +2,7 @@
 
 **Display Name:** CABMS Connect
 **Plugin Slug:** `cabms-lead-relay` (unchanged for compatibility)
-**Version:** 2.1.0-dev.20261214.1 (development prerelease; not a production release)
+**Version:** 2.1.0-dev.20261214.2 (development prerelease; not a production release)
 
 Candidate WordPress connector for the three CABMS business sites:
 - **Solarcell** (`solarcell`): [https://solarcell.com.au/](https://solarcell.com.au/)
@@ -149,9 +149,9 @@ add_filter('cabms_lead_relay_allowed_api_hosts', static function ($hosts) {
 
 ### Optional GitHub Release update notices
 
-Update notices are disabled by default. The opt-in checker reads only releases from the existing `PixelsWorker/CABMS` repository, accepts only its exact `cabms-connect.zip` release asset, and offers the update through the normal WordPress administrator update screen. It does not install updates automatically; CABMS Connect is excluded from WordPress automatic plugin updates. No GitHub credential or repository-visibility change is used. The repository must be reachable anonymously for this feature; private-repository authentication is not supported.
+Update notices are disabled by default. The opt-in checker reads only releases from the existing `PixelsWorker/CABMS` repository, accepts only the version-matched `CABMS-Connect-{version}.zip` asset for the validated release tag, and offers the update through the normal WordPress administrator update screen. It does not install updates automatically; CABMS Connect is excluded from WordPress automatic plugin updates. No GitHub credential or repository-visibility change is used. The repository must be reachable anonymously for this feature; private-repository authentication is not supported.
 
-After a stable release is approved and its `cabms-connect.zip` asset is attached, an administrator may enable stable notices for that installation in `wp-config.php`:
+After a stable release is approved and its version-matched asset (for example, `CABMS-Connect-2.2.0.zip`) is attached, an administrator may enable stable notices for that installation in `wp-config.php`:
 
 ```php
 define('CABMS_CONNECT_GITHUB_UPDATES_ENABLED', true);
@@ -354,6 +354,11 @@ Indexes: `uk_idempotency` (unique), `idx_sync_status`, `idx_workspace`, `idx_cre
 ---
 
 ## Changelog
+
+### 2.1.0-dev.20261214.2 (development prerelease)
+- Corrected update-notice matching to require the exact `CABMS-Connect-{version}.zip` asset derived from the validated GitHub release tag.
+- Added regression coverage for version/asset mismatch rejection.
+- Not for production rollout; no GitHub release has been published.
 
 ### 2.1.0-dev.20261214.1 (development prerelease)
 - Added optional, default-off GitHub Release update notices for the existing repository; update installation remains manual-only.

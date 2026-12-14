@@ -223,9 +223,18 @@ export function createWorker(
       if (documentTypesMatch) return addCors(await handleDocumentTypes(request,env,documentTypesMatch[1],documentTypesMatch[2],documentTypesMatch[3],requestId,authentication),env);
 
       const syntheticPreviewsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/documents\/previews(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(pathname);
-      if (syntheticPreviewsMatch) return addCors(await handleSyntheticDocumentPreviews(
-        request, env, syntheticPreviewsMatch[1], syntheticPreviewsMatch[2], syntheticPreviewsMatch[3], requestId, authentication,
-      ), env);
+      if (syntheticPreviewsMatch) {
+        const isOptionsAction = syntheticPreviewsMatch[2] === 'options' && !syntheticPreviewsMatch[3];
+        return addCors(await handleSyntheticDocumentPreviews(
+          request,
+          env,
+          syntheticPreviewsMatch[1],
+          isOptionsAction ? undefined : syntheticPreviewsMatch[2],
+          isOptionsAction ? 'options' : syntheticPreviewsMatch[3],
+          requestId,
+          authentication,
+        ), env);
+      }
 
       // Job Types & Compliance Policies
       const jobTypesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/job-types(?:\/([^/]+)(?:\/(policies)(?:\/([^/]+)(?:\/(review|approve))?)?)?)?$/.exec(pathname);

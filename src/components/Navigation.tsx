@@ -432,19 +432,21 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
           </div>
         </div>
         <span className="cabms-persona">{session && persona === 'technician' ? 'Technician' : personaLabels[persona]}</span>
-        {session?.profile && session.switchAccount && (
-          <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1 rounded text-xs font-semibold text-(--cabms-text-primary) hover:border-(--cabms-border-focus) cursor-pointer"
-            onClick={() => { void session.switchAccount?.().catch((err: unknown) => {
-              const msg = err instanceof Error ? err.message : 'Unable to switch Google account.';
-              if (typeof window !== 'undefined') window.alert(msg);
-            }); }}>
-            Switch account
+        <div className="cabms-topbar-account-actions" role="group" aria-label="Account actions">
+          {session?.profile && session.switchAccount && (
+            <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1 rounded text-xs font-semibold text-(--cabms-text-primary) hover:border-(--cabms-border-focus) cursor-pointer"
+              onClick={() => { void session.switchAccount?.().catch((err: unknown) => {
+                const msg = err instanceof Error ? err.message : 'Unable to switch Google account.';
+                if (typeof window !== 'undefined') window.alert(msg);
+              }); }}>
+              Switch account
+            </button>
+          )}
+          <button type="button" className="cabms-icon-button" aria-label="Sign out"
+            title={session?.profile ? 'Sign out' : 'Sign out of preview session'} onClick={simulateSignOut}>
+            <FontAwesomeIcon icon={faRightFromBracket} aria-hidden="true" /><span className="cabms-sr-only">Sign out</span>
           </button>
-        )}
-        <button type="button" className="cabms-icon-button" aria-label="Sign out"
-          title={session?.profile ? 'Sign out' : 'Sign out of preview session'} onClick={simulateSignOut}>
-          <FontAwesomeIcon icon={faRightFromBracket} aria-hidden="true" /><span className="cabms-sr-only">Sign out</span>
-        </button>
+        </div>
       </header>
       {demoNotification && <div className="cabms-notification" data-tone={demoNotification.type} role="status" aria-live="polite">
         <span>{demoNotification.message}</span>

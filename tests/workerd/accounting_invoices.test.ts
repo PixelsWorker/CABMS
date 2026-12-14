@@ -104,6 +104,11 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
       .bind(COMPANY_GUID, '8f752571-be3e-400a-8b9e-d41442bc0011', '8f752571-be3e-400a-8b9e-d41442bc0012',
         '8f752571-be3e-400a-8b9e-d41442bc0013', actor, now).run();
 
+    await db.prepare("UPDATE legal_issuers SET abn='98765432109' WHERE workspace_id='solarcell'").run();
+    assert.equal((await solar('invoice-test-direct','draft')).body.code, 'INVOICE_POLICY_REQUIRED',
+      'an issuer whose current ABN no longer matches the approved workspace policy cannot be invoiced');
+    await db.prepare("UPDATE legal_issuers SET abn='12 345 678 901' WHERE workspace_id='solarcell'").run();
+
     assert.equal((await solar('invoice-test-direct','draft')).body.code, 'DIRECT_PRICE_APPROVAL_REQUIRED');
     await db.prepare(`INSERT INTO accounting_direct_prices VALUES('solarcell','pol-solar-service-v1','Fixture service',36950,'GST_FREE',1,1,?,?)`).bind(actor,now).run();
     assert.equal((await solar('invoice-test-direct','draft',undefined,'{"total_cents":145000}')).status, 400);
@@ -113,6 +118,8 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
     assert.equal(draft.body.invoice.total_cents, 36950);
     assert.equal(draft.body.invoice.gst_cents, 0);
     assert.equal(draft.body.invoice.provider_mode, 'synthetic');
+    assert.equal(draft.body.invoice.issuer_name, 'Synthetic Invoice Issuer');
+    assert.equal(draft.body.invoice.issuer_abn, '12345678901');
     assert.equal((await solar('invoice-test-direct','issue',99)).status, 412);
     const [first, concurrent] = await Promise.all([solar('invoice-test-direct','issue',1),solar('invoice-test-direct','issue',1)]);
     assert.ok([200,412].includes(first.status) && [200,412].includes(concurrent.status));

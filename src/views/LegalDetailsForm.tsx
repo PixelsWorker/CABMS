@@ -33,6 +33,10 @@ export function LegalDetailsForm() {
         {persona !== 'super_admin' && <p>Legal details are read-only. Super Admin authority is required to save.</p>}
       </form>
     </div>
-    <div className="cabms-card p-4 text-sm">MYOB, Email and Calendar integrations are deferred. No provider credentials or connections are changed here.</div>
+    <div className="cabms-card p-4 text-sm" role="note" data-testid="issuer-verification-notice">
+      Legal issuer, ABN and licence values entered here are configuration data; this screen does not verify registrations or prove production readiness.
+      Invoice drafts require an enabled workspace accounting policy that matches the current issuer record. Local development invoice checks use a synthetic MYOB provider;
+      saving these details does not connect to MYOB or submit an invoice.
+    </div>
   </div>;
 }

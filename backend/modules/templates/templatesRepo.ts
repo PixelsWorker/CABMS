@@ -408,60 +408,97 @@ export async function approveJobTypePolicy(
     return { success: false, code: 'APPROVAL_FAILED', error: 'Policy approval requires a reviewed policy, eligible published forms and operational job enforcement for catalog rules.' };
   }
 
-  // Pre-carry-forward check: for any unmapped legacy required forms, check if predecessor policy had an approved mapping
-  const jt = await db.prepare(
-    `SELECT current_policy_version_id, brand_id FROM job_types WHERE workspace_id=? AND id=?`
-  ).bind(workspace, jobTypeId).first<{ current_policy_version_id: string | null; brand_id: string }>();
+  // Resolve every required legacy code before approval can write. Successor
+  // policies first carry forward an explicitly approved predecessor mapping,
+  // but only while its revision remains the active form's current publication.
+  // New rules without a predecessor mapping still require an exact-code match.
+  const jobType = await db.prepare(
+    `SELECT brand_id, current_policy_version_id FROM job_types WHERE workspace_id=? AND id=?`
+  ).bind(workspace, jobTypeId).first<{ brand_id: string; current_policy_version_id: string | null }>();
+  if (!jobType) return { success: false, code: 'APPROVAL_FAILED', error: 'The job type is no longer available.' };
 
-  if (jt?.current_policy_version_id) {
-    const predMappedCount = await db.prepare(
-      `SELECT count(*) AS count FROM job_type_required_forms l
-       JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=?
-       WHERE l.policy_version_id=?`
-    ).bind(workspace, jt.current_policy_version_id).first<{ count: number }>();
+  const requiredLegacyRules = await db.prepare(
+    `SELECT l.id, l.form_type
+     FROM job_type_required_forms l
+     LEFT JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=?
+     WHERE l.policy_version_id=? AND l.required=1 AND m.legacy_rule_id IS NULL
+     ORDER BY l.display_order,l.id`
+  ).bind(workspace, policyId).all<{ id: string; form_type: string }>();
+  const legacyMappingPlan: Array<{ ruleId: string; formType: string; revisionId: string; predecessorRuleId?: string }> = [];
+  const mappingBlockers: Array<{ code: 'LEGACY_MAPPING_REQUIRED'; form_type: string; rule_id: string; candidate_count: number }> = [];
 
-    const unmapped = await db.prepare(
-      `SELECT l.id, l.form_type FROM job_type_required_forms l
-       LEFT JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=?
-       WHERE l.policy_version_id=? AND l.required=1 AND m.legacy_rule_id IS NULL`
-    ).bind(workspace, policyId).all<{ id: string; form_type: string }>();
-
-    for (const rule of unmapped.results) {
-      const predMapping = await db.prepare(
-        `SELECT m.revision_id FROM job_type_required_forms l
-         JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=?
-         JOIN form_revisions r ON r.id=m.revision_id AND r.workspace_id=m.workspace_id AND r.status='PUBLISHED'
-         JOIN form_definitions f ON f.id=r.form_definition_id AND f.workspace_id=r.workspace_id AND f.status='ACTIVE' AND f.brand_id=?
-         WHERE l.policy_version_id=? AND l.form_type=?`
-      ).bind(workspace, jt.brand_id, jt.current_policy_version_id, rule.form_type).first<{ revision_id: string }>();
-
-      if (predMapping) {
-        await db.prepare(
-          `INSERT INTO compliance_legacy_mappings (legacy_rule_id, workspace_id, revision_id, approved_by, approved_at)
-           VALUES (?, ?, ?, ?, ?)`
-        ).bind(rule.id, workspace, predMapping.revision_id, auth.userId, now).run();
+  for (const rule of requiredLegacyRules.results) {
+    const predecessor = jobType.current_policy_version_id ? await db.prepare(
+      `SELECT old_rule.id AS rule_id, m.revision_id, r.status AS revision_status,
+              f.status AS form_status, f.published_revision_id, f.workspace_id, f.brand_id,
+              f.code
+       FROM job_type_required_forms old_rule
+       JOIN compliance_legacy_mappings m ON m.legacy_rule_id=old_rule.id AND m.workspace_id=?
+       LEFT JOIN form_revisions r ON r.workspace_id=m.workspace_id AND r.id=m.revision_id
+       LEFT JOIN form_definitions f ON f.workspace_id=r.workspace_id AND f.id=r.form_definition_id
+       WHERE old_rule.policy_version_id=? AND old_rule.form_type=?
+       ORDER BY old_rule.id`
+    ).bind(workspace, jobType.current_policy_version_id, rule.form_type).all<{
+      rule_id: string; revision_id: string; revision_status: string | null; form_status: string | null;
+      published_revision_id: string | null; workspace_id: string | null; brand_id: string | null; code: string | null;
+    }>() : { results: [] };
+    if (predecessor.results.length > 0) {
+      const valid = predecessor.results.length === 1 && predecessor.results[0].revision_status === 'PUBLISHED'
+        && predecessor.results[0].form_status === 'ACTIVE'
+        && predecessor.results[0].published_revision_id === predecessor.results[0].revision_id
+        && predecessor.results[0].workspace_id === workspace
+        && predecessor.results[0].brand_id === jobType.brand_id;
+      if (!valid) {
+        mappingBlockers.push({ code: 'LEGACY_MAPPING_REQUIRED', form_type: rule.form_type, rule_id: rule.id, candidate_count: 0 });
+        continue;
       }
+      legacyMappingPlan.push({ ruleId: rule.id, formType: rule.form_type, revisionId: predecessor.results[0].revision_id, predecessorRuleId: predecessor.results[0].rule_id });
+      continue;
     }
 
-    if ((predMappedCount?.count || 0) > 0) {
-      const stillUnmapped = await db.prepare(
-        `SELECT l.id, l.form_type FROM job_type_required_forms l
-         LEFT JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=?
-         WHERE l.policy_version_id=? AND l.required=1 AND m.legacy_rule_id IS NULL`
-      ).bind(workspace, policyId).all<{ id: string; form_type: string }>();
-
-      if (stillUnmapped.results.length > 0) {
-        return {
-          success: false,
-          code: 'LEGACY_MAPPING_REQUIRED',
-          error: 'Every mandatory legacy form requirement must have an approved mapping before publication.',
-          blockers: stillUnmapped.results.map(r => ({ code: 'LEGACY_MAPPING_REQUIRED', form_type: r.form_type, rule_id: r.id })),
-        };
-      }
+    const candidates = await db.prepare(
+      `SELECT r.id AS revision_id
+       FROM form_definitions f
+       JOIN form_revisions r ON r.workspace_id=f.workspace_id AND r.form_definition_id=f.id
+         AND r.id=f.published_revision_id AND r.status='PUBLISHED'
+       WHERE f.workspace_id=? AND f.brand_id=? AND f.code=? AND f.status='ACTIVE'
+       ORDER BY r.id`
+    ).bind(workspace, jobType.brand_id, rule.form_type).all<{ revision_id: string }>();
+    if (candidates.results.length !== 1) {
+      mappingBlockers.push({ code: 'LEGACY_MAPPING_REQUIRED', form_type: rule.form_type, rule_id: rule.id, candidate_count: candidates.results.length });
+      continue;
     }
+    legacyMappingPlan.push({ ruleId: rule.id, formType: rule.form_type, revisionId: candidates.results[0].revision_id });
+  }
+
+  if (mappingBlockers.length > 0) {
+    return {
+      success: false,
+      code: 'LEGACY_MAPPING_REQUIRED',
+      error: 'Every required legacy form code must match exactly one active, published form revision in this workspace and brand.',
+      blockers: mappingBlockers,
+    };
   }
 
   const publishedVer = pol.version.replace('-draft', '');
+  const mappingPreflightValues: string[] = [];
+  const mappingPreflightSql = legacyMappingPlan.map(mapping => {
+    if (mapping.predecessorRuleId) {
+      mappingPreflightValues.push(mapping.predecessorRuleId, workspace, jobTypeId, mapping.formType, mapping.revisionId, jobType.brand_id);
+      return `EXISTS (SELECT 1 FROM compliance_legacy_mappings pm
+        JOIN job_type_required_forms old_rule ON old_rule.id=pm.legacy_rule_id
+        JOIN form_revisions pr ON pr.workspace_id=pm.workspace_id AND pr.id=pm.revision_id AND pr.status='PUBLISHED'
+        JOIN form_definitions pf ON pf.workspace_id=pr.workspace_id AND pf.id=pr.form_definition_id
+          AND pf.published_revision_id=pr.id AND pf.status='ACTIVE'
+        WHERE pm.legacy_rule_id=? AND pm.workspace_id=?
+          AND old_rule.policy_version_id=(SELECT current_policy_version_id FROM job_types WHERE id=?)
+          AND old_rule.form_type=? AND pr.id=? AND pf.brand_id=?)`;
+    }
+    mappingPreflightValues.push(workspace, jobType.brand_id, mapping.formType);
+    return `(SELECT count(*) FROM form_definitions f JOIN form_revisions r ON r.workspace_id=f.workspace_id
+        AND r.form_definition_id=f.id AND r.id=f.published_revision_id AND r.status='PUBLISHED'
+        WHERE f.workspace_id=? AND f.brand_id=? AND f.code=? AND f.status='ACTIVE')=1`;
+  }).join(' AND ');
 
   const statements: D1PreparedStatement[] = [
     db.prepare(
@@ -474,20 +511,54 @@ export async function approveJobTypePolicy(
            updated_at = ?
        WHERE id = ? AND job_type_id = ? AND status = 'REVIEW'
          AND ${eligibleCatalog}
-         AND EXISTS (SELECT 1 FROM job_types jt WHERE jt.id=job_type_compliance_policies.job_type_id AND jt.workspace_id=? AND jt.status<>'ARCHIVED' AND ${allowedApprover})`
-    ).bind(publishedVer, now, auth.userId, now, now, policyId,jobTypeId,workspace,...who(workspace,auth)),
+         AND EXISTS (SELECT 1 FROM job_types jt WHERE jt.id=job_type_compliance_policies.job_type_id AND jt.workspace_id=? AND jt.status<>'ARCHIVED' AND ${allowedApprover})
+         AND (${mappingPreflightSql || '1=1'})`
+    ).bind(publishedVer, now, auth.userId, now, now, policyId,jobTypeId,workspace,
+      ...who(workspace,auth),
+      ...mappingPreflightValues),
+    ...legacyMappingPlan.map(mapping => db.prepare(
+      `INSERT INTO compliance_legacy_mappings (legacy_rule_id,workspace_id,revision_id,approved_by,approved_at)
+       SELECT ?,?,?,?,?
+       WHERE EXISTS (SELECT 1 FROM job_type_compliance_policies p WHERE p.id=? AND p.job_type_id=?
+         AND p.status='PUBLISHED' AND p.approved_by=? AND p.approved_at=?)
+         AND EXISTS (SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.workspace_id=f.workspace_id
+           AND r.form_definition_id=f.id AND r.id=f.published_revision_id AND r.status='PUBLISHED'
+           WHERE f.workspace_id=? AND f.brand_id=? AND f.status='ACTIVE' AND r.id=?
+             ${mapping.predecessorRuleId ? '' : 'AND f.code=?'})
+         AND ${mapping.predecessorRuleId
+           ? `EXISTS (SELECT 1 FROM compliance_legacy_mappings pm
+               JOIN job_type_required_forms old_rule ON old_rule.id=pm.legacy_rule_id
+               WHERE pm.legacy_rule_id=? AND pm.workspace_id=? AND pm.revision_id=?
+                 AND old_rule.policy_version_id=(SELECT current_policy_version_id FROM job_types WHERE id=?)
+                 AND old_rule.form_type=?)`
+           : `NOT EXISTS (SELECT 1 FROM job_type_required_forms old_rule
+               JOIN compliance_legacy_mappings pm ON pm.legacy_rule_id=old_rule.id AND pm.workspace_id=?
+               WHERE old_rule.policy_version_id=(SELECT current_policy_version_id FROM job_types WHERE id=?)
+                 AND old_rule.form_type=?)`}`
+    ).bind(mapping.ruleId,workspace,mapping.revisionId,auth.userId,now,
+      policyId,jobTypeId,auth.userId,now,workspace,jobType.brand_id,mapping.revisionId,
+      ...(mapping.predecessorRuleId ? [] : [mapping.formType]),
+      ...(mapping.predecessorRuleId
+        ? [mapping.predecessorRuleId,workspace,mapping.revisionId,jobTypeId,mapping.formType]
+        : [workspace,jobTypeId,mapping.formType]))),
     db.prepare(
       `UPDATE job_types
        SET current_policy_version_id = ?,
            status = CASE WHEN status = 'DRAFT' THEN 'ACTIVE' ELSE status END,
            updated_at = ?,
            updated_by = ?
-       WHERE id = ? AND workspace_id = ? AND status<>'ARCHIVED' AND changes()=1 AND ${allowedApprover}`
-    ).bind(policyId, now, auth.userId, jobTypeId, workspace,...who(workspace,auth)),
+       WHERE id = ? AND workspace_id = ? AND status<>'ARCHIVED'
+         AND EXISTS (SELECT 1 FROM job_type_compliance_policies p WHERE p.id=? AND p.job_type_id=job_types.id
+           AND p.status='PUBLISHED' AND p.approved_by=? AND p.approved_at=?)
+         AND NOT EXISTS (SELECT 1 FROM job_type_required_forms l
+           LEFT JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=job_types.workspace_id
+           WHERE l.policy_version_id=? AND l.required=1 AND m.legacy_rule_id IS NULL)
+         AND ${allowedApprover}`
+    ).bind(policyId, now, auth.userId, jobTypeId, workspace,policyId,auth.userId,now,policyId,...who(workspace,auth)),
   ];
 
   const results = await db.batch(statements);
-  const ok = results[0]?.meta.changes === 1 && results[1]?.meta.changes === 1;
+  const ok = results.every(result => result?.meta.changes === 1);
   return ok ? { success: true } : { success: false, code: 'APPROVAL_FAILED', error: 'Failed to update policy and job type in database.' };
 }
 

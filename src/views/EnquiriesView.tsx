@@ -113,8 +113,11 @@ export const EnquiriesView: React.FC = () => {
   const session = useG01Session();
   const { persona, brands, activeBrandId, setActiveTab } = useCabms();
 
-  const [enquiries, setEnquiries] = useState<PersistentEnquiry[]>([]);
-  const [counts, setCounts] = useState({ pending: 0, converted: 0, dismissed: 0, total: 0 });
+  const [enquirySnapshot, setEnquirySnapshot] = useState<{
+    scopeKey: string;
+    enquiries: PersistentEnquiry[];
+    counts: EnquiriesListResponse['counts'];
+  }>({ scopeKey: '', enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, total: 0 } });
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -131,6 +134,7 @@ export const EnquiriesView: React.FC = () => {
 
   // Conversion modal state
   const [convertTarget, setConvertTarget] = useState<PersistentEnquiry | null>(null);
+  const [convertTargetScopeKey, setConvertTargetScopeKey] = useState('');
   const [customerMode, setCustomerMode] = useState<'matched' | 'existing' | 'new'>('new');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [selectedJobTypeId, setSelectedJobTypeId] = useState('');
@@ -158,6 +162,11 @@ export const EnquiriesView: React.FC = () => {
     const revision = scopeRef.current.revision;
     return () => scopeRef.current.mounted && scopeRef.current.revision === revision;
   };
+  // Never render a previous identity's private rows during the render before
+  // the next effect starts its workspace-scoped request.
+  const scopeMatchesSnapshot = enquirySnapshot.scopeKey === scopeKey;
+  const enquiries = scopeMatchesSnapshot ? enquirySnapshot.enquiries : [];
+  const counts = scopeMatchesSnapshot ? enquirySnapshot.counts : { pending: 0, converted: 0, dismissed: 0, total: 0 };
 
   const isTechnician =
     persona === 'technician' ||
@@ -166,6 +175,8 @@ export const EnquiriesView: React.FC = () => {
   const loadEnquiries = useCallback(async () => {
     if (!session || !workspaceId || isTechnician) return;
     const reqId = ++generation.current;
+    const currentScope = captureScope();
+    const requestScopeKey = scopeKey;
     setLoading(true);
     setError('');
     try {
@@ -174,25 +185,25 @@ export const EnquiriesView: React.FC = () => {
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries`,
         token
       );
-      if (generation.current !== reqId) return;
-      setEnquiries(data.enquiries);
-      setCounts(data.counts);
+      if (generation.current !== reqId || !currentScope()) return;
+      setEnquirySnapshot({ scopeKey: requestScopeKey, enquiries: data.enquiries, counts: data.counts });
       if (userId) {
         publishEnquiryCount({ workspace: workspaceId, userId, count: data.counts.pending });
       }
     } catch (err) {
-      if (generation.current !== reqId) return;
+      if (generation.current !== reqId || !currentScope()) return;
       setError(err instanceof Error ? err.message : 'Unable to load website enquiries.');
     } finally {
-      if (generation.current === reqId) {
+      if (generation.current === reqId && currentScope()) {
         setLoading(false);
       }
     }
-  }, [session, workspaceId, userId, isTechnician]);
+  }, [session, workspaceId, userId, isTechnician, scopeKey]);
 
   const loadConversionOptions = useCallback(async (targetEnquiry: PersistentEnquiry) => {
     if (!session || !workspaceId || isTechnician) return;
     const reqId = ++creationReqGen.current;
+    const currentScope = captureScope();
     setJobTypesLoading(true);
     setJobTypesError('');
     setJobTypeOptions([]);
@@ -203,7 +214,7 @@ export const EnquiriesView: React.FC = () => {
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/compliance-jobs?view=creation-options`,
         token
       );
-      if (creationReqGen.current !== reqId) return;
+      if (creationReqGen.current !== reqId || !currentScope()) return;
       const list = Array.isArray(options) ? options : [];
       setJobTypeOptions(list);
       const firstReady = list.find(jt => !jt.missing_mandatory_forms?.length);
@@ -215,7 +226,7 @@ export const EnquiriesView: React.FC = () => {
           `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers`,
           token
         );
-        if (creationReqGen.current === reqId && Array.isArray(custRes.customers)) {
+        if (creationReqGen.current === reqId && currentScope() && Array.isArray(custRes.customers)) {
           setWorkspaceCustomers(custRes.customers);
           if (!targetEnquiry.matched_customer_id && custRes.customers.length > 0) {
             setSelectedCustomerId(prev => prev || custRes.customers[0].id);
@@ -225,10 +236,10 @@ export const EnquiriesView: React.FC = () => {
         // Manual Customer ID entry remains available when customers list is unavailable
       }
     } catch (err) {
-      if (creationReqGen.current !== reqId) return;
+      if (creationReqGen.current !== reqId || !currentScope()) return;
       setJobTypesError(err instanceof Error ? err.message : 'Unable to load active published job types.');
     } finally {
-      if (creationReqGen.current === reqId) {
+      if (creationReqGen.current === reqId && currentScope()) {
         setJobTypesLoading(false);
       }
     }
@@ -243,7 +254,9 @@ export const EnquiriesView: React.FC = () => {
 
   useEffect(() => {
     creationReqGen.current++;
+    setEnquirySnapshot({ scopeKey, enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, total: 0 } });
     setBusy(false);
+    setError('');
     setStatusMessage('');
     setConvertTarget(null);
     setJobTypeOptions([]);
@@ -255,7 +268,7 @@ export const EnquiriesView: React.FC = () => {
     return () => {
       creationReqGen.current++;
     };
-  }, [workspaceId, userId]);
+  }, [workspaceId, userId, scopeKey]);
 
   if (isTechnician) {
     return (
@@ -396,6 +409,7 @@ export const EnquiriesView: React.FC = () => {
     setError('');
     setStatusMessage('');
     setConvertTarget(enq);
+    setConvertTargetScopeKey(scopeKey);
     setConversionSiteAddress(enq.site_address ?? '');
     setCustomerMode(enq.matched_customer_id ? 'matched' : 'new');
     setSelectedCustomerId(enq.matched_customer_id ?? '');
@@ -403,7 +417,7 @@ export const EnquiriesView: React.FC = () => {
   };
 
   const handleConvert = async () => {
-    if (!workspaceId || !convertTarget || busy) return;
+    if (!workspaceId || !convertTarget || convertTargetScopeKey !== scopeKey || busy) return;
     const current = captureScope();
     if (!conversionSiteAddress.trim() || conversionSiteAddress.trim().length > 500) {
       setError('Enter a site address of at most 500 characters before conversion.');
@@ -716,7 +730,7 @@ export const EnquiriesView: React.FC = () => {
       )}
 
       {/* Conversion Modal */}
-      {convertTarget && (
+      {convertTarget && convertTargetScopeKey === scopeKey && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
           <div className="cabms-card rounded-xl max-w-md w-full p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">

@@ -1443,7 +1443,13 @@ export const TemplatesSettingsView: React.FC = () => {
 
           <div className="space-y-2 max-h-125 overflow-y-auto">
             {filteredTemplates.length === 0 && (
-              <p className="cabms-card-subtle p-4 text-xs text-(--cabms-text-secondary)">
+              <p
+                className="cabms-card-subtle p-4 text-xs text-(--cabms-text-secondary)"
+                role={authenticated && (!loadMatchesWorkspace || templateLoad?.status === 'loading') ? 'status'
+                  : authenticated && (templateLoad?.status === 'unauthorized' || templateLoad?.status === 'missing' || templateLoad?.status === 'error') ? 'alert' : undefined}
+                aria-live="polite"
+                data-testid="templates-empty-state"
+              >
                 {authenticated && (!loadMatchesWorkspace || templateLoad?.status === 'loading') ? 'Loading templates…' : authenticated && templateLoad?.status === 'unauthorized' ? 'You are not authorized to view templates.' : authenticated && templateLoad?.status === 'missing' ? 'A template is no longer available. Refresh to load the current list.' : authenticated && templateLoad?.status === 'error' ? 'Templates could not be loaded. Refresh and try again.' : baseTemplates.length === 0 ? 'No templates are available for this workspace.' : 'No templates match the current search or filter.'}
               </p>
             )}

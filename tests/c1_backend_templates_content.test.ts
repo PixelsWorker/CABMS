@@ -41,6 +41,21 @@ test('C1 Backend: Job Types & Compliance Policies lifecycle against real disposa
     );
   };
 
+  const publishRequiredForm = async (code: string) => {
+    const createdForm = await req('form-definitions', staffToken, 'POST', {
+      title: `Synthetic ${code} form`, code, description: 'Disposable approval fixture.', category: 'Safety', brand_id: 'solarcell',
+      schema: { sections: [{ title: 'Checks', fields: [{ key: 'result', label: 'Result', type: 'TEXT', required: true }] }] },
+    });
+    assert.equal(createdForm.status, 201, `${code} form creation: ${await createdForm.clone().text()}`);
+    const form = await createdForm.json() as { id: string; revision_id: string };
+    const detail = await req(`form-definitions/${form.id}`, staffToken);
+    const formDetail = await detail.json() as { revisions: Array<{ id: string; updated_at: string }> };
+    const revision = formDetail.revisions.find(item => item.id === form.revision_id);
+    assert.ok(revision);
+    assert.equal((await req(`form-definitions/${form.id}/revisions/${revision.id}/review`, staffToken, 'POST', { expected_updated_at: revision.updated_at })).status, 200);
+    assert.equal((await req(`form-definitions/${form.id}/revisions/${revision.id}/approve`, ownerToken, 'POST')).status, 200);
+  };
+
   // 1. List seeded job types
   const listRes = await req('job-types', staffToken);
   assert.equal(listRes.status, 200);
@@ -100,6 +115,8 @@ test('C1 Backend: Job Types & Compliance Policies lifecycle against real disposa
   assert.equal(staffApproveRes.status, 403);
 
   // 9. Owner admin approves policy (200 OK) -> publishes policy and activates parent job type
+  await publishRequiredForm('JSA');
+  await publishRequiredForm('ELECTRICAL');
   const ownerApproveRes = await req(`job-types/${created.id}/policies/${created.policyId}/approve`, ownerToken, 'POST');
   assert.equal(ownerApproveRes.status, 200);
 

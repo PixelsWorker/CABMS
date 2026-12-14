@@ -97,6 +97,11 @@ test('registered synthetic preview route works with disposable Workerd D1 and lo
     }
 
     const root = '/api/v1/workspaces/solarcell/documents/previews';
+    const optionsResponse = await call(`${root}/options`, adminToken);
+    assert.equal(optionsResponse.status, 200, await optionsResponse.clone().text());
+    const options = await optionsResponse.json() as { workspace_id: string; status: string };
+    assert.equal(options.workspace_id, 'solarcell');
+    assert.equal(options.status, 'SYNTHETIC_PREVIEW_MODE');
     const body = { job_id: jobId, occurrence_key: 'preview-occurrence', answer_version: 1,
       template_revision_id: 'revision-cotc-workerd', idempotency_key: 'workerd-preview-key-0001' };
     assert.equal((await call(`${root}/options`, staffToken)).status, 403);

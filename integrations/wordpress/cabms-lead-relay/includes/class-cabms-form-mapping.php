@@ -14,7 +14,7 @@ class CABMS_Form_Mapping {
     private const MAX_SOURCE_LIST_ITEMS = 64;
 
     private const REQUIRED_FIELDS = array('customer_name', 'email', 'phone', 'service_requested');
-    private const ALLOWED_FIELDS = array('customer_name', 'email', 'phone', 'service_requested', 'site_address', 'notes');
+    private const ALLOWED_FIELDS = array('customer_name', 'email', 'phone', 'service_requested', 'site_address', 'suburb', 'postcode', 'notes');
 
     /** Keep email classification identical to the Worker intake contract. */
     public static function worker_email_is_valid($email) {
@@ -103,11 +103,15 @@ class CABMS_Form_Mapping {
             $options = get_option('cabms_lead_relay_settings', array());
         }
         $mapping = $options['form_mappings'][$provider][$form_id] ?? array();
-        if (!is_array($mapping) || !isset($mapping['fields']) || !is_array($mapping['fields'])) {
+        if (!is_array($mapping) || !isset($mapping['fields']) || !is_array($mapping['fields'])
+            || (isset($mapping['values']) && !is_array($mapping['values']))
+            || array_diff(array_keys($mapping), array('fields', 'values'))) {
             return array();
         }
+        $values = isset($mapping['values']) && is_array($mapping['values']) ? $mapping['values'] : array();
         foreach (self::REQUIRED_FIELDS as $required) {
-            if (!isset($mapping['fields'][$required]) || !is_string($mapping['fields'][$required]) || trim($mapping['fields'][$required]) === '') {
+            if ((!isset($mapping['fields'][$required]) || !is_string($mapping['fields'][$required]) || trim($mapping['fields'][$required]) === '')
+                && (!isset($values[$required]) || !is_string($values[$required]) || trim($values[$required]) === '')) {
                 return array();
             }
         }
@@ -117,12 +121,18 @@ class CABMS_Form_Mapping {
                 return array();
             }
         }
+        foreach ($values as $canonical => $value) {
+            if ($canonical !== 'service_requested' || isset($mapping['fields'][$canonical])
+                || !is_string($value) || trim($value) === '' || self::worker_string_length($value) > 500) {
+                return array();
+            }
+        }
         return $mapping;
     }
 
     public static function map_provider_fields($provider, $raw_fields, $mapping) {
         if (!in_array($provider, array('elementor', 'contact_form_7'), true)
-            || empty($mapping['fields']) || !is_array($raw_fields)) {
+            || empty($mapping['fields']) || !is_array($mapping['fields']) || !is_array($raw_fields)) {
             return array();
         }
         $mapped = array();
@@ -156,6 +166,13 @@ class CABMS_Form_Mapping {
             }
             $mapped[$canonical] = (string) $value;
         }
+        foreach (($mapping['values'] ?? array()) as $canonical => $value) {
+            if ($canonical !== 'service_requested' || isset($mapped[$canonical]) || !is_string($value)
+                || trim($value) === '' || self::worker_string_length($value) > 500) {
+                return array();
+            }
+            $mapped[$canonical] = trim($value);
+        }
         if (isset($mapped['email'])) $mapped['email'] = strtolower(trim($mapped['email']));
         if (isset($mapped['phone'])) $mapped['phone'] = trim($mapped['phone']);
         return $mapped;
@@ -187,13 +204,16 @@ class CABMS_Form_Mapping {
         $phone = trim((string) ($data['phone'] ?? ''));
         $service = trim((string) ($data['service_requested'] ?? ''));
         $address = (string) ($data['site_address'] ?? '');
+        $suburb = trim((string) ($data['suburb'] ?? ''));
+        $postcode = trim((string) ($data['postcode'] ?? ''));
         $notes = (string) ($data['notes'] ?? '');
         preg_match_all('~https?://~i', $notes, $urls);
         // Bounded source inputs that still exceed Worker validation limits are
         // rejected; they are not converted into staff review records.
         if (self::worker_string_length($name) > 120 || self::worker_string_length($email) > 254
             || self::worker_string_length($phone) > 40 || self::worker_string_length($service) > 500
-            || self::worker_string_length($address) > 500 || self::worker_string_length($notes) > 2000
+            || self::worker_string_length($address) > 500 || self::worker_string_length($suburb) > 120
+            || self::worker_string_length($postcode) > 10 || self::worker_string_length($notes) > 2000
             || count($urls[0]) > 3) {
             return '';
         }
@@ -206,6 +226,8 @@ class CABMS_Form_Mapping {
         if (!$email_usable) $issues[] = 'email is invalid or blank';
         if (!$phone_usable) $issues[] = 'phone is incomplete';
         if ($service === '') $issues[] = 'service selection is blank';
+        if ($postcode !== '' && !preg_match('/^\d{4}$/', $postcode)) $issues[] = 'postcode needs review';
+        if (self::persisted_site_address_length($address, $suburb, $postcode) > 500) return '';
         return $issues ? 'Manual review required: Worker intake validation failed for ' . implode(', ', $issues) . '.' : '';
     }
 
@@ -224,6 +246,8 @@ class CABMS_Form_Mapping {
         $phone = trim((string) ($data['phone'] ?? ''));
         $service = trim((string) ($data['service_requested'] ?? ''));
         $address = (string) ($data['site_address'] ?? '');
+        $suburb = trim((string) ($data['suburb'] ?? ''));
+        $postcode = trim((string) ($data['postcode'] ?? ''));
         $notes = (string) ($data['notes'] ?? '');
         preg_match_all('~https?://~i', $notes, $urls);
         return self::worker_string_length($name) >= 1 && self::worker_string_length($name) <= 120
@@ -231,7 +255,20 @@ class CABMS_Form_Mapping {
             && self::worker_string_length($phone) >= 4 && self::worker_string_length($phone) <= 40
             && self::worker_string_length($service) >= 1 && self::worker_string_length($service) <= 500
             && self::worker_string_length($address) <= 500
+            && self::worker_string_length($suburb) <= 120
+            && self::worker_string_length($postcode) <= 10
+            && ($postcode === '' || (bool) preg_match('/^\d{4}$/', $postcode))
+            && self::persisted_site_address_length($address, $suburb, $postcode) <= 500
             && self::worker_string_length($notes) <= 2000 && count($urls[0]) <= 3;
+    }
+
+    private static function persisted_site_address_length($address, $suburb, $postcode) {
+        if ($suburb === '' && $postcode === '') return self::worker_string_length($address);
+        $parts = array();
+        if (trim($address) !== '') $parts[] = 'Street: ' . trim($address);
+        if ($suburb !== '') $parts[] = 'Suburb: ' . $suburb;
+        if ($postcode !== '') $parts[] = 'Postcode: ' . $postcode;
+        return self::worker_string_length(implode('; ', $parts));
     }
 
     private static function claim_once($provider, $form_id, $object) {
@@ -260,7 +297,7 @@ class CABMS_Form_Mapping {
             'customer_name' => isset($raw_fields['name']) && is_scalar($raw_fields['name']) ? trim((string) $raw_fields['name']) : '',
             'email' => isset($raw_fields['email']) && is_scalar($raw_fields['email']) ? trim((string) $raw_fields['email']) : '',
             'phone' => isset($raw_fields['phone']) && is_scalar($raw_fields['phone']) ? trim((string) $raw_fields['phone']) : '',
-            'site_address' => isset($raw_fields['suburb']) && is_scalar($raw_fields['suburb']) ? trim((string) $raw_fields['suburb']) : '',
+            'suburb' => isset($raw_fields['suburb']) && is_scalar($raw_fields['suburb']) ? trim((string) $raw_fields['suburb']) : '',
             'service_requested' => isset($raw_fields['property_type']) && is_scalar($raw_fields['property_type']) ? trim((string) $raw_fields['property_type']) : '',
             'notes' => isset($raw_fields['message']) && is_scalar($raw_fields['message']) ? trim((string) $raw_fields['message']) : '',
         );

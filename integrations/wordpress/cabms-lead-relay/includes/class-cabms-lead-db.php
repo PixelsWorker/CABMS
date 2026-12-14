@@ -210,6 +210,17 @@ class CABMS_Lead_DB {
         }
 
         $now = current_time('mysql', 1); // UTC
+        $site_address = sanitize_textarea_field($lead_data['site_address'] ?? $lead_data['address'] ?? '');
+        $suburb = sanitize_text_field($lead_data['suburb'] ?? '');
+        $postcode = sanitize_text_field($lead_data['postcode'] ?? '');
+        $address = $site_address;
+        if ($suburb !== '' || $postcode !== '') {
+            $address_parts = array();
+            if ($site_address !== '') $address_parts[] = 'Street: ' . trim($site_address);
+            if ($suburb !== '') $address_parts[] = 'Suburb: ' . trim($suburb);
+            if ($postcode !== '') $address_parts[] = 'Postcode: ' . trim($postcode);
+            $address = implode('; ', $address_parts);
+        }
 
         $inserted = $wpdb->insert(
             $table_name,
@@ -219,7 +230,7 @@ class CABMS_Lead_DB {
                 'customer_name'     => sanitize_text_field($lead_data['customer_name'] ?? 'Website Customer'),
                 'email'             => sanitize_email($lead_data['email'] ?? ''),
                 'phone'             => sanitize_text_field($lead_data['phone'] ?? ''),
-                'address'           => sanitize_textarea_field($lead_data['site_address'] ?? $lead_data['address'] ?? ''),
+                'address'           => $address,
                 'service_requested' => sanitize_text_field($lead_data['service_requested'] ?? ''),
                 'notes'             => sanitize_textarea_field($lead_data['notes'] ?? ''),
                 'source_type'       => sanitize_text_field($lead_data['source_type'] ?? 'unknown'),

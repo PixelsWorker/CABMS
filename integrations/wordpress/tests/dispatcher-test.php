@@ -1,6 +1,6 @@
 <?php
 /**
- * CABMS Connect v2.0.0 â€” Dispatcher Test Harness
+ * CABMS Connect 2.1.0-dev.20261214.1 â€” Dispatcher Test Harness
  *
  * Standalone PHP test for CABMS_Lead_Dispatcher without WordPress.
  * Stubs WordPress functions to enable isolated testing of dispatcher logic.
@@ -214,6 +214,16 @@ if (!class_exists('WP_Ajax_Test_Response')) {
         public function __construct($success, $data, $status_code) { $this->success = $success; $this->data = $data; $this->status_code = $status_code; }
     }
 }
+if (!class_exists('WPCF7_Submission')) {
+    class WPCF7_Submission {
+        public static $fixture;
+        private $posted_data;
+        public function __construct($posted_data) { $this->posted_data = $posted_data; }
+        public static function get_instance() { return self::$fixture; }
+        public function get_posted_data() { return $this->posted_data; }
+        public function is($state) { return false; }
+    }
+}
 if (!class_exists('WP_Die_Test')) { class WP_Die_Test extends Exception {} }
 if (!class_exists('CABMS_Lead_DB')) {
     class CABMS_Lead_DB {
@@ -251,10 +261,18 @@ if (!class_exists('CABMS_Lead_DB')) {
                     'service_requested' => $lead_data['service_requested'] ?? '',
                 );
                 if (!empty($lead_data['site_address'])) $payload['site_address'] = $lead_data['site_address'];
+                if (!empty($lead_data['suburb'])) $payload['suburb'] = $lead_data['suburb'];
+                if (!empty($lead_data['postcode'])) $payload['postcode'] = $lead_data['postcode'];
                 if (!empty($lead_data['notes'])) $payload['notes'] = $lead_data['notes'];
                 if (!empty($lead_data['source_page_url'])) $payload['source_website'] = $lead_data['source_page_url'];
                 $worker_payload_json = json_encode($payload);
             }
+            $siteAddress = (string) ($lead_data['site_address'] ?? $lead_data['address'] ?? '');
+            $addressParts = [];
+            if ($siteAddress !== '') $addressParts[] = 'Street: ' . trim($siteAddress);
+            if (!empty($lead_data['suburb'])) $addressParts[] = 'Suburb: ' . trim((string) $lead_data['suburb']);
+            if (!empty($lead_data['postcode'])) $addressParts[] = 'Postcode: ' . trim((string) $lead_data['postcode']);
+            $storedAddress = count($addressParts) ? implode('; ', $addressParts) : $siteAddress;
             self::$submissions[] = array_merge($lead_data, [
                 'id' => $id, 'idempotency_key' => $idempotency_key,
                 'sync_status' => $initial_status, 'last_error' => $last_error, 'retry_count' => 0,
@@ -262,7 +280,7 @@ if (!class_exists('CABMS_Lead_DB')) {
                 'created_at' => gmdate('Y-m-d H:i:s'),
                 'updated_at' => gmdate('Y-m-d H:i:s'),
                 'raw_payload' => is_string($worker_payload_json) ? $worker_payload_json : json_encode($lead_data),
-                'address' => $lead_data['site_address'] ?? '',
+                'address' => $storedAddress,
             ]);
             return $id;
         }
@@ -559,6 +577,149 @@ assert_eq(array('customer_name' => 'CF7 Name', 'email' => 'cf7@example.invalid',
     'your-name' => 'CF7 Name', 'your-email' => 'cf7@example.invalid', 'your-phone' => '0412345679', 'your-service' => 'CF7 Service',
     'message' => 'must not be inferred',
 ), $cf7_map), 'CF7 uses only exact configured field keys');
+
+echo "\n=== Authorized Smart Home Elementor address mapping ===\n";
+$smart_home_form_map = array('elementor' => array('687ec7b' => array('fields' => array(
+    'customer_name' => 'name', 'email' => 'email', 'phone' => 'field_a659a2d',
+    'suburb' => 'field_52227cf', 'postcode' => 'field_5a60a68',
+    'service_requested' => 'field_22f3066', 'notes' => 'message',
+))));
+assert_eq($smart_home_form_map, CABMS_Lead_Admin::validate_form_mappings($smart_home_form_map), 'Smart Home mapping validates with independent suburb and postcode fields');
+$smart_home_mapping = CABMS_Form_Mapping::get_mapping('elementor', '687ec7b', array('form_mappings' => $smart_home_form_map));
+assert_true(!empty($smart_home_mapping), 'Exact server-side Form ID 687ec7b is allow-listed');
+assert_eq(array(), CABMS_Form_Mapping::get_mapping('elementor', '687ec7b-spoof', array('form_mappings' => $smart_home_form_map)), 'A request cannot substitute an unlisted Form ID');
+$smart_home_fields = array(
+    'name' => array('value' => 'Synthetic Smart Home'), 'email' => array('value' => 'smart-home@example.invalid'),
+    'field_a659a2d' => array('value' => '0412345678'), 'field_52227cf' => array('value' => 'Southport'),
+    'field_5a60a68' => array('value' => '4215'), 'field_22f3066' => array('value' => 'Alarm installation'),
+    'message' => array('value' => 'Synthetic request'), 'workspace_id' => array('value' => 'solarcell'),
+);
+$mapped_smart_home = CABMS_Form_Mapping::map_provider_fields('elementor', $smart_home_fields, $smart_home_mapping);
+assert_eq(array(
+    'customer_name' => 'Synthetic Smart Home', 'email' => 'smart-home@example.invalid', 'phone' => '0412345678',
+    'suburb' => 'Southport', 'postcode' => '4215', 'service_requested' => 'Alarm installation', 'notes' => 'Synthetic request',
+), $mapped_smart_home, 'Smart Home sends suburb and postcode separately under supported Worker keys; request workspace is ignored');
+assert_eq(array(), CABMS_Form_Mapping::map_provider_fields('elementor', $smart_home_fields, array()), 'No server mapping means no accepted fields');
+
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_REMOTE_CALLS'] = [];
+$GLOBALS['WP_SCHEDULED_EVENTS'] = [];
+$GLOBALS['WP_MAIL_CALLS'] = [];
+set_test_options(array(
+    'workspace_id' => 'smart_home', 'intake_token' => 'fixture-home-token', 'intake_token_workspace_id' => 'smart_home',
+    'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries',
+    'enable_relay' => false, 'enable_email_backup' => false,
+    'form_mappings' => $smart_home_form_map,
+));
+$smart_home_record = new class($smart_home_fields) {
+    private $fields;
+    public function __construct($fields) { $this->fields = $fields; }
+    public function get_form_settings($key) { return array('form_id' => '687ec7b', 'form_name' => 'Smart Home Enquiry')[$key] ?? null; }
+    public function get($key) { return $key === 'fields' ? $this->fields : null; }
+};
+CABMS_Form_Mapping::handle_elementor($smart_home_record);
+ $smart_home_row = CABMS_Lead_DB::get_by_id(1);
+assert_true(is_object($smart_home_row), 'Exact Smart Home Elementor ID saves through the existing local queue');
+assert_eq('smart_home', $smart_home_row->workspace_id, 'Smart Home destination comes from saved site configuration');
+assert_eq('Suburb: Southport; Postcode: 4215', $smart_home_row->address, 'Smart Home local receipt preserves suburb and postcode with labels');
+assert_eq('configuration_blocked', $smart_home_row->sync_status, 'Remote delivery remains disabled and is reported accurately');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Smart Home mapping fixture makes no Worker request');
+assert_eq(0, count($GLOBALS['WP_SCHEDULED_EVENTS']), 'Disabled Smart Home delivery schedules no retry');
+assert_eq(0, count($GLOBALS['WP_MAIL_CALLS']), 'Disabled Smart Home fixture sends no email');
+$smart_home_payload = json_decode($smart_home_row->raw_payload, true);
+assert_eq('Southport', $smart_home_payload['suburb'] ?? null, 'Worker payload preserves suburb in its supported canonical key');
+assert_eq('4215', $smart_home_payload['postcode'] ?? null, 'Worker payload preserves postcode in its supported canonical key');
+assert_true(!array_key_exists('source_type', $smart_home_payload) && !array_key_exists('source_form_name', $smart_home_payload), 'WordPress-only source metadata stays out of Worker JSON');
+
+echo "\n=== Solarcell CF7 fixed service and address mapping ===\n";
+$solar_cf7_mappings = array('contact_form_7' => array('11347' => array(
+    'fields' => array('customer_name' => 'your-name', 'email' => 'your-email', 'phone' => 'your-phone',
+        'site_address' => 'your-address', 'postcode' => 'your-number', 'notes' => 'your-message'),
+    'values' => array('service_requested' => 'Solar Installation — Free Quote'),
+)));
+assert_eq($solar_cf7_mappings, CABMS_Lead_Admin::validate_form_mappings($solar_cf7_mappings), 'CF7 fixed service mapping is accepted for exact numeric form ID');
+$solar_cf7_map = CABMS_Form_Mapping::get_mapping('contact_form_7', '11347', array('form_mappings' => $solar_cf7_mappings));
+assert_true(!empty($solar_cf7_map), 'Solarcell CF7 ID 11347 is explicitly allow-listed');
+assert_eq(array(), CABMS_Form_Mapping::get_mapping('contact_form_7', '11348', array('form_mappings' => $solar_cf7_mappings)), 'CF7 adapter rejects a different form ID');
+$solar_cf7_values = CABMS_Form_Mapping::map_provider_fields('contact_form_7', array(
+    'your-name' => 'Synthetic Solar Visitor', 'your-email' => 'solar@example.invalid', 'your-phone' => '0412345678',
+    'your-address' => '18 Synthetic Street', 'your-number' => '4215', 'your-message' => 'Synthetic fixture note',
+    'service_requested' => 'Visitor cannot override fixed service',
+), $solar_cf7_map);
+assert_eq(array('customer_name' => 'Synthetic Solar Visitor', 'email' => 'solar@example.invalid', 'phone' => '0412345678',
+    'site_address' => '18 Synthetic Street', 'postcode' => '4215', 'notes' => 'Synthetic fixture note',
+    'service_requested' => 'Solar Installation — Free Quote'), $solar_cf7_values,
+    'CF7 fixed service is configurable while site address and postcode stay separately available');
+assert_eq(false, CABMS_Lead_Admin::validate_form_mappings(array('contact_form_7' => array('11347' => array(
+    'fields' => array('customer_name' => 'fixture-name', 'email' => 'fixture-email', 'phone' => 'fixture-phone'),
+    'values' => array('site_address' => 'not-supported'),
+)))), 'Static values cannot inject unsupported canonical fields');
+
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_REMOTE_CALLS'] = [];
+$GLOBALS['WP_SCHEDULED_EVENTS'] = [];
+$GLOBALS['WP_MAIL_CALLS'] = [];
+set_test_options(array('workspace_id' => 'solarcell', 'enable_relay' => false, 'enable_email_backup' => false, 'form_mappings' => $solar_cf7_mappings));
+$solar_cf7_raw = array('your-name' => 'Synthetic Solar Visitor', 'your-email' => 'solar@example.invalid',
+    'your-phone' => '0412345678', 'your-address' => '18 Synthetic Street', 'your-number' => '4215',
+    'your-message' => 'Synthetic fixture note');
+WPCF7_Submission::$fixture = new WPCF7_Submission($solar_cf7_raw);
+$solar_cf7_form = new class {
+    public function id() { return 11347; }
+    public function title() { return 'Synthetic CF7 11347'; }
+};
+CABMS_Form_Mapping::handle_cf7($solar_cf7_form);
+$solar_cf7_row = CABMS_Lead_DB::get_by_id(1);
+assert_true(is_object($solar_cf7_row), 'CF7 hook accepts only the configured 11347 synthetic form fixture');
+assert_eq('solarcell', $solar_cf7_row->workspace_id, 'CF7 workspace routing is server-configured');
+assert_eq('Street: 18 Synthetic Street; Postcode: 4215', $solar_cf7_row->address, 'CF7 local receipt retains street and postcode with labels');
+assert_eq('Solar Installation — Free Quote', $solar_cf7_row->service_requested, 'CF7 local receipt retains the configured fixed service');
+assert_eq('contact_form_7', $solar_cf7_row->source_type, 'CF7 source identity is retained locally');
+assert_eq('Synthetic CF7 11347', $solar_cf7_row->source_form_name, 'CF7 form title is retained locally for review');
+assert_eq('configuration_blocked', $solar_cf7_row->sync_status, 'CF7 fixture is explicitly local-only');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'CF7 fixture makes no external Worker request');
+assert_eq(0, count($GLOBALS['WP_SCHEDULED_EVENTS']), 'CF7 fixture queues no remote retry');
+$cf7_payload = json_decode($solar_cf7_row->raw_payload, true);
+assert_eq(array('workspace_id', 'customer_name', 'email', 'phone', 'service_requested', 'site_address', 'postcode', 'notes'), array_keys($cf7_payload), 'CF7 Worker payload contains only current canonical fields');
+assert_eq('18 Synthetic Street', $cf7_payload['site_address'], 'CF7 Worker payload preserves the street component');
+assert_eq('4215', $cf7_payload['postcode'], 'CF7 Worker payload preserves postcode separately');
+CABMS_Form_Mapping::handle_cf7($solar_cf7_form);
+assert_eq(1, count(CABMS_Lead_DB::$submissions), 'Repeated CF7 hook for the same provider submission does not create another row');
+$wrong_cf7_form = new class {
+    public function id() { return 11348; }
+    public function title() { return 'Unconfigured CF7 form'; }
+};
+CABMS_Form_Mapping::handle_cf7($wrong_cf7_form);
+assert_eq(1, count(CABMS_Lead_DB::$submissions), 'Unconfigured CF7 form identity is rejected before persistence');
+
+// Existing Solarcell provider mappings continue through the same local queue path.
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_REMOTE_CALLS'] = [];
+$GLOBALS['WP_SCHEDULED_EVENTS'] = [];
+$GLOBALS['WP_MAIL_CALLS'] = [];
+$solar_form_map = array('elementor' => array('solar-contact' => array('fields' => array(
+    'customer_name' => 'name', 'email' => 'email', 'phone' => 'phone', 'service_requested' => 'service', 'notes' => 'message',
+))));
+set_test_options(array(
+    'workspace_id' => 'solarcell', 'intake_token' => 'fixture-solar-token', 'intake_token_workspace_id' => 'solarcell',
+    'base_api_url' => 'https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries', 'enable_relay' => true,
+    'enable_email_backup' => true, 'notification_emails' => 'solarcell@example.invalid', 'form_mappings' => $solar_form_map,
+));
+$solar_record = new class {
+    public function get_form_settings($key) { return array('form_id' => 'solar-contact', 'form_name' => 'Solar Contact')[$key] ?? null; }
+    public function get($key) { return $key === 'fields' ? array(
+        'name' => array('value' => 'Synthetic Solar'), 'email' => array('value' => 'solar@example.invalid'),
+        'phone' => array('value' => '0412345678'), 'service' => array('value' => 'Solar service'), 'message' => array('value' => 'Synthetic'),
+    ) : null; }
+};
+CABMS_Form_Mapping::handle_elementor($solar_record);
+$solar_row = CABMS_Lead_DB::get_by_id(1);
+assert_true(is_object($solar_row), 'Solarcell still saves the mapped Elementor submission locally');
+assert_eq('solarcell', $solar_row->workspace_id, 'Solarcell destination remains server-configured');
+assert_eq('pending', $solar_row->sync_status, 'Solarcell row remains eligible for its existing queued delivery path');
+assert_eq(1, count($GLOBALS['WP_SCHEDULED_EVENTS']), 'Solarcell delivery remains scheduled through the existing retry queue');
+assert_eq(1, count($GLOBALS['WP_MAIL_CALLS']), 'Solarcell email backup remains enabled and unchanged');
+
 $unmapped_cf7 = CABMS_Form_Mapping::get_mapping('contact_form_7', '456', array('form_mappings' => $configured_form_mappings));
 assert_eq(array(), $unmapped_cf7, 'Unlisted CF7 form identity is denied');
 $mapping_fixture_fields = array(
@@ -580,7 +741,7 @@ assert_true(!CABMS_Form_Mapping::cctv_form_id_matches($cctv_options, 'spoofed-fo
 assert_true(!CABMS_Form_Mapping::cctv_form_id_matches(array('workspace_id' => 'smart_home', 'cctv_form_id' => 'verified-cctv-form'), 'verified-cctv-form'), 'CCTV form ID is rejected on another workspace');
 assert_eq(array(
     'customer_name' => 'CCTV Fixture', 'email' => 'cctv@example.invalid', 'phone' => '0412345678',
-    'site_address' => 'Southport', 'service_requested' => 'Residential Home', 'notes' => 'Synthetic request',
+    'suburb' => 'Southport', 'service_requested' => 'Residential Home', 'notes' => 'Synthetic request',
 ), CABMS_Form_Mapping::map_cctv_standalone_fields(array(
     'name' => 'CCTV Fixture', 'email' => 'cctv@example.invalid', 'phone' => '0412345678',
     'suburb' => 'Southport', 'property_type' => 'Residential Home', 'message' => 'Synthetic request',
@@ -654,6 +815,23 @@ assert_eq(true, $cctv_local_receipt ? ($cctv_local_receipt->data['local_saved'] 
 assert_eq(1, $cctv_local_receipt ? ($cctv_local_receipt->data['submission_id'] ?? null) : null, 'Private CCTV AJAX receipt includes the durable local row ID');
 assert_eq('configuration_blocked', CABMS_Lead_DB::get_by_id(1)->sync_status, 'Disabled relay remains locally visible and is not marked delivered');
 assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'CCTV local persistence test performs no external Worker request');
+$_POST['cabms_idempotency_key'] = 'wp_cctv_synthetic-receipt';
+try { CABMS_Form_Hooks::ajax_handle_cctv_mirror(); $cctv_duplicate_receipt = null; }
+catch (WP_Ajax_Test_Response $response) { $cctv_duplicate_receipt = $response; }
+assert_true($cctv_duplicate_receipt instanceof WP_Ajax_Test_Response && $cctv_duplicate_receipt->success, 'CCTV same-payload retry returns the existing local receipt');
+assert_eq(1, $cctv_duplicate_receipt ? ($cctv_duplicate_receipt->data['submission_id'] ?? null) : null, 'CCTV retry preserves the original local submission identity');
+assert_eq(1, count(CABMS_Lead_DB::$submissions), 'CCTV same-key retry creates no duplicate local row');
+$_POST['message'] = 'Changed synthetic payload';
+try { CABMS_Form_Hooks::ajax_handle_cctv_mirror(); $cctv_conflict_receipt = null; }
+catch (WP_Ajax_Test_Response $response) { $cctv_conflict_receipt = $response; }
+assert_true($cctv_conflict_receipt instanceof WP_Ajax_Test_Response && !$cctv_conflict_receipt->success && $cctv_conflict_receipt->status_code === 503, 'CCTV changed-payload retry is rejected for manual reconciliation');
+assert_eq(1, count(CABMS_Lead_DB::$submissions), 'CCTV conflicting retry preserves the original row only');
+$_POST['message'] = 'Synthetic local receipt test';
+try { CABMS_Form_Hooks::ajax_handle_cctv_mirror(); $cctv_recovered_receipt = null; }
+catch (WP_Ajax_Test_Response $response) { $cctv_recovered_receipt = $response; }
+assert_true($cctv_recovered_receipt instanceof WP_Ajax_Test_Response && $cctv_recovered_receipt->success, 'CCTV recovery with original payload reuses the durable receipt');
+assert_eq(1, $cctv_recovered_receipt ? ($cctv_recovered_receipt->data['submission_id'] ?? null) : null, 'CCTV recovery does not change the original receipt identity');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'All CCTV retries stay local while relay is disabled');
 $_POST = array();
 
 // A mapped native form may legitimately omit its optional service selector.

@@ -2,7 +2,7 @@
 
 **Display Name:** CABMS Connect
 **Plugin Slug:** `cabms-lead-relay` (unchanged for compatibility)
-**Version:** 2.0.0
+**Version:** 2.1.0-dev.20261214.1 (development prerelease; not a production release)
 
 Candidate WordPress connector for the three CABMS business sites:
 - **Solarcell** (`solarcell`): [https://solarcell.com.au/](https://solarcell.com.au/)
@@ -11,6 +11,8 @@ Candidate WordPress connector for the three CABMS business sites:
 
 The plugin is designed for reuse across these sites, with one explicitly configured workspace and credential per installation. Production installation and per-site credentials are not verified here. The CABMS Worker destination is `https://cabms.pixelsworker.workers.dev/api/v1/public/enquiries`; PHP/browser acceptance remains incomplete, so outbound dispatch must remain disabled until the destination and workspace credential are approved for each installation.
 
+This package is a development prerelease for isolated validation. It is not an approved stable rollout or evidence of site activation.
+
 ---
 
 ## Features
@@ -18,7 +20,7 @@ The plugin is designed for reuse across these sites, with one explicitly configu
 1. **Automatic Form Interception (Option A)**:
    - **Elementor Pro Forms**: Receives the provider hook, then forwards only an explicitly allow-listed form ID with exact configured field IDs.
    - **Contact Form 7**: Receives the provider hook, then forwards only an explicitly allow-listed numeric form ID with exact configured field names.
-   - **CCTV standalone mailer**: Read-only markup inspection found form ID `cctvContactForm` and action `/mailer/send-mail.php`; the endpoint source was not inspected, so WordPress bootstrap behavior is unverified. The optional mirror is disabled unless the explicit `CABMS_CCTV_STANDALONE_MIRROR_APPROVED` constant is true, the site workspace is `cctv`, and the exact form ID is configured. Its current script queues data at submit time before the native mailer result, ignores the mirror response, and reuses a form-level idempotency key. Keep it disabled; this candidate is not accepted for mirror use.
+   - **CCTV standalone mailer**: Read-only markup inspection found form ID `cctvContactForm` and action `/mailer/send-mail.php`; endpoint source and WordPress bootstrap behavior remain unverified. The optional mirror is disabled unless the explicit `CABMS_CCTV_STANDALONE_MIRROR_APPROVED` constant is true, the site workspace is `cctv`, and the exact form ID is configured. It observes the submit without cancelling or replacing the native mailer, and reports only a durable local WordPress receipt. Keep it disabled until the owner separately approves and browser-accepts the exact site wiring.
 
 2. **Standardized Shortcode Fallbacks (Option B)**:
    - `[cabms_contact_form]`: Renders an accessible, responsive lead form with CSRF nonce and honeypot protection.
@@ -93,6 +95,45 @@ Review corrections require both the submissions and correction-audit tables to u
 | Enable Email Backup | Local WordPress email notification toggle | Optional; keep disabled until recipient is verified |
 | Staff Notification Emails | Verified addresses authorized to receive this site's enquiry data | Optional |
 
+### Candidate provider mappings for isolated tests
+
+These exact form IDs and source keys are used by the synthetic adapter fixtures. They are not auto-installed as WordPress options and do not prove the current live site still uses these forms. Worker dispatch and email backup must remain disabled until the real site configuration and endpoints are independently approved.
+
+```json
+{
+  "elementor": {
+    "687ec7b": {
+      "fields": {
+        "customer_name": "name",
+        "email": "email",
+        "phone": "field_a659a2d",
+        "suburb": "field_52227cf",
+        "postcode": "field_5a60a68",
+        "service_requested": "field_22f3066",
+        "notes": "message"
+      }
+    }
+  },
+  "contact_form_7": {
+    "11347": {
+      "fields": {
+        "customer_name": "your-name",
+        "email": "your-email",
+        "phone": "your-phone",
+        "site_address": "your-address",
+        "postcode": "your-number",
+        "notes": "your-message"
+      },
+      "values": {
+        "service_requested": "Solar Installation — Free Quote"
+      }
+    }
+  }
+}
+```
+
+The adapter sends `site_address`, `suburb`, and `postcode` separately using the Worker’s optional canonical keys. The Worker preserves them as labeled segments in its existing bounded `site_address` column; WordPress also keeps a labeled address in its existing local address column. No migration or extra Worker key is required. Static values are supported only for `service_requested`; visitors cannot override a configured value. Smart Home's `service_requested` remains the selected Job Type field. The CCTV mirror uses its separately configured exact form ID and maps the observed `name`, `email`, `phone`, `suburb`, `property_type`, and `message` keys into the local queue.
+
 ### Secure Worker host allow-list
 
 The plugin rejects every outbound host by default. After the exact production Worker origin is independently verified and approved, add only that hostname through the documented WordPress filter in a site-owned must-use plugin (for example, `wp-content/mu-plugins/cabms-worker-allowlist.php`):
@@ -105,6 +146,21 @@ add_filter('cabms_lead_relay_allowed_api_hosts', static function ($hosts) {
     return array_values(array_unique($hosts));
 });
 ```
+
+### Optional GitHub Release update notices
+
+Update notices are disabled by default. The opt-in checker reads only releases from the existing `PixelsWorker/CABMS` repository, accepts only its exact `cabms-connect.zip` release asset, and offers the update through the normal WordPress administrator update screen. It does not install updates automatically; CABMS Connect is excluded from WordPress automatic plugin updates. No GitHub credential or repository-visibility change is used. The repository must be reachable anonymously for this feature; private-repository authentication is not supported.
+
+After a stable release is approved and its `cabms-connect.zip` asset is attached, an administrator may enable stable notices for that installation in `wp-config.php`:
+
+```php
+define('CABMS_CONNECT_GITHUB_UPDATES_ENABLED', true);
+// Stable is the default. Development prereleases require this separate setting
+// and should only be enabled on an isolated development WordPress site.
+// define('CABMS_CONNECT_UPDATE_CHANNEL', 'development');
+```
+
+Stable rollout remains opt-in per installation. Before a manual update, preserve the current plugin ZIP and make a verified database backup. For rollback, disable the update-notice constant, restore the saved plugin ZIP using WordPress' normal plugin upload/replace flow, then verify the plugin and retained local lead queue. Do not delete the plugin's database tables during rollback. This development prerelease has no published GitHub Release or update asset.
 
 The hostname above is the verified Worker destination. The plugin still requires HTTPS, the exact `/api/v1/public/enquiries` path, no URL credentials/query/fragment, TLS verification, and redirects disabled. This code-level allow-list example does not configure a production site or authorize transmitting real enquiries.
 
@@ -298,6 +354,13 @@ Indexes: `uk_idempotency` (unique), `idx_sync_status`, `idx_workspace`, `idx_cre
 ---
 
 ## Changelog
+
+### 2.1.0-dev.20261214.1 (development prerelease)
+- Added optional, default-off GitHub Release update notices for the existing repository; update installation remains manual-only.
+- Added exact candidate Solarcell CF7 and Smart Home Elementor mappings for synthetic tests and preserved a disabled-by-default CCTV standalone mirror.
+- Preserved suburb and postcode separately for Worker intake and labeled address retention.
+- Added fixed `service_requested` mappings for approved static values, including the Solarcell quote form fixture.
+- Not for production rollout; actual site wiring, plugin activation, and external provider acceptance are not verified.
 
 ### 2.0.0 (2026-12-12)
 - **BREAKING**: Replaced HMAC-SHA256 outbound auth with `X-Enquiry-Intake-Token`

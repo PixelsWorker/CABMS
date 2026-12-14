@@ -3,7 +3,7 @@
  * Plugin Name: CABMS Connect
  * Plugin URI: https://github.com/PixelsWorker/CABMS
  * Description: Captures contact & quote form leads from Elementor Pro, Contact Form 7, custom forms, and Google Forms, logs them locally, and securely dispatches them to the CABMS Cloudflare Worker API via X-Enquiry-Intake-Token authentication.
- * Version: 2.0.0
+ * Version: 2.1.0-dev.20261214.1
  * Author: PixelsWorker / CABMS Team
  * License: GPLv2 or later
  * Text Domain: cabms-lead-relay
@@ -13,7 +13,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('CABMS_LEAD_RELAY_VERSION', '2.0.0');
+define('CABMS_LEAD_RELAY_VERSION', '2.1.0-dev.20261214.1');
 define('CABMS_LEAD_RELAY_PATH', plugin_dir_path(__FILE__));
 define('CABMS_LEAD_RELAY_URL', plugin_dir_url(__FILE__));
 
@@ -24,6 +24,7 @@ require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-form-mapping.php';
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-form-hooks.php';
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-rest-api.php';
 require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-lead-admin.php';
+require_once CABMS_LEAD_RELAY_PATH . 'includes/class-cabms-lead-updates.php';
 
 /**
  * Plugin Activation
@@ -66,6 +67,7 @@ function cabms_lead_relay_init() {
     cabms_lead_relay_ensure_retry_schedule();
     CABMS_Form_Hooks::init();
     CABMS_REST_API::init();
+    CABMS_Lead_Relay_Updates::init();
     if (is_admin()) {
         CABMS_Lead_Admin::init();
     }

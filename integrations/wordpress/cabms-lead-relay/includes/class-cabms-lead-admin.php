@@ -147,8 +147,8 @@ class CABMS_Lead_Admin {
             return false;
         }
         $providers = array('elementor', 'contact_form_7');
-        $allowed_fields = array('customer_name', 'email', 'phone', 'service_requested', 'site_address', 'notes');
-        $required_fields = array('customer_name', 'email', 'phone', 'service_requested');
+        $allowed_fields = array('customer_name', 'email', 'phone', 'service_requested', 'site_address', 'suburb', 'postcode', 'notes');
+        $required_fields = array('customer_name', 'email', 'phone');
         foreach ($mappings as $provider => $provider_forms) {
             if (!in_array($provider, $providers, true) || !is_array($provider_forms)) {
                 return false;
@@ -158,11 +158,13 @@ class CABMS_Lead_Admin {
                 if (!is_string($form_id_string) || $form_id_string === '' || strlen($form_id_string) > 100
                     || ($provider === 'contact_form_7' && !preg_match('/^[0-9]+$/', $form_id_string))
                     || ($provider === 'elementor' && !preg_match('/^[A-Za-z0-9_-]{1,100}$/', $form_id_string))
-                    || !is_array($definition) || count($definition) !== 1
+                    || !is_array($definition) || array_diff(array_keys($definition), array('fields', 'values'))
                     || !isset($definition['fields']) || !is_array($definition['fields'])) {
                     return false;
                 }
                 $fields = $definition['fields'];
+                $values = isset($definition['values']) && is_array($definition['values']) ? $definition['values'] : array();
+                if (isset($definition['values']) && !is_array($definition['values'])) return false;
                 foreach ($fields as $canonical => $source_key) {
                     if (!in_array($canonical, $allowed_fields, true)
                         || !is_string($source_key)
@@ -170,10 +172,15 @@ class CABMS_Lead_Admin {
                         return false;
                     }
                 }
+                foreach ($values as $canonical => $value) {
+                    if ($canonical !== 'service_requested' || isset($fields[$canonical]) || !is_string($value)
+                        || trim($value) === '' || CABMS_Form_Mapping::worker_string_length($value) > 500) return false;
+                }
                 foreach ($required_fields as $required) {
-                    if (!isset($fields[$required])) {
-                        return false;
-                    }
+                    if (!isset($fields[$required])) return false;
+                }
+                if (!isset($fields['service_requested']) && !isset($values['service_requested'])) {
+                    return false;
                 }
                 if (count(array_unique(array_values($fields))) !== count($fields)) {
                     return false;
@@ -312,8 +319,8 @@ class CABMS_Lead_Admin {
                                     <th scope="row"><label for="form_mappings_json">Elementor / Contact Form 7 Allow-list and Field Mappings</label></th>
                                     <td>
                                         <textarea name="cabms_lead_relay_settings[form_mappings_json]" id="form_mappings_json" rows="12" class="large-text code"><?php echo esc_textarea($form_mappings_json); ?></textarea>
-                                        <p class="description">JSON object keyed by exact provider and form ID. Each mapping must explicitly map <code>customer_name</code>, <code>email</code>, <code>phone</code>, and <code>service_requested</code> to exact field IDs/names. Optional keys: <code>site_address</code>, <code>notes</code>. No form title, label, substring, or visitor-supplied workspace is used. Leave empty to disable provider relay. Invalid JSON preserves the last valid configuration and displays an error.</p>
-                                        <p class="description">Gold Coast Smart Home Solutions current public Elementor forms only: IDs <code>8eadfe9</code> and <code>4f6862f</code>; fields name, email, phone, Job Type, suburb, and message are mapped to their exact Elementor field IDs. Apply only on the Smart Home site. No Contact Form 7 form was verified on the inspected pages; leave that provider empty until its numeric ID and field names are confirmed.</p>
+                                        <p class="description">JSON object keyed by exact provider and form ID. Map <code>customer_name</code>, <code>email</code>, and <code>phone</code> to exact field IDs/names. Map <code>service_requested</code> to an exact field, or set a fixed <code>values.service_requested</code> string for a form whose service is known. Optional <code>site_address</code>, <code>suburb</code>, and <code>postcode</code> are sent only under their supported canonical keys; the Worker preserves them in its bounded site address and rejects invalid postcode/address values. Optional <code>notes</code> maps to an exact source field. No title, label, substring, or visitor-supplied workspace is used. Leave empty to disable provider relay. Invalid JSON preserves the last valid configuration and displays an error.</p>
+                                        <p class="description">The approved Smart Home candidate mapping uses exact Elementor form ID <code>687ec7b</code> and the configured field IDs for name, email, phone, Job Type, suburb, postcode, and message. Apply it only on the Smart Home site; it is not auto-installed or proof of live-site activation. No Contact Form 7 mapping is enabled unless its numeric ID and field names are confirmed.</p>
                                     </td>
                                 </tr>
 

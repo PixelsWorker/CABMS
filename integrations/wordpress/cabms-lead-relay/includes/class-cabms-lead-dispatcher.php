@@ -149,7 +149,9 @@ class CABMS_Lead_Dispatcher {
             'customer_name'     => sanitize_text_field($raw_data['customer_name'] ?? $raw_data['name'] ?? ''),
             'email'             => sanitize_email($raw_data['email'] ?? ''),
             'phone'             => sanitize_text_field($raw_data['phone'] ?? $raw_data['tel'] ?? $raw_data['mobile'] ?? ''),
-            'site_address'      => sanitize_textarea_field($raw_data['site_address'] ?? $raw_data['address'] ?? $raw_data['suburb'] ?? ''),
+            'site_address'      => sanitize_textarea_field($raw_data['site_address'] ?? $raw_data['address'] ?? ''),
+            'suburb'            => sanitize_text_field($raw_data['suburb'] ?? ''),
+            'postcode'          => sanitize_text_field($raw_data['postcode'] ?? ''),
             'service_requested' => sanitize_text_field($raw_data['service_requested'] ?? $raw_data['service'] ?? ''),
             'notes'             => sanitize_textarea_field($raw_data['notes'] ?? $raw_data['message'] ?? ''),
             'source_type'       => sanitize_text_field($source_type),
@@ -794,6 +796,8 @@ class CABMS_Lead_Dispatcher {
             'service_requested' => $lead['service_requested'],
         );
         if ($lead['site_address'] !== '') $payload['site_address'] = $lead['site_address'];
+        if ($lead['suburb'] !== '') $payload['suburb'] = $lead['suburb'];
+        if ($lead['postcode'] !== '') $payload['postcode'] = $lead['postcode'];
         if ($lead['notes'] !== '') $payload['notes'] = $lead['notes'];
         if ($lead['source_page_url'] !== '') $payload['source_website'] = $lead['source_page_url'];
         return $payload;

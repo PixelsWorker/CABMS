@@ -61,7 +61,7 @@ export const AppContent: React.FC = () => {
   const { activeTab, isSimulatedSignedIn, persona, activeBrandId,setActiveTab } = useCabms();
   const identityScopeKey = JSON.stringify([session?.profile?.user.id ?? null, session?.workspaceId ?? null]);
   const operational = !!session?.profile;
-  const isLiveOperationalTab = operational && ['dashboard','jobs','compliance','schedule','templates','super_admin_setup'].includes(activeTab);
+  const isLiveOperationalTab = operational && ['dashboard','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'].includes(activeTab);
   const destination = CORE_DESTINATIONS.find(item => item.id === activeTab);
   const permitted = canAccessDestination(persona, activeTab);
   const publicQuoteToken = getQuoteTokenFromLocation();
@@ -102,7 +102,7 @@ export const AppContent: React.FC = () => {
 
   return (
     <div className="cabms-app-shell font-sans selection:bg-(--cabms-brand-primary) selection:text-(--cabms-brand-text)" data-company-panel={activeBrandId}>
-      <DemoBanner operational={isLiveOperationalTab} authenticated={operational}/>
+      <DemoBanner operational={isLiveOperationalTab} authenticated={operational} syntheticPreview={activeTab === 'synthetic_documents'}/>
       {session?.error && <p role="alert" className="cabms-card p-3">{session.error}</p>}
 
       {/* 2. Interactive Demo Controls & Virtual Clock Bar */}

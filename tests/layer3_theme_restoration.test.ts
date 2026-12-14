@@ -46,8 +46,8 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
 
   it('App.tsx separates auth and demo presentation while keeping simulated tabs labeled', () => {
     const app = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','jobs','compliance','schedule','templates','super_admin_setup'\]\.includes\(activeTab\);/);
-    assert.match(app, /<DemoBanner operational=\{isLiveOperationalTab\} authenticated=\{operational\}\/>/);
+    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'\]\.includes\(activeTab\);/);
+    assert.match(app, /<DemoBanner operational=\{isLiveOperationalTab\} authenticated=\{operational\} syntheticPreview=\{activeTab === 'synthetic_documents'\}\/>/);
     assert.match(app, /\{!session && <DemoBanner \/>\}/);
     assert.match(app, /\{!session && <DemoControlsBar \/>\}/);
   });
@@ -389,12 +389,9 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
     await act(async () => { reactRoot.unmount(); });
   });
 
-  it('Behavioral DEF-05: TemplatesSettingsView detects cleared empty-string editor content and protects against accidental discard', async () => {
+  it('Behavioral DEF-05: TemplatesSettingsView detects cleared empty-string editor content and uses accessible discard confirmation', async () => {
     const { TemplatesSettingsView } = await import('../src/views/TemplatesSettingsView.tsx');
     const dom = setupDom();
-    const origConfirm = dom.window.confirm;
-    let confirmCalls = 0;
-    dom.window.confirm = () => { confirmCalls += 1; return false; };
     const rootEl = dom.window.document.getElementById('root')!;
     const reactRoot = createRoot(rootEl);
     try {
@@ -413,10 +410,19 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
       await act(async () => {
         (searchInput as any)[searchKey].onChange({ target: { value: 'other' } });
       });
-      assert.equal(confirmCalls, 1, 'Clearing editor to empty string triggers dirty confirmation');
+      const dialog = dom.window.document.querySelector('[role="alertdialog"][aria-modal="true"]');
+      assert.ok(dialog, 'Clearing editor to empty string opens an accessible discard confirmation');
+      assert.match(dialog?.textContent || '', /unsaved template edits/i);
+      const cancel = Array.from(dialog?.querySelectorAll('button') || []).find(button => button.textContent?.trim() === 'Keep editing') as HTMLButtonElement;
+      assert.ok(cancel, 'Confirmation offers a clear cancel action');
+      await act(async () => { cancel.click(); });
       assert.equal(searchInput.value, '', 'Declining confirm aborts filter change');
+      await act(async () => { (searchInput as any)[searchKey].onChange({ target: { value: 'other' } }); });
+      const discard = Array.from(dom.window.document.querySelectorAll('[role="alertdialog"] button')).find(button => button.textContent?.trim() === 'Discard edits') as HTMLButtonElement;
+      assert.ok(discard, 'Confirm action is available');
+      await act(async () => { discard.click(); });
+      assert.equal(searchInput.value, 'other', 'Confirming discard resumes the requested filter change');
     } finally {
-      dom.window.confirm = origConfirm;
       await act(async () => { reactRoot.unmount(); });
     }
   });

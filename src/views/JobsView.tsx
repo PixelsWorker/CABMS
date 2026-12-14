@@ -632,7 +632,7 @@ const SimulatedJobsView: React.FC = () => {
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-bold text-(--cabms-text-primary) uppercase tracking-wider flex items-center space-x-2">
                       <FontAwesomeIcon icon={faDollarSign} className="w-4 h-4 text-emerald-400" />
-                      <span>MYOB Invoice & Billing Status</span>
+                      <span>Synthetic MYOB Invoice Preview</span>
                     </h3>
                     {selectedJob.invoice ? (
                       <span className="text-sm md:text-base font-bold text-emerald-400 font-mono">
@@ -643,7 +643,7 @@ const SimulatedJobsView: React.FC = () => {
                         onClick={() => prepareInvoiceForJob(selectedJob.id, 1450)}
                         className="px-3.5 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded-lg text-xs font-bold cursor-pointer"
                       >
-                        Prepare MYOB Invoice ($1,450.00)
+                        Prepare synthetic invoice ($1,450.00)
                       </button>
                     )}
                   </div>
@@ -651,7 +651,7 @@ const SimulatedJobsView: React.FC = () => {
                   {selectedJob.invoice ? (
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                       <div className="cabms-card-subtle p-3 space-y-1">
-                        <span className="text-xs text-(--cabms-text-secondary) block font-medium">MYOB Invoice Ref:</span>
+                        <span className="text-xs text-(--cabms-text-secondary) block font-medium">Synthetic invoice reference:</span>
                         <span className="font-mono text-sky-400 font-bold text-sm">{selectedJob.invoice.externalMyobRef}</span>
                       </div>
                       <div className="cabms-card-subtle p-3 space-y-1">
@@ -669,7 +669,7 @@ const SimulatedJobsView: React.FC = () => {
                     </div>
                   ) : (
                     <div className="text-(--cabms-text-secondary) text-sm leading-relaxed">
-                      No invoice prepared yet. Completed jobs can be invoiced directly to the shared MYOB file.
+                      No synthetic invoice is prepared yet. This preview does not write an invoice to MYOB.
                     </div>
                   )}
                 </div>

@@ -803,6 +803,23 @@
 .cabms-notification[data-tone="error"] { background: var(--cabms-badge-danger-bg); border-color: var(--cabms-badge-danger-border); color: var(--cabms-badge-danger-text); }
 .cabms-notification[data-tone="warning"] { background: var(--cabms-badge-warning-bg); border-color: var(--cabms-badge-warning-border); color: var(--cabms-badge-warning-text); }
 .cabms-notification[data-tone="success"] { background: var(--cabms-badge-completed-bg); border-color: var(--cabms-badge-completed-border); color: var(--cabms-badge-completed-text); }
+.cabms-confirmation-backdrop {
+  position: fixed; inset: 0; z-index: 110; display: grid; place-items: center;
+  padding: max(1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+  background: rgb(0 0 0 / .65);
+}
+.cabms-confirmation-dialog {
+  width: min(32rem, 100%); max-height: min(90dvh, 44rem); overflow: auto;
+  padding: 1.25rem; border: 1px solid var(--cabms-border-base); border-radius: .75rem;
+  box-shadow: 0 1.5rem 4rem rgb(0 0 0 / .4);
+}
+.cabms-confirmation-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
+.cabms-confirmation-dialog :is(button):focus-visible { outline: 3px solid var(--cabms-border-focus); outline-offset: 3px; }
+.cabms-confirmation-danger {
+  border: 1px solid var(--cabms-badge-danger-border); background: var(--cabms-badge-danger-bg);
+  color: var(--cabms-badge-danger-text); font-weight: 700; cursor: pointer;
+}
+.cabms-confirmation-danger:disabled { cursor: not-allowed; opacity: .55; }
 .cabms-drawer-layer { position: fixed; inset: 0; z-index: 100; }
 .cabms-drawer-backdrop { position: absolute; inset: 0; background: rgb(0 0 0 / .6); }
 .cabms-mobile-drawer {

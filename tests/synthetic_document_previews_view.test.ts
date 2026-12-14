@@ -42,6 +42,9 @@ test('synthetic preview UI gates non-admin users and completes authenticated pre
     assert.match(container.textContent ?? '', /PREVIEW_ONLY receipt/);
     assert.match(container.textContent ?? '', /Private synthetic preview verified/);
     assert.equal(container.querySelector('iframe')?.getAttribute('src'), 'blob:synthetic-preview');
+    const download = container.querySelector('a[download]') as HTMLAnchorElement | null;
+    assert.equal(download?.href, 'blob:synthetic-preview', 'download uses the authenticated private-retrieval blob');
+    assert.match(download?.download || '', /^synthetic-preview-.*\.pdf$/);
     const post = calls.find(call => call.method === 'POST');
     assert.equal(post?.body?.template_revision_id, 'revision-1');
     assert.equal(post?.body?.job_id, 'job-1');
@@ -52,6 +55,28 @@ test('synthetic preview UI gates non-admin users and completes authenticated pre
     globalThis.fetch = originalFetch;
     Object.defineProperty(URL, 'createObjectURL', { value: originalCreate, configurable: true });
     Object.defineProperty(URL, 'revokeObjectURL', { value: originalRevoke, configurable: true });
+  }
+});
+
+test('synthetic preview UI explains both prerequisites when no eligible source records exist', async () => {
+  const originalFetch = globalThis.fetch;
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost:3000' });
+  Object.defineProperty(globalThis, 'window', { value: dom.window, configurable: true, writable: true });
+  Object.defineProperty(globalThis, 'document', { value: dom.window.document, configurable: true, writable: true });
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+  globalThis.fetch = async () => Response.json({ workspace_id: 'solarcell', status: 'SYNTHETIC_PREVIEW_MODE', notice: 'Preview only', template_revisions: [], completed_signoffs: [] });
+  const container = dom.window.document.createElement('div'); dom.window.document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(React.createElement(SyntheticDocumentPreviewsView, { workspaceId: 'solarcell', role: 'owner_admin', token: async () => 'fixture' })); await new Promise(resolve => setTimeout(resolve, 0)); });
+    const guidance = container.querySelector('[role="status"]')?.textContent || '';
+    assert.match(guidance, /published compliance template revision/i);
+    assert.match(guidance, /completed signed occurrence/i);
+    assert.match(guidance, /publish an approved compliance template/i);
+    assert.match(guidance, /complete and sign a compliant job/i);
+    assert.equal(container.querySelector('button')?.hasAttribute('disabled'), true);
+  } finally {
+    await act(async () => { root.unmount(); }); dom.window.close(); globalThis.fetch = originalFetch; delete (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
   }
 });
 

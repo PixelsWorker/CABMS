@@ -14,6 +14,7 @@ import { FormLibrary } from '../components/FormLibrary.tsx';
 import { CatalogPolicyEditor } from '../components/CatalogPolicyEditor.tsx';
 import { JobFormSelector } from '../components/JobFormSelector.tsx';
 import { useG01Session } from '../context/G01Session.tsx';
+import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import {
   apiApproveTemplateRevision,
   apiDocumentTypes,
@@ -281,6 +282,7 @@ export const TemplatesSettingsView: React.FC = () => {
   const [isAddTemplateOpen, setIsAddTemplateOpen] = useState(false);
   const [confirmDeleteTemplateId, setConfirmDeleteTemplateId] = useState<string | null>(null);
   const [templateDeletePending, setTemplateDeletePending] = useState(false);
+  const [pendingTemplateDiscard, setPendingTemplateDiscard] = useState<{ scope: string; action: () => void } | null>(null);
   const deletedTemplateIds = React.useRef(new Set<string>());
   const templateScope = `${session?.workspaceId ?? ''}:${session?.profile?.user.id ?? ''}`;
   const templateScopeRef = React.useRef(templateScope);
@@ -289,6 +291,7 @@ export const TemplatesSettingsView: React.FC = () => {
     templateScopeRef.current = templateScope;
     templateScopeGenerationRef.current += 1;
   }
+  useEffect(() => { setPendingTemplateDiscard(null); }, [templateScope]);
   const [templateFilter, setTemplateFilter] = useState<'ALL' | 'PUBLISHED' | 'REVIEW' | 'DRAFT' | 'ARCHIVED'>('ALL');
   const [templateSearch, setTemplateSearch] = useState('');
   const [templateTypeFilter, setTemplateTypeFilter] = useState<'ALL' | TemplateSetting['type']>('ALL');
@@ -884,9 +887,7 @@ export const TemplatesSettingsView: React.FC = () => {
 
   const isTemplateDirty = !!currentTemplate && hasEditedTemplate && editingContent !== currentTemplate.content;
   const hasUnsavedTemplateChanges = isTemplateDirty || (!!currentTemplate && !!dirtyTemplateMeta[currentTemplate.id]);
-  const confirmDiscardTemplateEdits = () => {
-    if (!hasUnsavedTemplateChanges) { if (currentTemplate) delete draftBases.current[currentTemplate.id]; return true; }
-    if (typeof window !== 'undefined' && !window.confirm('You have unsaved template edits. Discard changes?')) return false;
+  const discardTemplateEdits = () => {
     setHasEditedTemplate(false);
     setEditingContent('');
     if (currentTemplate) {
@@ -895,7 +896,14 @@ export const TemplatesSettingsView: React.FC = () => {
       const cached = serverTemplateDetails[currentTemplate.id];
       if (cached) hydrateFromServerDetail(currentTemplate.id, cached, true);
     }
-    return true;
+  };
+  const confirmDiscardTemplateEdits = (action: () => void) => {
+    if (!hasUnsavedTemplateChanges) {
+      if (currentTemplate) delete draftBases.current[currentTemplate.id];
+      action();
+      return;
+    }
+    setPendingTemplateDiscard({ scope: templateScope, action });
   };
 
   const handleOpenEditJobType = (jt: JobTypeConfig) => {
@@ -1407,13 +1415,13 @@ export const TemplatesSettingsView: React.FC = () => {
               aria-label="Search templates"
               placeholder="Search templates..."
               value={templateSearch}
-              onChange={e => { if (confirmDiscardTemplateEdits()) setTemplateSearch(e.target.value); }}
+              onChange={e => { const value = e.target.value; confirmDiscardTemplateEdits(() => setTemplateSearch(value)); }}
               className="w-full px-2.5 py-1.5 cabms-input rounded text-xs"
             />
             <select
               aria-label="Filter templates by type"
               value={templateTypeFilter}
-              onChange={e => { if (confirmDiscardTemplateEdits()) setTemplateTypeFilter(e.target.value as 'ALL' | TemplateSetting['type']); }}
+              onChange={e => { const value = e.target.value as 'ALL' | TemplateSetting['type']; confirmDiscardTemplateEdits(() => setTemplateTypeFilter(value)); }}
               className="w-full px-2.5 py-1.5 cabms-input rounded text-xs"
             >
               <option value="ALL">All Types</option>
@@ -1429,7 +1437,7 @@ export const TemplatesSettingsView: React.FC = () => {
               <button
                 key={tab}
                 type="button"
-                onClick={() => { if (confirmDiscardTemplateEdits()) setTemplateFilter(tab); }}
+                onClick={() => confirmDiscardTemplateEdits(() => setTemplateFilter(tab))}
                 className={`px-2 py-0.5 rounded font-semibold border transition cursor-pointer ${
                   templateFilter === tab
                     ? 'cabms-tab-active'
@@ -1461,16 +1469,19 @@ export const TemplatesSettingsView: React.FC = () => {
                 <div
                   key={tpl.id}
                   onClick={() => {
-                    if (tpl.id !== selectedTemplateId && !confirmDiscardTemplateEdits()) return;
-                    setSelectedTemplateId(tpl.id);
-                    setHasEditedTemplate(false);
-                    setTemplateUploadNotice('');
-                    setTemplateSaveFeedback(null);
-                    setEditingContent(tpl.content);
-                    if (session?.workspaceId && session?.profile) {
-                      const cached = serverTemplateDetails[tpl.id];
-                      if (cached) hydrateFromServerDetail(tpl.id, cached);
-                    }
+                    const selectTemplate = () => {
+                      setSelectedTemplateId(tpl.id);
+                      setHasEditedTemplate(false);
+                      setTemplateUploadNotice('');
+                      setTemplateSaveFeedback(null);
+                      setEditingContent(tpl.content);
+                      if (session?.workspaceId && session?.profile) {
+                        const cached = serverTemplateDetails[tpl.id];
+                        if (cached) hydrateFromServerDetail(tpl.id, cached);
+                      }
+                    };
+                    if (tpl.id !== selectedTemplateId) confirmDiscardTemplateEdits(selectTemplate);
+                    else selectTemplate();
                   }}
                   className={`p-3.5 rounded-xl border transition cursor-pointer ${
                     isSelected
@@ -2694,6 +2705,23 @@ export const TemplatesSettingsView: React.FC = () => {
           </TemplateModal>
         );
       })()}
+      <AccessibleConfirmDialog
+        open={pendingTemplateDiscard !== null}
+        title="Discard unsaved template edits?"
+        description="Your unsaved template content or metadata changes will be discarded before continuing."
+        confirmLabel="Discard edits"
+        cancelLabel="Keep editing"
+        confirmTone="danger"
+        initialFocus="cancel"
+        onCancel={() => setPendingTemplateDiscard(null)}
+        onConfirm={() => {
+          const pending = pendingTemplateDiscard;
+          setPendingTemplateDiscard(null);
+          if (!pending || pending.scope !== templateScope) return;
+          discardTemplateEdits();
+          pending.action();
+        }}
+      />
     </div>
   );
 };

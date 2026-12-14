@@ -114,6 +114,7 @@ export function SyntheticDocumentPreviewsView({
     {message && <p role="status" className="cabms-card p-3">{message}</p>}
     {!options && !message && <p role="status">Loading eligible revisions and completed signoffs…</p>}
     {options && <section className="cabms-card p-5 space-y-3">
+      {(options.template_revisions.length === 0 || options.completed_signoffs.length === 0) && <p role="status" className="text-sm">Preview requires both a published compliance template revision and a completed signed occurrence in this workspace. {options.template_revisions.length === 0 && 'No eligible published revisions are available; publish an approved compliance template first. '} {options.completed_signoffs.length === 0 && 'No completed signed occurrences are available; complete and sign a compliant job first.'}</p>}
       <label className="block">Published compliance template revision
         <select className="block w-full mt-1" value={templateId} onChange={event => { setTemplateId(event.target.value); setReceiptState(null); setPreviewState(null); idempotency.current = null; }}>
           {options.template_revisions.length === 0 && <option value="">No published compliance revisions</option>}
@@ -140,6 +141,7 @@ export function SyntheticDocumentPreviewsView({
         <div><dt>Retention until</dt><dd>{new Date(receipt.retention_until_ms).toLocaleDateString('en-AU', { timeZone: 'Australia/Brisbane' })}</dd></div>
         <div><dt>Issuer</dt><dd>{receipt.issuer_label}</dd></div>
       </dl>
+      {previewUrl && <a className="cw-primary inline-flex" href={previewUrl} download={`synthetic-preview-${receipt.receipt_id}.pdf`}>Download verified private preview</a>}
       {previewUrl && <iframe title="Private synthetic compliance PDF preview" src={previewUrl} className="w-full h-[70vh] border rounded" />}
     </section>}
   </section>;

@@ -1,9 +1,9 @@
 # Proposal 0040 — Job-scoped compliance signing sessions
 
-**Status:** Design proposal only — not approved for implementation or database application.  
-**Candidate:** `feat/full-uiux-completion` at `e389be4433ecc62e394fc0c8db0ac15b5523420a`.  
-**Proposal SQL SHA-256:** `F4F8F45198F460DE7B5BA9F0F92178664AA58ECB414BC6B0183A5049D4C482E6`.  
-**Exact unregistered migration candidate:** `proposals/0040_compliance_signing_sessions.migration-candidate.sql`.  
+**Status:** Design proposal only — not approved for implementation or database application.<br>
+**Candidate:** `feat/full-uiux-completion` at `e389be4433ecc62e394fc0c8db0ac15b5523420a`.<br>
+**Proposal SQL SHA-256:** `F4F8F45198F460DE7B5BA9F0F92178664AA58ECB414BC6B0183A5049D4C482E6`.<br>
+**Exact unregistered migration candidate:** `proposals/0040_compliance_signing_sessions.migration-candidate.sql`.<br>
 **Candidate migration SHA-256:** `0C6FDE43C775D5369AE67BD23D9112411C760B4A44292006324F5D055882291C`. If approved, these exact bytes are to be copied without edits to `migrations/0040_compliance_signing_sessions.sql`; the manifest must then register this exact checksum.
 **Purpose:** Reduce repeated Google re-authentication during a multi-form job while retaining the existing Firebase verification, signer-grant checks, explicit confirmation for each signature, and immutable signature audit.
 

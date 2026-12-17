@@ -123,7 +123,7 @@ jobs:
               re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
           ]
           diagnostic_line = re.compile(
-              r"(?i)(\b(?:FAIL(?:ED)?|ERROR|EXCEPTION|TIMEOUT|TIMED OUT|ETIMEDOUT|EACCES|EPERM|ASSERTION|EXPECTED|ACTUAL|NOT OK|EXIT CODE|COMMAND FAILED)\b|✖|×)"
+              r"(?i)(\b(?:FAIL(?:ED)?|ERROR|EXCEPTION|TIMEOUT|TIMED OUT|ETIMEDOUT|EACCES|EPERM|ASSERTION|EXPECTED|ACTUAL|NOT OK|EXIT CODE|COMMAND FAILED|TRAILING WHITESPACE|NEW BLANK LINE AT EOF)\b|✖|×)"
           )
           ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
           count = 0

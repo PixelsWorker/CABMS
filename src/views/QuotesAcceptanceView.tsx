@@ -836,6 +836,7 @@ export const QuotesAcceptanceView: React.FC = () => {
   const selectedQuoteFirstPortalUrl = quoteFirstSelectedId && activeWorkspaceId
     ? quoteFirstPortalLinks[quoteFirstPortalKey(activeWorkspaceId, quoteFirstSelectedId)] || ''
     : '';
+  const editingQuoteFirstDraft = quoteFirstRows.some(row => row.id === quoteFirstSelectedId && row.acceptance_status === 'DRAFT');
 
   const selectQuoteFirst = (quoteId: string) => {
     setQuoteFirstSelectedId(quoteId);
@@ -899,8 +900,8 @@ export const QuotesAcceptanceView: React.FC = () => {
         <label className="space-y-1">Published job type<select aria-label="Quote-first job type" required disabled={Boolean(quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT'))} value={quoteFirstJobTypeId} onChange={e=>setQuoteFirstJobTypeId(e.target.value)} className="w-full cabms-input rounded p-2"><option value="">Select job type</option>{quoteFirstTypes.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
         <label className="space-y-1">Quote scope<input aria-label="Quote-first scope" required value={quoteFirstScope} onChange={e=>setQuoteFirstScope(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
         <label className="space-y-1">Total inc GST ($)<input aria-label="Quote-first total" type="text" inputMode="decimal" required value={quoteFirstAmount} onChange={e=>setQuoteFirstAmount(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
-        <label className="space-y-1">Job title<input aria-label="Quote-first job title" required value={quoteFirstJobTitle} onChange={e=>setQuoteFirstJobTitle(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
-        <label className="space-y-1">Site address<input aria-label="Quote-first site address" required value={quoteFirstAddress} onChange={e=>setQuoteFirstAddress(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
+        <label className="space-y-1">Job title<input aria-label="Quote-first job title" required={!editingQuoteFirstDraft} value={quoteFirstJobTitle} onChange={e=>setQuoteFirstJobTitle(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
+        <label className="space-y-1">Site address<input aria-label="Quote-first site address" required={!editingQuoteFirstDraft} value={quoteFirstAddress} onChange={e=>setQuoteFirstAddress(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
         <button type="submit" disabled={quoteFirstBusy || (Boolean(quoteFirstSelectedId) && !quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT')) || !quoteFirstTypes.length || !quoteFirstCustomers.length} className="sm:col-span-2 px-3 py-2 bg-sky-600 text-white rounded font-bold disabled:opacity-50">{quoteFirstSelectedId && quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT') ? 'Save draft changes' : 'Create quote-first draft'}</button>
       </form>
       <p className="text-xs text-(--cabms-text-secondary)">For an existing draft, customer and job type are fixed to preserve the conversion intent. You can edit the quote scope and total until it is sent.</p>

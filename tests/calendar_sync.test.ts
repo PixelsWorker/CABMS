@@ -109,6 +109,36 @@ test('Calendar dispatch uses stable IDs, no guest/PII fields, and reconciles unc
   assert.equal(await db.prepare("SELECT count(*) FROM calendar_sync_receipts WHERE visit_id='visit-x'").first('count(*)'), 2);
 });
 
+test('Calendar HTTP 429 is retryable with backoff and delivers on a later dispatch', async () => {
+  const db = await baseDb();
+  await db.exec(calendarSql);
+  await db.exec(`CREATE TABLE workspace_provider_configs(workspace_id TEXT PRIMARY KEY,calendar_provider TEXT NOT NULL DEFAULT 'sandbox_local');
+    INSERT INTO workspace_provider_configs(workspace_id,calendar_provider) VALUES('solarcell','google_calendar_sandbox');`);
+  await db.prepare("INSERT INTO compliance_visit_events VALUES('solarcell','rate-limited',1,'job-a','tech','2026-12-01T00:00:00.000Z',60,'SCHEDULED')").run();
+  let createAttempts = 0;
+  const transport: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'fixture-access', scope: 'https://www.googleapis.com/auth/calendar.events.owned' });
+    if ((init?.method ?? 'GET') === 'GET') return new Response('', { status: 404 });
+    if (init?.method === 'POST' && url.endsWith('/events')) {
+      createAttempts++;
+      return createAttempts === 1
+        ? Response.json({ error: { message: 'rate limited' } }, { status: 429, headers: { 'Retry-After': '1' } })
+        : Response.json(JSON.parse(String(init.body)));
+    }
+    throw new Error(`unexpected provider request ${init?.method} ${url}`);
+  };
+  const env = providerEnv(db);
+  const first = await dispatchCalendarOutbox(env, transport, () => 1_000);
+  assert.deepEqual(first, { considered: 1, delivered: 0, uncertain: 1, failed: 0 });
+  const queued = await db.prepare("SELECT state,available_at_ms FROM calendar_sync_outbox WHERE visit_id='rate-limited'").first<{state:string;available_at_ms:number}>();
+  assert.equal(queued?.state, 'UNCERTAIN');
+  assert.ok(Number(queued?.available_at_ms) > 1_000, 'a rate limit is delayed by the retry backoff');
+  const retry = await dispatchCalendarOutbox(env, transport, () => 5_000);
+  assert.deepEqual(retry, { considered: 1, delivered: 1, uncertain: 0, failed: 0 });
+  assert.equal(createAttempts, 2);
+});
+
 test('Calendar dispatch stays queued until the workspace explicitly selects Google Calendar sandbox', async () => {
   const db = await baseDb();
   await db.exec(calendarSql);

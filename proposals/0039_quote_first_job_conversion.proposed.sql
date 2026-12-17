@@ -416,4 +416,3 @@ WHEN NEW.status!='DRAFT' OR NEW.version!=1 OR NOT EXISTS (
  AND (NEW.quote_id IS NULL OR EXISTS(SELECT 1 FROM quotations q WHERE q.id=NEW.quote_id AND q.workspace_id=NEW.workspace_id
    AND q.job_id=NEW.job_id AND q.customer_id=NEW.customer_id AND q.brand_id=b.brand_id AND q.acceptance_status='ACCEPTED' AND q.accepted_at IS NOT NULL)))
 BEGIN SELECT RAISE(ABORT,'INVOICE_SOURCE_MISMATCH'); END;
-

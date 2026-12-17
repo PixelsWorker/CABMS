@@ -64,4 +64,3 @@ WHEN NEW.id IS NOT OLD.id OR NEW.workspace_id IS NOT OLD.workspace_id OR NEW.job
       AND NEW.claimed_at IS OLD.claimed_at AND NEW.submission_proof IS NULL
       AND json_extract(NEW.provider_receipt_json,'$.uid') IS json_extract(OLD.provider_receipt_json,'$.uid')))
 BEGIN SELECT RAISE(ABORT,'INVOICE_TRANSITION_INVALID'); END;
-

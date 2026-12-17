@@ -43,4 +43,3 @@ WHEN NEW.state <> 'RESERVED'
            AND NEW.retention_until_ms>=NEW.created_at_ms+31536000000))
  )
 BEGIN SELECT RAISE(ABORT, 'SYNTHETIC_PREVIEW_SOURCE_UNAVAILABLE'); END;
-

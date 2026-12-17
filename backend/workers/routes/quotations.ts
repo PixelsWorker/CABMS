@@ -750,17 +750,19 @@ async function quotationHasCurrentJob(db: D1Database, workspaceId: string, quote
     job.matched_customer_id === job.customer_id && job.customer_id === quote.customer_id;
 }
 
-async function quotationHasValidDraftLink(db: D1Database, workspaceId: string, quote: Record<string, unknown>) {
+async function quotationHasValidJobIntent(db: D1Database, workspaceId: string, quote: Record<string, unknown>) {
   if (quote.job_id != null) return quotationHasCurrentJob(db, workspaceId, quote);
   if (quote.customer_id == null) return false;
+  const status = String(quote.acceptance_status ?? '');
+  if (!['DRAFT', 'SENT', 'EXPIRED', 'REFUSED'].includes(status)) return false;
   return Boolean(await db.prepare(`SELECT 1 FROM quotation_job_intents i
     JOIN quotations q ON q.id=i.quote_id AND q.workspace_id=i.workspace_id AND q.customer_id=i.customer_id AND q.brand_id=?
     JOIN job_types t ON t.workspace_id=i.workspace_id AND t.id=i.job_type_id AND t.brand_id=q.brand_id AND t.status='ACTIVE'
     JOIN job_type_compliance_policies p ON p.id=i.policy_id AND p.job_type_id=t.id AND p.status='PUBLISHED' AND t.current_policy_version_id=p.id
     JOIN customers c ON c.workspace_id=i.workspace_id AND c.id=i.customer_id AND c.name=i.customer_name
     JOIN customer_brand_affiliations a ON a.workspace_id=c.workspace_id AND a.customer_id=c.id AND a.brand_id=t.brand_id
-    WHERE i.workspace_id=? AND i.quote_id=? AND i.converted_job_id IS NULL AND q.job_id IS NULL AND q.acceptance_status='DRAFT'`)
-    .bind(quote.brand_id,workspaceId,quote.id).first());
+    WHERE i.workspace_id=? AND i.quote_id=? AND i.converted_job_id IS NULL AND q.job_id IS NULL AND q.acceptance_status=?`)
+    .bind(quote.brand_id,workspaceId,quote.id,status).first());
 }
 
 export async function handleQuotations(
@@ -1297,7 +1299,7 @@ export async function handleQuotations(
       }
 
       if (['DRAFT', 'SENT'].includes(String(currentRow.acceptance_status)) &&
-          !(await quotationHasValidDraftLink(env.DB, workspaceId, currentRow))) {
+          !(await quotationHasValidJobIntent(env.DB, workspaceId, currentRow))) {
         return invalidQuotationCustomer(requestId);
       }
 
@@ -1763,7 +1765,7 @@ export async function handleQuotations(
         return validationErrorResponse(calc.error || 'Invalid line items', [], requestId);
       }
 
-      if (!(await quotationHasValidDraftLink(env.DB, workspaceId, currentRow))) {
+      if (!(await quotationHasValidJobIntent(env.DB, workspaceId, currentRow))) {
         return invalidQuotationCustomer(requestId);
       }
 

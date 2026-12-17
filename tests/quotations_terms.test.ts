@@ -25,6 +25,7 @@ import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures, setG01TestMembershipRole } from './support/g01SyntheticFixtures.ts';
 import { retryEmailDelivery } from '../backend/services/emailService.ts';
 import { dispatchDueQuotationFollowUps } from '../backend/modules/accounting/quotationFollowUpScheduler.ts';
+import { createWorker } from '../backend/index.ts';
 
 async function setupQuotationDb(t: test.TestContext): Promise<LocalD1Database> {
   const db = createLocalD1Database() as LocalD1Database;
@@ -1283,6 +1284,8 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
     assert.equal(quoteFirstCreatePayloads[0]?.job_type_id, 'JT-QF');
     assert.equal(quoteFirstCreatePayloads[0]?.site_address, '1 Test Street');
     await act(async () => { const select=container.querySelector<HTMLSelectElement>('[data-testid="quote-first-discovery"]')!; setDomInputValue(select, 'QF-1', dom.window); });
+    assert.equal(container.querySelector<HTMLInputElement>('[aria-label="Quote-first job title"]')!.required, false, 'editing a reopened draft does not require the original job title again');
+    assert.equal(container.querySelector<HTMLInputElement>('[aria-label="Quote-first site address"]')!.required, false, 'editing a reopened draft does not require the original site address again');
     await act(async () => {
       setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first scope"]')!, 'Updated quote-first scope', dom.window);
       setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first total"]')!, '220.00', dom.window);
@@ -2112,4 +2115,25 @@ test('quote-first draft records an immutable job intent and converts once only a
   const refused=await h.callPublic(refusedLink.acceptance_token,'refuse','POST',{reason:'Customer declined the proposed scope'});
   assert.equal(refused.status,200);assert.equal((await h.callWorkspace('solarcell',`${refusedQuote}/create-job`,'POST',{},staff)).status,409);
   assert.equal(await db.prepare('SELECT job_id FROM quotations WHERE id=?').bind(refusedQuote).first('job_id'),null,'refused quote remains unlinked');
+  const reviseRefused = await h.callWorkspace('solarcell', `${refusedQuote}/revise`, 'POST', {}, staff);
+  assert.equal(reviseRefused.status, 201, 'a refused quote with a valid immutable job intent can be revised');
+  const revised = await reviseRefused.json() as { quotation: { id: string; acceptance_status: string } };
+  assert.equal(revised.quotation.acceptance_status, 'DRAFT');
+  assert.equal(await db.prepare('SELECT supersedes_quote_id FROM quotations WHERE id=?').bind(revised.quotation.id).first('supersedes_quote_id'), refusedQuote);
+});
+
+test('scheduled Worker invokes quotation follow-ups only with both automation and sandbox gates enabled', async () => {
+  const calls: unknown[] = [];
+  const worker = createWorker(undefined, undefined, undefined, undefined, async env => {
+    calls.push(env);
+    return { considered: 1, sent: 0, failed: 0, uncertain: 0 };
+  });
+  const tasks: Promise<unknown>[] = [];
+  const context = { waitUntil: (promise: Promise<unknown>) => { tasks.push(promise); } };
+  const base = { DB: {} } as unknown as import('../backend/types.ts').Env;
+  await worker.scheduled({ scheduledTime: 1, cron: '0 * * * *' }, { ...base, QUOTE_FOLLOWUP_AUTOMATION_ENABLED: 'true', EMAIL_SANDBOX_ONLY: 'false' }, context);
+  assert.equal(calls.length, 0, 'live email gate prevents the scheduler from running');
+  await worker.scheduled({ scheduledTime: 2, cron: '0 * * * *' }, { ...base, QUOTE_FOLLOWUP_AUTOMATION_ENABLED: 'true', EMAIL_SANDBOX_ONLY: 'true' }, context);
+  await Promise.all(tasks);
+  assert.equal(calls.length, 1, 'the approved automation and sandbox gates invoke the due follow-up dispatcher');
 });

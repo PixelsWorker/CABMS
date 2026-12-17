@@ -51,12 +51,14 @@ import { sendEmail, type EmailEnv } from './services/emailService.ts';
 import { cleanStagedEvidence } from './modules/compliance/stagedEvidenceCleanup.ts';
 import { routeAccounting } from './modules/accounting/routeAccounting.ts';
 import { handleWorkspaceUserManagement, requestWorkspaceAccess } from './workers/routes/userManagement.ts';
+import { dispatchDueQuotationFollowUps } from './modules/accounting/quotationFollowUpScheduler.ts';
 
 export function createWorker(
   authentication: AuthenticationService = productionAuthenticationService,
   communicationClock = Date.now,
   myobConnectionFactory: typeof createWorkspaceMyobConnection = createWorkspaceMyobConnection,
   accountingRouter: typeof routeAccounting = routeAccounting,
+  quotationFollowUpDispatcher: typeof dispatchDueQuotationFollowUps = dispatchDueQuotationFollowUps,
 ) {
   return {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -378,6 +380,11 @@ export function createWorker(
     if(env.CALENDAR_SYNC_ENABLED==='true' && env.GOOGLE_CALENDAR_LIVE_ENABLED==='true' && env.GOOGLE_CALENDAR_WRITES_ENABLED==='true') {
       context.waitUntil(dispatchCalendarOutbox(env).catch(error=>{
         console.error('CALENDAR_SYNC_DISPATCH_FAILED',error instanceof Error?error.message:'unknown');
+      }));
+    }
+    if(env.QUOTE_FOLLOWUP_AUTOMATION_ENABLED==='true' && env.EMAIL_SANDBOX_ONLY==='true') {
+      context.waitUntil(quotationFollowUpDispatcher(env).catch(error=>{
+        console.error('QUOTE_FOLLOWUP_DISPATCH_FAILED',error instanceof Error?error.message:'unknown');
       }));
     }
   },

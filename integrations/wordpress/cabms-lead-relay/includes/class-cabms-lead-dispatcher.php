@@ -688,7 +688,7 @@ class CABMS_Lead_Dispatcher {
             ? (string) $correction->corrected_payload
             : (string) $row->raw_payload;
         $payload = json_decode($dispatch_json, true);
-        $allowed_keys = array('workspace_id', 'customer_name', 'email', 'phone', 'service_requested', 'site_address', 'notes', 'source_website');
+        $allowed_keys = array('workspace_id', 'customer_name', 'email', 'phone', 'service_requested', 'site_address', 'suburb', 'postcode', 'notes', 'source_website');
         if (!is_array($payload) || array_diff(array_keys($payload), $allowed_keys) || ($payload['workspace_id'] ?? '') !== $workspace_id) {
             return array('success' => false, 'error' => 'Stored request payload is invalid or does not match the configured workspace.');
         }

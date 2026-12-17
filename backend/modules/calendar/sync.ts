@@ -156,7 +156,7 @@ export async function dispatchCalendarOutbox(
       const code = error instanceof CalendarProviderError ? error.code :
         error instanceof Error && error.message === 'INVALID_EVENT_TIME' ? 'INVALID_EVENT_TIME' : 'PROVIDER_UNCERTAIN';
       const permanent = code === 'INVALID_EVENT_TIME' || (error instanceof CalendarProviderError &&
-        error.code === 'PROVIDER_FAILED' && error.providerStatus !== undefined && error.providerStatus >= 400 && error.providerStatus < 500 && error.providerStatus !== 409);
+        error.code === 'PROVIDER_FAILED' && error.providerStatus !== undefined && error.providerStatus >= 400 && error.providerStatus < 500 && error.providerStatus !== 409 && error.providerStatus !== 429);
       const attempt = row.attempt_count + 1;
       const nextState = permanent ? 'FAILED' : 'UNCERTAIN';
       const backoff = Math.min(MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(attempt, 12));

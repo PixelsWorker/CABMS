@@ -1360,7 +1360,7 @@ set_test_options([
 $result = CABMS_Lead_Dispatcher::process_lead([
     'workspace_id' => 'solarcell', 'customer_name' => 'Test Customer',
     'email' => 'test@example.com', 'phone' => '0400123456',
-    'service_requested' => 'Solar repair',
+    'service_requested' => 'Solar repair', 'suburb' => 'Southport', 'postcode' => '4215',
 ], 'shortcode', 'Test Form', 'https://solarcell.au/test');
 assert_eq(true, $result['success'], 'Lead is accepted after durable local queueing');
 assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'Visitor request does not wait for outbound HTTP');
@@ -1379,6 +1379,8 @@ assert_not_contains(array_keys($call['args']['headers']), 'X-CABMS-Timestamp', '
 $payload = json_decode($call['args']['body'], true);
 assert_eq('solarcell', $payload['workspace_id'], 'Payload contains workspace_id');
 assert_eq('Test Customer', $payload['customer_name'], 'Payload contains customer_name');
+assert_eq('Southport', $payload['suburb'] ?? null, 'Retry allowlist preserves suburb for the Worker payload');
+assert_eq('4215', $payload['postcode'] ?? null, 'Retry allowlist preserves postcode for the Worker payload');
 
 // --- Test 2: Invalid token (401) ---
 echo "\n=== Test 2: Invalid token (401) ===\n";

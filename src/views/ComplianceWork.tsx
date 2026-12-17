@@ -2,7 +2,7 @@ import {OperationalJobsPanel} from './DashboardView.tsx';
 import {ReturnToJob} from './ComplianceFormsView.tsx';
 import {JobSearch,WorkOrdersHeader} from './JobsView.tsx';
 import {BrandLogo} from '../components/BrandLogo.tsx';
-import React,{useEffect,useRef,useState} from 'react';
+import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {applicableFormAnswers} from '../../contracts/applicableFormAnswers.ts';
 import {isConfirmedRejection,JobError,resizePhoto,signIntent,type Detail,type Field,type Job,type JobsClient,type Membership,type Requirement} from '../services/complianceJobsClient.ts';
 import {generateUuid} from '../utils/uuid.ts';
@@ -15,6 +15,7 @@ type Screen='dashboard'|'jobs'|'compliance';
 type Props={actorId:string;initialJob?:Pick<Job,'workspace_id'|'id'>;initialOccurrenceKey?:string;resumeNotice?:string;onResumeResolved?:()=>void;onForm?:()=>void;activeWorkspace?:string;onWorkspace?:(id:string)=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;memberships:Membership[];screen:Screen;onJobs:()=>void;onLogin:()=>Promise<void>;isCurrentActor?:()=>boolean};
 const statusLabel={OPEN:'Open',SCHEDULED:'Scheduled',IN_PROGRESS:'In progress',COMPLETED:'Completed',CANCELLED:'Cancelled'};
 const dashboardStatusKeys:readonly (keyof typeof statusLabel)[]=['OPEN','SCHEDULED','IN_PROGRESS'];
+const jobKey=(job:Pick<Job,'workspace_id'|'id'>)=>JSON.stringify([job.workspace_id,job.id]);
 function jobStatuses(job:Job):string[]{
  if(job.status!=='OPEN')return [job.status];
  return ['OPEN',...(job.scheduled?['SCHEDULED']:[]),...(job.started?['IN_PROGRESS']:[])];
@@ -54,12 +55,11 @@ function Control({field,value,onChange}:{field:Field;value:unknown;onChange:(v:u
 function toLocalDateTime(value:string){const d=new Date(value);return Number.isNaN(d.getTime())?'':new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
 export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,activeWorkspace,onWorkspace,onOpenDocuments,onForm,initialJob,initialOccurrenceKey,resumeNotice,onResumeResolved,invoiceApi,isCurrentActor}:Props){
  const [business,setBusiness]=useState('all'),[filter,setFilter]=useState('OPEN'),[jobs,setJobs]=useState<Job[]>([]),[selected,select]=useState<Pick<Job,'workspace_id'|'id'>|null>(initialJob??null);
- const [detail,setDetail]=useState<Detail|null>(null),[slot,setSlot]=useState(initialOccurrenceKey??''),[loading,setLoading]=useState(true),[error,setError]=useState(''),[tick,reload]=useState(0);
+ const [businessContext,setBusinessContext]=useState(activeWorkspace??'');
+ const [detail,setDetail]=useState<Detail|null>(null),[slot,setSlot]=useState(initialOccurrenceKey??''),[listLoading,setListLoading]=useState(true),[detailLoading,setDetailLoading]=useState(false),[listError,setListError]=useState(''),[listErrorContext,setListErrorContext]=useState(''),[detailError,setDetailError]=useState(''),[detailErrorContext,setDetailErrorContext]=useState(''),[tick,reload]=useState(0),[detailRetry,retryDetail]=useState(0);
  const [resumeMessage,setResumeMessage]=useState(resumeNotice??'');
  const [offline,setOffline]=useState(!navigator.onLine);
  useEffect(()=>{const update=()=>setOffline(!navigator.onLine);window.addEventListener('offline',update);window.addEventListener('online',update);return()=>{window.removeEventListener('offline',update);window.removeEventListener('online',update);};},[]);
- const activeJob=useRef(selected);
- activeJob.current=selected;
  useEffect(()=>{if(resumeNotice)setResumeMessage(resumeNotice);},[resumeNotice]);
  useEffect(()=>{if(initialOccurrenceKey)setSlot(initialOccurrenceKey);},[initialOccurrenceKey]);
  useEffect(()=>{
@@ -70,37 +70,75 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
  },[activeWorkspace,selected]);
  const list=screen==='dashboard'||!selected;
  const scope=memberships.map(m=>m.workspace_id).join(',');
+ // Keep list/detail responses tied to the identity and workspace context that
+ // requested them. A same-context refresh can retain the current rows, while
+ // a changed account or workspace never renders the previous context's data.
+ const membershipContext=JSON.stringify(memberships.map(m=>[m.workspace_id,m.role]).sort(([a],[b])=>String(a).localeCompare(String(b))));
+ const dataContext=JSON.stringify([actorId,membershipContext,scope,business,activeWorkspace??'']);
+ const [loadedListContext,setLoadedListContext]=useState('');
+ const selectedContext=JSON.stringify([actorId,membershipContext,scope,activeWorkspace??'',selected?.workspace_id??'',selected?.id??'']);
+ const [loadedDetailContext,setLoadedDetailContext]=useState('');
+ const visibleListError=listErrorContext===dataContext?listError:'';
+ const visibleDetailError=detailErrorContext===selectedContext?detailError:'';
+ const contextListLoading=listLoading||(loadedListContext!==dataContext&&!visibleListError);
+ const initialTarget=!!selected&&!!initialJob&&initialJob.id===selected.id&&initialJob.workspace_id===selected.workspace_id;
+ const selectedAuthorized=!!selected&&memberships.some(m=>m.workspace_id===selected.workspace_id)&&(!activeWorkspace||selected.workspace_id===activeWorkspace||initialTarget);
+ const latestContext=useRef({actorId,dataContext,selectedContext});
+ latestContext.current={actorId,dataContext,selectedContext};
+ const contextGeneration=useRef(0),detailRequestGeneration=useRef(0),listRequestGeneration=useRef(0),listMutationContext=useRef(dataContext),listMutationRevision=useRef(0),listMutationOverrides=useRef(new Map<string,{revision:number;job:Job}>());
+ useLayoutEffect(()=>{
+  contextGeneration.current+=1;
+  if(listMutationContext.current!==dataContext){listMutationContext.current=dataContext;listMutationRevision.current=0;listMutationOverrides.current.clear();}
+ },[selectedContext,dataContext]);
+ const contextIsCurrent=(context:string)=>latestContext.current.selectedContext===context&&(!isCurrentActor||isCurrentActor());
  useEffect(()=>{
-  let live=true;setLoading(true);setError('');
-  const work=Promise.all([
-   Promise.all(scope.split(',').filter(w=>w&&(business==='all'||business===w)).map(w=>api.list(w))).then(p=>{if(live)setJobs(p.flat());}),
-   !list&&selected?api.detail(selected.workspace_id,selected.id).then(d=>{
-    if(!live)return;
+  let live=true;
+  const requestGeneration=++listRequestGeneration.current;
+  const mutationRevisionAtStart=listMutationRevision.current;
+  if(loadedListContext!==dataContext)setJobs([]);
+  setListLoading(true);setListError('');setListErrorContext('');
+  Promise.all(scope.split(',').filter(w=>w&&(business==='all'||business===w)).map(w=>api.list(w)))
+   .then(p=>{if(live&&listRequestGeneration.current===requestGeneration&&latestContext.current.dataContext===dataContext){const rows=p.flat().map(job=>{const override=listMutationOverrides.current.get(jobKey(job));return override&&override.revision>mutationRevisionAtStart?override.job:job;});setJobs(rows);setLoadedListContext(dataContext);}})
+   .catch(e=>{if(live&&listRequestGeneration.current===requestGeneration&&latestContext.current.dataContext===dataContext){setListError(describe(e));setListErrorContext(dataContext);}})
+   .finally(()=>{if(live&&listRequestGeneration.current===requestGeneration&&latestContext.current.dataContext===dataContext)setListLoading(false);});
+  return()=>{live=false;};
+ },[api,scope,business,actorId,tick,dataContext]);
+ useEffect(()=>{
+  let live=true;
+  const effectRequestGeneration=++detailRequestGeneration.current;
+  if(!list&&selected&&selectedAuthorized){
+   const requestContext=selectedContext;
+   const requestContextGeneration=contextGeneration.current;
+   const requestGeneration=effectRequestGeneration;
+   const requestedJob={workspace_id:selected.workspace_id,id:selected.id};
+   if(loadedDetailContext!==requestContext){setDetail(null);setLoadedDetailContext('');}
+   setDetailLoading(true);setDetailError('');setDetailErrorContext('');
+   void api.detail(requestedJob.workspace_id,requestedJob.id).then(d=>{
+    if(!live||contextGeneration.current!==requestContextGeneration||detailRequestGeneration.current!==requestGeneration||!contextIsCurrent(requestContext)||d.job.workspace_id!==requestedJob.workspace_id||d.job.id!==requestedJob.id)return;
     if(initialOccurrenceKey){
-     const sameJob=d.job.workspace_id===selected.workspace_id&&d.job.id===selected.id;
      const sameForm=d.requirements.some(requirement=>requirement.occurrence_key===initialOccurrenceKey);
-     if(!sameJob||!sameForm){
+     if(!sameForm){
       setResumeMessage('Sign-in succeeded, but this job or form is no longer available in this workspace. Any unsaved answers remain in this browser tab; reopen the job only if you still have access.');
       onResumeResolved?.();
-      setDetail(d);setSlot('');
+      setDetail(d);setLoadedDetailContext(requestContext);setSlot('');
       return;
      }
      setResumeMessage('Returned to your workspace, job and form. Your saved answers are preserved. Review them and confirm again before signing.');
      onResumeResolved?.();
     }
-    setDetail(d);
-   }).catch(e=>{
-    if(!live)return;
+    setDetail(d);setLoadedDetailContext(requestContext);
+   }).catch(e=>{if(live){
+    if(contextGeneration.current!==requestContextGeneration||detailRequestGeneration.current!==requestGeneration||!contextIsCurrent(requestContext))return;
     if(initialOccurrenceKey&&e instanceof JobError&&[401,403,404].includes(e.status)){
      setResumeMessage('Sign-in succeeded, but CABMS could not reopen this workspace, job or form. Any unsaved answers remain in this browser tab; verify your account access before reopening it.');
      onResumeResolved?.();
     }
-    throw e;
-   }):Promise.resolve()
-  ]);
-  work.catch(e=>{if(live)setError(describe(e));}).finally(()=>{if(live)setLoading(false);});
+    setDetailError(describe(e));setDetailErrorContext(requestContext);
+   }}).finally(()=>{if(live&&contextGeneration.current===requestContextGeneration&&detailRequestGeneration.current===requestGeneration&&contextIsCurrent(requestContext))setDetailLoading(false);});
+  }
+  else if(list||selected){setDetail(null);setLoadedDetailContext('');setDetailError('');setDetailErrorContext('');setDetailLoading(false);}
   return()=>{live=false;};
- },[api,scope,list,selected,business,tick,initialOccurrenceKey,onResumeResolved]);
+ },[api,list,selected,selectedContext,selectedAuthorized,initialOccurrenceKey,onResumeResolved,detailRetry]);
  const open=(j:Job)=>{onWorkspace?.(j.workspace_id);setDetail(null);select(j);setSlot('');onJobs();};
  const back=()=>{select(null);setSlot('');};
  const role=memberships.find(m=>m.workspace_id===selected?.workspace_id)?.role;
@@ -110,14 +148,18 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
  const allowedDestination=(id:string|undefined|null)=>memberships.some(m=>m.workspace_id===id && m.role!=='technician');
  const [query,setQuery]=useState('');
  const hasStatus=(j:Job,status:string)=>status==='all'||jobStatuses(j).includes(status);
- const matches=jobs.filter(j=>hasStatus(j,filter)&&[j.title,j.customer_name,j.site_address,j.technician].some(value=>value?.toLowerCase().includes(query.trim().toLowerCase())));
+ const staleBusinessFilter=business!=='all'&&!!activeWorkspace&&business!==activeWorkspace&&businessContext!==activeWorkspace;
+ const contextJobs=loadedListContext===dataContext&&!staleBusinessFilter?jobs:[];
+ const matches=contextJobs.filter(j=>hasStatus(j,filter)&&[j.title,j.customer_name,j.site_address,j.technician].some(value=>value?.toLowerCase().includes(query.trim().toLowerCase())));
+ const autoSelectJob=activeWorkspace?matches.find(j=>j.workspace_id===activeWorkspace):matches[0];
  useEffect(()=>{
-  if(screen==='jobs'&&!loading&&!selected&&matches.length>0&&typeof api.detail==='function'&&typeof window!=='undefined'&&window.innerWidth>=1024){
-   select({workspace_id:matches[0].workspace_id,id:matches[0].id});
+  if(screen==='jobs'&&!contextListLoading&&!selected&&autoSelectJob&&typeof api.detail==='function'&&typeof window!=='undefined'&&window.innerWidth>=1024){
+   select({workspace_id:autoSelectJob.workspace_id,id:autoSelectJob.id});
   }
- },[screen,loading,selected,matches,api]);
+ },[screen,contextListLoading,selected,autoSelectJob,api]);
  const register=(rows=matches)=><div className="cabms-card cw-panel">{rows.length===0?<p>No jobs match these filters.</p>:rows.map(j=><button className="cw-row" key={j.workspace_id+j.id} onClick={()=>open(j)}><span><Brand id={j.workspace_id}/><strong>{j.title}</strong><small>{j.technician||j.assignee_id||'Unassigned'}</small></span><span className="flex flex-wrap justify-end gap-1">{jobStatuses(j).map(status=><span key={status} className="cw-pill">{statusLabel[status as keyof typeof statusLabel]??status}</span>)}</span><span aria-hidden="true">›</span></button>)}</div>;
- const complianceJobs=activeWorkspace?jobs.filter(j=>j.workspace_id===activeWorkspace):jobs;
+ const visibleDetail=loadedDetailContext===selectedContext?detail:null;
+ const complianceJobs=activeWorkspace?contextJobs.filter(j=>j.workspace_id===activeWorkspace):contextJobs;
  return <section className="cw space-y-6" aria-label="Compliance operations">
  {resumeMessage&&<p role={resumeNotice?'alert':'status'} className="cw-alert">{resumeMessage}</p>}
  {offline&&<p role="status" className="cw-alert">Offline. Draft answers can be edited. Reconnect to save them to the job.</p>}
@@ -137,20 +179,22 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
    </select>
   </label>
  </section>}
- {screen==='dashboard'&&<><h1 className="cabms-sr-only">Operations dashboard</h1><div className="grid grid-cols-1 sm:grid-cols-3 gap-4">{dashboardStatusKeys.map(status=><button data-testid={`dashboard-status-card-${status.toLowerCase()}`} className="cabms-card p-5 text-left" aria-pressed={filter===status} key={status} onClick={()=>setFilter(status)}><span>{statusLabel[status]} jobs</span><strong className="block text-2xl font-black">{loading||error?'...':jobs.filter(j=>hasStatus(j,status)).length}</strong></button>)}</div><p className="cw-sub">Scheduled and in-progress jobs are included in Open. A job can be both.</p></>}
+ {screen==='dashboard'&&<><h1 className="cabms-sr-only">Operations dashboard</h1><div className="grid grid-cols-1 sm:grid-cols-3 gap-4">{dashboardStatusKeys.map(status=><button data-testid={`dashboard-status-card-${status.toLowerCase()}`} className="cabms-card p-5 text-left" aria-pressed={filter===status} key={status} onClick={()=>setFilter(status)}><span>{statusLabel[status]} jobs</span><strong className="block text-2xl font-black">{contextListLoading||visibleListError?'...':contextJobs.filter(j=>hasStatus(j,status)).length}</strong></button>)}</div><p className="cw-sub">Scheduled and in-progress jobs are included in Open. A job can be both.</p></>}
  {screen==='dashboard'&&<p className="cw-sub">Live MYOB, communications and enquiry metrics are unavailable.</p>}
- {screen!=='compliance'&&<div className="cw-toolbar"><label>Business<select aria-label="Business" title="Filter jobs by business" value={business} onChange={e=>{setBusiness(e.target.value);back();}}><option value="all">All authorized businesses</option>{memberships.map(m=><option key={m.workspace_id} value={m.workspace_id}>{brands[m.workspace_id]??m.name}</option>)}</select></label>
+ {screen!=='compliance'&&<div className="cw-toolbar"><label>Business<select aria-label="Business" title="Filter jobs by business" value={business} onChange={e=>{setBusinessContext(activeWorkspace??'');setBusiness(e.target.value);back();}}><option value="all">All authorized businesses</option>{memberships.map(m=><option key={m.workspace_id} value={m.workspace_id}>{brands[m.workspace_id]??m.name}</option>)}</select></label>
  <label>Status<select aria-label="Status" value={filter} onChange={e=>setFilter(e.target.value)}>{Object.entries(statusLabel).map(([v,label])=><option value={v} key={v}>{label}</option>)}<option value="all">All statuses</option></select></label></div>}
- {loading&&<p role="status">Loading jobs and compliance records…</p>}
- {error&&<div role="alert" className="cw-alert">{error} <button onClick={()=>reload(n=>n+1)}>Retry load</button></div>}
- {screen==='dashboard'&&!loading&&!error&&<><OperationalJobsPanel heading={(brands[(business==='all'?workspace:business)??'']??'Business')+' Operational Jobs'} description={business==='all'?'Current business':'Selected business filter'} onViewAll={()=>{back();onJobs();}} action="View Jobs & Operations">{register(matches.filter(j=>j.workspace_id===(business==='all'?workspace:business)))}</OperationalJobsPanel>
+ {contextListLoading&&<p role="status">Loading jobs and compliance records…</p>}
+ {visibleListError&&<div role="alert" className="cw-alert">{visibleListError} <button onClick={()=>reload(n=>n+1)}>Retry load</button></div>}
+ {!list&&detailLoading&&!visibleDetail&&<p role="status">Loading job details…</p>}
+ {!list&&visibleDetailError&&<div role="alert" className="cw-alert">{visibleDetailError} <button onClick={()=>retryDetail(n=>n+1)}>Retry detail</button></div>}
+ {screen==='dashboard'&&!contextListLoading&&!visibleListError&&<><OperationalJobsPanel heading={(brands[(business==='all'?workspace:business)??'']??'Business')+' Operational Jobs'} description={business==='all'?'Current business':'Selected business filter'} onViewAll={()=>{back();onJobs();}} action="View Jobs & Operations">{register(matches.filter(j=>j.workspace_id===(business==='all'?workspace:business)))}</OperationalJobsPanel>
  {memberships.length>1&&business==='all'&&<section className="cabms-card p-6"><h2>Cross-company work orders</h2>{register()}</section>}</>}
  <div className={screen==='jobs'?'grid grid-cols-1 lg:grid-cols-12 gap-6':''}>
- {screen==='jobs'&&<aside className={(!list?'hidden lg:block ':'')+'lg:col-span-5 space-y-3'} aria-label="Job directory"><JobSearch searchQuery={query} setSearchQuery={setQuery}/>{!loading&&!error&&register()}</aside>}
- {screen==='jobs'&&list&&!loading&&!error&&<p className="lg:col-span-7 cabms-card p-6">Select a work order to view job details.</p>}
- {screen==='compliance'&&list&&!loading&&!error&&(complianceJobs.length>0?<p className="cabms-card p-4 text-sm text-(--cabms-text-secondary)">No work order selected. Choose a work order above to view its compliance forms and documents.</p>:<p className="cabms-card p-4 text-sm text-(--cabms-text-secondary)">No accessible work orders in this workspace.</p>)}
+ {screen==='jobs'&&<aside className={(!list?'hidden lg:block ':'')+'lg:col-span-5 space-y-3'} aria-label="Job directory"><JobSearch searchQuery={query} setSearchQuery={setQuery}/>{contextListLoading&&!contextJobs.length?<p role="status">Loading jobs...</p>:register(matches.filter(j=>contextJobs.includes(j)))}</aside>}
+ {screen==='jobs'&&list&&!contextListLoading&&!visibleListError&&<p className="lg:col-span-7 cabms-card p-6">Select a work order to view job details.</p>}
+ {screen==='compliance'&&list&&!contextListLoading&&!visibleListError&&(complianceJobs.length>0?<p className="cabms-card p-4 text-sm text-(--cabms-text-secondary)">No work order selected. Choose a work order above to view its compliance forms and documents.</p>:<p className="cabms-card p-4 text-sm text-(--cabms-text-secondary)">No accessible work orders in this workspace.</p>)}
  <div className={screen==='jobs'&&!list?'lg:col-span-7 cabms-card p-6 space-y-6':''}>
-  {!list&&detail&&!error&&<JobWork key={detail.job.id} {...{actorId,detail,slot,role,api,onLogin,offline,back,invoiceApi,isCurrentActor,onOpenDocuments}} setSlot={s=>{setSlot(s);if(s)onForm?.();else onJobs();}} refresh={async()=>{const d=await api.detail(detail.job.workspace_id,detail.job.id);if(activeJob.current?.id===d.job.id&&activeJob.current.workspace_id===d.job.workspace_id){setDetail(d);setJobs(items=>items.map(item=>item.workspace_id===d.job.workspace_id&&item.id===d.job.id?d.job:item));}}}/>}
+  {!list&&visibleDetail&&<JobWork key={selectedContext} {...{actorId,detail:visibleDetail,slot,role,api,onLogin,offline,back,invoiceApi,isCurrentActor,onOpenDocuments}} setSlot={s=>{setSlot(s);if(s)onForm?.();else onJobs();}} refresh={async()=>{const requestContext=selectedContext;const requestDataContext=dataContext;const requestContextGeneration=contextGeneration.current;const requestGeneration=++detailRequestGeneration.current;const requestedJob={workspace_id:visibleDetail.job.workspace_id,id:visibleDetail.job.id};if(!contextIsCurrent(requestContext))return;const d=await api.detail(requestedJob.workspace_id,requestedJob.id);if(contextGeneration.current!==requestContextGeneration||detailRequestGeneration.current!==requestGeneration||!contextIsCurrent(requestContext)||latestContext.current.dataContext!==requestDataContext||d.job.workspace_id!==requestedJob.workspace_id||d.job.id!==requestedJob.id)return;const revision=++listMutationRevision.current;listMutationOverrides.current.set(jobKey(d.job),{revision,job:d.job});setDetail(d);setLoadedDetailContext(requestContext);setJobs(items=>items.map(item=>item.workspace_id===d.job.workspace_id&&item.id===d.job.id?d.job:item));}}/>}
  </div></div></section>;
 }
 type WorkProps={actorId:string;detail:Detail;slot:string;setSlot:(s:string)=>void;role?:string;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;onLogin:()=>Promise<void>;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;isCurrentActor?:()=>boolean;offline:boolean;back:()=>void;refresh:()=>Promise<void>};
@@ -241,7 +285,7 @@ function JobWork(p:WorkProps){
  {problem?.status===412&&<button onClick={()=>void run(refresh,'Latest version loaded. Review before saving.')}>Reload saved version</button>}
  {problem?.problem.blockers?.length? <section className="cw-blockers" aria-label="Completion blockers"><h2>What needs attention</h2><ul>{problem.problem.blockers.map((b,i)=><li key={i}>{blockerLabel[b.code]??b.code.replaceAll('_',' ')}{b.field?' '+(requirements.find(f=>f.occurrence_key===b.occurrence_key)?.fields.find(f=>f.key===b.field)?.label??b.field):''}{b.occurrence_key&&requirements.some(f=>f.occurrence_key===b.occurrence_key)&&<button onClick={()=>{pick(b.occurrence_key!);if(b.field)requestAnimationFrame(()=>document.getElementById('cw-field-'+b.field)?.focus());}}>Open {formName(requirements.find(f=>f.occurrence_key===b.occurrence_key)!)}</button>}</li>)}</ul>
  {problem.problem.blockers.some(b=>b.code==='RECENT_SIGN_IN_REQUIRED')&&<button disabled={reauthBusy} onClick={()=>void signInAgain()}>{reauthBusy?'Signing in…':'Sign in again'}</button>}</section>:null}
- {r?<FormWork key={r.occurrence_key+'-'+r.answer_version} actorId={p.actorId} {...{r,job,api,run,offline}} disabled={busy||!!problem?.reconcile||job.status!=='OPEN'}/>:<>
+  {r?<FormWork key={JSON.stringify([p.actorId,job.workspace_id,job.id,r.occurrence_key,r.answer_version])} actorId={p.actorId} {...{r,job,api,run,offline}} disabled={busy||!!problem?.reconcile||job.status!=='OPEN'}/>:<>
  <section className="cabms-card cw-panel"><div className="cw-heading"><h2>Required compliance forms</h2><span>{signed} of {required.length} signed</span></div><progress aria-label="Required forms signed" value={signed} max={required.length||1}/>
  {!requirements.length&&<p>No forms assigned. Completion checks the pinned policy.</p>}
  {requirements.map(f=><button key={f.occurrence_key} className="cw-row" onClick={()=>pick(f.occurrence_key)}><span><strong>{formName(f)}</strong><small>{f.origin==='ADDITIONAL'?'Additional':'Inherited'} · {f.required?'Required':'Optional'}</small></span><span className="cw-pill">{f.needs_answer_review?'Review required':f.signed_digest?'Signed':f.withdrawal_reason?'Withdrawal requested':f.answer_version?'In progress':'Not started'}</span><span>›</span></button>)}</section>

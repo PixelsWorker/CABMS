@@ -55,10 +55,38 @@ describe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
     }
   };
   const cli = resolveWrangler();
+  const redactDiagnostic = (value: unknown) => String(value ?? '')
+    .replaceAll(setupSecret, '[REDACTED]')
+    .replace(/Bearer\s+[^\s]+/gi, 'Bearer [REDACTED]')
+    .replace(/AIza[0-9A-Za-z_-]+/g, '[REDACTED_FIREBASE_KEY]');
   const run = (args: string[]) => {
     // If Wrangler fails or times out, descendant shutdown is unknown: preserve state.
     cleanupAllowed = false;
-    const output = execFileSync(process.execPath, [cli, ...args, '--config', config], { cwd: rootDir, encoding: 'utf8', timeout: 60000 });
+    const startedAt = Date.now();
+    let output: string;
+    try {
+      output = execFileSync(process.execPath, [cli, ...args, '--config', config], { cwd: rootDir, encoding: 'utf8', timeout: 60000 });
+    } catch (error) {
+      const child = error as NodeJS.ErrnoException & {
+        pid?: number;
+        signal?: NodeJS.Signals | null;
+        status?: number | null;
+        stderr?: string | Buffer;
+        stdout?: string | Buffer;
+      };
+      const captured = redactDiagnostic(child.stderr || child.stdout || '').slice(-3000);
+      const diagnostics = [
+        `operation=${args[0] ?? 'unknown'}`,
+        `elapsed_ms=${Date.now() - startedAt}`,
+        `pid=${child.pid ?? 'unknown'}`,
+        `exit_status=${child.status ?? 'unknown'}`,
+        `signal=${child.signal ?? 'none'}`,
+        `error_code=${child.code ?? 'unknown'}`,
+      ].join(' ');
+      // Do not include the full argv/config or expose raw output. The timeout
+      // leaves cleanupAllowed false so the isolated directory remains preserved.
+      throw new Error(`Wrangler child failed; ${diagnostics}.${captured ? `\n${captured}` : ''}`);
+    }
     cleanupAllowed = true;
     return output;
   };
@@ -432,6 +460,8 @@ describe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
 
   it('9. Deactivated user enforcement: user with disabled = 1 in D1 is immediately denied', async () => {
     const techAuth = `Bearer ${await fixture.token(G01_TEST_AUTH.technician.uid, G01_TEST_AUTH.technician.email)}`;
+    const adminAuth = `Bearer ${await fixture.token(G01_TEST_AUTH.superAdmin.uid, G01_TEST_AUTH.superAdmin.email)}`;
+    const memberUrl = `${BASE_URL}/api/v1/workspaces/solarcell/user-management/members/${G01_TEST_AUTH.technician.userId}`;
 
     // Active technician succeeds on GET settings
     const activeRes = await fetch(`${BASE_URL}/api/v1/workspaces/solarcell/settings`, {
@@ -439,18 +469,39 @@ describe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
     });
     assert.equal(activeRes.status, 200);
 
-    // Deactivate the disposable authorized test identity only.
-    execute(`UPDATE users SET disabled = 1, status_updated_at = datetime('now') WHERE id = '${G01_TEST_AUTH.technician.userId}'`);
+    // The database requires an immutable audit event for account status changes.
+    assert.throws(
+      () => execute(`UPDATE users SET disabled = 1, status_updated_at = datetime('now') WHERE id = '${G01_TEST_AUTH.technician.userId}'`),
+      /USER_ACCOUNT_CHANGE_REQUIRES_AUDIT_EVENT/,
+    );
+    const suspend = await fetch(memberUrl, { method: 'POST', headers: { Authorization: adminAuth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operation: 'ACCOUNT_SUSPEND', expected_disabled: 0 }) });
+    assert.equal(suspend.status, 200, await suspend.clone().text());
 
     try {
       const disabledRes = await fetch(`${BASE_URL}/api/v1/workspaces/solarcell/settings`, {
         headers: { Authorization: techAuth },
       });
       assert.equal(disabledRes.status, 401);
+      assert.throws(
+        () => execute(`UPDATE users SET disabled = 0, status_updated_at = datetime('now') WHERE id = '${G01_TEST_AUTH.technician.userId}'`),
+        /USER_ACCOUNT_CHANGE_REQUIRES_AUDIT_EVENT/,
+      );
     } finally {
-      // Revert the disposable test user's status.
-      execute(`UPDATE users SET disabled = 0 WHERE id = '${G01_TEST_AUTH.technician.userId}'`);
+      const activate = await fetch(memberUrl, { method: 'POST', headers: { Authorization: adminAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: 'ACCOUNT_ACTIVATE', expected_disabled: 1 }) });
+      assert.equal(activate.status, 200, await activate.clone().text());
     }
+    // Reactivation must restore the technician's normal settings access.
+    const reactivatedRes = await fetch(`${BASE_URL}/api/v1/workspaces/solarcell/settings`, {
+      headers: { Authorization: techAuth },
+    });
+    assert.equal(reactivatedRes.status, 200, await reactivatedRes.clone().text());
+    const audit = await fetch(`${BASE_URL}/api/v1/workspaces/solarcell/user-management/audit`, { headers: { Authorization: adminAuth } });
+    assert.equal(audit.status, 200);
+    const auditBody = await audit.json() as { events?: Array<{ event_type?: string; target_user_id?: string }> };
+    assert.ok(auditBody.events?.some(event => event.event_type === 'ACCOUNT_SUSPENDED' && event.target_user_id === G01_TEST_AUTH.technician.userId));
+    assert.ok(auditBody.events?.some(event => event.event_type === 'ACCOUNT_REACTIVATED' && event.target_user_id === G01_TEST_AUTH.technician.userId));
   });
 
   it('10. Privileged role email auto-linking prevention: cannot auto-link to super_admin by email match', async () => {

@@ -11,6 +11,7 @@ out = Path(directory)
 photo = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC')
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get('CABMS_CHROME_PATH'), headless=True)
+    failed_requests={}
     def page_for(actor,width,height):
         ctx=browser.new_context(viewport={'width':width,'height':height})
         # Chromium reports the isolated loopback namespace as offline. Model the
@@ -24,6 +25,8 @@ with sync_playwright() as pw:
             };
         """)
         page=ctx.new_page()
+        failed_requests[page]=[]
+        page.on('requestfailed',lambda request: failed_requests[page].append((request.method,request.url,request.failure)))
         page.route('**/*', lambda route: route.continue_() if route.request.url.startswith(url+'/') else route.abort())
         page.goto(url+'/?actor='+actor)
         expect(page.get_by_role('heading',name='Operations dashboard')).to_be_visible()
@@ -54,8 +57,10 @@ with sync_playwright() as pw:
     def check_dashboard(page):
         page.get_by_label('Business',exact=True).select_option('solarcell')
         counts = page.request.get(url+'/fixture-dashboard-counts').json()
-        for label,key in [('Open','open'),('Scheduled','scheduled'),('In progress','in_progress'),('Completed','completed'),('Cancelled','cancelled')]:
+        for label,key in [('Open','open'),('Scheduled','scheduled'),('In progress','in_progress')]:
             expect(page.get_by_role('button',name=f'{label} jobs {counts[key]}',exact=True)).to_be_visible()
+        expect(page.get_by_test_id('dashboard-status-card-completed')).to_have_count(0)
+        expect(page.get_by_test_id('dashboard-status-card-cancelled')).to_have_count(0)
     admin=page_for('admin',1360,900)
     for business in ('solarcell','smart_home','cctv'):
         admin.get_by_label('Active Brand Workspace Selector').select_option(business)
@@ -100,7 +105,10 @@ with sync_playwright() as pw:
         admin.get_by_role('button',name='Create job',exact=True).click()
     assert creation.value.status==201
     assert creation.value.request.post_data_json['expected_policy_id']=='pol-solar-service-v1'
-    expect(admin.get_by_role('button',name='Scoped Solarcell fixture',exact=False)).to_be_visible()
+    try:
+        expect(admin.get_by_role('button',name='Scoped Solarcell fixture',exact=False)).to_be_visible()
+    except AssertionError as error:
+        raise AssertionError(f'{error}\nFailed browser requests: {failed_requests[admin][-12:]}') from error
     invoice_id=creation.value.json()['job_id']
     admin.get_by_role('button',name='Scoped Solarcell fixture',exact=False).click()
     expect(admin.get_by_text('No forms assigned.',exact=False)).to_be_visible()
@@ -123,10 +131,27 @@ with sync_playwright() as pw:
     admin.wait_for_function("() => document.documentElement.getAttribute('data-company-panel') === 'smart_home' && ['#3dae49', '#4be196', '#065f46'].includes(getComputedStyle(document.documentElement).getPropertyValue('--cabms-brand-primary').trim().toLowerCase())")
     expect(admin.get_by_text('9 Smart Home Street',exact=True)).to_be_visible()
     # Switch header to cctv and verify root attributes, computed theme, and workspace-scoped API request.
-    with admin.expect_response(lambda r: r.request.method=='GET' and '/api/v1/workspaces/cctv/' in r.url) as cctv_req:
-        admin.get_by_label('Active Brand Workspace Selector').select_option('cctv')
+    with admin.expect_response(lambda r: r.request.method=='GET' and r.url.split('?')[0].endswith('/api/v1/workspaces/smart_home/compliance-jobs')) as previous_workspace_list:
+        with admin.expect_response(lambda r: r.request.method=='GET' and '/api/v1/workspaces/cctv/' in r.url) as cctv_req:
+            admin.get_by_label('Active Brand Workspace Selector').select_option('cctv')
     assert cctv_req.value.status == 200
+    assert previous_workspace_list.value.status==200
     admin.wait_for_function("() => document.documentElement.getAttribute('data-company-panel') === 'cctv' && ['#0ba3ad', '#22d3ee', '#155e75'].includes(getComputedStyle(document.documentElement).getPropertyValue('--cabms-brand-primary').trim().toLowerCase())")
+    expect(admin.get_by_text('9 Smart Home Street',exact=True)).to_have_count(0)
+    # A prior explicit Smart Home filter becomes stale when the active
+    # workspace changes; wait for its refreshed response, then verify neither
+    # the old detail nor its row becomes visible after loading settles.
+    expect(admin.get_by_text('Loading jobs and compliance records',exact=False)).to_have_count(0)
+    expect(admin.get_by_role('button',name='Smart Home authorized workspace fixture',exact=False)).to_have_count(0)
+    with admin.expect_response(lambda r: r.request.method=='GET' and r.url.split('?')[0].endswith('/api/v1/workspaces/cctv/compliance-jobs')) as cctv_jobs:
+        admin.get_by_label('Business',exact=True).select_option('cctv')
+    assert cctv_jobs.value.status==200
+    expect(admin.get_by_text('Loading jobs and compliance records',exact=False)).to_have_count(0)
+    expect(admin.get_by_role('button',name='Smart Home authorized workspace fixture',exact=False)).to_have_count(0)
+    with admin.expect_response(lambda r: r.request.method=='GET' and r.url.split('?')[0].endswith('/api/v1/workspaces/solarcell/compliance-jobs')) as solarcell_jobs:
+        admin.get_by_label('Business',exact=True).select_option('solarcell')
+    assert solarcell_jobs.value.status==200
+    expect(admin.get_by_text('Loading jobs and compliance records',exact=False)).to_have_count(0)
     admin.get_by_label('Active Brand Workspace Selector').select_option('solarcell')
     assert admin.evaluate("() => document.documentElement.getAttribute('data-company-panel')") == 'solarcell'
     admin.get_by_role('navigation',name='Main navigation').get_by_role('button',name='Dashboard',exact=False).click()
@@ -155,8 +180,33 @@ with sync_playwright() as pw:
     office.get_by_label('Service site address').fill('2 Fixture Street')
     policy=office.get_by_label('Published job type')
     policy.select_option('jt-solar-install')
-    office.get_by_role('button',name='Create job',exact=True).click()
+    with office.expect_response(lambda response: response.request.method=='POST' and '/api/v1/workspaces/solarcell/compliance-jobs' in response.url) as created:
+        office.get_by_role('button',name='Create job',exact=True).click()
+    assert created.value.status==201
+    created_job_id=created.value.json()['job_id']
+    # Confirm the Worker list endpoint exposes the committed row to this same
+    # authorized browser identity before relying on the refreshed UI list.
+    listed=office.evaluate("""async jobId=>{
+      const token=(await (await fetch('/fixture-token?actor=office',{cache:'no-store'})).text()).trim();
+      const response=await fetch('/api/v1/workspaces/solarcell/compliance-jobs',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+      const page=await response.json();
+      return {status:response.status,found:page.jobs?.some(job=>job.id===jobId)??false};
+    }""",created_job_id)
+    assert listed=={'status':200,'found':True}, f'Created job missing from authorized list API: {listed}'
     expect(office.get_by_role('button',name='Browser-created work order',exact=False)).to_be_visible()
+    created_row=office.get_by_role('button',name='Browser-created work order',exact=False)
+    stable_row=created_row.element_handle()
+    assert stable_row is not None
+    created_row.click()
+    # The second click happens while the first detail request may still be in
+    # flight. The directory must remain mounted, and the last selected job
+    # must win even if an earlier response completes later.
+    office.get_by_role('button',name='Switchboard inspection',exact=False).click()
+    expect(office.get_by_text('1 Fixture Street',exact=True)).to_be_visible()
+    expect(office.get_by_text('2 Fixture Street',exact=True)).to_have_count(0)
+    assert stable_row.evaluate('(element)=>element.isConnected'), 'Job row detached during detail selection refresh'
+    created_row.click()
+    expect(office.get_by_text('2 Fixture Street',exact=True)).to_be_visible()
     office.reload()
     expect(office.get_by_role('button',name='Browser-created work order',exact=False)).to_be_visible()
     office.get_by_role('button',name='Browser-created work order',exact=False).click()
@@ -176,7 +226,12 @@ with sync_playwright() as pw:
     nav=office.get_by_role('navigation',name='Main navigation')
     nav.get_by_role('button',name='Schedule',exact=True).click()
     office.get_by_role('button',name='Schedule visit',exact=True).click()
-    office.get_by_label('Work order',exact=True).select_option(label='Browser-created work order')
+    work_order=office.get_by_label('Work order',exact=True)
+    work_order_option=work_order.locator('option').filter(has_text='Browser-created work order')
+    expect(work_order_option).to_have_count(1)
+    work_order_value=work_order_option.get_attribute('value')
+    assert work_order_value
+    work_order.select_option(value=work_order_value)
     office.get_by_role('button',name='Save visit').click()
     expect(office.get_by_text('Visit saved.',exact=True)).to_be_visible()
     office.get_by_role('button',name='Reschedule',exact=True).click()
@@ -228,11 +283,21 @@ with sync_playwright() as pw:
     tech.get_by_label('Explain failure (required)').fill('Do not restore this hidden value')
     tech.get_by_label('Result (required)').select_option('PASS')
     expect(tech.get_by_label('Explain failure (required)')).to_have_count(0)
+    tech.get_by_label('Notes').fill('Offline draft must remain in this tab')
     check_loopback(tech, True)
+    offline_failure_cursor=len(failed_requests[tech])
     set_fixture_online(tech, False)
     expect(tech.get_by_text('Offline.',exact=False)).to_be_visible()
-    expect(tech.get_by_role('button',name='Save answers')).to_be_disabled()
+    try:
+        expect(tech.get_by_role('heading',name='Form answers')).to_be_visible()
+        expect(tech.get_by_label('Notes')).to_have_value('Offline draft must remain in this tab')
+        expect(tech.get_by_role('button',name='Save answers')).to_be_disabled()
+    except AssertionError as error:
+        failed_api_requests=[request for request in failed_requests[tech][offline_failure_cursor:] if '/api/v1/' in request[1]]
+        alerts=tech.locator('[role="alert"]').all_text_contents()
+        raise AssertionError(f'{error}\nCompliance API requests that failed during the offline transition: {failed_api_requests}\nVisible alerts: {alerts}') from error
     set_fixture_online(tech, True)
+    expect(tech.get_by_label('Notes')).to_have_value('Offline draft must remain in this tab')
     tech.get_by_role('button',name='Back to job',exact=False).click()
     tech.get_by_role('button',name='Inherited',exact=False).click()
     expect(tech.get_by_label('Result (required)')).to_have_value('PASS')

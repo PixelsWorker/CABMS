@@ -8,7 +8,22 @@ import { spawnSync } from 'node:child_process';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const LIFECYCLE_TEST = 'tests/workerd/myob_contract_lifecycle.test.ts';
 
-function runLifecycle(tmpRoot: string): { status: number | null; stdout: string; stderr: string } {
+type LifecycleResult = {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  spawnError?: {
+    name: string;
+    message: string;
+    code?: string;
+    errno?: number;
+    syscall?: string;
+    path?: string;
+  };
+  stdout: string;
+  stderr: string;
+};
+
+function runLifecycle(tmpRoot: string): LifecycleResult {
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const res = spawnSync(
@@ -16,7 +31,42 @@ function runLifecycle(tmpRoot: string): { status: number | null; stdout: string;
     ['--import', 'tsx', '--test', LIFECYCLE_TEST],
     { cwd: tmpRoot, env, encoding: 'utf8', timeout: 60_000 },
   );
-  return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
+  const spawnError = res.error as (Error & NodeJS.ErrnoException) | undefined;
+  return {
+    status: res.status,
+    signal: res.signal,
+    ...(spawnError ? {
+      spawnError: {
+        name: spawnError.name,
+        message: spawnError.message,
+        ...(spawnError.code ? { code: spawnError.code } : {}),
+        ...(spawnError.errno !== undefined ? { errno: spawnError.errno } : {}),
+        ...(spawnError.syscall ? { syscall: spawnError.syscall } : {}),
+        ...(spawnError.path ? { path: spawnError.path } : {}),
+      },
+    } : {}),
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? '',
+  };
+}
+
+function formatLifecycleResult(result: LifecycleResult): string {
+  return [
+    `status=${result.status}`,
+    `signal=${result.signal ?? 'none'}`,
+    `spawnError=${result.spawnError ? JSON.stringify(result.spawnError) : 'none'}`,
+    `stdout:\n${result.stdout}`,
+    `stderr:\n${result.stderr}`,
+  ].join('\n');
+}
+
+function removeDisposableCopy(label: string, tmpRoot: string): void {
+  try {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  } catch (error) {
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    throw new Error(`${label} failed to clean its owned disposable copy at ${tmpRoot}: ${detail}`, { cause: error });
+  }
 }
 
 function verifyMutationInDisposableCopy(
@@ -25,6 +75,8 @@ function verifyMutationInDisposableCopy(
   expectedFailurePattern: RegExp,
 ) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cabms-mut-'));
+  let testError: unknown;
+  let testFailed = false;
   try {
     fs.cpSync(path.join(ROOT, 'backend'), path.join(tmpRoot, 'backend'), { recursive: true });
     fs.cpSync(path.join(ROOT, 'contracts'), path.join(tmpRoot, 'contracts'), { recursive: true });
@@ -36,21 +88,35 @@ function verifyMutationInDisposableCopy(
 
     // 1. Baseline: unmodified workerd contract lifecycle MUST PASS in the same tmpdir copy
     const baseline = runLifecycle(tmpRoot);
-    assert.equal(baseline.status, 0, `${label} baseline must pass:\n${baseline.stdout}\n${baseline.stderr}`);
+    assert.equal(baseline.status, 0, `${label} baseline must pass:\n${formatLifecycleResult(baseline)}`);
 
     // 2. Introduce exactly one historical defect
     mutate(tmpRoot);
 
     // 3. Execute real workerd contract lifecycle against mutated copy
     const mutated = runLifecycle(tmpRoot);
-    assert.notEqual(mutated.status, 0, `${label} must fail workerd contract lifecycle`);
+    assert.notEqual(mutated.status, 0, `${label} must fail workerd contract lifecycle:\n${formatLifecycleResult(mutated)}`);
 
     // 4. Assert failure at the expected assertion/diagnostic stage (not missing deps or syntax errors)
     const output = mutated.stdout + mutated.stderr;
     assert.doesNotMatch(output, /ERR_MODULE_NOT_FOUND|SyntaxError/);
-    assert.match(output, expectedFailurePattern, `${label} failed at unexpected stage:\n${output}`);
-  } finally {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    assert.match(output, expectedFailurePattern, `${label} failed at unexpected stage:\n${formatLifecycleResult(mutated)}`);
+  } catch (error) {
+    testError = error;
+    testFailed = true;
+  }
+
+  try {
+    removeDisposableCopy(label, tmpRoot);
+  } catch (cleanupError) {
+    if (testFailed) {
+      throw new AggregateError([testError, cleanupError], `${label} failed and disposable-copy cleanup also failed`);
+    }
+    throw cleanupError;
+  }
+
+  if (testFailed) {
+    throw testError;
   }
 }
 

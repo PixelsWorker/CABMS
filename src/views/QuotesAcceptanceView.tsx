@@ -183,7 +183,19 @@ export const QuotesAcceptanceView: React.FC = () => {
   const [quoteFirstSelectedId, setQuoteFirstSelectedId] = useState('');
   const [quoteFirstMessage, setQuoteFirstMessage] = useState('');
   const [quoteFirstRecipientEmail, setQuoteFirstRecipientEmail] = useState('');
-  const [quoteFirstPortalUrl, setQuoteFirstPortalUrl] = useState('');
+  const [quoteFirstPortalLinks, setQuoteFirstPortalLinks] = useState<Record<string, string>>({});
+  const quoteFirstWorkspaceRef = useRef(activeWorkspaceId);
+
+  useEffect(() => {
+    if (quoteFirstWorkspaceRef.current === activeWorkspaceId) return;
+    quoteFirstWorkspaceRef.current = activeWorkspaceId;
+    setQuoteFirstRows([]);
+    setQuoteFirstCustomers([]);
+    setQuoteFirstTypes([]);
+    setQuoteFirstSelectedId('');
+    setQuoteFirstRecipientEmail('');
+    setQuoteFirstMessage('');
+  }, [activeWorkspaceId]);
 
   const reloadQuoteFirst = useCallback(async () => {
     const active = sessionRef.current;
@@ -820,6 +832,22 @@ export const QuotesAcceptanceView: React.FC = () => {
     finally { setQuoteFirstBusy(false); }
   };
 
+  const quoteFirstPortalKey = (workspaceId: string, quoteId: string) => `${workspaceId}:${quoteId}`;
+  const selectedQuoteFirstPortalUrl = quoteFirstSelectedId && activeWorkspaceId
+    ? quoteFirstPortalLinks[quoteFirstPortalKey(activeWorkspaceId, quoteFirstSelectedId)] || ''
+    : '';
+
+  const selectQuoteFirst = (quoteId: string) => {
+    setQuoteFirstSelectedId(quoteId);
+    setQuoteFirstRecipientEmail('');
+    setQuoteFirstMessage('');
+    const selected = quoteFirstRows.find(row => row.id === quoteId);
+    if (selected?.acceptance_status === 'DRAFT') {
+      setQuoteFirstScope(selected.title);
+      setQuoteFirstAmount(selected.total.toFixed(2));
+    }
+  };
+
   const runQuoteFirstAction = async (action: 'send' | 'accept' | 'create-job') => {
     const row = quoteFirstRows.find(item => item.id === quoteFirstSelectedId);
     if (!row || !session || !activeWorkspaceId || quoteFirstBusy || quoteFirstActionLatch.current) return;
@@ -848,7 +876,10 @@ export const QuotesAcceptanceView: React.FC = () => {
       const data = await response.json().catch(() => ({})) as { job_id?: string; already_converted?: boolean; detail?: string; quotation?: ApiQuotationRecord; acceptance_token?: string };
       if (!response.ok) throw new Error(data.detail || `Quotation action failed (${response.status}).`);
       if (action === 'send') {
-        if (data.acceptance_token) setQuoteFirstPortalUrl(`${window.location.origin}/?quote_token=${encodeURIComponent(data.acceptance_token)}`);
+        if (data.acceptance_token) {
+          const portalUrl = `${window.location.origin}/?quote_token=${encodeURIComponent(data.acceptance_token)}`;
+          setQuoteFirstPortalLinks(previous => ({ ...previous, [quoteFirstPortalKey(activeWorkspaceId, row.id)]: portalUrl }));
+        }
         setQuoteFirstMessage('Quotation sent. Share the customer portal link below for customer acceptance.');
       } else if (action === 'create-job') setQuoteFirstMessage(data.already_converted
         ? `This quotation was already converted to job ${data.job_id}; no duplicate job was created.`
@@ -873,7 +904,7 @@ export const QuotesAcceptanceView: React.FC = () => {
         <button type="submit" disabled={quoteFirstBusy || (Boolean(quoteFirstSelectedId) && !quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT')) || !quoteFirstTypes.length || !quoteFirstCustomers.length} className="sm:col-span-2 px-3 py-2 bg-sky-600 text-white rounded font-bold disabled:opacity-50">{quoteFirstSelectedId && quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT') ? 'Save draft changes' : 'Create quote-first draft'}</button>
       </form>
       <p className="text-xs text-(--cabms-text-secondary)">For an existing draft, customer and job type are fixed to preserve the conversion intent. You can edit the quote scope and total until it is sent.</p>
-      <div className="flex flex-wrap gap-2 items-center"><label htmlFor="quote-first-discovery" className="text-xs">Unlinked quotations:</label><select id="quote-first-discovery" data-testid="quote-first-discovery" value={quoteFirstSelectedId} onChange={e=>{const id=e.target.value;setQuoteFirstSelectedId(id);const selected=quoteFirstRows.find(row=>row.id===id);if(selected?.acceptance_status==='DRAFT'){setQuoteFirstScope(selected.title);setQuoteFirstAmount(selected.total.toFixed(2));}}} className="flex-1 min-w-48 cabms-input rounded p-2 text-xs"><option value="">Select a quote</option>{quoteFirstRows.map(row=><option key={row.id} value={row.id}>{row.id} — {row.title} ({row.acceptance_status}, ${row.total.toFixed(2)})</option>)}</select>
+      <div className="flex flex-wrap gap-2 items-center"><label htmlFor="quote-first-discovery" className="text-xs">Unlinked quotations:</label><select id="quote-first-discovery" data-testid="quote-first-discovery" value={quoteFirstSelectedId} onChange={e=>selectQuoteFirst(e.target.value)} className="flex-1 min-w-48 cabms-input rounded p-2 text-xs"><option value="">Select a quote</option>{quoteFirstRows.map(row=><option key={row.id} value={row.id}>{row.id} — {row.title} ({row.acceptance_status}, ${row.total.toFixed(2)})</option>)}</select>
         {(() => { const row=quoteFirstRows.find(item=>item.id===quoteFirstSelectedId); return row ? <>
           {row.acceptance_status === 'DRAFT' && <><input type="email" aria-label="Quote-first customer email" required placeholder="customer@example.com" value={quoteFirstRecipientEmail} onChange={e=>setQuoteFirstRecipientEmail(e.target.value)} className="cabms-input rounded p-2 text-xs"/><button type="button" disabled={quoteFirstBusy || !quoteFirstRecipientEmail.trim()} onClick={()=>void runQuoteFirstAction('send')} className="px-3 py-2 bg-sky-600 text-white rounded font-bold disabled:opacity-50">Send quote to customer</button></>}
           {row.acceptance_status === 'SENT' && <><button type="button" disabled={quoteFirstBusy} onClick={()=>void runQuoteFirstAction('accept')} className="px-3 py-2 bg-emerald-700 text-white rounded font-bold disabled:opacity-50">Record customer acceptance</button><span className="text-xs text-(--cabms-text-secondary)">Customer acceptance is also available through the sent portal link.</span></>}
@@ -881,7 +912,7 @@ export const QuotesAcceptanceView: React.FC = () => {
           {row.job_id && <span className="text-emerald-300 text-xs">Converted to job {row.job_id}.</span>}
         </> : null; })()}
       </div>
-      {quoteFirstPortalUrl && <p className="break-all text-xs"><a data-testid="quote-first-portal-link" href={quoteFirstPortalUrl} className="text-sky-300 underline">Customer acceptance portal: {quoteFirstPortalUrl}</a></p>}
+      {selectedQuoteFirstPortalUrl && <p className="break-all text-xs"><a data-testid="quote-first-portal-link" data-quote-id={quoteFirstSelectedId} href={selectedQuoteFirstPortalUrl} className="text-sky-300 underline">Customer acceptance portal: {selectedQuoteFirstPortalUrl}</a></p>}
       {quoteFirstMessage && <p role="status" data-testid="quote-first-message" className="text-xs text-(--cabms-text-secondary)">{quoteFirstMessage}</p>}
     </section>
   ) : null;

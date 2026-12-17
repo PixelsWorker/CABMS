@@ -1104,6 +1104,7 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
     let delayQuote1Once = false;
     let sendAttempt = 0;
     let quoteFirstStatus: 'DRAFT' | 'SENT' | 'ACCEPTED' = 'DRAFT';
+    let quoteFirstSecondStatus: 'DRAFT' | 'SENT' = 'DRAFT';
     let quoteFirstConverted = false;
     const quoteFirstCreatePayloads: Array<Record<string, unknown>> = [];
     const quoteFirstEditPayloads: Array<Record<string, unknown>> = [];
@@ -1178,11 +1179,15 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
         return Response.json({ quotation: { ...makeQuote('QF-1', 'solarcell', null, 'Updated quote-first scope'), customer_id: 'C-1', total: 220 } });
       }
       if (url.endsWith('/workspaces/solarcell/quotations')) {
-        return Response.json({ quotations: [{ ...makeQuote('QF-1', 'solarcell', quoteFirstConverted ? 'JOB-CONVERTED' : null, 'Quote First', quoteFirstStatus), customer_id: 'C-1' }] });
+        return Response.json({ quotations: [
+          { ...makeQuote('QF-1', 'solarcell', quoteFirstConverted ? 'JOB-CONVERTED' : null, 'Quote First', quoteFirstStatus), customer_id: 'C-1' },
+          { ...makeQuote('QF-2', 'solarcell', null, 'Second Quote First', quoteFirstSecondStatus), customer_id: 'C-2' },
+        ] });
       }
-      if (url.includes('/workspaces/solarcell/customers?brand=solarcell')) return Response.json({ customers: [{ id: 'C-1', name: 'Customer One' }] });
+      if (url.includes('/workspaces/solarcell/customers?brand=solarcell')) return Response.json({ customers: [{ id: 'C-1', name: 'Customer One' }, { id: 'C-2', name: 'Customer Two' }] });
       if (url.endsWith('/workspaces/solarcell/job-types')) return Response.json([{ id: 'JT-QF', name: 'Published Type', brand_id: 'solarcell', current_policy_version_id: 'POL-QF', policy_status: 'PUBLISHED', status: 'ACTIVE' }]);
       if (url.endsWith('/QF-1/send') && method === 'POST') { quoteFirstSendPayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>); quoteFirstStatus = 'SENT'; return Response.json({ quotation: { ...makeQuote('QF-1', 'solarcell', null, 'Quote First', 'SENT'), customer_id: 'C-1' }, acceptance_token: 'quote_first_token' }); }
+      if (url.endsWith('/QF-2/send') && method === 'POST') { quoteFirstSendPayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>); quoteFirstSecondStatus = 'SENT'; return Response.json({ quotation: { ...makeQuote('QF-2', 'solarcell', null, 'Second Quote First', 'SENT'), customer_id: 'C-2' }, acceptance_token: 'quote_second_token' }); }
       if (url.endsWith('/QF-1/accept') && method === 'POST') { quoteFirstStatus = 'ACCEPTED'; return Response.json({ quotation: { ...makeQuote('QF-1', 'solarcell', null, 'Quote First', 'ACCEPTED'), customer_id: 'C-1', accepted_at: '2026-11-02T09:00:00Z' } }); }
       if (url.endsWith('/QF-1/create-job') && method === 'POST') {
         quoteFirstCreateJobRequests.push(url);
@@ -1291,7 +1296,25 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
     await settle();
     assert.equal(quoteFirstSendPayloads[0]?.recipient_email, 'customer@example.invalid');
     assert.ok(quoteFirstSendPayloads[0]?.operation_id, 'sending uses a stable operation identifier');
-    assert.match(container.querySelector('[data-testid="quote-first-portal-link"]')?.textContent || '', /quote_first_token/);
+    const firstPortalLink = container.querySelector<HTMLAnchorElement>('[data-testid="quote-first-portal-link"]')!;
+    assert.match(firstPortalLink.href, /quote_first_token/);
+    assert.equal(firstPortalLink.dataset.quoteId, 'QF-1');
+
+    await act(async () => { setDomInputValue(container.querySelector<HTMLSelectElement>('[data-testid="quote-first-discovery"]')!, 'QF-2', dom.window); });
+    assert.equal(container.querySelector<HTMLInputElement>('[aria-label="Quote-first customer email"]')?.value, '', 'changing quotes clears the previous recipient');
+    assert.equal(container.querySelector('[data-testid="quote-first-portal-link"]'), null, 'a quote must not display another quote’s acceptance link');
+    await act(async () => { setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first customer email"]')!, 'customer-two@example.invalid', dom.window); });
+    await act(async () => { Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.includes('Send quote to customer'))!.click(); });
+    await settle();
+    assert.equal(quoteFirstSendPayloads[1]?.recipient_email, 'customer-two@example.invalid', 'the second customer’s quotation is sent only to the second customer');
+    const secondPortalLink = container.querySelector<HTMLAnchorElement>('[data-testid="quote-first-portal-link"]')!;
+    assert.match(secondPortalLink.href, /quote_second_token/);
+    assert.equal(secondPortalLink.dataset.quoteId, 'QF-2');
+
+    await act(async () => { setDomInputValue(container.querySelector<HTMLSelectElement>('[data-testid="quote-first-discovery"]')!, 'QF-1', dom.window); });
+    const restoredFirstPortalLink = container.querySelector<HTMLAnchorElement>('[data-testid="quote-first-portal-link"]')!;
+    assert.match(restoredFirstPortalLink.href, /quote_first_token/);
+    assert.equal(restoredFirstPortalLink.dataset.quoteId, 'QF-1', 'returning to a quote shows only its own saved acceptance link');
     const acceptQuoteFirst = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Record customer acceptance'))!;
     assert.ok(acceptQuoteFirst, 'sent unlinked quote exposes customer acceptance control');
     await act(async () => { acceptQuoteFirst.click(); });

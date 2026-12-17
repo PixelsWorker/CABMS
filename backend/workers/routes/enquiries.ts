@@ -52,6 +52,8 @@ const ALLOWED_INTAKE_KEYS = new Set([
   'email',
   'phone',
   'site_address',
+  'suburb',
+  'postcode',
   'service_requested',
   'notes',
   'idempotency_key',
@@ -317,11 +319,45 @@ function validateAndNormalizeIntake(
     errors.push({ pointer: '/service_requested', code: 'INVALID_SERVICE', message: 'Requested service must be 1-500 characters' });
   }
 
+  if (body.site_address !== undefined && body.site_address !== null && typeof body.site_address !== 'string') {
+    errors.push({ pointer: '/site_address', code: 'INVALID_ADDRESS', message: 'Site address must be text' });
+  }
   const siteAddress = typeof body.site_address === 'string' && body.site_address.trim().length > 0
     ? body.site_address.trim()
     : null;
   if (siteAddress && siteAddress.length > 500) {
     errors.push({ pointer: '/site_address', code: 'INVALID_ADDRESS', message: 'Site address must be at most 500 characters' });
+  }
+
+  const readAddressPart = (key: 'suburb' | 'postcode', maxLength: number) => {
+    if (body[key] === undefined || body[key] === null || body[key] === '') return null;
+    if (typeof body[key] !== 'string') {
+      errors.push({ pointer: `/${key}`, code: 'INVALID_ADDRESS_PART', message: `${key} must be text` });
+      return null;
+    }
+    const value = body[key].trim();
+    if (!value) return null;
+    if (value.length > maxLength) {
+      errors.push({ pointer: `/${key}`, code: 'INVALID_ADDRESS_PART', message: `${key} must be at most ${maxLength} characters` });
+      return null;
+    }
+    return value;
+  };
+  const suburb = readAddressPart('suburb', 120);
+  const postcode = readAddressPart('postcode', 10);
+  if (postcode && !/^\d{4}$/.test(postcode)) {
+    errors.push({ pointer: '/postcode', code: 'INVALID_POSTCODE', message: 'Postcode must contain four digits' });
+  }
+  const addressParts = [
+    ...(siteAddress ? [`Street: ${siteAddress}`] : []),
+    ...(suburb ? [`Suburb: ${suburb}`] : []),
+    ...(postcode ? [`Postcode: ${postcode}`] : []),
+  ];
+  const persistedSiteAddress = suburb || postcode
+    ? addressParts.join('; ')
+    : siteAddress;
+  if (persistedSiteAddress && persistedSiteAddress.length > 500) {
+    errors.push({ pointer: '/site_address', code: 'INVALID_ADDRESS', message: 'Composed site address must be at most 500 characters' });
   }
 
   const notes = typeof body.notes === 'string' && body.notes.trim().length > 0 ? body.notes.trim() : null;
@@ -369,7 +405,7 @@ function validateAndNormalizeIntake(
       customerName,
       email,
       phone,
-      siteAddress,
+      siteAddress: persistedSiteAddress,
       serviceRequested,
       notes,
       idempotencyKey,
@@ -966,7 +1002,7 @@ export async function handleEnquiries(
   const logger = new StructuredLogger(requestId, workspaceId);
   const access = await requireOfficeStaff(request, env, workspaceId, requestId, authentication);
   if ('response' in access) {
-    logger.warn('ENQUIRIES_ACCESS_DENIED', 'Unauthorized or insufficient role for enquiries');
+    logger.warn('ACCESS_DENIED', 'Unauthorized or insufficient role for enquiries');
     return access.response;
   }
   const { auth } = access;

@@ -66,3 +66,43 @@ test('Gmail raw message rejects caller sender changes and header injection', () 
   assert.throws(() => encodeGmailRawMessage({ ...message, fromEmail: 'other@example.invalid' }), (error: unknown) => error instanceof GmailProviderError && error.code === 'INVALID_MESSAGE');
   assert.throws(() => encodeGmailRawMessage({ ...message, subject: 'Synthetic\r\nBcc: injected@example.invalid' }), (error: unknown) => error instanceof GmailProviderError && error.code === 'INVALID_MESSAGE');
 });
+
+test('Gmail adapter preserves upstreamStatus, rejects missing/malformed scope, and fails closed on 302 redirects', async () => {
+  const env = { DB: {} as never, ...configured };
+  const msg = { fromName: 'SolarCell', fromEmail: 'admin@solarcell.au', toEmail: 'customer@example.com', subject: 'Test', bodyText: 'Hello' };
+
+  // 1. OAuth HTTP 400 -> FAILED + upstreamStatus: 400
+  const oauthRejected = await dispatchViaGoogleGmail(env, 'solarcell', msg, async (_u, init) => {
+    assert.equal(init?.redirect, 'manual');
+    return new Response('bad_request', { status: 400 });
+  });
+  assert.equal(oauthRejected.status, 'FAILED');
+  assert.equal(oauthRejected.errorCode, 'GMAIL_OAUTH_REJECTED');
+  assert.equal(oauthRejected.upstreamStatus, 400);
+
+  // 2. OAuth 302 redirect -> FAILED + upstreamStatus: 302
+  const oauthRedirect = await dispatchViaGoogleGmail(env, 'solarcell', msg, async () =>
+    new Response(null, { status: 302, headers: { Location: 'https://evil.example/' } }),
+  );
+  assert.equal(oauthRedirect.status, 'FAILED');
+  assert.equal(oauthRedirect.errorCode, 'GMAIL_OAUTH_REJECTED');
+  assert.equal(oauthRedirect.upstreamStatus, 302);
+
+  // 3. Missing/non-string scope -> FAILED + GMAIL_SEND_CONSENT_REQUIRED
+  const missingScope = await dispatchViaGoogleGmail(env, 'solarcell', msg, async () =>
+    Response.json({ access_token: 'tok', scope: 123 }),
+  );
+  assert.equal(missingScope.status, 'FAILED');
+  assert.equal(missingScope.errorCode, 'GMAIL_SEND_CONSENT_REQUIRED');
+
+  // 4. Send 302 redirect -> UNCERTAIN + GMAIL_SEND_UNCERTAIN + upstreamStatus: 302
+  const sendRedirect = await dispatchViaGoogleGmail(env, 'solarcell', msg, async (input, init) => {
+    assert.equal(init?.redirect, 'manual');
+    return String(input).includes('oauth2.googleapis.com')
+      ? Response.json({ access_token: 'tok', scope: 'https://www.googleapis.com/auth/gmail.send' })
+      : new Response(null, { status: 302, headers: { Location: 'https://evil.example/' } });
+  });
+  assert.equal(sendRedirect.status, 'UNCERTAIN');
+  assert.equal(sendRedirect.errorCode, 'GMAIL_SEND_UNCERTAIN');
+  assert.equal(sendRedirect.upstreamStatus, 302);
+});

@@ -14,11 +14,17 @@ export interface Env {
   FIREBASE_PROJECT_ID?: string;
   FIREBASE_API_KEY?: string;
   ENVIRONMENT?: string;
+  CORS_ALLOWED_ORIGINS?: string;
   /** Enables synthetic compliance document previews only in test/development/sandbox deployments. */
   SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED?: string;
   /** Scheduled quotation follow-ups remain disabled unless explicitly enabled with sandbox-only email. */
   QUOTE_FOLLOWUP_AUTOMATION_ENABLED?: string;
   EMAIL_SANDBOX_ONLY?: string;
+  SMTP_HOST?: string;
+  SMTP_PORT?: string;
+  SMTP_USE_TLS?: string;
+  SMTP_USER?: string;
+  SMTP_PASS?: string;
   CALENDAR_SYNC_ENABLED?: string;
   GOOGLE_CALENDAR_LIVE_ENABLED?: string;
   GOOGLE_CALENDAR_WRITES_ENABLED?: string;

@@ -89,6 +89,7 @@ test('proposed mail/calendar migrations and visit route run on disposable Wrangl
     GOOGLE_CALENDAR_OAUTH_SCOPE: 'https://www.googleapis.com/auth/calendar.events.owned',
     GOOGLE_CALENDAR_IDS_JSON: JSON.stringify({ solarcell: 'solarcell.synthetic.invalid', cctv: 'cctv.synthetic.invalid', smart_home: 'smart-home.synthetic.invalid' }),
   } as Env;
+  await db.prepare("UPDATE workspace_provider_configs SET calendar_provider='google_calendar_sandbox' WHERE workspace_id='solarcell'").run();
   const remote = new Map<string, Record<string, unknown>>();
   let loseCreate = true;
   const transport: typeof fetch = async (input, init) => {

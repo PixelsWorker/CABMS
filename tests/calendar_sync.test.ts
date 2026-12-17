@@ -59,6 +59,8 @@ test('Calendar migration is additive on upgrade, queues visit/job changes, isola
 test('Calendar dispatch uses stable IDs, no guest/PII fields, and reconciles uncertain create before retry', async () => {
   const db = await baseDb();
   await db.exec(calendarSql);
+  await db.exec(`CREATE TABLE workspace_provider_configs(workspace_id TEXT PRIMARY KEY,calendar_provider TEXT NOT NULL DEFAULT 'sandbox_local');
+    INSERT INTO workspace_provider_configs(workspace_id,calendar_provider) VALUES('solarcell','google_calendar_sandbox');`);
   await db.prepare("INSERT INTO compliance_visit_events VALUES('solarcell','visit-x',1,'job-a','tech','2026-12-01T00:00:00.000Z',60,'SCHEDULED')").run();
   const env = providerEnv(db);
   const remote = new Map<string, Record<string, unknown>>();
@@ -87,6 +89,10 @@ test('Calendar dispatch uses stable IDs, no guest/PII fields, and reconciles unc
   assert.equal(stable, await calendarEventId('solarcell', 'visit-x'));
   assert.notEqual(stable, await calendarEventId('cctv', 'visit-x'));
 
+  const disabled = await dispatchCalendarOutbox({ ...env, GOOGLE_CALENDAR_WRITES_ENABLED: 'false' }, transport, () => 1_000);
+  assert.deepEqual(disabled, { considered: 0, delivered: 0, uncertain: 0, failed: 0 });
+  assert.equal(urls.length, 0, 'workspace opt-in cannot bypass disabled Worker environment gates');
+
   const first = await dispatchCalendarOutbox(env, transport, () => 1_000);
   assert.deepEqual(first, { considered: 1, delivered: 0, uncertain: 1, failed: 0 });
   assert.equal(await db.prepare("SELECT state FROM calendar_sync_outbox WHERE workspace_id='solarcell' AND visit_id='visit-x'").first('state'), 'UNCERTAIN');
@@ -101,6 +107,21 @@ test('Calendar dispatch uses stable IDs, no guest/PII fields, and reconciles unc
   assert.equal(event.visibility, 'private');
   assert.deepEqual(Object.keys(event).sort(), ['end', 'id', 'start', 'summary', 'visibility']);
   assert.equal(await db.prepare("SELECT count(*) FROM calendar_sync_receipts WHERE visit_id='visit-x'").first('count(*)'), 2);
+});
+
+test('Calendar dispatch stays queued until the workspace explicitly selects Google Calendar sandbox', async () => {
+  const db = await baseDb();
+  await db.exec(calendarSql);
+  await db.exec(`CREATE TABLE workspace_provider_configs(workspace_id TEXT PRIMARY KEY,calendar_provider TEXT NOT NULL DEFAULT 'sandbox_local');
+    INSERT INTO workspace_provider_configs(workspace_id,calendar_provider) VALUES('solarcell','sandbox_local');`);
+  await db.prepare("INSERT INTO compliance_visit_events VALUES('solarcell','sandbox-visit',1,'job-a','tech','2026-12-01T00:00:00.000Z',60,'SCHEDULED')").run();
+  let calls = 0;
+  const transport: typeof fetch = async () => { calls++; return Response.json({ access_token: 'fixture-token', scope: 'https://www.googleapis.com/auth/calendar.events.owned' }); };
+
+  const result = await dispatchCalendarOutbox(providerEnv(db), transport, () => 1_000);
+  assert.deepEqual(result, { considered: 0, delivered: 0, uncertain: 0, failed: 0 });
+  assert.equal(calls, 0, 'sandbox_local must not reach the Calendar transport even if environment write gates are on');
+  assert.equal(await db.prepare("SELECT state FROM calendar_sync_outbox WHERE workspace_id='solarcell' AND visit_id='sandbox-visit'").first('state'), 'QUEUED');
 });
 
 test('Calendar dispatch stays inert when disabled and migration proposal leaves Gmail attribution additive', async () => {

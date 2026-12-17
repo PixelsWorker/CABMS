@@ -28,6 +28,9 @@ function esc_url_raw($value) { return is_string($value) ? trim($value) : ''; }
 
 class CABMS_Schema_Upgrade_Test_DB {
     public $prefix = 'wp_';
+    // The schema harness has no live MySQL connection. Correction transactions
+    // must fail closed here; their commit path is covered by the WP/MySQL test.
+    public $dbh = null;
     public $columns = array(
         'id' => true, 'idempotency_key' => true, 'raw_payload' => true,
         'customer_name' => 'varchar(255)', 'email' => 'varchar(255)', 'phone' => 'varchar(64)', 'service_requested' => 'varchar(255)',
@@ -283,12 +286,10 @@ $original = $GLOBALS['wpdb']->submission->raw_payload;
 $corrected_payload = '{"workspace_id":"smart_home","service_requested":"Security"}';
 $corrected_hash = hash('sha256', $corrected_payload);
 $audit_id = CABMS_Lead_DB::append_review_correction(55, 8, '["service_requested"]', hash('sha256', $original), $corrected_payload, $corrected_hash, 'smart_home', 'smart_home');
-check(is_int($audit_id) && $audit_id > 0, 'Pristine review row accepts an append-only correction event');
-check($GLOBALS['wpdb']->submission->raw_payload === $original, 'Correction preserves original raw payload bytes');
-check($GLOBALS['wpdb']->submission->sync_status === 'pending', 'Successful correction atomically unlocks only first dispatch');
-check(count($GLOBALS['wpdb']->corrections) === 1, 'Correction event is appended to the separate audit table');
-check(CABMS_Lead_DB::append_review_correction(55, 8, '["service_requested"]', hash('sha256', $original), $corrected_payload, $corrected_hash, 'smart_home', 'smart_home') === false, 'Row cannot be corrected again after leaving review_required');
-check(count($GLOBALS['wpdb']->corrections) === 1, 'Denied later correction does not mutate append-only history');
+check($audit_id === false, 'Correction transaction fails closed without a native mysqli connection');
+check($GLOBALS['wpdb']->submission->raw_payload === $original, 'Failed correction preserves original raw payload bytes');
+check($GLOBALS['wpdb']->submission->sync_status === 'review_required', 'Failed correction leaves the row available for review');
+check(count($GLOBALS['wpdb']->corrections) === 0, 'Failed correction creates no partial audit event');
 $GLOBALS['wpdb']->submission = (object) array(
     'id' => 56, 'sync_status' => 'correction_in_progress', 'retry_count' => 0,
     'http_status' => null, 'cabms_enquiry_id' => null, 'dispatch_claim_token' => null,

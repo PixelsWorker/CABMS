@@ -2,9 +2,20 @@ import type { Env } from '../../types.ts';
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const API_ROOT = 'https://www.googleapis.com/calendar/v3';
+const REQUEST_TIMEOUT_MS = 10_000;
+
+export type CalendarFailureKind = 'config' | 'permission' | 'transport' | 'provider_response' | 'invalid_response';
+
+function isRedirectResponse(response: Response): boolean {
+  return response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
+}
 
 export class CalendarProviderError extends Error {
-  constructor(readonly code: 'DISABLED' | 'NOT_CONFIGURED' | 'WORKSPACE_CALENDAR_MISSING' | 'WORKSPACE_CALENDAR_INVALID' | 'INVALID_RESOURCE' | 'OAUTH_FAILED' | 'PROVIDER_FAILED', readonly providerStatus?: number) {
+  constructor(
+    readonly code: 'DISABLED' | 'NOT_CONFIGURED' | 'WORKSPACE_CALENDAR_MISSING' | 'WORKSPACE_CALENDAR_INVALID' | 'INVALID_RESOURCE' | 'OAUTH_FAILED' | 'PROVIDER_FAILED',
+    readonly providerStatus?: number,
+    readonly failureKind?: CalendarFailureKind,
+  ) {
     super(code);
     this.name = 'CalendarProviderError';
   }
@@ -49,11 +60,34 @@ async function accessToken(env: Env, transport: typeof fetch): Promise<string> {
     refresh_token: env.GOOGLE_OAUTH_REFRESH_TOKEN!,
     grant_type: 'refresh_token',
   });
-  const response = await transport(TOKEN_URL, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
-  if (!response.ok) throw new CalendarProviderError('OAUTH_FAILED');
-  const result = await response.json() as { access_token?: unknown; scope?: unknown };
-  if (typeof result.access_token !== 'string' || !result.access_token || typeof result.scope !== 'string' ||
-      !result.scope.split(/\s+/).includes(env.GOOGLE_CALENDAR_OAUTH_SCOPE!)) throw new CalendarProviderError('OAUTH_FAILED');
+  let response: Response;
+  try {
+    response = await transport(TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    throw new CalendarProviderError('OAUTH_FAILED', undefined, 'transport');
+  }
+  if (isRedirectResponse(response)) {
+    throw new CalendarProviderError('OAUTH_FAILED', response.status >= 300 && response.status < 400 ? response.status : undefined, 'transport');
+  }
+  if (!response.ok) throw new CalendarProviderError('OAUTH_FAILED', response.status, 'provider_response');
+  let result: { access_token?: unknown; scope?: unknown };
+  try {
+    result = await response.json() as { access_token?: unknown; scope?: unknown };
+  } catch {
+    throw new CalendarProviderError('OAUTH_FAILED', response.status, 'invalid_response');
+  }
+  if (typeof result.access_token !== 'string' || !result.access_token) {
+    throw new CalendarProviderError('OAUTH_FAILED', response.status, 'invalid_response');
+  }
+  if (typeof result.scope !== 'string' || !result.scope.split(/\s+/).includes(env.GOOGLE_CALENDAR_OAUTH_SCOPE!)) {
+    throw new CalendarProviderError('OAUTH_FAILED', response.status, 'permission');
+  }
   return result.access_token;
 }
 
@@ -81,9 +115,23 @@ export async function googleCalendarRequest(
   const url = `${API_ROOT}/calendars/${encodeURIComponent(calendarId)}/${resource}`;
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
-  const response = await transport(url, { ...init, method, headers });
+  let response: Response;
+  try {
+    response = await transport(url, {
+      ...init,
+      method,
+      headers,
+      redirect: 'manual',
+      signal: init.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    throw new CalendarProviderError('PROVIDER_FAILED', undefined, 'transport');
+  }
+  if (isRedirectResponse(response)) {
+    throw new CalendarProviderError('PROVIDER_FAILED', response.status >= 300 && response.status < 400 ? response.status : undefined, 'transport');
+  }
   if (!response.ok && !((method === 'GET' && response.status === 404) || (method === 'DELETE' && response.status === 404) || (method === 'POST' && response.status === 409))) {
-    throw new CalendarProviderError('PROVIDER_FAILED', response.status);
+    throw new CalendarProviderError('PROVIDER_FAILED', response.status, 'provider_response');
   }
   return response;
 }

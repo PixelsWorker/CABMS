@@ -144,6 +144,90 @@ export function canonicalizeJson(obj: unknown): string {
   throw new ManifestValidationError(`Unsupported JSON type: ${typeof obj}`, 'INVALID_JSON_VALUE');
 }
 
+/** Shared Ed25519 envelope primitives used by both legacy and pair bootstrap manifests. */
+export function signCanonicalApprovalPayload(manifest: object, privateKey: crypto.KeyObject | string): {
+  canonical_manifest_json: string; signature_bytes: string;
+} {
+  const key = typeof privateKey === 'string' || Buffer.isBuffer(privateKey)
+    ? crypto.createPrivateKey(privateKey) : privateKey;
+  if (!key || key.asymmetricKeyType !== 'ed25519') throw new ManifestValidationError('Ed25519 key required', 'KEY_TYPE_REJECTED');
+  const canonical_manifest_json = canonicalizeJson(manifest);
+  return { canonical_manifest_json, signature_bytes: crypto.sign(null, Buffer.from(canonical_manifest_json), key).toString('base64url') };
+}
+
+export function verifyCanonicalApprovalPayload(
+  canonicalJson: string, signatureBytes: string, trustedPublicKey: crypto.KeyObject | string,
+): boolean {
+  const key = typeof trustedPublicKey === 'string' || Buffer.isBuffer(trustedPublicKey)
+    ? crypto.createPublicKey(trustedPublicKey) : trustedPublicKey;
+  if (!key || key.asymmetricKeyType !== 'ed25519') throw new ManifestValidationError('Ed25519 key required', 'KEY_TYPE_REJECTED');
+  const bytes = Buffer.from(signatureBytes, 'base64url');
+  if (!signatureBytes || bytes.toString('base64url') !== signatureBytes) return false;
+  return crypto.verify(null, Buffer.from(canonicalJson), key, bytes);
+}
+
+/** Pair bootstrap is an additional signed action on the canonical PAAR approval mechanism. */
+export interface ProtectedAdminPairManifest {
+  operation_id: string; nonce: string; audit_reference: string; operation_kind: 'BOOTSTRAP'; generation: 1;
+  target_id: string; firebase_project_id: string; owner_authorization_reference: string; operator_uid: string;
+  slot_1_user_id: string; slot_1_uid: string; slot_2_user_id: string; slot_2_uid: string;
+  /** Canonical JSON text is signed verbatim for D1 trigger comparison. */
+  workspace_scope: string; permitted_action: 'bootstrap_protected_admin_pair'; issued_at: string; expires_at: string; signing_key_id: string;
+}
+export interface SignedProtectedAdminPairManifest {
+  manifest: ProtectedAdminPairManifest; signature_algorithm: 'Ed25519'; signing_key_id: string;
+  signature_bytes: string; canonical_manifest_json: string;
+}
+export interface PairVerificationExpectations { targetId: string; firebaseProjectId: string; operatorUid: string; nowMs?: number; }
+export type TrustedApprovalSigningKeys = Readonly<Record<string, crypto.KeyObject | string>>;
+
+export function signProtectedAdminPairManifest(
+  manifest: ProtectedAdminPairManifest, privateKey: crypto.KeyObject | string,
+): SignedProtectedAdminPairManifest {
+  validateProtectedAdminPairManifest(manifest);
+  const signed=signCanonicalApprovalPayload(manifest,privateKey);
+  return {manifest,signature_algorithm:'Ed25519',signing_key_id:manifest.signing_key_id,...signed};
+}
+
+export function verifyProtectedAdminPairManifest(
+  signed: SignedProtectedAdminPairManifest, trustedKeys: TrustedApprovalSigningKeys, expected: PairVerificationExpectations,
+): ProtectedAdminPairManifest {
+  if(!signed||signed.signature_algorithm!=='Ed25519') throw new ManifestValidationError('Ed25519 pair manifest required','ALGORITHM_REJECTED');
+  validateProtectedAdminPairManifest(signed.manifest);
+  const manifest=structuredClone(signed.manifest);
+  const canonical=canonicalizeJson(manifest);
+  if(canonical!==signed.canonical_manifest_json||signed.signing_key_id!==manifest.signing_key_id)
+    throw new ManifestValidationError('Pair manifest canonicalization mismatch','CANONICALIZATION_MISMATCH');
+  const trustedKey=trustedKeys[signed.signing_key_id];
+  if(!trustedKey) throw new ManifestValidationError('Pair manifest signing key is not trusted','UNTRUSTED_SIGNING_KEY');
+  if(!verifyCanonicalApprovalPayload(canonical,signed.signature_bytes,trustedKey))
+    throw new ManifestValidationError('Pair manifest signature invalid','INVALID_SIGNATURE');
+  if(manifest.target_id!==expected.targetId||manifest.firebase_project_id!==expected.firebaseProjectId||manifest.operator_uid!==expected.operatorUid)
+    throw new ManifestValidationError('Pair manifest target/project/operator mismatch','TARGET_MISMATCH');
+  const now=expected.nowMs??Date.now(),issued=Date.parse(manifest.issued_at),expires=Date.parse(manifest.expires_at);
+  if(!Number.isFinite(now)||!Number.isFinite(issued)||!Number.isFinite(expires)||issued>now||expires<=now||expires<=issued||expires-issued>15*60_000)
+    throw new ManifestValidationError('Pair manifest time window is invalid','EXPIRED_MANIFEST');
+  return manifest;
+}
+
+function validateProtectedAdminPairManifest(value: ProtectedAdminPairManifest): void {
+  const keys=['operation_id','nonce','audit_reference','operation_kind','generation','target_id','firebase_project_id',
+    'owner_authorization_reference','operator_uid','slot_1_user_id','slot_1_uid','slot_2_user_id','slot_2_uid',
+    'workspace_scope','permitted_action','issued_at','expires_at','signing_key_id'];
+  if(!value||typeof value!=='object'||Object.keys(value).some(key=>!keys.includes(key))||keys.some(key=>!(key in value))||
+    value.operation_kind!=='BOOTSTRAP'||value.generation!==1||value.permitted_action!=='bootstrap_protected_admin_pair'||
+    !value.operation_id?.trim()||!value.nonce?.trim()||!value.audit_reference?.trim()||!value.target_id?.trim()||
+    !value.firebase_project_id?.trim()||!value.owner_authorization_reference?.trim()||!value.operator_uid?.trim()||
+    !value.slot_1_user_id?.trim()||!value.slot_2_user_id?.trim()||value.slot_1_user_id===value.slot_2_user_id||
+    !value.slot_1_uid?.trim()||!value.slot_2_uid?.trim()||value.slot_1_uid===value.slot_2_uid||!value.signing_key_id?.trim())
+    throw new ManifestValidationError('Protected-admin pair manifest schema is invalid','INVALID_FORMAT');
+  let scope:unknown;
+  try{scope=JSON.parse(value.workspace_scope);}catch{throw new ManifestValidationError('Workspace scope is invalid','INVALID_SCOPE');}
+  if(!Array.isArray(scope)||scope.length<1||scope.length>21||scope.some(id=>typeof id!=='string'||!id.trim())||
+    new Set(scope).size!==scope.length||value.workspace_scope!==JSON.stringify([...scope].sort()))
+    throw new ManifestValidationError('Workspace scope is invalid','INVALID_SCOPE');
+}
+
 /**
  * Computes deterministic audit reference SHA-256 digest over canonical manifest and signature.
  */

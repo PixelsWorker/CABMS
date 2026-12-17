@@ -43,11 +43,12 @@ export async function handleVisits(request:Request,env:Env,workspace:string,requ
   const write=env.DB.prepare(`INSERT INTO compliance_visit_events(workspace_id,visit_id,version,job_id,technician_id,starts_at,duration_minutes,status,reason,actor_id,operation_key)
    SELECT ?,?,?,?,?,?,?,?,?,?,? FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND (?='CANCELLED' OR j.status='OPEN') AND ${currentMembership}
    AND (?='CANCELLED' OR EXISTS(SELECT 1 FROM workspace_memberships m JOIN users u ON u.id=m.user_id
-      WHERE m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id AND m.user_id=? AND m.role='technician' AND u.disabled=0))
+      WHERE m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id AND m.user_id=? AND m.membership_status='ACTIVE' AND u.disabled=0
+        AND (m.role='technician' OR (m.user_id=? AND m.role IN ('owner_admin','super_admin') AND m.role=?))))
    AND ?=1+coalesce((SELECT max(version) FROM compliance_visit_events WHERE workspace_id=j.workspace_id AND visit_id=?),0)
    AND (?=1 OR EXISTS(SELECT 1 FROM compliance_visit_events v WHERE v.workspace_id=j.workspace_id AND v.job_id=j.id AND v.visit_id=? AND v.version=? AND v.status='SCHEDULED'
       AND (?<>'CANCELLED' OR (v.starts_at=? AND v.technician_id=? AND v.duration_minutes=?))))`).bind(workspace,body.visit_id,body.version,body.job_id,body.technician_id,body.starts_at,body.duration_minutes,body.status,body.reason,auth.userId,key,
-     workspace,body.job_id,body.status,...who,body.status,body.technician_id,body.version,body.visit_id,body.version,body.visit_id,body.version-1,body.status,body.starts_at,body.technician_id,body.duration_minutes);
+     workspace,body.job_id,body.status,...who,body.status,body.technician_id,auth.userId,member.role,body.version,body.visit_id,body.version,body.visit_id,body.version-1,body.status,body.starts_at,body.technician_id,body.duration_minutes);
   const writes = [write];
   if (await communicationStorageReady(env.DB)) {
     const now = clock();

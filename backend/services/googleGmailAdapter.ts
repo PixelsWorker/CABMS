@@ -8,11 +8,15 @@ const EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0
 const validEmail = (value: string) => value.length <= 254 && EMAIL_RE.test(value.trim());
 type GmailGateEnv = Pick<Env, 'GOOGLE_GMAIL_LIVE_ENABLED' | 'GOOGLE_GMAIL_WORKSPACES_JSON' | 'GOOGLE_GMAIL_DELIVERY_SCHEMA_READY' | 'GOOGLE_OAUTH_CLIENT_ID' | 'GOOGLE_OAUTH_CLIENT_SECRET' | 'GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN'>;
 
+const REQUEST_TIMEOUT_MS = 10_000;
+const isRedirectResponse = (response: Response) => response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
+
 export type GmailDispatchOutcome = {
   status: 'SENT' | 'FAILED' | 'UNCERTAIN';
   providerMessageId: string | null;
   errorCode: string | null;
   errorMessage: string | null;
+  upstreamStatus?: number;
 };
 
 function parseWorkspaceAllowlist(env: GmailGateEnv): Record<string, unknown> | null {
@@ -115,35 +119,49 @@ export async function dispatchViaGoogleGmail(
         client_id: env.GOOGLE_OAUTH_CLIENT_ID!, client_secret: env.GOOGLE_OAUTH_CLIENT_SECRET!,
         refresh_token: env.GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN!, grant_type: 'refresh_token',
       }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch {
     return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_OAUTH_UNAVAILABLE', errorMessage: 'Gmail OAuth token exchange failed before message dispatch.' };
   }
-  if (!tokenResponse.ok) return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_OAUTH_REJECTED', errorMessage: 'Gmail OAuth token exchange was rejected.' };
+  if (isRedirectResponse(tokenResponse)) {
+    const status = tokenResponse.status >= 300 && tokenResponse.status < 400 ? tokenResponse.status : undefined;
+    return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_OAUTH_REJECTED', errorMessage: 'Gmail OAuth token exchange was redirected.', ...(status ? { upstreamStatus: status } : {}) };
+  }
+  if (!tokenResponse.ok) return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_OAUTH_REJECTED', errorMessage: 'Gmail OAuth token exchange was rejected.', upstreamStatus: tokenResponse.status };
   let token: string | undefined;
-  let scopes = '';
+  let scopes: string | undefined;
   try {
     const json = await tokenResponse.json() as { access_token?: unknown; scope?: unknown };
-    token = typeof json.access_token === 'string' ? json.access_token : undefined;
-    scopes = typeof json.scope === 'string' ? json.scope : '';
+    token = typeof json.access_token === 'string' && json.access_token ? json.access_token : undefined;
+    scopes = typeof json.scope === 'string' ? json.scope : undefined;
   } catch { /* invalid token response remains opaque */ }
-  if (!token) return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_OAUTH_INVALID', errorMessage: 'Gmail OAuth token response was invalid.' };
-  if (!scopes.split(/\s+/).includes(SEND_SCOPE)) {
-    return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_SEND_CONSENT_REQUIRED', errorMessage: 'A separately authorized Gmail send scope is required.' };
+  if (!token) return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_OAUTH_INVALID', errorMessage: 'Gmail OAuth token response was invalid.', upstreamStatus: tokenResponse.status };
+  if (!scopes || !scopes.split(/\s+/).includes(SEND_SCOPE)) {
+    return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_SEND_CONSENT_REQUIRED', errorMessage: 'A separately authorized Gmail send scope is required.', upstreamStatus: tokenResponse.status };
   }
   try {
     const response = await transport(SEND_URL, {
-      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ raw }),
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
+    if (isRedirectResponse(response)) {
+      const status = response.status >= 300 && response.status < 400 ? response.status : undefined;
+      return { status: 'UNCERTAIN', providerMessageId: null, errorCode: 'GMAIL_SEND_UNCERTAIN', errorMessage: 'Gmail send response was redirected; delivery outcome is uncertain.', ...(status ? { upstreamStatus: status } : {}) };
+    }
     if (response.ok) {
       let id: string | null = null;
       try { const json = await response.json() as { id?: unknown }; if (typeof json.id === 'string') id = json.id; } catch { /* accepted response without parsed id */ }
       return { status: 'SENT', providerMessageId: id, errorCode: null, errorMessage: null };
     }
     if (response.status >= 500 || response.status === 408 || response.status === 429) {
-      return { status: 'UNCERTAIN', providerMessageId: null, errorCode: `GMAIL_HTTP_${response.status}`, errorMessage: 'Gmail API response did not establish whether the message was accepted.' };
+      return { status: 'UNCERTAIN', providerMessageId: null, errorCode: `GMAIL_HTTP_${response.status}`, errorMessage: 'Gmail API response did not establish whether the message was accepted.', upstreamStatus: response.status };
     }
-    return { status: 'FAILED', providerMessageId: null, errorCode: `GMAIL_HTTP_${response.status}`, errorMessage: 'Gmail API rejected the message.' };
+    return { status: 'FAILED', providerMessageId: null, errorCode: `GMAIL_HTTP_${response.status}`, errorMessage: 'Gmail API rejected the message.', upstreamStatus: response.status };
   } catch {
     return { status: 'UNCERTAIN', providerMessageId: null, errorCode: 'GMAIL_NETWORK_ERROR', errorMessage: 'Gmail API connection failed after message dispatch may have started.' };
   }

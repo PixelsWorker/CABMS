@@ -17,7 +17,21 @@ import type {
 export type FetchHandler = (request: Request) => Promise<Response>;
 
 let customFetch: FetchHandler = (req: Request) => globalThis.fetch(req);
-let apiBase: string | null = null;
+
+/** Demo API endpoints are public build configuration, never a place for server credentials. */
+export function resolveConfiguredApiBase(mode: string | undefined, value: string | undefined): string | null {
+  if (mode !== 'demo' || !value?.trim()) return null;
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
+const configuredApiBase = resolveConfiguredApiBase(import.meta.env?.MODE, import.meta.env?.VITE_CABMS_API_BASE);
+let apiBase: string | null = configuredApiBase;
 
 export function setApiFetchHandler(handler: FetchHandler): void {
   customFetch = handler;
@@ -32,7 +46,7 @@ export function setApiBase(base: string | null): void {
 }
 
 export function resetApiBase(): void {
-  apiBase = null;
+  apiBase = configuredApiBase;
 }
 
 export function buildApiUrl(path: string): string {
@@ -137,6 +151,24 @@ export async function apiGetCurrentUser(
   });
   const res = await customFetch(req);
   return parseResponse(res);
+}
+
+export async function apiRequestWorkspaceAccess(
+  token: string,
+  workspaceId: string,
+  requestedRole: 'office_staff' | 'technician' = 'office_staff',
+): Promise<ApiResponse<{ request_id: string; status: 'PENDING'; business_access: false }>> {
+  const req = new Request(buildApiUrl('/api/v1/access-requests'), {
+    method: 'POST',
+    signal: AbortSignal.timeout(10000),
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json, application/problem+json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ workspace_id: workspaceId, requested_role: requestedRole }),
+  });
+  return parseResponse(await customFetch(req));
 }
 
 export async function apiGetWorkspaceSettings(

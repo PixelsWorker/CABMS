@@ -239,11 +239,42 @@ export async function deleteJobTypeDraft(
   if (!target) return { success: false, error: 'Job type not found' };
   if (target.status !== 'DRAFT') return { success: false, error: 'Only DRAFT job types can be deleted. Use Archive for active job types.' };
 
-  const del = await db.prepare(
-    `DELETE FROM job_types WHERE workspace_id = ? AND id = ? AND status = 'DRAFT' AND ${allowedStaff}`
-  ).bind(workspace, id, ...who(workspace, auth)).run();
+  const blockedPolicy = await db.prepare(
+    `SELECT 1 FROM job_type_compliance_policies WHERE job_type_id = ? AND status <> 'DRAFT' LIMIT 1`
+  ).bind(id).first();
+  if (blockedPolicy) return { success: false, error: 'A job type with reviewed or published policy history cannot be deleted. Archive it instead.' };
 
-  return { success: del.meta.changes === 1 };
+  const referencedJob = await db.prepare(
+    `SELECT 1 FROM compliance_jobs WHERE workspace_id = ? AND job_type_id = ? LIMIT 1`
+  ).bind(workspace, id).first();
+  if (referencedJob) return { success: false, error: 'Job type is referenced by existing jobs and cannot be deleted. Archive it instead.' };
+
+  const eligible = `EXISTS (
+    SELECT 1 FROM job_types jt
+    WHERE jt.workspace_id = ? AND jt.id = ? AND jt.status = 'DRAFT'
+      AND NOT EXISTS (SELECT 1 FROM compliance_jobs j WHERE j.workspace_id = jt.workspace_id AND j.job_type_id = jt.id)
+      AND NOT EXISTS (SELECT 1 FROM job_type_compliance_policies p WHERE p.job_type_id = jt.id AND p.status <> 'DRAFT')
+      AND ${allowedStaff}
+  )`;
+  try {
+    const results = await db.batch([
+      db.prepare(
+        `DELETE FROM policy_catalog_form_rules
+         WHERE workspace_id = ?
+           AND policy_version_id IN (SELECT id FROM job_type_compliance_policies WHERE job_type_id = ? AND status = 'DRAFT')
+           AND ${eligible}`
+      ).bind(workspace, id, workspace, id, ...who(workspace, auth)),
+      db.prepare(
+        `DELETE FROM job_types WHERE workspace_id = ? AND id = ? AND status = 'DRAFT'
+           AND NOT EXISTS (SELECT 1 FROM compliance_jobs j WHERE j.workspace_id = job_types.workspace_id AND j.job_type_id = job_types.id)
+           AND NOT EXISTS (SELECT 1 FROM job_type_compliance_policies p WHERE p.job_type_id = job_types.id AND p.status <> 'DRAFT')
+           AND ${allowedStaff}`
+      ).bind(workspace, id, ...who(workspace, auth)),
+    ]);
+    return { success: results[1]?.meta.changes === 1 };
+  } catch {
+    return { success: false, error: 'Job type could not be deleted because it has protected or dependent records.' };
+  }
 }
 
 export async function createJobTypePolicyDraft(

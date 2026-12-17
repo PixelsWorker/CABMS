@@ -1,6 +1,6 @@
 ﻿import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
@@ -53,11 +53,37 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
     const must = (response: {status:number;json:any}, expected: number, operation: string) => {
       assert.equal(response.status, expected, `${operation}: ${JSON.stringify(response.json)}`); return response.json;
     };
-    const proposal = readFileSync(resolve('proposals/0035_synthetic_document_preview_receipts.proposed.sql'), 'utf8').replace(/^--.*$/gm, '').trim();
-    const statements = proposal.split(/;\s*(?=CREATE (?:TABLE|INDEX|TRIGGER))/).map(sql => sql.trim()).filter(Boolean);
-    await db.batch(statements.map(sql => db.prepare(sql)));
+    const previewReceiptSchema = await db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='synthetic_document_preview_receipts'",
+    ).first<{ sql: string }>();
+    assert.ok(previewReceiptSchema, 'registered migrations initialize the synthetic preview receipt table');
+    assert.match(previewReceiptSchema.sql, /GENERAL_JOB_RECORD_MINIMUM_5_YEARS/,
+      'the registered 0041 schema is used by this Worker/D1 acceptance fixture');
 
     const workspaces = ['solarcell', 'smart_home', 'cctv'] as const;
+    const requiredLegacyCodes: Record<string, string[]> = {
+      'jt-solar-install': ['JSA', 'ELECTRICAL', 'TCA2'],
+      'jt-inverter-rep': ['JSA', 'ELECTRICAL'],
+      'jt-solar-service': [],
+      'jt-automation-hub': ['JSA', 'ELECTRICAL', 'TCA1'],
+      'jt-smoke-safety': ['JSA', 'SMOKE_ALARM'],
+      'jt-cctv-enterprise': ['JSA', 'TCA1', 'TCA2'],
+      'jt-intercom-access': ['JSA', 'TCA1'],
+    };
+    for (const workspace of workspaces) {
+      const ready = must(await call(workspace, 'compliance-jobs?view=creation-options'), 200, `${workspace} initial legacy mapping readiness`);
+      for (const [jobTypeId, expectedCodes] of Object.entries(requiredLegacyCodes)) {
+        const applies = jobTypeId.startsWith('jt-solar-') ? workspace === 'solarcell'
+          : jobTypeId.startsWith('jt-automation-') || jobTypeId.startsWith('jt-smoke-') ? workspace === 'smart_home'
+            : jobTypeId.startsWith('jt-cctv-') || jobTypeId.startsWith('jt-intercom-') ? workspace === 'cctv' : false;
+        if (!applies) continue;
+        const row = ready.find((item: any) => item.id === jobTypeId);
+        assert.ok(row, `${jobTypeId} is active in its workspace`);
+        assert.deepEqual([...row.missing_mandatory_forms].sort(), [...expectedCodes].sort(), `${jobTypeId} fails closed until compatible published legacy forms are mapped`);
+      }
+      const draftCatalogCount = await db.prepare(`SELECT count(*) AS n FROM form_definitions WHERE workspace_id=? AND id LIKE 'seed-form-%' AND status='DRAFT'`).bind(workspace).first<number>('n');
+      assert.equal(draftCatalogCount, 5, `${workspace} catalog placeholders are drafts and cannot satisfy required form mappings`);
+    }
     const forms = new Map<string, { id:string; revision:string; code:string }>();
     for (const workspace of workspaces) {
       const wrongBrand = await call(workspace, 'form-definitions', 'POST', {
@@ -197,6 +223,11 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
       const legacyMappingCount = await db.prepare(`SELECT count(*) AS n FROM compliance_legacy_mappings m JOIN job_type_required_forms l ON l.id=m.legacy_rule_id JOIN job_type_compliance_policies p ON p.id=l.policy_version_id JOIN job_types t ON t.id=p.job_type_id WHERE t.workspace_id=? AND t.id IN (${expectedTypes.map(()=>'?' ).join(',')})`).bind(workspace,...expectedTypes.map(type=>type.id)).first<number>('n');
       assert.equal(legacyMappingCount, expectedTypes.reduce((sum,type)=>sum+type.legacy.length,0), `${workspace} maps every required legacy rule`);
       for (const type of expectedTypes) {
+        const typeMappingCount = await db.prepare(`SELECT count(*) AS n FROM compliance_legacy_mappings m
+          JOIN job_type_required_forms l ON l.id=m.legacy_rule_id JOIN job_type_compliance_policies p ON p.id=l.policy_version_id
+          WHERE p.job_type_id=? AND p.id=(SELECT current_policy_version_id FROM job_types WHERE id=?)`)
+          .bind(type.id,type.id).first<number>('n');
+        assert.equal(typeMappingCount,type.legacy.length,`${type.id} has a published compatible form for each of its existing required codes`);
         const jobChoices = must(await call(workspace, 'compliance-jobs?view=creation-options'), 200, `${type.id} readiness`);
         assert.deepEqual(jobChoices.find((item: any)=>item.id===type.id)?.missing_mandatory_forms, []);
       }
@@ -204,60 +235,67 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
     }
 
     const templates = new Map<string, string>();
-    for (const workspace of workspaces) {
-      const form = forms.get(workspace)!;
-      const docType = must(await call(workspace, 'document-types', 'POST', { code: `SYN-COTC-${workspace.toUpperCase()}`, title: `Synthetic CoTC Preview ${workspace}` }), 201, `create ${workspace} document type`);
-      must(await call(workspace, `document-types/${docType.id}/review`, 'POST', {}), 200, `review ${workspace} document type`);
-      must(await call(workspace, `document-types/${docType.id}/publish`, 'POST', {}), 200, `publish ${workspace} document type`);
+    for (const type of publishedTypes) {
+      const workspace = type.workspace;
+      const job = jobsByWorkspace.get(workspace)?.[publishedTypes.filter(item => item.workspace === workspace).indexOf(type)];
+      const formRevision = job?.revision ?? type.revision;
+      assert.ok(formRevision, `${type.id} has a completed occurrence revision for the preview template`);
+      const docType = must(await call(workspace, 'document-types', 'POST', { code: `SYN-${type.id.toUpperCase()}`, title: `Synthetic ${type.name} Output` }), 201, `create ${type.id} document type`);
+      must(await call(workspace, `document-types/${docType.id}/review`, 'POST', {}), 200, `review ${type.id} document type`);
+      must(await call(workspace, `document-types/${docType.id}/publish`, 'POST', {}), 200, `publish ${type.id} document type`);
       const output = { category: 'Compliance', brand_id: workspace, document_type_id: docType.id,
-        linked_form_revision_id: form.revision, layout: { paper: 'A4', orientation: 'portrait' }, dynamic_fields: {} };
-      const template = must(await call(workspace, 'templates', 'POST', { name: `Synthetic ${workspace} CoTC Preview`, templateType: 'COMPLIANCE_DISCLAIMER',
-        content: `SYNTHETIC ACCEPTANCE TEMPLATE ${workspace}. NOT FOR ISSUE OR CUSTOMER DELIVERY.`, output }), 201, `create ${workspace} template`);
+        linked_form_revision_id: formRevision, layout: { paper: 'A4', orientation: 'portrait' }, dynamic_fields: {} };
+      const template = must(await call(workspace, 'templates', 'POST', { name: `Synthetic ${type.name} Output`, templateType: 'COMPLIANCE_DISCLAIMER',
+        content: `SYNTHETIC ACCEPTANCE OUTPUT FOR ${type.id}. NOT FOR ISSUE OR CUSTOMER DELIVERY.`, output }), 201, `create ${type.id} template`);
       const detail = must(await call(workspace, `templates/${template.id}`), 200, `read ${workspace} template`);
       const revision = detail.revisions.find((item: any) => item.id === template.revision_id) ?? detail.revisions[0];
       assert.equal(revision.status, 'DRAFT');
       assert.equal(revision.output.document_type_id, docType.id);
-      assert.equal(revision.output.linked_form_revision_id, form.revision);
-      must(await call(workspace, `templates/${template.id}/revisions/${revision.id}/review`, 'POST', {}), 200, `review ${workspace} template`);
-      must(await call(workspace, `templates/${template.id}/revisions/${revision.id}/approve`, 'POST', {}), 200, `publish ${workspace} template`);
-      templates.set(workspace, revision.id);
+      assert.equal(revision.output.linked_form_revision_id, formRevision);
+      must(await call(workspace, `templates/${template.id}/revisions/${revision.id}/review`, 'POST', {}), 200, `review ${type.id} template`);
+      must(await call(workspace, `templates/${template.id}/revisions/${revision.id}/approve`, 'POST', {}), 200, `publish ${type.id} template`);
+      templates.set(type.id, revision.id);
     }
 
     const receipts: Array<{workspace:string;receiptId:string;sha:string;length:number;filename:string}> = [];
     for (const workspace of workspaces) {
       const options = must(await call(workspace, 'documents/previews/options'), 200, `list ${workspace} preview options`);
       assert.equal(options.status, 'SYNTHETIC_PREVIEW_MODE');
-      assert.equal(options.template_revisions.length, 1);
+      const workspaceTypes = publishedTypes.filter(type => type.workspace === workspace);
+      assert.equal(options.template_revisions.length, workspaceTypes.length);
       const workspaceJobs = jobsByWorkspace.get(workspace)!;
       assert.equal(options.completed_signoffs.length, workspaceJobs.reduce((sum, job) => sum + job.signoffs, 0), `${workspace} presents every completed signed form occurrence`);
-      const first = workspaceJobs[0];
-      assert.ok(options.completed_signoffs.some((signoff: any) => signoff.job_id === first.id && signoff.occurrence_key === first.occurrence && signoff.answer_version === 1));
-      const preview = must(await call(workspace, 'documents/previews', 'POST', { job_id: first.id, occurrence_key: first.occurrence, answer_version: 1,
-        template_revision_id: templates.get(workspace), idempotency_key: `private-preview-${workspace}-${randomUUID()}` }), 201, `generate ${workspace} PDF preview`);
-      assert.equal(preview.status, 'PREVIEW_ONLY'); assert.equal(preview.issuer_label, 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)');
-      assert.equal('storage_key' in preview, false); assert.equal(preview.preview_state, 'READY_FOR_TEST_DELIVERY');
-      assert.match(preview.content_sha256, /^[0-9a-f]{64}$/); assert.ok(preview.byte_length > 500);
-      const receipt = await db.prepare(`SELECT private_object_key,content_sha256,byte_length,state FROM synthetic_document_preview_receipts WHERE workspace_id=? AND preview_id=?`).bind(workspace,preview.receipt_id).first<{private_object_key:string;content_sha256:string;byte_length:number;state:string}>();
-      assert.ok(receipt); assert.equal(receipt.state, 'READY_FOR_TEST_DELIVERY');
-      const object = await env.PRIVATE_EVIDENCE!.get(receipt.private_object_key); assert.ok(object);
-      const storedBytes = new Uint8Array(await object.arrayBuffer());
-      assert.equal(storedBytes.length, receipt.byte_length);
-      assert.equal(createHash('sha256').update(storedBytes).digest('hex'), receipt.content_sha256);
-    assert.equal(new TextDecoder().decode(storedBytes.subarray(0, 8)), '%PDF-1.7');
-      const download = await worker.fetch(`http://localhost${preview.content_path}`, { headers: { Authorization: superToken } });
-      assert.equal(download.status, 200); assert.equal(download.headers.get('Content-Type'), 'application/pdf');
-      assert.equal(download.headers.get('X-Preview-Status'), 'PREVIEW_ONLY'); assert.equal(download.headers.get('X-Preview-SHA256'), receipt.content_sha256);
-      assert.match(download.headers.get('Content-Disposition') ?? '', /filename=\"synthetic-preview\.pdf\"/);
-      const downloaded = new Uint8Array(await download.arrayBuffer());
-      assert.deepEqual(downloaded, storedBytes, 'authenticated download returns the same private R2 bytes verified from storage');
-      if (workspace !== 'solarcell') {
-        const foreign = await call(workspace, `documents/previews/${preview.receipt_id}/content`, 'GET', undefined, {}, officeToken);
-        assert.equal(foreign.status, 403, 'receipt content is isolated from a different workspace member');
+      for (const [index, type] of workspaceTypes.entries()) {
+        const job = workspaceJobs[index];
+        assert.ok(job, `${type.id} has a completed synthetic job`);
+        assert.ok(options.completed_signoffs.some((signoff: any) => signoff.job_id === job.id && signoff.occurrence_key === job.occurrence && signoff.answer_version === 1));
+        const preview = must(await call(workspace, 'documents/previews', 'POST', { job_id: job.id, occurrence_key: job.occurrence, answer_version: 1,
+          template_revision_id: templates.get(type.id), idempotency_key: `private-preview-${type.id}-${randomUUID()}` }), 201, `generate ${type.id} PDF preview`);
+        assert.equal(preview.status, 'PREVIEW_ONLY'); assert.equal(preview.issuer_label, 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)');
+        assert.equal('storage_key' in preview, false); assert.equal(preview.preview_state, 'READY_FOR_TEST_DELIVERY');
+        assert.match(preview.content_sha256, /^[0-9a-f]{64}$/); assert.ok(preview.byte_length > 500);
+        const receipt = await db.prepare(`SELECT private_object_key,content_sha256,byte_length,state FROM synthetic_document_preview_receipts WHERE workspace_id=? AND preview_id=?`).bind(workspace,preview.receipt_id).first<{private_object_key:string;content_sha256:string;byte_length:number;state:string}>();
+        assert.ok(receipt); assert.equal(receipt.state, 'READY_FOR_TEST_DELIVERY');
+        const object = await env.PRIVATE_EVIDENCE!.get(receipt.private_object_key); assert.ok(object);
+        const storedBytes = new Uint8Array(await object.arrayBuffer());
+        assert.equal(storedBytes.length, receipt.byte_length);
+        assert.equal(createHash('sha256').update(storedBytes).digest('hex'), receipt.content_sha256);
+        assert.equal(new TextDecoder().decode(storedBytes.subarray(0, 8)), '%PDF-1.7');
+        const download = await worker.fetch(`http://localhost${preview.content_path}`, { headers: { Authorization: superToken } });
+        assert.equal(download.status, 200); assert.equal(download.headers.get('Content-Type'), 'application/pdf');
+        assert.equal(download.headers.get('X-Preview-Status'), 'PREVIEW_ONLY'); assert.equal(download.headers.get('X-Preview-SHA256'), receipt.content_sha256);
+        assert.match(download.headers.get('Content-Disposition') ?? '', /filename=\"synthetic-preview\.pdf\"/);
+        const downloaded = new Uint8Array(await download.arrayBuffer());
+        assert.deepEqual(downloaded, storedBytes, 'authenticated download returns the same private R2 bytes verified from storage');
+        if (workspace !== 'solarcell') {
+          const foreign = await call(workspace, `documents/previews/${preview.receipt_id}/content`, 'GET', undefined, {}, officeToken);
+          assert.equal(foreign.status, 403, 'receipt content is isolated from a different workspace member');
+        }
+        receipts.push({ workspace, receiptId: preview.receipt_id, sha: receipt.content_sha256, length: receipt.byte_length, filename: download.headers.get('Content-Disposition') ?? '' });
       }
-      receipts.push({ workspace, receiptId: preview.receipt_id, sha: receipt.content_sha256, length: receipt.byte_length, filename: download.headers.get('Content-Disposition') ?? '' });
     }
-    assert.equal(receipts.length, 3);
-    assert.equal((await db.prepare('SELECT count(*) AS n FROM synthetic_document_preview_receipts WHERE state=\'READY_FOR_TEST_DELIVERY\'').first<number>('n')), 3);
+    assert.equal(receipts.length, 7);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM synthetic_document_preview_receipts WHERE state=\'READY_FOR_TEST_DELIVERY\'').first<number>('n')), 7);
     assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_jobs WHERE status=\'COMPLETED\'').first<number>('n')), 7);
     assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_signoffs WHERE length(digest)=64').first<number>('n')), 16);
   } finally {

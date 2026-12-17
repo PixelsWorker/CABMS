@@ -8,6 +8,8 @@ import {
   isValidCalendarDate,
   normalizeCalendarDate,
   buildCalendarDays,
+  buildMonthGrid,
+  monthLength,
   parseVisitDateTimeIso,
 } from '../src/views/ScheduleView.tsx';
 import { ComplianceWork } from '../src/views/ComplianceWork.tsx';
@@ -98,6 +100,10 @@ test('ScheduleView date helpers reject invalid, empty, and 5+ digit year dates w
     '2026-11-04',
     '2026-11-05',
   ]);
+  assert.equal(monthLength('2024-02-10'),29);
+  assert.equal(monthLength('2026-02-10'),28);
+  assert.equal(buildMonthGrid('2026-12-17').length,42);
+  assert.equal(buildMonthGrid('2026-12-17')[0],'2026-11-30');
 
   assert.equal(parseVisitDateTimeIso('2026-11-02', '09:00'), '2026-11-01T23:00:00.000Z');
   assert.equal(parseVisitDateTimeIso('20260-11-02', '09:00'), null);
@@ -106,7 +112,7 @@ test('ScheduleView date helpers reject invalid, empty, and 5+ digit year dates w
   assert.equal(parseVisitDateTimeIso('2026-11-02', '25:00'), null);
 });
 
-test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs without RangeError and supports 4-day navigation', async t => {
+test('PersistentCalendar defaults to Month, navigates months, retains Day/Week and shows stored job reference', async t => {
   const { dom, cleanup } = setupDom();
   const origFetch = globalThis.fetch;
   let saveCalls = 0;
@@ -116,7 +122,7 @@ test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs withou
     const url = new URL(req.url);
     const path = url.pathname;
     if (path.endsWith('/visits') && req.method === 'GET') {
-      return Response.json([]);
+      return Response.json([{visit_id:'visit-1',version:1,job_id:'JOB-2026-101',technician_id:'tech-1',starts_at:'2026-11-10T01:00:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:'',title:'Inverter Service',job_status:'OPEN',technician:'Dave'}]);
     }
     if (path.endsWith('/visits') && req.method === 'POST') {
       saveCalls += 1;
@@ -181,6 +187,15 @@ test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs withou
   });
   await flush();
 
+  const monthView=container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-month"]')!;
+  assert.equal(monthView.getAttribute('aria-pressed'),'true','Month is the default');
+  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length,42,'month view renders a compact six-week grid');
+  const nextMonth=Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Next month')!;
+  await act(async()=>nextMonth.click());
+  assert.ok(container.querySelector('[data-testid="calendar-view-month"]'));
+  const prevMonth=Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Previous month')!;
+  await act(async()=>prevMonth.click());
+
   const dateInput = container.querySelector<HTMLInputElement>('input[type="date"]')!;
   assert.ok(dateInput, 'Calendar date input rendered');
 
@@ -195,13 +210,20 @@ test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs withou
     triggerReactChange(dateInput, '2026-11-10');
   });
   assert.doesNotMatch(container.textContent || '', /Enter a valid 4-digit year date/);
-  assert.match(container.textContent || '', /Viewing appointments for:\s*2026-11-10/);
+  assert.match(container.textContent || '', /Agenda for Tuesday 10 November/);
+  assert.match(container.textContent||'',/Job JOB-2026-101/,'calendar visit uses the stored human-readable job ID');
 
-  const nextBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Next 4 days')!;
+  const weekView = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-week"]')!;
+  await act(async()=>weekView.click());
+  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 7);
+  const nextBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Next week')!;
   await act(async () => {
     nextBtn.click();
   });
-  assert.match(container.textContent || '', /Viewing appointments for:\s*2026-11-14/);
+  assert.match(container.textContent || '', /Agenda for Tuesday 17 November/);
+  const dayView = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-day"]')!;
+  await act(async () => dayView.click());
+  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 1);
 
   const scheduleBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Schedule visit')!;
   await act(async () => {
@@ -242,7 +264,7 @@ test('ComplianceWork Business filter scopes displayed jobs and new-job destinati
   const api: any = {
     list: async (ws: string) => jobsByWorkspace[ws] ?? [],
     publishedTypes: async () => [
-      { id: 'jt-1', name: 'Standard Service', current_policy_version_id: 'pol-1', missing_mandatory_forms: [] },
+      { id: 'jt-1', name: 'Standard Service', current_policy_version_id: 'pol-1', missing_mandatory_forms: [], required_forms: [], optional_forms: [] },
     ],
     technicians: async () => [{ id: 't1', display_name: 'Dave' }],
   };
@@ -342,6 +364,38 @@ test('ComplianceWork Business filter scopes displayed jobs and new-job destinati
   await act(async () => {
     root.unmount();
   });
+});
+
+test('authenticated dashboard shows active-work cards only while retaining completed and cancelled history filters', async t => {
+  const { dom, cleanup } = setupDom();
+  t.after(cleanup);
+  const memberships = [
+    { workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' },
+    { workspace_id: 'smart_home', name: 'Smart Home', role: 'owner_admin' },
+    { workspace_id: 'cctv', name: 'CCTV', role: 'owner_admin' },
+  ];
+  const api: any = { list: async () => [] };
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(React.createElement(ComplianceWork as any, {
+      actorId: 'owner-1', api, activeWorkspace: 'solarcell', onWorkspace: () => {}, memberships,
+      screen: 'dashboard', onJobs: () => {}, onForm: () => {}, onLogin: async () => {},
+    }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  const cards = Array.from(container.querySelectorAll('[data-testid^="dashboard-status-card-"]'))
+    .map(card => card.getAttribute('data-testid'));
+  assert.deepEqual(cards, [
+    'dashboard-status-card-open',
+    'dashboard-status-card-scheduled',
+    'dashboard-status-card-in_progress',
+  ]);
+  const status = container.querySelector<HTMLSelectElement>('select[aria-label="Status"]');
+  assert.ok(status, 'status history filter remains available');
+  assert.ok(Array.from(status.options).some(option => option.value === 'COMPLETED'));
+  assert.ok(Array.from(status.options).some(option => option.value === 'CANCELLED'));
+  await act(async () => root.unmount());
 });
 
 test('JobsView (Simulated) separates Active business (theme/destination) from Filter jobs by business (display only)', async t => {

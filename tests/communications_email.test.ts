@@ -5,7 +5,9 @@ import { resolve } from 'node:path';
 import { createLocalD1Database } from '../backend/db/d1.ts';
 import { productionAuthenticationService, type AuthenticationService } from '../backend/workers/auth.ts';
 import type { AuthContext, Env } from '../backend/types.ts';
-import { emailService, type EmailEnv } from '../backend/services/emailService.ts';
+import { emailService, resolveSenderIdentity, type EmailEnv } from '../backend/services/emailService.ts';
+import { configuredCommunicationReviewUrl } from '../backend/modules/communications/operations.ts';
+import { prepareCommunication } from '../backend/modules/communications/operations.ts';
 import { handleCommunications } from '../backend/workers/routes/communications.ts';
 
 test('relay disconnect after submission is uncertain and quote tokens are not retained', async () => {
@@ -91,8 +93,130 @@ async function setupCommunicationsDb() {
     );
   `);
 
+  // Route-auth fixtures model migration 0037's project-bound identity columns.
+  await db.exec(`ALTER TABLE user_identity_mappings ADD COLUMN firebase_project_id TEXT;
+    UPDATE user_identity_mappings SET firebase_project_id='cabms-test';
+    ALTER TABLE workspace_memberships ADD COLUMN membership_status TEXT NOT NULL DEFAULT 'ACTIVE'
+      CHECK(membership_status IN ('ACTIVE','SUSPENDED','REVOKED'));
+    CREATE TABLE g01_environment_identity(singleton INTEGER PRIMARY KEY, firebase_project_id TEXT NOT NULL);
+    INSERT INTO g01_environment_identity(singleton,firebase_project_id) VALUES(1,'cabms-test');
+    CREATE TABLE g01_protected_firebase_admins(user_id TEXT, provider_id TEXT, provider_subject_id TEXT,
+      generation INTEGER, operation_id TEXT, firebase_project_id TEXT);
+    CREATE TABLE g01_protected_admin_pair_completions(generation INTEGER, operation_id TEXT, firebase_project_id TEXT);`);
+
   return db;
 }
+
+test('workspace review links resolve independently for all three authorized workspaces', async () => {
+  const db = await setupCommunicationsDb();
+  await db.exec(`INSERT INTO workspaces (id,name,slug,created_at,updated_at)
+    VALUES ('cctv','CCTV','cctv','2026-11-28','2026-11-28');
+    INSERT INTO workspace_settings (workspace_id,trading_name,primary_color,accent_color,logo_glyph,review_url,updated_at)
+    VALUES ('smart_home','Smart Home','#0284c7','#38bdf8','S','https://demo.google-reviews.invalid/gc-smarthome','2026-11-28'),
+      ('cctv','CCTV','#059669','#34d399','C','https://demo.google-reviews.invalid/gc-cctv','2026-11-28');`);
+  const expected = {
+    solarcell: 'https://g.page/r/solarcell-qld/review',
+    smart_home: 'https://demo.google-reviews.invalid/gc-smarthome',
+    cctv: 'https://demo.google-reviews.invalid/gc-cctv',
+  };
+  for (const [workspace, reviewUrl] of Object.entries(expected)) {
+    const configured = (await resolveSenderIdentity(db, workspace)).review_url;
+    assert.equal(configured, reviewUrl);
+    assert.equal(configuredCommunicationReviewUrl(configured), new URL(reviewUrl).toString());
+  }
+  for (const unsafe of ['http://reviews.example.invalid', 'javascript:alert(1)', 'https://user:pass@example.invalid/review', 'https://example.invalid/review#secret']) {
+    assert.equal(configuredCommunicationReviewUrl(unsafe), null);
+  }
+});
+
+test('staged review operation freezes the configured link for its own workspace only', async () => {
+  const links = {
+    solarcell: 'https://reviews.example.invalid/solarcell',
+    smart_home: 'https://reviews.example.invalid/smart-home',
+    cctv: 'https://reviews.example.invalid/cctv',
+  };
+  for (const [workspace, reviewUrl] of Object.entries(links)) {
+    const statements: Array<{ sql: string; values: unknown[] }> = [];
+    const DB = { prepare(sql: string) {
+      const statement = {
+        sql, values: [] as unknown[],
+        bind(...values: unknown[]) { this.values = values; return this; },
+        async first() {
+          if (sql.includes("name='communication_operations'")) return { ok: 1 };
+          if (sql.includes('SELECT p.version, r.id AS revision')) return { version: 1, revision: `rev-${workspace}`, content: 'Review: {{review_url}}' };
+          if (sql.includes('SELECT w.name AS workspace_name')) return { workspace_name: workspace, workspace_slug: workspace,
+            trading_name: workspace, contact_email: 'office@example.invalid', review_url: reviewUrl };
+          if (sql.includes("name = 'workspace_provider_configs'")) return null;
+          return null;
+        },
+        async all() { return { results: [{ email: 'customer@example.invalid', name: 'Synthetic Customer', title: 'Synthetic Job' }] }; },
+      };
+      statements.push(statement);
+      return statement;
+    } } as any;
+    const prepared = await prepareCommunication({ DB } as Env, {
+      workspace, job: 'SYN-JOB-1', kind: 'REVIEW', actor: 'synthetic-staff', now: 1000, completionId: 'complete-op',
+    });
+    assert.ok(prepared, `${workspace} review operation should be staged`);
+    const insert = statements.find(item => item.sql.includes('INSERT INTO communication_operations'));
+    assert.ok(insert);
+    const frozen = JSON.parse(String(insert.values[12])) as { body: string };
+    assert.ok(frozen.body.includes(reviewUrl), `${workspace} uses only its configured review URL`);
+    for (const [otherWorkspace, otherLink] of Object.entries(links)) {
+      if (otherWorkspace !== workspace) assert.equal(frozen.body.includes(otherLink), false, 'foreign workspace link is not included');
+    }
+  }
+});
+
+test('synthetic review delivery uses each workspace link and deduplicates the same job across all workspaces', async () => {
+  const db = await setupCommunicationsDb();
+  const now = '2026-11-28T00:00:00.000Z';
+  await db.exec(`INSERT INTO workspaces (id,name,slug,created_at,updated_at)
+    VALUES ('cctv','CCTV','cctv','${now}','${now}');
+    INSERT INTO workspace_settings (workspace_id,trading_name,primary_color,accent_color,logo_glyph,contact_email,review_url,updated_at)
+    VALUES ('smart_home','Gold Coast Smart Home Solutions','#0284c7','#38bdf8','S','admin@example.invalid','https://reviews.example.invalid/smart-home','${now}'),
+      ('cctv','Gold Coast CCTV','#059669','#34d399','C','admin@example.invalid','https://reviews.example.invalid/cctv','${now}');`);
+  const expected = {
+    solarcell: 'https://g.page/r/solarcell-qld/review',
+    smart_home: 'https://reviews.example.invalid/smart-home',
+    cctv: 'https://reviews.example.invalid/cctv',
+  };
+  for (const [workspace, reviewUrl] of Object.entries(expected)) {
+    const jobId = `SYN-REVIEW-${workspace}`;
+    const recipient = `review-${workspace}@example.invalid`;
+    const outcome = workspace === 'smart_home' ? 'FAILED' as const : 'SENT' as const;
+    const sent = await emailService.dispatchReviewRequest(db, { DB: db, EMAIL_SANDBOX_ONLY: 'true' }, {
+      workspaceId: workspace, jobId, recipientEmail: recipient, recipientName: `Synthetic ${workspace}`,
+      actorUserId: 'usr_admin', requestId: `review-${workspace}`, simulateOutcome: outcome,
+    });
+    assert.equal(sent.is_synthetic, true, `${workspace} must use mock delivery`);
+    assert.equal(sent.review_request.review_url, reviewUrl);
+    assert.equal(sent.review_request.status, outcome);
+    assert.equal(sent.delivery?.status, outcome);
+    const stored = await db.prepare(`SELECT body_text,status,recipient_email FROM email_deliveries
+      WHERE workspace_id=? AND job_id=? AND category='REVIEW_REQUEST'`).bind(workspace, jobId)
+      .first<{body_text:string;status:string;recipient_email:string}>();
+    assert.ok(stored?.body_text.includes(reviewUrl), `${workspace} email body uses only its own review URL`);
+    assert.equal(stored?.recipient_email, recipient);
+    for (const [otherWorkspace, otherUrl] of Object.entries(expected)) {
+      if (otherWorkspace !== workspace) assert.equal(stored?.body_text.includes(otherUrl), false, 'no other workspace review URL may leak');
+    }
+
+    const retry = await emailService.dispatchReviewRequest(db, { DB: db, EMAIL_SANDBOX_ONLY: 'true' }, {
+      workspaceId: workspace, jobId, recipientEmail: recipient, recipientName: `Synthetic ${workspace}`,
+      actorUserId: 'usr_admin', requestId: `review-${workspace}-replay`, simulateOutcome: 'SENT',
+    });
+    assert.equal(retry.deduplicated, outcome === 'SENT');
+    if (outcome === 'FAILED') {
+      assert.equal(retry.review_request.status, 'SENT', `${workspace} may be retried after a definite failure`);
+      assert.equal(retry.delivery?.status, 'SENT');
+    }
+    const deliveries = await db.prepare(`SELECT count(*) AS count FROM email_deliveries
+      WHERE workspace_id=? AND job_id=? AND category='REVIEW_REQUEST'`).bind(workspace, jobId).first<{count:number}>();
+    assert.equal(deliveries?.count, outcome === 'FAILED' ? 2 : 1,
+      `${workspace} only creates a second delivery for an explicit retry after a definite failure`);
+  }
+});
 
 function makeAuth(user: AuthContext | null): AuthenticationService {
   return {
@@ -581,9 +705,13 @@ test('P1 #4 & #5 regression: workspace provider settings wire into emailService 
   assert.equal(tlsDisabledStatus.is_synthetic, true);
   assert.match(tlsDisabledStatus.reason, /TLS/i);
 
-  // Enabling smtp_use_tls = 1 activates SMTP_TCP with server-side secret
+  // Enabling TLS alone must not trust the legacy D1 SMTP secret.
   await db.prepare(`UPDATE workspace_provider_configs SET smtp_use_tls = 1 WHERE workspace_id = 'solarcell'`).run();
-  const tlsEnabledStatus = await emailService.getWorkspaceTransportStatus(db, 'solarcell');
+  const d1SecretOnlyStatus = await emailService.getWorkspaceTransportStatus(db, 'solarcell');
+  assert.equal(d1SecretOnlyStatus.mode, 'SANDBOX_SYNTHETIC', 'legacy D1 smtp_secret is ignored');
+  const tlsEnabledStatus = await emailService.getWorkspaceTransportStatus(db, 'solarcell', {
+    DB: db, SMTP_PASS: 'worker-environment-fixture-password', SMTP_USE_TLS: 'true',
+  });
   assert.equal(tlsEnabledStatus.mode, 'SMTP_TCP');
   assert.equal(tlsEnabledStatus.is_synthetic, false);
 
@@ -1098,6 +1226,46 @@ test('SMTP honors Reply-To, multipart HTML body, and bounded socket read timeout
   assert.ok(fullData.includes('<p>HTML body</p>'), 'Expected HTML part in SMTP DATA');
 });
 
+test('SMTP encodes verified PDF attachments as MIME multipart/mixed with bounded base64 lines', async () => {
+  const sentChunks: string[] = [];
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const responses = [
+    '220 smtp.example.invalid ESMTP\r\n', '250 AUTH LOGIN\r\n', '334 VXNlcm5hbWU6\r\n',
+    '334 UGFzc3dvcmQ6\r\n', '235 Authentication successful\r\n', '250 OK\r\n',
+    '250 OK\r\n', '354 End data\r\n', '250 Queued\r\n', '221 Bye\r\n',
+  ];
+  let idx = 0;
+  const pdfBytes = new Uint8Array([...encoder.encode('%PDF-1.7\n'), 0, 255, 128, 42]);
+  const expectedBase64 = btoa(Array.from(pdfBytes, byte => String.fromCharCode(byte)).join(''));
+  const res = await emailService.dispatchViaSmtpTcp(
+    {},
+    {
+      fromName: 'CABMS', fromEmail: 'notifications@chinedigital.com.au', toEmail: 'to@example.invalid',
+      subject: 'Certificate attachment', bodyText: 'Certificate attached', bodyHtml: '<p>Certificate attached</p>',
+      attachments: [{ filename: 'certificate-123.pdf', contentType: 'application/pdf', bytes: pdfBytes }],
+    },
+    { host: 'smtp.example.invalid', port: 465, user: 'smtp-user', pass: 'smtp-pass', useTls: true },
+    () => ({
+      readable: new ReadableStream<Uint8Array>({ pull(ctrl) { if (idx < responses.length) ctrl.enqueue(encoder.encode(responses[idx++])); else ctrl.close(); } }),
+      writable: new WritableStream<Uint8Array>({ write(chunk) { sentChunks.push(decoder.decode(chunk)); } }),
+      close: async () => undefined,
+    })
+  );
+  assert.equal(res.status, 'SENT');
+  const fullData = sentChunks.join('');
+  assert.match(fullData, /Content-Type: multipart\/mixed; boundary="cabms_mix_[a-f0-9]+"/);
+  assert.match(fullData, /Content-Type: multipart\/alternative; boundary="cabms_alt_[a-f0-9]+"/);
+  assert.ok(fullData.includes('Content-Disposition: attachment; filename="certificate-123.pdf"'));
+  assert.ok(fullData.includes('Content-Type: application/pdf; name="certificate-123.pdf"'));
+  assert.ok(fullData.includes(expectedBase64), 'the complete PDF byte payload should be base64-encoded into SMTP DATA');
+  const attachmentPart = fullData.split('Content-Disposition: attachment; filename="certificate-123.pdf"')[1];
+  assert.ok(attachmentPart?.includes(expectedBase64));
+  const encodedAttachment = attachmentPart?.split('\r\n\r\n')[1]?.split('\r\n--')[0] ?? '';
+  assert.ok(encodedAttachment.split('\r\n').every(line => line.length <= 76), 'MIME base64 lines must not exceed 76 characters');
+  assert.ok(fullData.includes('<p>Certificate attached</p>'), 'HTML body remains nested inside the multipart attachment message');
+});
+
 test('SMTP final DATA replies require complete lines and preserve definite rejection', async () => {
   const prefix=['220 Ready\r\n','250 AUTH LOGIN\r\n','334 User\r\n','334 Pass\r\n','235 OK\r\n','250 OK\r\n','250 OK\r\n','354 Go\r\n'];
   for (const [chunks, expected] of [
@@ -1116,7 +1284,7 @@ test('SMTP final DATA replies require complete lines and preserve definite rejec
   }
 });
 
-test('SMTP transport resolves host and credential from one snapshot and preserves password characters', async () => {
+test('SMTP transport resolves host and Worker environment password independently of legacy D1 secret', async () => {
   const db=await setupCommunicationsDb();const now=new Date().toISOString();
   await db.prepare("INSERT OR IGNORE INTO workspaces (id,name,slug,created_at,updated_at) VALUES ('cctv','CCTV','cctv',?,?)").bind(now,now).run();
   await db.exec(readFileSync(resolve('migrations/0019_settings_providers.sql'),'utf8'));
@@ -1131,7 +1299,7 @@ test('SMTP transport resolves host and credential from one snapshot and preserve
     };
     const value=Reflect.get(target,key,receiver);return typeof value==='function'?value.bind(target):value;
   }});
-  const status=await emailService.getWorkspaceTransportStatus(wrapper as typeof db,'solarcell');assert.equal(changed,true);assert.equal(status.mode,'SMTP_TCP','a later credential rotation must not alter the selected snapshot');
+  const status=await emailService.getWorkspaceTransportStatus(wrapper as typeof db,'solarcell',{DB:wrapper as typeof db,SMTP_PASS:'worker-env-password'});assert.equal(changed,true);assert.equal(status.mode,'SMTP_TCP','SMTP remains configured from Worker env after legacy D1 secret changes');
   const replies=['220 Ready\r\n','250 AUTH LOGIN\r\n','334 User\r\n','334 Pass\r\n','235 OK\r\n','250 OK\r\n','250 OK\r\n','354 Go\r\n','250 Accepted\r\n','221 Bye\r\n'];let i=0;const writes:string[]=[],enc=new TextEncoder(),dec=new TextDecoder();
   const sent=await emailService.dispatchViaSmtpTcp({}, {fromName:'Fixture',fromEmail:'from@example.invalid',toEmail:'to@example.invalid',subject:'Synthetic',bodyText:'Fixture'}, {host:'smtp.example.invalid',port:465,user:'fixture',pass:'  spaced  ',useTls:true},()=>({readable:new ReadableStream<Uint8Array>({pull(c){if(i<replies.length)c.enqueue(enc.encode(replies[i++]));else c.close()}}),writable:new WritableStream<Uint8Array>({write(x){writes.push(dec.decode(x))}}),close:async()=>{}}));
   assert.equal(sent.status,'SENT');assert.equal(writes[3],`${btoa('  spaced  ')}\r\n`,'SMTP password whitespace must be preserved');

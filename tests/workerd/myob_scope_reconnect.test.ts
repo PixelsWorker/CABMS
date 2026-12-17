@@ -12,7 +12,7 @@ import { createFirebaseFixture } from '../support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
 
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
-const companyGuid = '11111111-1111-4111-8111-111111111111';
+const companyGuid = 'ed1538a2-94c4-4188-81c6-c21ee5bff73c';
 const rejectedGuid = '33333333-3333-4333-8333-333333333333';
 const callbackUrl = 'https://cabms.test/oauth/myob';
 
@@ -32,7 +32,7 @@ test('changed approved sales scope exposes admin reconnect while rejecting old-s
     d1_databases: [{ binding: 'DB', database_name: name, database_id: randomUUID(), migrations_dir: migrations }],
     vars: {
       ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test', TEST_PUBLIC_JWKS: JSON.stringify(firebase.jwks()),
-      TEST_SECRET: fixtureSecret, MYOB_SANDBOX_WORKSPACE: 'solarcell', MYOB_SANDBOX_COMPANY_GUID: companyGuid,
+      TEST_SECRET: fixtureSecret, MYOB_ACCOUNTING_MODE: 'sandbox', MYOB_SANDBOX_WORKSPACE: 'solarcell', MYOB_SANDBOX_COMPANY_GUID: companyGuid,
       MYOB_FORBIDDEN_PRODUCTION_GUID: rejectedGuid, MYOB_CLIENT_ID: 'fixture-id', MYOB_CLIENT_SECRET: 'fixture-secret',
       MYOB_CALLBACK_URI: callbackUrl, MYOB_TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32), MYOB_SANDBOX_APPROVED_SALES_SCOPE: 'true',
       MYOB_SANDBOX_APPROVED_WRITES: 'true', MYOB_SANDBOX_TEST_CUSTOMER_IDS: 'CUST-REAUTH',

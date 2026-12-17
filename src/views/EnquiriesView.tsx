@@ -111,7 +111,7 @@ async function enquiryApiRequest<T>(
 
 export const EnquiriesView: React.FC = () => {
   const session = useG01Session();
-  const { persona, brands, activeBrandId, setActiveTab } = useCabms();
+  const { persona, setActiveTab } = useCabms();
 
   const [enquirySnapshot, setEnquirySnapshot] = useState<{
     scopeKey: string;
@@ -122,6 +122,8 @@ export const EnquiriesView: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | PersistentEnquiry['status']>('ALL');
 
   // Manual intake form state
   const [customerName, setCustomerName] = useState('');
@@ -148,6 +150,7 @@ export const EnquiriesView: React.FC = () => {
   const creationReqGen = useRef(0);
   const workspaceId = session?.workspaceId ?? '';
   const userId = session?.profile?.user.id;
+  const workspaceName = session?.profile?.memberships.find(m => m.workspace_id === workspaceId)?.name ?? workspaceId;
   const scopeRef = useRef({key: '', revision: 0, mounted: false});
   const scopeKey = JSON.stringify([workspaceId, userId]);
   if (scopeRef.current.key !== scopeKey) {
@@ -470,8 +473,15 @@ export const EnquiriesView: React.FC = () => {
     }
   };
 
-  const pendingEnquiries = enquiries.filter(e => e.status === 'PENDING_REVIEW');
-  const processedEnquiries = enquiries.filter(e => e.status !== 'PENDING_REVIEW');
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredEnquiries = enquiries.filter(enquiry => {
+    const matchesStatus = statusFilter === 'ALL' || enquiry.status === statusFilter;
+    const matchesSearch = !normalizedQuery || [enquiry.id, enquiry.customer_name, enquiry.email, enquiry.phone,
+      enquiry.service_requested, enquiry.site_address ?? ''].some(value => value.toLowerCase().includes(normalizedQuery));
+    return matchesStatus && matchesSearch;
+  });
+  const pendingEnquiries = filteredEnquiries.filter(e => e.status === 'PENDING_REVIEW');
+  const processedEnquiries = filteredEnquiries.filter(e => e.status !== 'PENDING_REVIEW');
   const readyJobTypes = jobTypeOptions.filter(jt => !jt.missing_mandatory_forms?.length);
   const selectedJobType = jobTypeOptions.find(jt => jt.id === selectedJobTypeId);
   const conversionCustomerInvalid = customerMode === 'existing' && !selectedCustomerId.trim();
@@ -492,7 +502,7 @@ export const EnquiriesView: React.FC = () => {
             <div className="flex items-center space-x-2">
               <FontAwesomeIcon icon={faInbox} className="w-5 h-5 text-purple-400" />
               <h1 className="text-xl font-bold text-(--cabms-text-primary)">
-                Website Enquiries ({brands[activeBrandId]?.name ?? workspaceId})
+                Website Enquiries ({workspaceName})
               </h1>
             </div>
             <p className="text-xs text-(--cabms-text-secondary) mt-1">
@@ -523,6 +533,26 @@ export const EnquiriesView: React.FC = () => {
             <span>{statusMessage}</span>
           </div>
         )}
+
+        <div className="grid grid-cols-1 gap-3 rounded-lg cabms-card-subtle p-3 sm:grid-cols-2">
+          <label htmlFor="enquiries-search" className="flex flex-col gap-1 text-xs font-semibold text-(--cabms-text-secondary)">
+            Search enquiries
+            <input id="enquiries-search" type="search" value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
+              placeholder="Name, email, phone, address, service or enquiry ID" className="cabms-input rounded px-3 py-2 text-xs text-(--cabms-text-primary)" />
+          </label>
+          <label htmlFor="enquiries-status-filter" className="flex flex-col gap-1 text-xs font-semibold text-(--cabms-text-secondary)">
+            Status
+            <select id="enquiries-status-filter" value={statusFilter} onChange={e => setStatusFilter(e.target.value as typeof statusFilter)}
+              className="cabms-input rounded px-3 py-2 text-xs text-(--cabms-text-primary)">
+              <option value="ALL">All statuses</option>
+              <option value="PENDING_REVIEW">Pending review</option>
+              <option value="CONVERTED_TO_JOB">Converted to job</option>
+              <option value="DISMISSED">Dismissed</option>
+              <option value="SPAM_BLOCKED">Spam blocked</option>
+            </select>
+          </label>
+          <p className="text-xs text-(--cabms-text-secondary) sm:col-span-2" role="status">Showing {filteredEnquiries.length} of {counts.total} enquiries in this workspace.</p>
+        </div>
 
         <form onSubmit={e => void handleCreate(e)} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t border-slate-800">
           <label className="flex flex-col gap-1 text-xs font-semibold text-(--cabms-text-secondary)">
@@ -615,7 +645,11 @@ export const EnquiriesView: React.FC = () => {
 
         {pendingEnquiries.length === 0 ? (
           <div className="cabms-card p-6 text-center text-xs text-(--cabms-text-secondary)">
-            No pending enquiries in this workspace.
+            {filteredEnquiries.some(e => e.status === 'PENDING_REVIEW')
+              ? 'No pending enquiries match the current search.'
+              : statusFilter === 'ALL' || statusFilter === 'PENDING_REVIEW'
+                ? 'No pending enquiries in this workspace.'
+                : 'No pending enquiries match the selected status.'}
           </div>
         ) : (
           <div className="space-y-3">

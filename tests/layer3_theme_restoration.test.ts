@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+﻿import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -46,8 +46,8 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
 
   it('App.tsx separates auth and demo presentation while keeping simulated tabs labeled', () => {
     const app = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'\]\.includes\(activeTab\);/);
-    assert.match(app, /<DemoBanner operational=\{isLiveOperationalTab\} authenticated=\{operational\} syntheticPreview=\{activeTab === 'synthetic_documents'\}\/>/);
+    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'\]\.includes\(visibleTab\);/);
+    assert.match(app, /<DemoBanner operational=\{isLiveOperationalTab\} authenticated=\{operational\} syntheticPreview=\{visibleTab === 'synthetic_documents'\}\/>/);
     assert.match(app, /\{!session && <DemoBanner \/>\}/);
     assert.match(app, /\{!session && <DemoControlsBar \/>\}/);
   });
@@ -197,9 +197,12 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
       );
       await new Promise(r => setTimeout(r, 0));
     });
-    assert.match(dom.window.document.body.textContent || '', /Select a work order above to view its compliance forms and documents\./);
+    assert.match(dom.window.document.body.textContent || '', /Compliance & Forms/);
+    assert.match(dom.window.document.body.textContent || '', /Review job requirements, save answers, attach verified evidence and sign the current version\./);
+    assert.match(dom.window.document.querySelector<HTMLSelectElement>('#compliance-work-order')?.labels?.[0]?.textContent?.trim() ?? '', /^Current work order/, 'work order picker has a visible associated label');
+    assert.match(dom.window.document.body.textContent || '', /No work order selected\. Choose a work order above to view its compliance forms and documents\./);
 
-    const select = dom.window.document.querySelector('select')!;
+    const select = dom.window.document.querySelector('#compliance-work-order')!;
     const reactPropsKey = Object.keys(select).find(k => k.startsWith('__reactProps$'))!;
     for (const val of ['3725630f-417f-4188-91e4-82357376e70f', '872b26d5-866c-43dd-817e-50b1fa4b4bb1', '']) {
       await act(async () => {
@@ -523,7 +526,7 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
           titleId: 'sample-preview-title',
           children: React.createElement(React.Fragment, null,
             React.createElement('h3', { id: 'sample-preview-title' }, 'Sample preview'),
-            React.createElement('button', { type: 'button', 'aria-label': 'Close sample preview', id: 'close-preview-btn' }, '✕')
+            React.createElement('button', { type: 'button', 'aria-label': 'Close sample preview', id: 'close-preview-btn' }, 'âœ•')
           ),
         }) : null
       )

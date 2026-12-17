@@ -201,8 +201,10 @@ test('authenticated invoice operations on disposable Workerd/D1', {timeout: 90_0
         await page.goto(origin + fixturePath);
         await page.getByRole('button',{name:'Prepare invoice draft'}).click();
         await page.getByText(/Draft.*Synthetic MYOB fixture/).waitFor();
+        await page.getByRole('button',{name:'Review invoice before sending'}).click();
+        await page.getByLabel('I reviewed this invoice and authorize sending this saved revision.').check();
         const dispatch = page.waitForResponse((response: any) => response.url().endsWith('?action=issue'));
-        await page.getByRole('button',{name:'Create MYOB invoice'}).click();
+        await page.getByRole('button',{name:'Confirm and send invoice'}).click();
         assert.equal((await dispatch).status(),200);
         await page.getByText(/Issued.*Synthetic MYOB fixture/).waitFor();
         await page.reload();

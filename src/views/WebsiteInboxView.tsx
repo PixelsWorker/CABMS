@@ -73,7 +73,7 @@ const SimulatedWebsiteInboxView: React.FC = () => {
       {/* Top Header */}
       <div className="cabms-card p-5 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="flex items-center space-x-2">
               <FontAwesomeIcon icon={faInbox} className="w-5 h-5 text-purple-400" />
               <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">
@@ -86,7 +86,7 @@ const SimulatedWebsiteInboxView: React.FC = () => {
           </div>
 
           {/* Trigger Simulation Button */}
-          <div className="flex w-full min-w-0 flex-col gap-2 sm:w-auto sm:flex-row sm:items-center cabms-card-subtle p-1.5">
+          <div className="flex w-full min-w-0 flex-col gap-2 cabms-card-subtle p-1.5 sm:w-auto sm:flex-row sm:items-center">
             <select
               aria-label="Website submission business"
               value={selectedBrandForSim}
@@ -101,7 +101,7 @@ const SimulatedWebsiteInboxView: React.FC = () => {
             </select>
             <button
               onClick={() => simulateWebsiteSubmission(selectedBrandForSim)}
-              className="flex w-full shrink-0 items-center justify-center gap-1.5 whitespace-normal px-3 py-1.5 bg-purple-600 sm:w-auto hover:bg-purple-500 text-white text-xs font-bold rounded transition shadow-sm cursor-pointer"
+              className="flex w-full max-w-full items-center justify-center gap-1.5 whitespace-normal px-3 py-1.5 bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold rounded transition shadow-sm cursor-pointer sm:w-auto"
             >
               <FontAwesomeIcon icon={faPlus} className="w-3.5 h-3.5" />
               <span>Generate Sample Enquiry (Preview)</span>
@@ -191,17 +191,17 @@ const SimulatedWebsiteInboxView: React.FC = () => {
                     </p>
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-(--cabms-text-secondary) text-[11px] pt-1">
-                      <div className="flex items-center space-x-1.5 truncate">
+                      <div className="flex min-w-0 items-center space-x-1.5">
                         <FontAwesomeIcon icon={faEnvelope} className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        <span>{enq.email}</span>
+                        <span className="min-w-0 break-all">{enq.email}</span>
                       </div>
                       <div className="flex items-center space-x-1.5">
                         <FontAwesomeIcon icon={faPhone} className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                         <span>{enq.phone}</span>
                       </div>
-                      <div className="flex items-center space-x-1.5 truncate">
+                      <div className="flex min-w-0 items-center space-x-1.5">
                         <FontAwesomeIcon icon={faLocationDot} className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        <span>{enq.address}</span>
+                        <span className="min-w-0 break-words">{enq.address}</span>
                       </div>
                     </div>
                   </div>
@@ -466,6 +466,7 @@ function PersistentInbox() {
  const session = useG01Session()!;
  const {setActiveTab} = useCabms();
  const [items,setItems] = useState<DemoEnquiry[]>([]);
+ const [loading,setLoading] = useState(true);
  const [name,setName] = useState(''); const [service,setService] = useState('');
  const [error,setError] = useState(''); const [busy,setBusy] = useState(false); const [uncertain,setUncertain] = useState(false); const [uncertainError,setUncertainError] = useState(''); const [conversionUncertain,setConversionUncertain] = useState<string[]>([]);
  const generation = useRef(0);
@@ -473,11 +474,12 @@ function PersistentInbox() {
  const userId = session.profile?.user.id;
  const publishCount = (count: number | null) => { if (workspace && userId) publishEnquiryCount({workspace,userId,count}); };
  useEffect(() => {
-  const request = ++generation.current; setItems([]); setError(''); publishCount(null);
-  if (workspace) void session.token().then(token => demoJourneyRequest<DemoEnquiry[]>(workspace,token,'enquiries')).then(rows => {if(generation.current===request){setItems(rows);publishCount(rows.filter(row => !row.job_id).length);}}).catch(e => {if(generation.current===request){publishCount(null);setError(e instanceof Error ? e.message : 'Could not load enquiries.');}});
+  const request = ++generation.current; setItems([]); setError(''); setLoading(true); publishCount(null);
+  if (workspace) void session.token().then(token => demoJourneyRequest<DemoEnquiry[]>(workspace,token,'enquiries')).then(rows => {if(generation.current===request){setItems(rows);publishCount(rows.filter(row => !row.job_id).length);}}).catch(e => {if(generation.current===request){publishCount(null);setError(e instanceof Error ? e.message : 'Could not load enquiries.');}}).finally(() => {if(generation.current===request)setLoading(false);});
+  else setLoading(false);
   return () => {generation.current++;};
  },[workspace,session.profile?.user.id]);
- const refresh = async (reason: 'saved' | 'save-uncertain' | 'conversion-uncertain' | 'manual' = 'saved') => { if (!workspace) return; const request=++generation.current; publishCount(null); try { const rows = await demoJourneyRequest<DemoEnquiry[]>(workspace,await session.token(),'enquiries'); if (generation.current===request) { setItems(rows); publishCount(rows.filter(row => !row.job_id).length); setConversionUncertain(previous => previous.filter(id => !rows.some(row => row.id === id && row.job_id))); return true; } return false; } catch(e) { if(generation.current===request) {setItems([]);publishCount(null);setError(`${reason === 'saved' ? 'Saved, but' : reason === 'save-uncertain' ? 'The save outcome is unknown, and' : reason === 'conversion-uncertain' ? 'The conversion outcome is unknown, and' : 'Unable to reload:'} the enquiry list could not be reloaded. Refresh to see the latest state.${e instanceof Error ? ` ${e.message}` : ''}`);} return false; } };
+ const refresh = async (reason: 'saved' | 'save-uncertain' | 'conversion-uncertain' | 'manual' = 'saved') => { if (!workspace) return; const request=++generation.current; setLoading(true); publishCount(null); try { const rows = await demoJourneyRequest<DemoEnquiry[]>(workspace,await session.token(),'enquiries'); if (generation.current===request) { setItems(rows); publishCount(rows.filter(row => !row.job_id).length); setConversionUncertain(previous => previous.filter(id => !rows.some(row => row.id === id && row.job_id))); return true; } return false; } catch(e) { if(generation.current===request) {setItems([]);publishCount(null);setError(`${reason === 'saved' ? 'Saved, but' : reason === 'save-uncertain' ? 'The save outcome is unknown, and' : reason === 'conversion-uncertain' ? 'The conversion outcome is unknown, and' : 'Unable to reload:'} the enquiry list could not be reloaded. Refresh to see the latest state.${e instanceof Error ? ` ${e.message}` : ''}`);} return false; } finally {if(generation.current===request)setLoading(false);} };
  const create = async (event: React.FormEvent) => {
   event.preventDefault(); if (!workspace || busy || uncertain) return; setBusy(true); setError(''); publishCount(null);
   let token: string;
@@ -502,6 +504,6 @@ function PersistentInbox() {
    <label className="flex flex-1 flex-col gap-2 text-sm font-semibold">Requested service<input className="cabms-input w-full rounded border px-3 py-2 focus:outline-2 focus:outline-offset-2 focus:outline-amber-400" value={service} maxLength={500} required onChange={e=>setService(e.target.value)} /></label>
    <button className="rounded bg-amber-400 px-4 py-2 font-semibold text-slate-950 hover:bg-amber-300 focus:outline-2 focus:outline-offset-2 focus:outline-amber-400 disabled:cursor-not-allowed disabled:opacity-50" disabled={busy || uncertain} type="submit">Save enquiry</button></form>
   <button type="button" disabled={busy} onClick={() => { setError(''); void refresh('manual'); }} className="rounded border border-amber-400 px-3 py-2 text-amber-300 focus:outline-2 focus:outline-offset-2 focus:outline-amber-400 disabled:opacity-50">Refresh saved enquiries</button>
-  <ul className="space-y-3">{items.map(item=><li className="cabms-card-subtle rounded p-3" key={item.id}>{item.customer_name} — {item.service} — {item.job_id ? `Converted to job ${item.job_id}` : <button className="rounded border border-amber-400 px-3 py-1 text-amber-300 focus:outline-2 focus:outline-offset-2 focus:outline-amber-400 disabled:opacity-50" disabled={busy || conversionUncertain.includes(item.id)} onClick={()=>void convert(item.id)}>Convert to job</button>}</li>)}</ul>
+  {loading ? <p role="status">Loading saved enquiries…</p> : items.length === 0 && !error ? <p role="status">No saved demo enquiries in this workspace yet. Add a synthetic enquiry above or refresh the list.</p> : <ul className="space-y-3">{items.map(item=><li className="cabms-card-subtle rounded p-3" key={item.id}>{item.customer_name} — {item.service} — {item.job_id ? `Converted to job ${item.job_id}` : <button className="rounded border border-amber-400 px-3 py-1 text-amber-300 focus:outline-2 focus:outline-offset-2 focus:outline-amber-400 disabled:opacity-50" disabled={busy || conversionUncertain.includes(item.id)} onClick={()=>void convert(item.id)}>Convert to job</button>}</li>)}</ul>}
   <button className="rounded border border-amber-400 px-3 py-2 text-amber-300 focus:outline-2 focus:outline-offset-2 focus:outline-amber-400" onClick={()=>setActiveTab('jobs')}>Open Compliance Jobs</button></section>;
 }

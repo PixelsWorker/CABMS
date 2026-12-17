@@ -274,7 +274,7 @@ describe('G01 Worker API Endpoints', () => {
 
     // 4. Nonmember rejected (403)
     await db.prepare("INSERT INTO users (id, email, display_name, created_at, updated_at) VALUES ('usr_nonmember', 'nonmember@cabms.example.invalid', 'Non Member', datetime('now'), datetime('now'))").run();
-    await db.prepare("INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at) VALUES ('map_nonmember', 'usr_nonmember', 'firebase', 'firebase_uid_nonmember', datetime('now'))").run();
+    await db.prepare("INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at, firebase_project_id) VALUES ('map_nonmember', 'usr_nonmember', 'firebase', 'firebase_uid_nonmember', datetime('now'),'cabms-test')").run();
     const nonMemberToken = `Bearer ${await fixture.token('firebase_uid_nonmember', 'nonmember@cabms.example.invalid')}`;
     const nonMemberRes = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/legal-details', {
       headers: { Authorization: nonMemberToken },
@@ -363,7 +363,7 @@ describe('G01 Worker API Endpoints', () => {
     jwk.kid = 'test-key-1';
     fixture.installKey('test-key-1', jwk);
 
-    const projectId = 'cabms-real-project';
+    const projectId = 'cabms-test';
     const now = Math.floor(Date.now() / 1000);
     const validPayload = {
       iss: `https://securetoken.google.com/${projectId}`,
@@ -479,6 +479,19 @@ describe('G01 Worker API Endpoints', () => {
     assert.equal(res.status, 401);
   });
 
+  it('Authentication: unmapped UID matching an existing verified email cannot acquire that user or memberships', async () => {
+    const token = await fixture.token('new_uid_matching_staff_email', G01_TEST_AUTH.officeStaff.email);
+    const response = await worker.fetch(new Request('http://localhost/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    }), env);
+
+    assert.equal(response.status, 401);
+    assert.equal(await db.prepare(`SELECT count(*) AS n FROM user_identity_mappings
+      WHERE provider_id='firebase' AND provider_subject_id='new_uid_matching_staff_email'`).first('n'), 0);
+    assert.equal(await db.prepare(`SELECT count(*) AS n FROM workspace_memberships wm
+      JOIN users u ON u.id=wm.user_id WHERE lower(u.email)=lower(?)`).bind(G01_TEST_AUTH.officeStaff.email).first('n'), 1);
+  });
+
   it('PATCH /api/v1/workspaces/:workspaceId/settings: rejects non-object JSON bodies (null, array, primitive) with 422', async () => {
     const nonObjectBodies = [
       { label: 'null', body: 'null' },
@@ -546,108 +559,29 @@ describe('G01 Worker API Endpoints', () => {
     }
   });
 
-  it('Authentication: a separately enrolled test-only operator has Super Admin access without reviving the Chine seed', async (t) => {
+  it('Authentication: legacy one-admin bootstrap is closed after pair-based migration', async (t) => {
     const operatorDb = createLocalD1Database() as LocalD1Database;
     t.after(() => operatorDb.getSqliteHandle().close());
     await runLocalMigrations(operatorDb, { disposableTest: true });
-    const keyPair = await crypto.subtle.generateKey(
-      {
-        name: 'RSASSA-PKCS1-v1_5',
-        modulusLength: 2048,
-        publicExponent: new Uint8Array([1, 0, 1]),
-        hash: 'SHA-256',
-      },
-      true,
-      ['sign', 'verify']
-    );
-    const jwk = (await crypto.subtle.exportKey('jwk', keyPair.publicKey)) as JsonWebKey & { kid?: string };
-    jwk.kid = 'test-chine-sa';
-    fixture.installKey('test-chine-sa', jwk);
-
-    const projectId = 'cabms-panel';
-    const now = Math.floor(Date.now() / 1000);
-    const chinePayload = {
-      iss: `https://securetoken.google.com/${projectId}`,
-      aud: projectId,
-      sub: 'test_g01_operator_uid',
-      user_id: 'test_g01_operator_uid',
-      auth_time: now - 10,
-      iat: now - 10,
-      exp: now + 3600,
-      email: 'test-g01-operator@example.invalid',
-      email_verified: true,
-    };
-
-    const token = await createSignedToken(chinePayload, keyPair.privateKey, 'test-chine-sa');
-    const chineEnv: Env = {
-      DB: operatorDb,
-      ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: projectId,
-    };
-
-    // 1. Unmapped token is denied (prevent uninvited self-enrollment / privilege escalation)
-    const meReq = new Request('http://localhost/api/v1/auth/me', {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const meRes = await worker.fetch(meReq, chineEnv);
-    assert.equal(meRes.status, 401);
-
-    // 2. Controlled disposable fixture enrollment; NEVER run the bootstrap script.
-    // A real operator does not inherit the disabled historical Chine user ID.
-    await operatorDb.batch([
-      operatorDb.prepare("INSERT INTO users (id,email,display_name,created_at,updated_at) VALUES (?, ?, ?, datetime('now'), datetime('now'))")
-        .bind('test_g01_usr_operator', 'test-g01-operator@example.invalid', 'Test Operator'),
-      operatorDb.prepare("INSERT INTO user_identity_mappings (id,user_id,provider_id,provider_subject_id,created_at) VALUES (?, ?, 'firebase', ?, datetime('now'))")
-        .bind('test_g01_map_operator', 'test_g01_usr_operator', 'test_g01_operator_uid'),
-      operatorDb.prepare("INSERT INTO workspace_memberships (id,workspace_id,user_id,role,created_at,updated_at) VALUES (?, ?, ?, 'super_admin', datetime('now'), datetime('now')), (?, ?, ?, 'super_admin', datetime('now'), datetime('now')), (?, ?, ?, 'super_admin', datetime('now'), datetime('now'))")
-        .bind('test_g01_mem_op_sc', 'solarcell', 'test_g01_usr_operator',
-              'test_g01_mem_op_sh', 'smart_home', 'test_g01_usr_operator',
-              'test_g01_mem_op_cctv', 'cctv', 'test_g01_usr_operator'),
-      operatorDb.prepare("INSERT INTO g01_protected_super_admin (singleton, user_id, provider_id, provider_subject_id, assigned_at, assigned_by) VALUES (1, ?, 'firebase', ?, datetime('now'), 'test-fixture')")
-        .bind('test_g01_usr_operator', 'test_g01_operator_uid'),
-      operatorDb.prepare("INSERT INTO privileged_identity_approvals (id,user_id,provider_id,provider_subject_id,workspace_id,role,granted_at,granted_by) VALUES (?, ?, 'firebase', ?, ?, 'super_admin', datetime('now'), 'test-fixture'), (?, ?, 'firebase', ?, ?, 'super_admin', datetime('now'), 'test-fixture'), (?, ?, 'firebase', ?, ?, 'super_admin', datetime('now'), 'test-fixture')")
-        .bind('test_op_approval_sc', 'test_g01_usr_operator', 'test_g01_operator_uid', 'solarcell',
-              'test_op_approval_sh', 'test_g01_usr_operator', 'test_g01_operator_uid', 'smart_home',
-              'test_op_approval_cctv', 'test_g01_usr_operator', 'test_g01_operator_uid', 'cctv'),
-      operatorDb.prepare("INSERT INTO paar_p0_bootstrap_audit_manifests (id, operation_id, nonce, target_id, operator_email, operator_uid, workspace_scope, permitted_action, signing_key_id, signature_algorithm, signature_bytes, canonical_manifest_json, audit_reference, created_at) VALUES ('audit_op_worker', 'op_worker', 'nonce_worker', 'target_worker', 'test-g01-operator@example.invalid', 'test_g01_operator_uid', 'solarcell,smart_home,cctv', 'bootstrap_super_admin', 'key_worker', 'Ed25519', 'sig', '{}', 'audit_ref_worker', datetime('now'))"),
-      operatorDb.prepare("INSERT INTO g01_bootstrap_completion (singleton, original_firebase_uid, completed_at, completed_by, operation_id, request_id, audit_reference) VALUES (1, 'test_g01_operator_uid', datetime('now'), 'test-fixture', 'op_worker', 'req_worker', 'audit_ref_worker')"),
-    ]);
-    assert.equal((await operatorDb.prepare("SELECT disabled FROM users WHERE id = 'usr_chine_super_admin'").first<{ disabled: number }>())?.disabled, 1);
-
-    // 3. Verified disposable operator token succeeds across all 3 workspaces
-    const authedRes = await worker.fetch(meReq, chineEnv);
-    assert.equal(authedRes.status, 200);
-    const meBody = await authedRes.json();
-    assert.equal(meBody.user.email, 'test-g01-operator@example.invalid');
-    assert.equal(meBody.memberships.length, 3);
-    for (const m of meBody.memberships) {
-      assert.equal(m.role, 'super_admin');
-    }
-
-    // 4. Can modify legal issuer details (restricted strictly to super_admin)
-    const patchReq = new Request('http://localhost/api/v1/workspaces/solarcell/legal-details', {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        'If-Match': '"1"',
-      },
-      body: JSON.stringify({ legal_issuer_name: 'Solarcell Technologies (Updated by Test Operator)' }),
-    });
-    const patchRes = await worker.fetch(patchReq, chineEnv);
-    assert.equal(patchRes.status, 200);
-    const patchBody = await patchRes.json();
-    assert.equal(patchBody.version, 2);
-    assert.equal(patchBody.legal_issuer_name, 'Solarcell Technologies (Updated by Test Operator)');
+    await operatorDb.prepare("INSERT INTO users(id,email,display_name,created_at,updated_at) VALUES('legacy_operator','legacy@example.invalid','Legacy',datetime('now'),datetime('now'))").run();
+    await assert.rejects(operatorDb.prepare("INSERT INTO g01_protected_super_admin(singleton,user_id,provider_id,provider_subject_id,assigned_at,assigned_by) VALUES(1,'legacy_operator','firebase','legacy_uid',datetime('now'),'fixture')").run(), /LEGACY_SINGLETON_BOOTSTRAP_DISABLED/);
+    assert.equal((await operatorDb.prepare('SELECT count(*) AS n FROM g01_protected_firebase_admins').first<{n:number}>())?.n,0);
+    assert.equal((await operatorDb.prepare('SELECT count(*) AS n FROM g01_protected_super_admin').first<{n:number}>())?.n,0);
   });
 
-  it('Firebase client: correctly initializes Firebase Auth with GoogleAuthProvider for cabms-panel', async () => {
-    const { app, auth, googleAuthProvider, firebaseConfig, firebaseProjectMetadata } = await import('../src/services/firebase.ts');
+  it('Firebase client: development/demo use cabms-dev and production remains cabms-prod', async () => {
+    const { app, auth, googleAuthProvider, firebaseConfig, firebaseProjectMetadata, firebaseConfigForMode, firebaseProjectMetadataForMode } = await import('../src/services/firebase.ts');
     assert.equal(app.name, '[DEFAULT]');
     assert.equal(auth.app.name, '[DEFAULT]');
     assert.equal(googleAuthProvider.providerId, 'google.com');
-    assert.equal(firebaseConfig.projectId, 'cabms-panel');
-    assert.equal(firebaseProjectMetadata.projectId, 'cabms-panel');
-    assert.equal(firebaseProjectMetadata.supportEmail, 'admin@chinedigital.com.au');
+    assert.equal(firebaseConfigForMode('development').projectId, 'cabms-dev');
+    assert.equal(firebaseConfigForMode('demo').projectId, 'cabms-dev');
+    assert.equal(firebaseConfigForMode('production').projectId, 'cabms-prod');
+    assert.equal(firebaseProjectMetadataForMode('development').projectId, 'cabms-dev');
+    assert.equal(firebaseProjectMetadataForMode('demo').projectId, 'cabms-dev');
+    assert.equal(firebaseProjectMetadataForMode('production').projectId, 'cabms-prod');
+    assert.equal(firebaseConfig.projectId, firebaseProjectMetadata.projectId);
+    assert.equal(firebaseProjectMetadata.supportEmail, 'admin@solarcell.au');
   });
 
   it('Firebase account status: enforces live account revocation, disabled status, ID matching, and fails closed on outage/malformed data', async () => {

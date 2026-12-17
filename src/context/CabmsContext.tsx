@@ -268,7 +268,7 @@ interface CabmsContextType {
   editJobType: (id: string, updates: Partial<JobTypeConfig>) => Promise<{ success: boolean; error?: string }>;
   archiveJobType: (id: string) => void;
   restoreJobType: (id: string) => void;
-  deleteJobTypeDraft: (id: string) => { success: boolean; error?: string };
+  deleteJobTypeDraft: (id: string) => Promise<{ success: boolean; error?: string }>;
   createJobTypePolicyDraft: (id: string) => void;
   submitJobTypePolicyForReview: (id: string) => void;
   approveJobTypePolicy: (id: string) => void;
@@ -3901,7 +3901,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     showDemoNotification(`Job type restored to active catalog.`, 'success');
   };
 
-  const deleteJobTypeDraft = (id: string) => {
+  const deleteJobTypeDraft = async (id: string) => {
     const access = verifyPersonaAccess(persona, 'template_editing');
     if (!access.allowed) {
       showDemoNotification(`DENIED: ${access.reason}`, 'error');
@@ -3919,13 +3919,19 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, error: 'Referenced by existing jobs' };
     }
     if (session?.workspaceId && session?.profile) {
-      void session.token().then(token => {
-        apiDeleteJobType(session.workspaceId!, id, token).then(res => {
-          if (!res.ok) {
-            showDemoNotification(res.problem?.detail || 'Failed to delete job type draft on server', 'error');
-          }
-        }).catch(() => {});
-      }).catch(() => {});
+      try {
+        const token = await session.token();
+        const res = await apiDeleteJobType(session.workspaceId, id, token);
+        if (!res.ok) {
+          const error = res.problem?.detail || 'Failed to delete job type draft on server';
+          showDemoNotification(error, 'error');
+          return { success: false, error };
+        }
+      } catch (err) {
+        const error = `Could not delete job type draft: ${err instanceof Error ? err.message : 'Network error'}`;
+        showDemoNotification(error, 'error');
+        return { success: false, error };
+      }
     }
     setJobTypes(prev => prev.filter(jt => jt.id !== id));
     showDemoNotification(`Draft job type '${target.name}' deleted.`, 'info');

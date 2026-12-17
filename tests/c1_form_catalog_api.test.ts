@@ -1,5 +1,8 @@
 ﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createLocalD1Database, type LocalD1Database } from '../backend/db/d1.ts';
 import { initializePreOperationalDatabase } from './support/preOperationalMigrations.ts';
 import { createWorker } from '../backend/index.ts';
@@ -7,9 +10,22 @@ import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
 
+const worktreeRoot = path.resolve(fileURLToPath(import.meta.url), '..', '..');
+const migration = (name: string) => readFileSync(path.resolve(worktreeRoot, 'migrations', name), 'utf8');
+
+async function installUserManagementSchema(db: LocalD1Database): Promise<void> {
+ for (const name of [
+  '0014_c1_null_safe_guards.sql',
+  '0015_persistent_job_compliance.sql',
+  '0016_compliance_visit_events.sql',
+  '0017_operational_job_details.sql',
+ ]) await db.exec(migration(name));
+ await db.exec(migration('0037_protected_user_management.sql'));
+}
+
 test('custom form draft reloads and requires authorized review and publication', async t => {
  const db = createLocalD1Database() as LocalD1Database; t.after(() => db.getSqliteHandle().close());
- await initializePreOperationalDatabase(db); await installG01TestAuthFixtures(db);
+ await initializePreOperationalDatabase(db); await installUserManagementSchema(db); await installG01TestAuthFixtures(db);
  const fixture = await createFirebaseFixture(); const worker = createWorker(createAuthenticationService(fixture.transport));
  const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
  const staff = await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
@@ -178,7 +194,7 @@ test('custom form draft reloads and requires authorized review and publication',
  assert.ok(jobType.policies.find((p:any)=>p.id===policy.id).form_rules.some((rule:any)=>rule.form_revision_id===ids.revision_id && rule.required===1));
  assert.equal((await req(`form-definitions/${ids.id}`,owner,'PATCH',{action:'archive'})).status,400, 'referenced forms cannot be archived');
  assert.equal((await req(`job-types/jt-solar-install/policies/${policy.id}/review`,staff,'POST')).status,200);
- assert.equal((await req(`job-types/jt-solar-install/policies/${policy.id}/approve`,owner,'POST')).status,400, 'custom policy cannot publish before job enforcement is available');
+  assert.equal((await req(`job-types/jt-solar-install/policies/${policy.id}/approve`,owner,'POST')).status,409, 'custom policy cannot publish before job enforcement is available');
  const newDraft = await req(`form-definitions/${ids.id}/revisions`,staff,'POST');
  assert.equal(newDraft.status,201);
  const next = await newDraft.json() as {revision_id:string};

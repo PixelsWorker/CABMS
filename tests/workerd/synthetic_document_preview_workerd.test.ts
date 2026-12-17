@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import type { D1Database } from '../../backend/db/d1.ts';
@@ -36,11 +36,6 @@ test('registered synthetic preview route works with disposable Workerd D1 and lo
     await installG01TestAuthFixtures(db);
     const adminToken = `Bearer ${await fixture.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email)}`;
     const staffToken = `Bearer ${await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email)}`;
-
-    const proposal = (await import('node:fs')).readFileSync(resolve('proposals/0035_synthetic_document_preview_receipts.proposed.sql'), 'utf8')
-      .replace(/^--.*$/gm, '').trim();
-    const proposalStatements = proposal.split(/;\s*(?=CREATE (?:TABLE|INDEX|TRIGGER))/).map(sql => sql.trim()).filter(Boolean);
-    await db.batch(proposalStatements.map(sql => db.prepare(sql)));
 
     const seed = [
       "INSERT INTO document_type_catalog(id,workspace_id,code,title,status,created_at,updated_at,created_by) VALUES('doc-cotc-workerd','solarcell','COTC','Synthetic CoTC','DRAFT','2026','2026',?)",
@@ -87,7 +82,15 @@ test('registered synthetic preview route works with disposable Workerd D1 and lo
       db.prepare("INSERT INTO compliance_operations VALUES('op-save-preview-workerd','solarcell',?,'SAVE',?,1,?)").bind(G01_TEST_AUTH.ownerAdmin.userId, jobId, 'c'.repeat(64)),
       db.prepare("INSERT INTO compliance_answers VALUES('solarcell',?,'preview-occurrence',1,'{}','op-save-preview-workerd')").bind(jobId),
       db.prepare("INSERT INTO compliance_operations VALUES('op-sign-preview-workerd','solarcell',?,'SIGN',?,1,?)").bind(G01_TEST_AUTH.ownerAdmin.userId, jobId, 'd'.repeat(64)),
-      db.prepare("INSERT INTO compliance_signoffs VALUES('solarcell',?,'preview-occurrence',1,?,?,?)").bind(jobId, JSON.stringify({ answers: {} }), 'e'.repeat(64), 'op-sign-preview-workerd'),
+      (() => {
+        const snapshot = { answer_version: 1, answers: {}, form_revision_id: 'form-revision-preview-workerd', job_id: jobId,
+          occurrence_key: 'preview-occurrence', schema_version: 1, signed_at: '2026-12-17T00:00:00.000Z',
+          signer: G01_TEST_AUTH.ownerAdmin.userId, workspace_id: 'solarcell' };
+        const canonical = JSON.stringify(Object.fromEntries(Object.entries(snapshot).sort(([a], [b]) => a.localeCompare(b))));
+        const digest = createHash('sha256').update(canonical).digest('hex');
+        return db.prepare("INSERT INTO compliance_signoffs VALUES('solarcell',?,'preview-occurrence',1,?,?,?)")
+          .bind(jobId, JSON.stringify(snapshot), digest, 'op-sign-preview-workerd');
+      })(),
       db.prepare("INSERT INTO compliance_operations VALUES('op-complete-preview-workerd','solarcell',?,'COMPLETE',?,1,?)").bind(G01_TEST_AUTH.ownerAdmin.userId, jobId, 'f'.repeat(64)),
       db.prepare("UPDATE compliance_jobs SET status='COMPLETED',version=2,operation_id='op-complete-preview-workerd' WHERE id=?").bind(jobId),
     ];

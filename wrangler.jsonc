@@ -20,8 +20,8 @@
   ],
   "vars": {
     "ENVIRONMENT": "production",
-    "FIREBASE_PROJECT_ID": "cabms-panel",
-    "FIREBASE_API_KEY": "AIzaSyD_y4n7pK9H7XwmFxBcFxAOxCWKfR4Rd9M"
+    "FIREBASE_PROJECT_ID": "cabms-prod",
+    "FIREBASE_API_KEY": "AIzaSyDdF-j2H2YhOOffmC_TMHma6YGh3TBQYjVU"
   },
   "env": {
     "dev": {
@@ -29,6 +29,7 @@
         "ENVIRONMENT": "development",
         "FIREBASE_PROJECT_ID": "cabms-dev",
         "FIREBASE_API_KEY": "AIzaSyBdC9m8rUsD0MEHRMPDy5Z8b3i600Bjo50",
+        "CORS_ALLOWED_ORIGINS": "https://cabms-dev.web.app",
         "SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED": "true",
         "EMAIL_SANDBOX_ONLY": "true",
         "QUOTE_FOLLOWUP_AUTOMATION_ENABLED": "true"

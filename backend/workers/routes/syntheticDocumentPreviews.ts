@@ -1,5 +1,6 @@
 import type { Env } from '../../types.ts';
-import { createSyntheticDocumentLifecycle, retrieveSyntheticDocumentLifecycle, syntheticDocumentPreviewModeEnabled } from '../../modules/documents/syntheticDocumentPreview.ts';
+import { createSyntheticDocumentLifecycle, retrieveSyntheticDocumentLifecycle, syntheticDocumentPreviewModeEnabled,
+  verifiedSignoffSnapshot } from '../../modules/documents/syntheticDocumentPreview.ts';
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
 import { accessDeniedResponse, authenticationRequiredResponse, createProblemResponse, validationErrorResponse } from '../problem.ts';
 
@@ -19,6 +20,7 @@ function safeReceipt(receipt: Awaited<ReturnType<typeof createSyntheticDocumentL
     content_sha256: receipt.content_sha256,
     byte_length: receipt.byte_length,
     status: 'PREVIEW_ONLY' as const,
+    delivery_eligible: false as const,
     preview_state: receipt.state,
     retention_until_ms: receipt.retention_until_ms,
   };
@@ -74,7 +76,7 @@ export async function handleSyntheticDocumentPreviews(
   if (request.method === 'GET' && action === 'options' && !receiptId) {
     const templates = await env.DB.prepare(`SELECT r.id AS template_revision_id, r.version AS template_version,
         t.id AS template_id, t.name AS template_name, d.id AS document_type_id, d.code AS document_type_code,
-        d.title AS document_title
+        d.title AS document_title, o.linked_form_revision_id
       FROM template_revisions r
       JOIN document_templates t ON t.id=r.template_id
       JOIN template_revision_output o ON o.revision_id=r.id AND o.workspace_id=t.workspace_id
@@ -82,19 +84,50 @@ export async function handleSyntheticDocumentPreviews(
       WHERE t.workspace_id=? AND t.status='ACTIVE' AND r.status='PUBLISHED'
         AND o.category='Compliance' AND d.status='PUBLISHED'
       ORDER BY d.title,t.name,r.version LIMIT 100`).bind(workspaceId)
-      .all<{ template_revision_id: string; template_version: string; template_id: string; template_name: string; document_type_id: string; document_type_code: string; document_title: string }>();
+      .all<{ template_revision_id: string; template_version: string; template_id: string; template_name: string;
+        document_type_id: string; document_type_code: string; document_title: string; linked_form_revision_id: string | null }>();
     const signoffs = await env.DB.prepare(`SELECT j.id AS job_id, j.title AS job_title,
-        s.occurrence_key, s.answer_version
+        s.occurrence_key, s.answer_version, s.digest, s.snapshot_json, q.revision_id AS form_revision_id
       FROM compliance_jobs j JOIN compliance_signoffs s ON s.workspace_id=j.workspace_id AND s.job_id=j.id
-      WHERE j.workspace_id=? AND j.status='COMPLETED' AND length(s.digest)=64
+      JOIN compliance_requirements q ON q.workspace_id=s.workspace_id AND q.job_id=s.job_id AND q.occurrence_key=s.occurrence_key
+      WHERE j.workspace_id=? AND j.status='COMPLETED' AND length(s.digest)=64 AND s.digest NOT GLOB '*[^a-f0-9]*'
+        AND json_valid(s.snapshot_json)
+        AND json_extract(s.snapshot_json,'$.schema_version')=1
+        AND json_extract(s.snapshot_json,'$.workspace_id')=s.workspace_id
+        AND json_extract(s.snapshot_json,'$.job_id')=s.job_id
+        AND json_extract(s.snapshot_json,'$.occurrence_key')=s.occurrence_key
+        AND json_extract(s.snapshot_json,'$.answer_version')=s.answer_version
+        AND json_extract(s.snapshot_json,'$.form_revision_id')=q.revision_id
+        AND NOT EXISTS (SELECT 1 FROM compliance_decisions d WHERE d.workspace_id=s.workspace_id AND d.job_id=s.job_id
+          AND d.occurrence_key=s.occurrence_key AND d.kind='WITHDRAW')
+        AND NOT EXISTS (SELECT 1 FROM compliance_signoffs newer WHERE newer.workspace_id=s.workspace_id AND newer.job_id=s.job_id
+          AND newer.occurrence_key=s.occurrence_key AND newer.answer_version>s.answer_version)
       ORDER BY j.updated_at DESC,j.id,s.occurrence_key,s.answer_version DESC LIMIT 100`).bind(workspaceId)
-      .all<{ job_id: string; job_title: string; occurrence_key: string; answer_version: number }>();
+      .all<{ job_id: string; job_title: string; occurrence_key: string; answer_version: number;
+        digest: string; snapshot_json: string; form_revision_id: string }>();
+    const verifiedSignoffs = (await Promise.all(signoffs.results.map(async signoff =>
+      await verifiedSignoffSnapshot(signoff, { workspace_id: workspaceId, job_id: signoff.job_id,
+        occurrence_key: signoff.occurrence_key, answer_version: signoff.answer_version }, signoff.form_revision_id)
+        ? signoff : null))).filter((signoff): signoff is NonNullable<typeof signoff> => signoff !== null);
+    const signoffChoices = verifiedSignoffs.map(({ job_id, job_title, occurrence_key, answer_version, form_revision_id }) => ({
+      job_id, job_title, occurrence_key, answer_version, form_revision_id,
+    }));
+    const templatesWithChoices = templates.results.map(template => ({
+      ...template,
+      compatible_signoff_keys: template.linked_form_revision_id
+        ? signoffChoices.filter(signoff => signoff.form_revision_id === template.linked_form_revision_id)
+          .map(signoff => `${signoff.job_id}\0${signoff.occurrence_key}\0${signoff.answer_version}`)
+        : [],
+    }));
     return reply({
       workspace_id: workspaceId,
       status: 'SYNTHETIC_PREVIEW_MODE',
       notice: 'Preview only. No legal document is issued and no email or external delivery occurs.',
-      template_revisions: templates.results,
-      completed_signoffs: signoffs.results,
+      published_template_count: templates.results.length,
+      verified_signoff_count: signoffChoices.length,
+      compatible_pair_count: templatesWithChoices.reduce((sum, template) => sum + template.compatible_signoff_keys.length, 0),
+      template_revisions: templatesWithChoices,
+      completed_signoffs: signoffChoices,
     }, 200, requestId);
   }
 

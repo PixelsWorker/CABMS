@@ -36,8 +36,8 @@ test('App routes the configured MYOB OAuth callback path to its authenticated ca
   try {
     await act(async () => root.render(React.createElement(SessionContext.Provider, { value: null },
       React.createElement(CabmsProvider, null, React.createElement(AppContent)))));
-    assert.match(dom.window.document.body.textContent ?? '', /MYOB Sandbox connection/);
-    assert.match(dom.window.document.body.textContent ?? '', /Open Workspace Settings in the same signed-in tab/);
+    assert.match(dom.window.document.body.textContent ?? '', /Authorization session expired or already used/);
+    assert.match(dom.window.document.body.textContent ?? '', /Return to Dashboard/);
   } finally {
     await act(async () => root.unmount());
     for (const key of keys) {

@@ -122,7 +122,7 @@ const SimulatedScheduleView: React.FC = () => {
             <div className="flex items-center space-x-2">
               <FontAwesomeIcon icon={faCalendar} className="w-5 h-5 text-indigo-400" />
               <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">
-                Field Service Dispatch & Calendar Scheduling
+                Schedule
               </h1>
             </div>
             <p className="text-xs text-(--cabms-text-secondary) mt-1">
@@ -240,7 +240,7 @@ const SimulatedScheduleView: React.FC = () => {
                 )}
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start space-x-3">
+                  <div className="flex min-w-0 items-start space-x-3">
                     <div className="cabms-card-subtle p-2.5 rounded-lg text-center shrink-0">
                       <FontAwesomeIcon icon={faClock} className="w-4 h-4 text-amber-400 mx-auto" />
                       <span className="font-mono text-xs font-bold text-(--cabms-text-primary) block mt-1">
@@ -249,8 +249,8 @@ const SimulatedScheduleView: React.FC = () => {
                       <span className="text-[10px] text-slate-500">{job.estimatedDurationHours}h duration</span>
                     </div>
 
-                    <div>
-                      <div className="flex items-center space-x-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
                         <span className="font-mono text-xs font-bold text-amber-400">{job.id}</span>
                         <span className="text-(--cabms-text-primary) font-bold text-sm md:text-base">{job.title}</span>
                         <span
@@ -515,7 +515,8 @@ function CalendarDays({days,selectedDay,setSelectedDay}:{days:string[];selectedD
               <button
                 key={dateStr}
                 onClick={() => setSelectedDay(dateStr)}
-                className={`px-3 py-1.5 font-semibold rounded-md transition cursor-pointer ${
+                aria-pressed={selectedDay===dateStr}
+                className={`min-h-control px-3 font-semibold rounded-md transition cursor-pointer ${
                   selectedDay === dateStr
                     ? 'cabms-surface-subtle border cabms-border text-(--cabms-text-primary) shadow-sm'
                     : 'text-(--cabms-text-secondary) hover:text-(--cabms-text-primary)'
@@ -560,6 +561,19 @@ export function buildCalendarDays(anchor: string, count = 4, fallback?: string):
   );
 }
 
+export function monthLength(anchor: string): number {
+  const [year, month] = normalizeCalendarDate(anchor).split('-').map(Number);
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+export function buildMonthGrid(anchor: string, fallback?: string): string[] {
+  const [year, month] = normalizeCalendarDate(anchor, fallback).split('-').map(Number);
+  const first = new Date(Date.UTC(year, month - 1, 1));
+  const mondayOffset = (first.getUTCDay() + 6) % 7;
+  const start = new Date(Date.UTC(year, month - 1, 1 - mondayOffset));
+  return Array.from({length:42},(_,index)=>new Date(Date.UTC(start.getUTCFullYear(),start.getUTCMonth(),start.getUTCDate()+index)).toISOString().slice(0,10));
+}
+
 export function parseVisitDateTimeIso(dateStr: string, timeStr: string): string | null {
   const cleanDate = typeof dateStr === 'string' ? dateStr.trim() : '';
   const cleanTime = typeof timeStr === 'string' ? timeStr.trim() : '';
@@ -588,8 +602,10 @@ function PersistentCalendar({workspace,onJob}:{workspace:string;onJob?:OpenJob})
  const role=session.profile?.memberships.find(m=>m.workspace_id===workspace)?.role;
  const dispatch=!!role&&role!=='technician';
  const [day,setDay]=useState(()=>normalizeCalendarDate(businessDay(new Date()))),[anchor,setAnchor]=useState(day);
+ const [calendarView,setCalendarView]=useState<'day'|'week'|'month'>('month');
  const [dateError,setDateError]=useState('');
- const days=buildCalendarDays(anchor,4,day);
+ const dayCount=calendarView==='day'?1:calendarView==='week'?7:monthLength(anchor);
+ const days=calendarView==='month'?buildMonthGrid(anchor,day):buildCalendarDays(anchor,dayCount,day);
  const [visits,setVisits]=useState<Visit[]>([]),[jobs,setJobs]=useState<PersistentJob[]>([]),[staff,setStaff]=useState<{id:string;display_name:string}[]>([]);
  const [loading,setLoading]=useState(true),[error,setError]=useState(''),[notice,setNotice]=useState(''),[tick,refresh]=useState(0);
  const [edit,setEdit]=useState<VisitWrite|null>(null),[time,setTime]=useState(''),[date,setDate]=useState('');
@@ -605,9 +621,10 @@ function PersistentCalendar({workspace,onJob}:{workspace:string;onJob?:OpenJob})
  const shiftAnchor=(deltaDays:number)=>{
   const base=normalizeCalendarDate(anchor,day);
   const [y,m,d]=base.split('-').map(Number);
-  const next=new Date(Date.UTC(y,m-1,d+deltaDays)).toISOString().slice(0,10);
+  const next=calendarView==='month'?new Date(Date.UTC(y,m-1+deltaDays,1)).toISOString().slice(0,10):new Date(Date.UTC(y,m-1,d+deltaDays)).toISOString().slice(0,10);
   setDateError('');setDay(next);setAnchor(next);
  };
+ const changeCalendarView=(next:'day'|'week'|'month')=>{setCalendarView(next);setAnchor(day);};
  const start=(v?:Visit,cancel=false)=>{
   setNotice('');setDate(v?normalizeCalendarDate(businessDay(new Date(v.starts_at)),day):day);setTime(v?localTime(v.starts_at):'09:00');
   const first=schedulable[0];
@@ -636,22 +653,28 @@ function PersistentCalendar({workspace,onJob}:{workspace:string;onJob?:OpenJob})
   finally{latch.current=false;setBusy(false);}
  };
  const agenda=visits.filter(v=>businessDay(new Date(v.starts_at))===day);
+ const scheduledCount=agenda.filter(v=>v.status==='SCHEDULED').length;
  return <div className="space-y-6"><div className="cabms-card p-5 shadow-sm">
- <div className="flex flex-wrap items-center justify-between gap-4"><h1 className="text-xl font-bold"><FontAwesomeIcon icon={faCalendar}/> Field Service Dispatch &amp; Calendar Scheduling</h1>
+ <div className="flex flex-wrap items-center justify-between gap-4"><h1 className="text-xl font-bold"><FontAwesomeIcon icon={faCalendar}/> Schedule</h1>
  <div className="flex flex-wrap items-center gap-2 text-xs">
-  <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1.5 rounded font-semibold cursor-pointer" onClick={()=>shiftAnchor(-4)}>Prev 4 days</button>
-  <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1.5 rounded font-semibold cursor-pointer" onClick={()=>{const today=normalizeCalendarDate(businessDay(new Date()));setDateError('');setDay(today);setAnchor(today);}}>Today</button>
-  <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1.5 rounded font-semibold cursor-pointer" onClick={()=>shiftAnchor(4)}>Next 4 days</button>
+  <div role="group" aria-label="Calendar view" className="flex items-center gap-1">
+   <button type="button" aria-pressed={calendarView==='day'} data-testid="calendar-view-day" className="cabms-surface-subtle border cabms-border min-h-control min-w-control px-3 rounded font-semibold cursor-pointer" onClick={()=>changeCalendarView('day')}>Day</button>
+   <button type="button" aria-pressed={calendarView==='week'} data-testid="calendar-view-week" className="cabms-surface-subtle border cabms-border min-h-control min-w-control px-3 rounded font-semibold cursor-pointer" onClick={()=>changeCalendarView('week')}>Week</button>
+   <button type="button" aria-pressed={calendarView==='month'} data-testid="calendar-view-month" className="cabms-surface-subtle border cabms-border min-h-control min-w-control px-3 rounded font-semibold cursor-pointer" onClick={()=>changeCalendarView('month')}>Month</button>
+  </div>
+  <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" aria-label={`Previous ${calendarView}`} onClick={()=>shiftAnchor(calendarView==='month'?-1:-dayCount)}>Previous {calendarView}</button>
+  <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" onClick={()=>{const today=normalizeCalendarDate(businessDay(new Date()));setDateError('');setDay(today);setAnchor(today);}}>Today</button>
+  <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" aria-label={`Next ${calendarView}`} onClick={()=>shiftAnchor(calendarView==='month'?1:dayCount)}>Next {calendarView}</button>
   <label>Calendar date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const val=e.target.value;if(!isValidCalendarDate(val)){setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');return;}setDateError('');setDay(val);setAnchor(val);}}/></label>
  </div></div>
  {dateError&&<p role="alert" className="mt-2 text-xs text-red-400">{dateError}</p>}
- <CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);}}}/></div>
+ {calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED');return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-11 rounded border text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}>{Number(d.slice(8,10))}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
  <section className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-bold uppercase tracking-wider"><FontAwesomeIcon icon={faCalendarDays}/> Agenda for {formatBusinessCalendarDate(day,{weekday:'long',day:'numeric',month:'long'})}</h2>
- <span className="text-xs text-(--cabms-text-secondary)">{agenda.length} visit{agenda.length===1?'':'s'} scheduled</span>
+ <span className="text-xs text-(--cabms-text-secondary)">{scheduledCount} visit{scheduledCount===1?'':'s'} scheduled</span>
  {dispatch&&!loading&&!error&&<button className="cabms-card px-3 py-2" disabled={!!edit||!schedulable.length} onClick={()=>start()}>Schedule visit</button>}</div>
  {dispatch&&!loading&&!error&&!schedulable.length&&<p>Assign an active technician to an open work order to schedule a visit.</p>}
  {loading?<p role="status">Loading visits...</p>:error?<p role="alert">{error} <button onClick={()=>refresh(n=>n+1)}>Retry calendar</button></p>:agenda.length===0?<p className="cabms-card p-5">No visits scheduled for this day.</p>:agenda.map(v=><article className="cabms-card p-5" key={v.visit_id}>
- <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{localTime(v.starts_at)} AEST &middot; {v.title}</strong><p>{v.technician} &middot; {v.duration_minutes} min &middot; {v.status==='CANCELLED'?'Visit cancelled':'Scheduled'}{v.job_status!=='OPEN'&&' · Job '+v.job_status.toLowerCase()}</p></div>
+ <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{localTime(v.starts_at)} AEST &middot; {v.title}</strong><p className="font-semibold">Job {v.job_id}</p><p>{v.technician} &middot; {v.duration_minutes} min &middot; {v.status==='CANCELLED'?'Visit cancelled':'Scheduled'}{v.job_status!=='OPEN'&&' · Job '+v.job_status.toLowerCase()}</p></div>
  {onJob&&<button onClick={()=>onJob({id:v.job_id,workspace_id:workspace})}>Open Job</button>}{dispatch&&!edit&&v.status==='SCHEDULED'&&v.job_status==='OPEN'&&<div className="flex gap-3"><button onClick={()=>start(v)}>Reschedule</button><button onClick={()=>start(v,true)}>Cancel visit</button></div>}</div></article>)}</section>
  {notice&&<p role="status">{notice}</p>}
  {recovery&&<button disabled={busy} onClick={async()=>{
@@ -667,7 +690,7 @@ function PersistentCalendar({workspace,onJob}:{workspace:string;onJob?:OpenJob})
   }finally{setBusy(false);}
  }}>Check visit receipt</button>}
  {edit&&<form className="cabms-card p-5" onSubmit={submit}><fieldset className="grid gap-3" disabled={busy||!!recovery}><legend>{edit.status==='CANCELLED'?'Cancel visit':edit.version===1?'Schedule visit':'Reschedule visit'}</legend>
- <label>Work order <select className="cabms-input" aria-label="Work order" disabled={edit.version!==1} value={edit.job_id} onChange={e=>{const job=schedulable.find(j=>j.id===e.target.value);if(job)setEdit({...edit,job_id:job.id,technician_id:job.assignee_id??''});}}>{(edit.version===1?schedulable:jobs.filter(j=>j.id===edit.job_id)).map(j=><option key={j.id} value={j.id}>{j.title}</option>)}</select></label>
+ <label>Work order <select className="cabms-input" aria-label="Work order" disabled={edit.version!==1} value={edit.job_id} onChange={e=>{const job=schedulable.find(j=>j.id===e.target.value);if(job)setEdit({...edit,job_id:job.id,technician_id:job.assignee_id??''});}}>{(edit.version===1?schedulable:jobs.filter(j=>j.id===edit.job_id)).map(j=><option key={j.id} value={j.id}>{j.id} — {j.title}</option>)}</select></label>
  <label>Visit technician <input className="cabms-input" readOnly value={edit.status==='CANCELLED'?(visits.find(v=>v.visit_id===edit.visit_id)?.technician??''):eligible?.display_name??'No eligible technician assigned'}/></label>
  <label>Visit date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" required disabled={edit.status==='CANCELLED'} value={date} onChange={e=>setDate(e.target.value)}/></label>
  <label>Visit time (Queensland) <input className="cabms-input" type="time" required disabled={edit.status==='CANCELLED'} value={time} onChange={e=>setTime(e.target.value)}/></label>

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createLocalD1Database, isDisposableInMemoryD1, type D1Database } from '../backend/db/d1.ts';
-import { runLocalMigrations } from '../backend/db/migrate.ts';
+import { loadVerifiedMigrations, planLocalMigrations, runLocalMigrations } from '../backend/db/migrate.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
 
 const proposalFiles = [
@@ -23,12 +23,30 @@ async function baseSchema() {
   return db;
 }
 
+async function proposalBaseline0032() {
+  const db = createLocalD1Database();
+  assert.equal(isDisposableInMemoryD1(db), true);
+  // The proposal tests exercise 0033–0036 themselves, so assemble a verified
+  // registered prefix through 0032 rather than running the current full chain.
+  const verified = loadVerifiedMigrations();
+  const prefix = verified.filter(migration => migration.name < '0033_google_gmail_transport.sql');
+  const {before, pair, after} = planLocalMigrations(prefix);
+  for (const migration of before) await db.exec(migration.bytes.toString('utf8'));
+  await db.exec(`BEGIN TRANSACTION;\n${pair[0].bytes.toString('utf8')}\n${pair[1].bytes.toString('utf8')}\nCOMMIT;`);
+  for (const migration of after) await db.exec(migration.bytes.toString('utf8'));
+  return db;
+}
+
 async function applyProposal(db: D1Database) {
   // Apply the owner-approved proposal sequence in numeric order; wrap each
   // migration atomically as Wrangler does, including the 0036 table rebuild.
   for (const [index, sql] of proposals.entries()) {
     await db.exec(index === proposals.length - 1 ? `BEGIN TRANSACTION;\n${sql}\nCOMMIT;` : sql);
   }
+}
+
+async function applyProductionProposal(db: D1Database) {
+  await db.exec(`BEGIN TRANSACTION;\n${proposals[proposals.length - 1]}\nCOMMIT;`);
 }
 
 const PROD_COMPANY = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -42,9 +60,19 @@ const TEST_NOW = '2026-12-14T00:00:00.000Z';
 
 async function productionGrantFixture() {
   const db = await baseSchema();
-  await applyProposal(db);
+  await applyProductionProposal(db);
   await installG01TestAuthFixtures(db);
-  const owner = G01_TEST_AUTH.superAdmin.userId;
+  // 0037 retires singleton-era Super Admin authority; use a verified,
+  // workspace-scoped Owner Admin for the production proposal fixture.
+  const owner = G01_TEST_AUTH.ownerAdmin.userId;
+  // Production workspace grants are approved independently for each workspace.
+  // Seed the synthetic Owner Admin's scoped membership/approval rows explicitly.
+  for (const workspaceId of ['smart_home','cctv']) {
+    await db.prepare(`INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at,membership_status)
+      VALUES(?,?,?,'owner_admin',?,?, 'ACTIVE')`).bind(`prod-owner-${workspaceId}`,workspaceId,owner,TEST_NOW,TEST_NOW).run();
+    await db.prepare(`INSERT INTO privileged_identity_approvals(id,user_id,provider_id,provider_subject_id,workspace_id,role,granted_at,granted_by)
+      VALUES(?,?,'firebase',?,?,'owner_admin',?,?)`).bind(`prod-approval-${workspaceId}`,owner,G01_TEST_AUTH.ownerAdmin.uid,workspaceId,TEST_NOW,'fixture').run();
+  }
   await db.prepare(`UPDATE legal_issuers SET legal_issuer_name=?,abn=?,version=version+1,updated_at=?
     WHERE workspace_id='solarcell'`).bind('Shared MYOB Company Pty Ltd','12345678901',TEST_NOW).run();
   await db.prepare(`INSERT INTO accounting_production_company(singleton_id,company_guid,expected_company_name,
@@ -109,7 +137,7 @@ async function claimProductionInvoice(db: D1Database, input: {invoiceId: string;
 }
 
 test('proposal sequence 0033-0036 applies on a fresh disposable 0032 schema', async () => {
-  const db = await baseSchema();
+  const db = await proposalBaseline0032();
   try {
     await applyProposal(db);
     const mode = await db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='accounting_invoices'")
@@ -124,7 +152,7 @@ test('proposal sequence 0033-0036 applies on a fresh disposable 0032 schema', as
 });
 
 test('proposal sequence 0033-0036 preserves invoice and append-only history on upgrade', async () => {
-  const db = await baseSchema();
+  const db = await proposalBaseline0032();
   try {
     const policy = await db.prepare(`SELECT p.id,p.job_type_id,t.workspace_id FROM job_type_compliance_policies p
       JOIN job_types t ON t.id=p.job_type_id WHERE p.status='PUBLISHED' LIMIT 1`)
@@ -251,7 +279,7 @@ test('production claim revalidates revoked owner approval and disabled workspace
     try {
       await insertProductionGrant(db,{id:'grant-revoked',workspaceId,jobId,invoiceId,owner});
       await db.prepare(`UPDATE privileged_identity_approvals SET revoked_at=?,revoked_by=?
-        WHERE workspace_id=? AND user_id=? AND role='super_admin' AND revoked_at IS NULL`)
+        WHERE workspace_id=? AND user_id=? AND role='owner_admin' AND revoked_at IS NULL`)
         .bind(TEST_NOW,'test-revoker',workspaceId,owner).run();
       await assert.rejects(claimProductionInvoice(db,{invoiceId,grantId:'grant-revoked',owner,version:1}));
       assert.equal(await db.prepare("SELECT consumed_at FROM accounting_production_write_grants WHERE id='grant-revoked'")

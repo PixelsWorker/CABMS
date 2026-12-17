@@ -30,6 +30,7 @@ import {
 } from '@fortawesome/free-solid-svg-icons';
 import { Job } from '../types/cabms.ts';
 import { PersistentCommunications } from './PersistentCommunications.tsx';
+import { CustomerDocumentDeliveryPanel } from '../components/documents/CustomerDocumentDeliveryPanel.tsx';
 
 interface DeliveryHistoryItem {
   id: string;
@@ -56,27 +57,58 @@ interface TransportStatusSummary {
 }
 
 interface SenderIdentitySummary {
+  workspace_id: string;
   sender_name: string;
   sender_email: string;
+  review_url: string | null;
   is_synthetic_sender: boolean;
 }
 
-function SignedInTestEmail({session, workspace, onDelivery}: {
-  session: NonNullable<ReturnType<typeof useG01Session>>; workspace: string; onDelivery: (delivery: DeliveryHistoryItem) => void;
+function safeWorkspaceReviewUrl(value: string | null | undefined): string | null {
+  if (!value || value.length > 2048 || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname && !url.username && !url.password && !url.hash ? url.toString() : null;
+  } catch { return null; }
+}
+
+function SignedInTestEmail({session, workspace, transportStatus, onDelivery}: {
+  session: NonNullable<ReturnType<typeof useG01Session>>; workspace: string;
+  transportStatus: TransportStatusSummary | null; onDelivery: (delivery: DeliveryHistoryItem) => void;
 }) {
   const [recipient, setRecipient] = useState('');
   const [subject, setSubject] = useState('');
-  const [feedback, setFeedback] = useState('');
+  const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const live = React.useRef(false);
   const inFlight = React.useRef(false);
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
-  return <section className="cabms-card p-5 space-y-3">
-    <h2 className="font-semibold">Send Test Email</h2>
-    <form className="flex flex-wrap gap-3 items-end" onSubmit={async event => {
+  const providerLabel = transportStatus
+    ? transportStatus.provider_name === 'GOOGLE_GMAIL_API'
+      ? 'Google Gmail API'
+      : transportStatus.mode === 'SANDBOX_SYNTHETIC'
+        ? 'Sandbox Email'
+        : transportStatus.mode
+    : null;
+  return <section className="cabms-card min-w-0 p-5 space-y-3" aria-label="Email management">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="font-semibold">Email management</h2>
+      {providerLabel && <span className="cabms-card-subtle rounded px-2 py-0.5 text-xs">{providerLabel}</span>}
+    </div>
+    <p role="note" className={`rounded border p-3 text-sm ${transportStatus?.is_synthetic
+      ? 'border-amber-800 bg-amber-950/40 text-amber-100' : 'border-slate-700 bg-slate-900/40 text-(--cabms-text-secondary)'}`}>
+      {transportStatus ? <>
+        Current provider: <strong>{providerLabel}</strong>.
+        {' '}{transportStatus.is_synthetic
+          ? 'Sandbox mode — no real emails sent.'
+          : 'This provider may deliver a real email to the recipient. Use only a mailbox you control.'}
+      </> : 'Provider status is loading or unavailable. Check the delivery history status before sending.'}
+    </p>
+    <h3 className="text-sm font-medium">Send Test Email</h3>
+    <form className="grid min-w-0 grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]" onSubmit={async event => {
       event.preventDefault();
       if (inFlight.current || !recipient.trim()) return;
-      inFlight.current = true; setBusy(true); setFeedback('');
+      inFlight.current = true; setBusy(true); setFeedback(null);
       try {
         const token = await session.token();
         if (!live.current) return;
@@ -86,17 +118,17 @@ function SignedInTestEmail({session, workspace, onDelivery}: {
         });
         const data = await res.json().catch(() => ({})) as {delivery?:DeliveryHistoryItem; detail?:string; transport_mode?:string; provider_name?:string; is_synthetic?:boolean};
         if (!live.current) return;
-        if (!res.ok || !data.delivery) { setFeedback(data.detail || 'Test email dispatch failed.'); return; }
+        if (!res.ok || !data.delivery) { setFeedback({ ok: false, message: data.detail || 'Test email dispatch failed.' }); return; }
         onDelivery(data.delivery);
-        setFeedback(`Test email ${data.delivery.status} via ${data.provider_name ?? data.transport_mode ?? 'configured transport'}${data.is_synthetic ? ' (Sandbox/Synthetic)' : ''}.`);
-      } catch { if (live.current) setFeedback('Network error while dispatching test email.'); }
+        setFeedback({ ok: data.delivery.status === 'SENT', message: `${data.is_synthetic ? 'Synthetic sandbox' : 'Provider'} recorded test email ${data.delivery.status} via ${data.provider_name ?? data.transport_mode ?? 'configured transport'}.` });
+      } catch { if (live.current) setFeedback({ ok: false, message: 'Network error while dispatching test email.' }); }
       finally { inFlight.current = false; if (live.current) setBusy(false); }
     }}>
-      <label>Recipient Email <input aria-label="Test email recipient" className="cabms-input" type="email" required value={recipient} onChange={e=>setRecipient(e.target.value)} /></label>
-      <label>Subject (Optional) <input className="cabms-input" value={subject} onChange={e=>setSubject(e.target.value)} /></label>
-      <button className="cabms-card-subtle px-3 py-2 rounded" disabled={busy}>{busy ? 'Sending...' : 'Send Test Email'}</button>
+      <label className="min-w-0">Recipient Email <input aria-label="Test email recipient" className="cabms-input mt-1 block w-full min-w-0" type="email" required value={recipient} onChange={e=>setRecipient(e.target.value)} /></label>
+      <label className="min-w-0">Subject (Optional) <input className="cabms-input mt-1 block w-full min-w-0" value={subject} onChange={e=>setSubject(e.target.value)} /></label>
+      <button className="cabms-card-subtle w-full rounded px-3 py-2 sm:w-auto" disabled={busy || !transportStatus}>{busy ? 'Sending…' : 'Send Test Email'}</button>
     </form>
-    {feedback && <p role="status">{feedback}</p>}
+    {feedback && <p role={feedback.ok ? 'status' : 'alert'} className="wrap-break-word">{feedback.message}</p>}
   </section>;
 }
 
@@ -131,14 +163,16 @@ export const CommunicationsView: React.FC = () => {
   const [selectedCertType, setSelectedCertType] = useState<'JSA' | 'ELECTRICAL' | 'SMOKE_ALARM' | 'TCA1' | 'TCA2'>('JSA');
 
   // Persistent Worker email delivery state (when authenticated)
-  const [transportStatus, setTransportStatus] = useState<TransportStatusSummary>({
-    mode: 'SANDBOX_SYNTHETIC',
-    is_synthetic: true,
-    reason: 'Local preview / sandbox transport active.',
-  });
+  const localPreviewTransport: TransportStatusSummary = {
+    mode: 'SANDBOX_SYNTHETIC', is_synthetic: true, reason: 'Local preview / sandbox transport active.',
+  };
+  const [transportStatus, setTransportStatus] = useState<TransportStatusSummary | null>(null);
+  const effectiveTransportStatus = transportStatus ?? localPreviewTransport;
   const [senderIdentity, setSenderIdentity] = useState<SenderIdentitySummary>({
+    workspace_id: '',
     sender_name: activeBrand.name,
     sender_email: activeBrand.contactEmail || `noreply@${activeBrandId}.cabms-demo.invalid`,
+    review_url: null,
     is_synthetic_sender: !activeBrand.contactEmail,
   });
   const [deliveries, setDeliveries] = useState<DeliveryHistoryItem[]>([]);
@@ -147,6 +181,7 @@ export const CommunicationsView: React.FC = () => {
   const currentDeliveryScope = session?.profile ? `${workspaceForDelivery}:${session.profile.user.id}` : '';
   const [deliveryError, setDeliveryError] = useState<string | null>(null);
   const [deliveryLoading, setDeliveryLoading] = useState(false);
+  const [deliveryRefreshKey, setDeliveryRefreshKey] = useState(0);
   const [testRecipient, setTestRecipient] = useState('');
   const [testSubject, setTestSubject] = useState('');
   const [testOutcome, setTestOutcome] = useState<'SENT' | 'FAILED' | 'UNCERTAIN'>('SENT');
@@ -160,14 +195,19 @@ export const CommunicationsView: React.FC = () => {
       setDeliveryError(null);
       if (!session?.profile) {
         setDeliveryLoading(false);
+        setTransportStatus(localPreviewTransport);
         setSenderIdentity({
+          workspace_id: activeBrandId,
           sender_name: activeBrand.name,
           sender_email: activeBrand.contactEmail || `noreply@${activeBrandId}.cabms-demo.invalid`,
+          review_url: null,
           is_synthetic_sender: !activeBrand.contactEmail,
         });
         return;
       }
       setDeliveryLoading(true);
+      setTransportStatus(null);
+      setSenderIdentity({ workspace_id: '', sender_name: '', sender_email: '', review_url: null, is_synthetic_sender: true });
       try {
         const token = await session.token();
         const [statusRes, delivRes] = await Promise.all([
@@ -179,15 +219,15 @@ export const CommunicationsView: React.FC = () => {
           }),
         ]);
         if (!active) return;
-        if (statusRes.ok) {
-          const sJson = (await statusRes.json()) as {
-            transport_status?: TransportStatusSummary;
-            sender_identity?: SenderIdentitySummary;
-          };
-          if (!active) return;
-          if (sJson.transport_status) setTransportStatus(sJson.transport_status);
-          if (sJson.sender_identity) setSenderIdentity(sJson.sender_identity);
-        }
+        if (!statusRes.ok) throw new Error('Email provider status request failed');
+        const sJson = (await statusRes.json()) as {
+          transport_status?: TransportStatusSummary;
+          sender_identity?: SenderIdentitySummary;
+        };
+        if (!active) return;
+        if (!sJson.transport_status || !sJson.sender_identity) throw new Error('Invalid email provider status response');
+        setTransportStatus(sJson.transport_status);
+        setSenderIdentity(sJson.sender_identity);
         if (!delivRes.ok) throw new Error('Delivery history request failed');
         const data = (await delivRes.json()) as { deliveries?: DeliveryHistoryItem[] };
         if (!Array.isArray(data.deliveries)) throw new Error('Invalid delivery history response');
@@ -200,7 +240,7 @@ export const CommunicationsView: React.FC = () => {
     };
     void load();
     return () => { active = false; };
-  }, [session, workspaceForDelivery, currentDeliveryScope, activeBrandId, activeBrand.name, activeBrand.contactEmail]);
+  }, [session, workspaceForDelivery, currentDeliveryScope, activeBrandId, activeBrand.name, activeBrand.contactEmail, deliveryRefreshKey]);
 
   // Scoped jobs for active business
   const brandJobs = jobs.filter(j => j.brandId === activeBrandId);
@@ -241,8 +281,20 @@ export const CommunicationsView: React.FC = () => {
       <PersistentCommunications session={session} workspace={authenticatedWorkspace}
         history={deliveryScope === currentDeliveryScope ? deliveries : []}
         historyError={deliveryScope === currentDeliveryScope ? deliveryError : null}
-        historyLoading={deliveryScope !== currentDeliveryScope || deliveryLoading} />
-      <SignedInTestEmail session={session} workspace={authenticatedWorkspace} onDelivery={delivery => setDeliveries(previous => [delivery, ...previous])} />
+        historyLoading={deliveryScope !== currentDeliveryScope || deliveryLoading}
+        onRefreshHistory={() => setDeliveryRefreshKey(value => value + 1)} />
+      <CustomerDocumentDeliveryPanel session={session} workspace={authenticatedWorkspace} />
+      {senderIdentity.workspace_id === authenticatedWorkspace && !deliveryLoading && <section className="cabms-card min-w-0 p-4 space-y-2" aria-label="Workspace review link">
+        <h2 className="font-semibold">{senderIdentity.sender_name || 'Workspace'} Google review link</h2>
+        {safeWorkspaceReviewUrl(senderIdentity.review_url)
+          ? <a className="wrap-break-word underline" href={safeWorkspaceReviewUrl(senderIdentity.review_url)!} target="_blank" rel="noreferrer">
+            {safeWorkspaceReviewUrl(senderIdentity.review_url)}
+          </a>
+          : <p role="status" className="text-sm text-(--cabms-text-secondary)">No validated HTTPS review link is configured for this workspace.</p>}
+        <p className="text-sm text-(--cabms-text-secondary)">This link is scoped to the signed-in workspace. Review policies only stage eligible operations; automatic customer delivery remains disabled.</p>
+      </section>}
+      <SignedInTestEmail session={session} workspace={authenticatedWorkspace} transportStatus={transportStatus}
+        onDelivery={delivery => setDeliveries(previous => [delivery, ...previous])} />
     </React.Fragment>;
   }
 
@@ -898,16 +950,16 @@ export const CommunicationsView: React.FC = () => {
                 <h2 className="text-base font-bold text-(--cabms-text-primary) mt-0.5">
                   {senderIdentity.sender_name} &lt;{senderIdentity.sender_email}&gt;
                 </h2>
-                <p className="text-(--cabms-text-secondary) mt-0.5">{transportStatus.reason}</p>
+                <p className="text-(--cabms-text-secondary) mt-0.5">{effectiveTransportStatus.reason}</p>
               </div>
               <span
                 className={`px-3 py-1 rounded-lg font-bold text-[11px] border shrink-0 ${
-                  transportStatus.is_synthetic
+                  effectiveTransportStatus.is_synthetic
                     ? 'bg-amber-950/60 border-amber-700 text-amber-300'
                     : 'bg-emerald-950/60 border-emerald-700 text-emerald-300'
                 }`}
               >
-                {transportStatus.is_synthetic ? 'SANDBOX / SYNTHETIC' : `LIVE (${transportStatus.provider_name === 'GOOGLE_GMAIL_API' ? 'GOOGLE GMAIL API' : transportStatus.mode})`}
+                {effectiveTransportStatus.is_synthetic ? 'SANDBOX / SYNTHETIC' : `LIVE (${effectiveTransportStatus.provider_name === 'GOOGLE_GMAIL_API' ? 'GOOGLE GMAIL API' : effectiveTransportStatus.mode})`}
               </span>
             </div>
           </div>
@@ -960,7 +1012,7 @@ export const CommunicationsView: React.FC = () => {
                       body: JSON.stringify({
                         recipient_email: recipient,
                         subject: testSubject.trim() || undefined,
-                        simulate_outcome: transportStatus.is_synthetic ? testOutcome : undefined,
+                        simulate_outcome: effectiveTransportStatus.is_synthetic ? testOutcome : undefined,
                       }),
                     }
                   );
@@ -1016,7 +1068,7 @@ export const CommunicationsView: React.FC = () => {
                   className="w-full cabms-card-subtle rounded px-3 py-2 text-(--cabms-text-primary) border cabms-border"
                 />
               </div>
-              {transportStatus.is_synthetic && (
+              {effectiveTransportStatus.is_synthetic && (
                 <div>
                   <label htmlFor="test-email-outcome" className="block font-semibold text-(--cabms-text-secondary) mb-1">
                     Sandbox Outcome

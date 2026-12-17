@@ -41,6 +41,6 @@ test('unauthenticated preview keeps the sample-data label', () => {
 
 test('persisted workspace tabs and private document preview receive distinct banner states', () => {
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /'customers','quotes','communications','website_inbox'\]\s*\.includes\(activeTab\)/);
-  assert.match(app, /syntheticPreview=\{activeTab === 'synthetic_documents'\}/);
+  assert.match(app, /'customers','quotes','communications','website_inbox'\]\s*\.includes\(visibleTab\)/);
+  assert.match(app, /syntheticPreview=\{visibleTab === 'synthetic_documents'\}/);
 });

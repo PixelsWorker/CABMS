@@ -451,6 +451,51 @@ test('public enquiry intake: routing, validation, spam/auth guard, idempotency, 
   assert.doesNotMatch(storedError || '',/qtok_secret/);
 });
 
+test('public website intake dispatches through the configured relay once and persists its receipt', async t => {
+  const db = await setupEnquiriesDb();
+  t.after(() => db.getSqliteHandle().close());
+  await db.prepare("UPDATE workspace_provider_configs SET smtp_transport_mode='http_relay' WHERE workspace_id='solarcell'").run();
+  let calls = 0;
+  let sentPayload: Record<string, unknown> | undefined;
+  const worker = createWorker();
+  const env: EmailEnv = {
+    DB: db,
+    ENVIRONMENT: 'test',
+    EMAIL_RELAY_URL: 'https://relay.example.invalid/send',
+    EMAIL_RELAY_API_KEY: 'fixture-relay-secret',
+    EMAIL_FETCH_OVERRIDE: async (_input, init) => {
+      calls++;
+      sentPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return Response.json({ id: 'relay-message-fixture' });
+    },
+  };
+  const submit = () => worker.fetch(new Request('http://localhost/api/v1/public/enquiries', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'relay-dispatch-once' },
+    body: JSON.stringify({ workspace_id: 'solarcell', customer_name: 'Relay Fixture',
+      email: 'relay-fixture@example.invalid', phone: '0400123000', service_requested: 'Synthetic relay verification' }),
+  }), env);
+
+  const created = await submit();
+  assert.equal(created.status, 201);
+  const createdBody = await created.json() as { enquiry: { id: string; acknowledgement_status: string } };
+  assert.equal(createdBody.enquiry.acknowledgement_status, 'SENT');
+  assert.equal(calls, 1);
+  assert.deepEqual(sentPayload?.to, ['Relay Fixture <relay-fixture@example.invalid>']);
+  assert.match(String(sentPayload?.subject), new RegExp(createdBody.enquiry.id));
+  const delivery = await db.prepare(`SELECT status, provider_message_id FROM email_deliveries
+    WHERE workspace_id='solarcell' AND id=?`).bind(
+      await db.prepare('SELECT acknowledgement_message_id FROM website_enquiries WHERE id=?')
+        .bind(createdBody.enquiry.id).first('acknowledgement_message_id')
+    ).first<{ status: string; provider_message_id: string }>();
+  assert.equal(delivery?.status, 'SENT');
+  assert.equal(delivery?.provider_message_id, 'relay-message-fixture');
+
+  const replay = await submit();
+  assert.equal(replay.status, 200);
+  assert.equal(calls, 1, 'an idempotent replay must not dispatch another acknowledgement');
+});
+
 test('intake remembers alternate keys across dismissal and scopes raw keys by channel', async t => {
   const db = await setupEnquiriesDb();
   t.after(() => db.getSqliteHandle().close());
@@ -811,6 +856,28 @@ test('public intake credentials bind each website to its workspace and fail clos
   assert.notEqual((await handlePublicEnquiryIntake(request({...payload,email:'other@example.invalid'},'same'),{DB:db,ENVIRONMENT:'production',ENQUIRY_INTAKE_TOKEN_SOLARCELL:'same',ENQUIRY_INTAKE_TOKEN_CCTV:'same'},'ambiguous')).status,201);
 });
 
+test('authenticated enquiries logs denied access with the stable privacy-safe event name', async t => {
+  const db = await setupEnquiriesDb();
+  t.after(() => { mock.restoreAll(); db.getSqliteHandle().close(); });
+  const fixture = await createFirebaseFixture();
+  const authService = createAuthenticationService(fixture.transport);
+  const techToken = await fixture.token(G01_TEST_AUTH.technician.uid, G01_TEST_AUTH.technician.email);
+  const env: EnquiriesEnv = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
+  const output: string[] = [];
+  mock.method(console, 'warn', (value: string) => output.push(value));
+
+  const response = await handleEnquiries(new Request('http://localhost/api/v1/workspaces/solarcell/enquiries', {
+    headers: { Authorization: `Bearer ${techToken}` },
+  }), env, 'solarcell', undefined, undefined, 'req_00000000-0000-4000-8000-000000000001', authService);
+
+  assert.equal(response.status, 403);
+  assert.equal(output.length, 1);
+  const entry = JSON.parse(output[0]);
+  assert.equal(entry.event, 'ACCESS_DENIED');
+  assert.equal(entry.request_id, 'req_00000000-0000-4000-8000-000000000001');
+  assert.equal(entry.workspace_id, 'solarcell');
+});
+
 test('EnquiriesView UI: enforces technician RBAC and supports create & convert', async t => {
   const db = await setupEnquiriesDb();
   t.after(() => db.getSqliteHandle().close());
@@ -923,7 +990,7 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   });
 
   await waitForReact(() => assert.match(container.textContent!, /No pending enquiries/));
-  const inputs = container.querySelectorAll('input');
+  const inputs = container.querySelector('form')!.querySelectorAll('input');
   const setVal = (node: HTMLInputElement, value: string) => {
     const propKey = Object.keys(node).find(k => k.startsWith('__reactProps$'))!;
     (node as any)[propKey].onChange({ target: { value } });

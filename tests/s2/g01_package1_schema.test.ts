@@ -4,10 +4,22 @@ import assert from 'node:assert/strict';
 import { createLocalD1Database, LocalD1Database } from '../../backend/db/d1.ts';
 import { loadVerifiedMigrations, planLocalMigrations, runLocalMigrations } from '../../backend/db/migrate.ts';
 
+// These tests exercise the immutable 0006/0007 singleton-era constraints.
+// Migration 0037 retires that authority and blocks all new writes to it. Keep
+// this fixture on the pre-0037 schema; later proposal migrations depend on it.
+async function runHistoricalMigrations(db: LocalD1Database) {
+  const { before, pair, after } = planLocalMigrations(loadVerifiedMigrations());
+  for (const migration of before) await db.exec(migration.bytes.toString('utf8'));
+  await db.exec(`BEGIN TRANSACTION;\n${pair[0].bytes.toString('utf8')}\n${pair[1].bytes.toString('utf8')}\nCOMMIT;`);
+  for (const migration of after) {
+    if (migration.name < '0037_protected_user_management.sql') await db.exec(migration.bytes.toString('utf8'));
+  }
+}
+
 async function setup() {
   const db = createLocalD1Database() as LocalD1Database;
   try {
-    await runLocalMigrations(db, { disposableTest: true });
+    await runHistoricalMigrations(db);
     await db.exec("INSERT INTO users(id,email,display_name,created_at,updated_at) VALUES ('schema_owner','schema-owner@example.invalid','Schema test','2026','2026')");
     return db;
   } catch (error) { db.getSqliteHandle().close(); throw error; }

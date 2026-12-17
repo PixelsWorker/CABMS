@@ -17,7 +17,7 @@ test('super admin recovery authorizes only the effective approved UID', async ()
     const worker = createWorker(createAuthenticationService(fixture.transport));
     const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
     const call = async (uid: string, path: string) => worker.fetch(new Request(`http://localhost${path}`, { headers: { Authorization: `Bearer ${await fixture.token(uid, actor.email)}` } }), env);
-    const memberships = async (uid: string) => (await (await call(uid, '/api/v1/auth/me')).json() as { memberships: Array<{workspace_id:string}> }).memberships;
+    const memberships = async (uid: string) => ((await (await call(uid, '/api/v1/auth/me')).json() as { memberships?: Array<{workspace_id:string}> }).memberships ?? []);
 
     // Install identities, mappings, memberships, and approvals WITHOUT bootstrap completion
     const specs = g01TestAuthStatementSpecs();
@@ -27,9 +27,9 @@ test('super admin recovery authorizes only the effective approved UID', async ()
 
     // Explicit negative check: BEFORE bootstrap completion, Super Admin authority is strictly denied
     assert.equal((await memberships(actor.uid)).length, 0, 'Super Admin must have 0 memberships before bootstrap completion');
-    assert.equal((await call(actor.uid, '/api/v1/workspaces/solarcell/settings')).status, 403, 'Super Admin protected route must return 403 before bootstrap completion');
+    assert.equal((await call(actor.uid, '/api/v1/workspaces/solarcell/settings')).status, 401, 'uncompleted pair has no project-bound runtime identity');
 
-    // Positive control: approved owner_admin accesses solarcell settings with HTTP 200 even before bootstrap completion
+    // Even approved ordinary memberships wait for the runtime project binding.
     const ownerActor = G01_TEST_AUTH.ownerAdmin;
     const ownerToken = await fixture.token(ownerActor.uid, ownerActor.email);
     const ownerRes = await worker.fetch(
@@ -38,7 +38,7 @@ test('super admin recovery authorizes only the effective approved UID', async ()
       }),
       env
     );
-    assert.equal(ownerRes.status, 200, 'Approved owner_admin must have HTTP 200 access before bootstrap completion');
+    assert.equal(ownerRes.status, 401, 'no identity may authenticate before the pair pins the Firebase project');
 
     // Complete bootstrap by inserting audit manifest and bootstrap completion
     for (const spec of specs.slice(5)) {
@@ -47,15 +47,14 @@ test('super admin recovery authorizes only the effective approved UID', async ()
 
     assert.ok((await memberships(actor.uid)).some(m => m.workspace_id === 'solarcell'), 'original UID works with bootstrap completion');
     assert.equal((await call(actor.uid, '/api/v1/workspaces/solarcell/settings')).status, 200, 'Super Admin protected route returns 200 after bootstrap completion');
-    await db.prepare("INSERT INTO g01_super_admin_recovery_events(seq,previous_seq,operation_id,request_id,prior_uid,replacement_uid,operator_identity,reason,occurred_at,bootstrap_operation_id,audit_reference) VALUES(1,0,'test_recovery','test_recovery_req',?,?,'test','synthetic recovery',datetime('now'),'op_test_g01_fixture','test_recovery_audit')").bind(actor.uid, replacement).run();
-    await db.prepare("INSERT INTO user_identity_mappings(id,user_id,provider_id,provider_subject_id,created_at) VALUES ('test_recovery_mapping',?,'firebase',?,datetime('now'))").bind(actor.userId, replacement).run();
-    assert.equal((await memberships(actor.uid)).length, 0, 'old UID loses access even while its approval is active');
-    assert.equal((await memberships(replacement)).length, 0, 'replacement requires an explicit approval');
-    assert.equal((await call(actor.uid, '/api/v1/workspaces/solarcell/settings')).status, 403);
-    await db.prepare("INSERT INTO privileged_identity_approvals(id,user_id,provider_id,provider_subject_id,workspace_id,role,granted_at,granted_by) VALUES ('test_recovery_approval',?,'firebase',?,'solarcell','super_admin',datetime('now'),'test')").bind(actor.userId, replacement).run();
-    assert.deepEqual((await memberships(replacement)).map(m => m.workspace_id), ['solarcell']);
-    assert.equal((await call(replacement, '/api/v1/workspaces/solarcell/settings')).status, 200);
-    assert.equal((await call(replacement, '/api/v1/workspaces/cctv/settings')).status, 403);
+    await assert.rejects(
+      () => db.prepare("INSERT INTO g01_super_admin_recovery_events(seq,previous_seq,operation_id,request_id,prior_uid,replacement_uid,operator_identity,reason,occurred_at,bootstrap_operation_id,audit_reference) VALUES(1,0,'test_recovery','test_recovery_req',?,?,'test','synthetic recovery',datetime('now'),'op_test_g01_fixture','test_recovery_audit')").bind(actor.uid, replacement).run(),
+      /bootstrap reference missing/
+    );
+    assert.equal((await memberships(actor.uid)).length, 3, 'retired singleton recovery cannot revoke pair authority');
+    assert.equal((await memberships(replacement)).length, 0, 'replacement requires the dual-approved pair operation');
+    assert.equal((await call(actor.uid, '/api/v1/workspaces/solarcell/settings')).status, 200);
+    assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM g01_super_admin_recovery_events').first<{n:number}>())?.n, 0);
   } finally { db.getSqliteHandle().close(); }
 });
 
@@ -88,21 +87,24 @@ test('revoked owner UID approval removes listings, reads and writes without expo
   } finally { db.getSqliteHandle().close(); }
 });
 
-test('promotion of a mapped ordinary user does not confer privilege without UID approval', async () => {
+test('ordinary membership role cannot be changed outside the audited membership flow', async () => {
   const db = createLocalD1Database() as LocalD1Database;
   try {
     await runLocalMigrations(db, { disposableTest: true });
     await installG01TestAuthFixtures(db);
     const actor = G01_TEST_AUTH.officeStaff;
-    await db.prepare("UPDATE workspace_memberships SET role = 'owner_admin' WHERE user_id = ? AND workspace_id = 'solarcell'").bind(actor.userId).run();
+    await assert.rejects(
+      () => db.prepare("UPDATE workspace_memberships SET role = 'owner_admin' WHERE user_id = ? AND workspace_id = 'solarcell'").bind(actor.userId).run(),
+      /WORKSPACE_MEMBERSHIP_CHANGE_REQUIRES_AUDIT_EVENT/
+    );
     const fixture = await createFirebaseFixture();
     const token = await fixture.token(actor.uid, actor.email);
     const worker = createWorker(createAuthenticationService(fixture.transport));
     const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
     const headers = { Authorization: `Bearer ${token}` };
-    const me = await (await worker.fetch(new Request('http://localhost/api/v1/auth/me', { headers }), env)).json() as {memberships: unknown[]};
-    assert.equal(me.memberships.length, 0);
-    assert.equal((await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', { headers }), env)).status, 403);
+    const me = await (await worker.fetch(new Request('http://localhost/api/v1/auth/me', { headers }), env)).json() as {memberships: Array<{role:string}>};
+    assert.deepEqual(me.memberships.map(m => m.role), ['office_staff']);
+    assert.equal((await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', { headers }), env)).status, 200);
   } finally { db.getSqliteHandle().close(); }
 });
 
@@ -113,7 +115,7 @@ test('a second mapped UID does not inherit an existing owner approval', async ()
     await installG01TestAuthFixtures(db);
     const actor = G01_TEST_AUTH.ownerAdmin;
     const otherUid = 'test_unapproved_owner_uid';
-    await db.prepare("INSERT INTO user_identity_mappings (id,user_id,provider_id,provider_subject_id,created_at) VALUES ('test_second_owner_mapping', ?, 'firebase', ?, datetime('now'))").bind(actor.userId, otherUid).run();
+    await db.prepare("INSERT INTO user_identity_mappings (id,user_id,provider_id,provider_subject_id,created_at,firebase_project_id) VALUES ('test_second_owner_mapping', ?, 'firebase', ?, datetime('now'),'cabms-test')").bind(actor.userId, otherUid).run();
     const fixture = await createFirebaseFixture();
     const token = await fixture.token(otherUid, actor.email);
     const worker = createWorker(createAuthenticationService(fixture.transport));

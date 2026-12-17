@@ -293,13 +293,23 @@ class CABMS_Form_Mapping {
     /** Exact source keys observed on the live standalone CCTV contact form. */
     public static function map_cctv_standalone_fields($raw_fields) {
         if (!is_array($raw_fields)) return array();
+        $property_type = isset($raw_fields['property_type']) && is_scalar($raw_fields['property_type'])
+            ? trim((string) $raw_fields['property_type'])
+            : '';
+        $message = isset($raw_fields['message']) && is_scalar($raw_fields['message'])
+            ? trim((string) $raw_fields['message'])
+            : '';
+        $notes = $property_type !== '' ? 'Property type: ' . $property_type : '';
+        if ($message !== '') {
+            $notes .= ($notes !== '' ? "\n\n" : '') . $message;
+        }
         $mapped = array(
             'customer_name' => isset($raw_fields['name']) && is_scalar($raw_fields['name']) ? trim((string) $raw_fields['name']) : '',
             'email' => isset($raw_fields['email']) && is_scalar($raw_fields['email']) ? trim((string) $raw_fields['email']) : '',
             'phone' => isset($raw_fields['phone']) && is_scalar($raw_fields['phone']) ? trim((string) $raw_fields['phone']) : '',
             'suburb' => isset($raw_fields['suburb']) && is_scalar($raw_fields['suburb']) ? trim((string) $raw_fields['suburb']) : '',
-            'service_requested' => isset($raw_fields['property_type']) && is_scalar($raw_fields['property_type']) ? trim((string) $raw_fields['property_type']) : '',
-            'notes' => isset($raw_fields['message']) && is_scalar($raw_fields['message']) ? trim((string) $raw_fields['message']) : '',
+            'service_requested' => 'General CCTV Enquiry',
+            'notes' => $notes,
         );
         $mapped['email'] = strtolower(trim($mapped['email']));
         $mapped['phone'] = trim($mapped['phone']);

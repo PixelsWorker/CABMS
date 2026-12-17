@@ -6,6 +6,7 @@ import {photoDigest} from '../../modules/compliance/photoEvidence.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
 import {currentMembership} from './complianceJobs.ts';
 import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
+import { lookupSigningSession } from './complianceSigningSessions.ts';
 
 const intent='I confirm the saved answers and linked evidence for this form occurrence.';
 const revision='cabms-form-attestation-v1';
@@ -115,7 +116,13 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     if(!await env.DB.prepare('SELECT 1 WHERE '+grant).bind(workspace,form,auth.userId).first())return fail('ACTION_DENIED');
     const token=request.headers.get('Authorization')!.slice(7);
     const identity=await authService.decodeAndValidateToken(token,env);
-    if(!identity || Date.now()/1000-identity.authTime>300)return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
+    const rawSession=request.headers.get('X-CABMS-Signing-Session');
+    const signingSession=rawSession?await lookupSigningSession(env,rawSession,workspace,job,auth.userId,clock()):null;
+    // When migration 0040 is absent, lookup returns null and the established five-minute
+    // gate remains in force. An explicitly supplied invalid session never falls back.
+    if(rawSession&&(!signingSession||!identity||signingSession.firebase_auth_time!==identity.authTime))
+      return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
+    if(!identity||(!signingSession&&clock()/1000-identity.authTime>300))return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
     if(row.version===null)return blocked([{code:'ANSWERS_REQUIRED',occurrence_key:slot}]);
     if(row.version!==body.answer_version)return fail('VERSION_CONFLICT');
     if(row.digest)return blocked([{code:'ALREADY_SIGNED',occurrence_key:slot}]);
@@ -196,6 +203,11 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
       job_version:state.version,answer_version:row.version,answers:effectiveAnswers,evidence,evidence_by_field:links,signer:auth.userId,provider_subject:auth.providerSubjectId,
       auth_time:identity.authTime,intent_version:revision,intent,signed_at:signedAt};
     writes.push(env.DB.prepare('INSERT INTO compliance_signoffs VALUES(?,?,?,?,?,?,?)').bind(...scope,slot,row.version,canonical(snapshot),await hash(snapshot),op));
+    if(signingSession){
+      writes.push(env.DB.prepare(`INSERT INTO compliance_signing_session_uses
+        (operation_id,session_id_hash,workspace_id,job_id,actor_id,occurrence_key,answer_version,used_at_ms)
+        VALUES(?,?,?,?,?,?,?,?)`).bind(op,signingSession.session_id_hash,workspace,job,auth.userId,slot,row.version,clock()));
+    }
   }else{
     blockers.push(...gate.results);
     if(state.invoice===null)blockers.push({code:'POLICY_UNAVAILABLE'});

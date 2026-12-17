@@ -1,8 +1,9 @@
 import type { D1Database } from '../../../db/d1.ts';
 import { approvedMembership } from '../../../workers/privilegedApproval.ts';
 import {
-  assertSandboxSettings, createMyobAuthorizationUrl, MyobError, MyobTokenVault, parseMyobCallback,
-  requestTokens, sha256, toHex, type MyobSandboxSettings,
+  assertSandboxSettings, classifyExceptionHint, createMyobAuthorizationUrl, MyobError, MyobTokenVault,
+  parseMyobCallback, requestTokens, safeExceptionName, sha256, toHex,
+  type MyobExceptionHint, type MyobFailureKind, type MyobSandboxSettings, type MyobScopeDiagnostic,
 } from './security.ts';
 import { SandboxMyobTransport } from './transport.ts';
 
@@ -23,6 +24,49 @@ type ConnectionRow = {
   refresh_deadline: number | null;
   revision: number;
 };
+
+export type MyobCallbackTrace = (stage: string, outcome: 'STARTED' | 'SUCCEEDED' | 'FAILED', detail?: {
+  errorCode?: string;
+  upstreamStatus?: number;
+  responseStatus?: number;
+  failureKind?: MyobFailureKind;
+  exceptionName?: string;
+  exceptionHint?: MyobExceptionHint;
+  scopeDiagnostic?: MyobScopeDiagnostic;
+}) => void;
+
+function traced<T>(trace: MyobCallbackTrace | undefined, stage: string, operation: () => Promise<T> | T,
+  successDetail?: (result: T) => { upstreamStatus?: number; scopeDiagnostic?: MyobScopeDiagnostic } | undefined): Promise<T> | T {
+  if (!trace) return operation();
+  try { trace(stage, 'STARTED'); } catch { /* diagnostics must not affect OAuth */ }
+  return (async () => {
+    try {
+      const result = await operation();
+      try { trace(stage, 'SUCCEEDED', typeof result === 'number' ? { upstreamStatus: result } : successDetail?.(result)); }
+      catch { /* diagnostics must not affect OAuth */ }
+      return result;
+    } catch (error) {
+      const detail = error instanceof MyobError
+        ? {
+            errorCode: error.code,
+            ...(Number.isInteger(error.upstreamStatus) && error.upstreamStatus! >= 100 && error.upstreamStatus! <= 599
+              ? { upstreamStatus: error.upstreamStatus } : {}),
+            ...(error.failureKind ? { failureKind: error.failureKind } : {}),
+            ...(error.exceptionName ? { exceptionName: error.exceptionName } : {}),
+            ...(error.exceptionHint ? { exceptionHint: error.exceptionHint } : {}),
+            ...(error.scopeDiagnostic ? { scopeDiagnostic: error.scopeDiagnostic } : {}),
+          }
+        : {
+            errorCode: 'INTERNAL_ERROR',
+            failureKind: 'local_exception' as const,
+            exceptionName: safeExceptionName(error),
+            exceptionHint: classifyExceptionHint(error),
+          };
+      try { trace(stage, 'FAILED', detail); } catch { /* diagnostics must not affect OAuth */ }
+      throw error;
+    }
+  })();
+}
 
 export async function configDigest(settings: MyobSandboxSettings) {
   return sha256(JSON.stringify([
@@ -69,12 +113,19 @@ export class MyobConnection {
     return authorizationUrl;
   }
 
-  async complete(actor: MyobActor, callback: URL) {
+  async complete(actor: MyobActor, callback: URL, trace?: MyobCallbackTrace) {
     const { workspaceId } = this.settings;
-    const { state, code, companyGuid } = parseMyobCallback(this.settings, callback);
-    const [stateDigest, digest] = await Promise.all([sha256(state), configDigest(this.settings)]);
+    const parsed = trace
+      ? await traced(trace, 'callback_identity_validation', () => parseMyobCallback(this.settings, callback))
+      : parseMyobCallback(this.settings, callback);
+    const { state, code, companyGuid } = parsed;
+    const [stateDigest, digest] = await Promise.all([
+      traced(trace, 'state_digest', () => sha256(state)),
+      traced(trace, 'config_digest', () => configDigest(this.settings)),
+    ]);
     const now = this.now();
-    const claim = await this.db.prepare(`UPDATE myob_oauth_sessions SET consumed_at=?
+    await traced(trace, 'session_consume', async () => {
+      const result = await this.db.prepare(`UPDATE myob_oauth_sessions SET consumed_at=?
       WHERE workspace_id=? AND actor_user_id=? AND provider_subject_id=? AND state_digest=? AND config_digest=?
       AND consumed_at IS NULL AND expires_at>? AND ${adminMember}
       AND EXISTS (SELECT 1 FROM myob_company_owners WHERE company_guid=? AND owner_workspace_id=?)
@@ -82,12 +133,28 @@ export class MyobConnection {
         WHERE company_guid=? AND status='REFRESHING' AND refresh_deadline>?)`)
       .bind(now, workspaceId, actor.userId, actor.providerSubjectId, stateDigest, digest, now,
         workspaceId, actor.userId, actor.providerSubjectId, companyGuid, workspaceId, companyGuid, now).run();
-    if (claim.meta.changes !== 1) throw new MyobError('AUTHORIZATION_REQUIRED');
-    const tokens = await requestTokens(this.settings, { code }, this.fetcher, now);
+      if (result.meta.changes !== 1) throw new MyobError('AUTHORIZATION_REQUIRED');
+    });
+    let tokenExchangeStatus: number | undefined;
+    let scopeDiagnostic: MyobScopeDiagnostic | undefined;
+    const tokens = await traced(trace, 'token_exchange', () =>
+      requestTokens(
+        this.settings,
+        { code },
+        this.fetcher,
+        now,
+        status => { tokenExchangeStatus = status; },
+        diag => { scopeDiagnostic = diag; },
+      ),
+    () => (tokenExchangeStatus === undefined && !scopeDiagnostic) ? undefined : {
+      ...(tokenExchangeStatus !== undefined ? { upstreamStatus: tokenExchangeStatus } : {}),
+      ...(scopeDiagnostic ? { scopeDiagnostic } : {}),
+    });
     const verifier = new SandboxMyobTransport(this.settings, async () => tokens.accessToken, this.fetcher);
-    await verifier.verifyCustomerAccess(workspaceId);
-    const ciphertext = await this.vault.seal(workspaceId, companyGuid, tokens);
-    const [persisted] = await this.db.batch([this.db.prepare(`INSERT INTO myob_sandbox_connections
+    await traced(trace, 'sandbox_access_validation', () => verifier.verifyCustomerAccess(workspaceId));
+    const ciphertext = await traced(trace, 'token_encryption', () => this.vault.seal(workspaceId, companyGuid, tokens));
+    await traced(trace, 'connection_persist', async () => {
+      const [persisted] = await this.db.batch([this.db.prepare(`INSERT INTO myob_sandbox_connections
       (workspace_id,company_guid,token_ciphertext,expires_at,sales_scope,status,connected_at)
       SELECT ?,?,?,?,?,'CONNECTED',? WHERE ${adminMember} AND EXISTS (
         SELECT 1 FROM myob_oauth_sessions s WHERE s.workspace_id=? AND s.state_digest=? AND s.consumed_at=?)
@@ -101,7 +168,8 @@ export class MyobConnection {
       WHERE workspace_id=? AND state_digest=? AND consumed_at=?
         AND EXISTS (SELECT 1 FROM myob_sandbox_connections WHERE company_guid=? AND workspace_id=? AND token_ciphertext=?)`)
       .bind(this.now(), workspaceId, stateDigest, now, companyGuid, workspaceId, ciphertext)]);
-    if (persisted.meta.changes !== 1) throw new MyobError('AUTHORIZATION_REQUIRED');
+      if (persisted.meta.changes !== 1) throw new MyobError('AUTHORIZATION_REQUIRED');
+    });
   }
 
   private async connection() {

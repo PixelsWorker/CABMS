@@ -31,11 +31,13 @@ import { handleFormDefinitions } from './workers/routes/formDefinitions.ts';
 import {handleVisits} from './workers/routes/visits.ts';
 import { assignStaffRole } from './workers/routes/staffRoles.ts';
 import { handleSignComplete } from './workers/routes/signComplete.ts';
+import { handleComplianceSigningSessions } from './workers/routes/complianceSigningSessions.ts';
 import { handleFormOperation } from './workers/routes/formOperation.ts';
 import { handleEvidence } from './workers/routes/evidence.ts';
 import { handleComplianceJobs, handleJobBillingCustomer } from './workers/routes/complianceJobs.ts';
 import { handleDocumentTypes } from './workers/routes/documentTypes.ts';
 import { handleSyntheticDocumentPreviews } from './workers/routes/syntheticDocumentPreviews.ts';
+import { handleCustomerDocumentDelivery } from './workers/routes/customerDocumentDelivery.ts';
 import { handleSettingsProviders } from './workers/routes/settingsProviders.ts';
 import { dispatchCalendarOutbox } from './modules/calendar/sync.ts';
 import { handleCommunications } from './workers/routes/communications.ts';
@@ -48,6 +50,7 @@ import { handleEnquiries, handlePublicEnquiryIntake } from './workers/routes/enq
 import { sendEmail, type EmailEnv } from './services/emailService.ts';
 import { cleanStagedEvidence } from './modules/compliance/stagedEvidenceCleanup.ts';
 import { routeAccounting } from './modules/accounting/routeAccounting.ts';
+import { handleWorkspaceUserManagement, requestWorkspaceAccess } from './workers/routes/userManagement.ts';
 
 export function createWorker(
   authentication: AuthenticationService = productionAuthenticationService,
@@ -64,28 +67,46 @@ export function createWorker(
     // Generate or retain correlation request ID
     // Correlation is server-owned; caller strings cannot inject values into logs/audit.
     const requestId = `req_${crypto.randomUUID()}`;
+    authentication.setRequestDiagnostics?.(request, requestId);
     const logger = new StructuredLogger(requestId);
+    const addCors = (response: Response, scope: Env = env) =>
+      applyCors(response, scope, request.headers.get('Origin'));
 
     // Handle CORS preflight in development / test
     if (method === 'OPTIONS') {
       if (env.ENVIRONMENT === 'production') {
         return new Response(null, { status: 405 });
       }
-      return new Response(null, {
+      const preflight = applyCors(new Response(null, {
         status: 204,
         headers: {
-          'Access-Control-Allow-Origin': env.ENVIRONMENT === 'development' ? 'http://localhost:3000' : '*',
           'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, If-Match, X-Request-Id',
-          'Access-Control-Expose-Headers': 'ETag, X-Request-Id',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-Match, Idempotency-Key, X-Answer-Version, X-Request-Id, X-CABMS-Signing-Session',
+          'Access-Control-Expose-Headers': 'ETag, X-Request-Id, X-Preview-Status',
         },
-      });
+      }), env, request.headers.get('Origin'));
+      if (env.ENVIRONMENT === 'development' && !preflight.headers.has('Access-Control-Allow-Origin')) {
+        return new Response(null, { status: 403, headers: preflight.headers });
+      }
+      return preflight;
     }
 
     try {
+      if (pathname === '/api/v1/access-requests' && method === 'POST') {
+        return addCors(await requestWorkspaceAccess(request, env, authentication, requestId), env);
+      }
+      const userManagementMatch = /^\/api\/v1\/workspaces\/([\w-]+)\/user-management(?:\/(pending|audit|requests\/([\w-]+)|members\/([\w-]+)))?$/.exec(pathname);
+      if (userManagementMatch) {
+        const [, workspaceId, section, requestIdOrMember, memberId] = userManagementMatch;
+        const action = !section ? 'list' : section === 'pending' ? 'pending' : section === 'audit' ? 'audit' : section.startsWith('requests/') ? 'review' : 'membership-event';
+        return addCors(await handleWorkspaceUserManagement(
+          request, env, authentication, workspaceId, action, requestId,
+          section === 'requests/' + requestIdOrMember ? requestIdOrMember : memberId,
+        ), env);
+      }
       // 1. GET /api/v1/auth/me (returns current user & memberships)
       if (pathname === '/api/v1/auth/me' && method === 'GET') {
-        const auth = await authentication.authenticateRequest(env.DB, request, env);
+        const auth = await authentication.authenticateRequest(env.DB, request, env, { requestId, route: 'auth/me' });
         if (!auth) {
           return addCors(authenticationRequiredResponse('Valid staff authentication token is required', requestId), env);
         }
@@ -188,6 +209,9 @@ export function createWorker(
       const billingCustomer = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/billing-customer$/.exec(pathname);
       if (billingCustomer) return addCors(await handleJobBillingCustomer(request, env, billingCustomer[1], billingCustomer[2], requestId, authentication), env);
 
+      const signingSession = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/signing-sessions(?:\/(revoke))?$/.exec(pathname);
+      if (signingSession) return addCors(await handleComplianceSigningSessions(request, env, signingSession[1], signingSession[2], requestId, authentication, communicationClock), env);
+
       const formOperation = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/forms\/([^/]+)\/(answer-receipt|withdrawal-request|withdrawal-decision|finding|finding-resolution)$/.exec(pathname);
       if (formOperation) return addCors(await handleFormOperation(request,env,authentication,requestId,formOperation),env);
       const signComplete = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/(?:(?:forms\/([^/]+)\/sign)|complete)$/.exec(pathname);
@@ -254,6 +278,12 @@ export function createWorker(
         return addCors(await handleSettingsProviders(request, env, providerSettingsMatch[1], providerSettingsMatch[2], requestId, authentication), env);
       }
 
+      // Customer document delivery is currently a development-only, mock-transport workflow.
+      const customerDocumentDeliveryMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customer-document-delivery$/.exec(pathname);
+      if (customerDocumentDeliveryMatch) {
+        return addCors(await handleCustomerDocumentDelivery(request, env, customerDocumentDeliveryMatch[1], requestId, authentication), env);
+      }
+
       // Communications & Shared Email Service
       const commsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/communications(.*)$/.exec(pathname);
       if (commsMatch) {
@@ -274,7 +304,7 @@ export function createWorker(
         const pubAction = publicQuoteMatch[2] === 'accept' || publicQuoteMatch[2] === 'refuse' ? publicQuoteMatch[2] : undefined;
         return addCors(await handlePublicQuotationToken(request, env, publicQuoteMatch[1], pubAction, requestId), env);
       }
-      const quotesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/quotations(?:\/([^/]+)(?:\/(send|resend|recover-link|dispatch-recovery|reconcile-dispatch|accept|refuse|revoke|revise|follow-ups\/(?:dispatch|reconcile)))?)?$/.exec(pathname);
+      const quotesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/quotations(?:\/([^/]+)(?:\/(send|resend|recover-link|dispatch-recovery|reconcile-dispatch|accept|refuse|revoke|revise|create-job|follow-ups\/(?:dispatch|reconcile)))?)?$/.exec(pathname);
       if (quotesMatch) {
         return addCors(await handleQuotations(request, env, quotesMatch[1], quotesMatch[2], quotesMatch[3], requestId, authentication, {
           fencedDispatcher: true,
@@ -356,11 +386,18 @@ export function createWorker(
 
 export default createWorker();
 
-function addCors(resp: Response, env?: Env): Response {
+function applyCors(resp: Response, env: Env | undefined, origin: string | null): Response {
   const headers = new Headers(resp.headers);
   if (env?.ENVIRONMENT === 'development') {
-    headers.set('Access-Control-Allow-Origin', 'http://localhost:3000');
-    headers.set('Access-Control-Expose-Headers', 'ETag, X-Request-Id');
+    headers.append('Vary', 'Origin');
+    const configuredOrigins = new Set((env.CORS_ALLOWED_ORIGINS ?? '').split(',').map(value => value.trim()).filter(Boolean));
+    const allowedOrigin = origin === 'http://localhost:3000' ||
+      (origin === 'https://cabms-dev.web.app' && configuredOrigins.has(origin))
+      ? origin
+      : null;
+    if (allowedOrigin) headers.set('Access-Control-Allow-Origin', allowedOrigin);
+    else headers.delete('Access-Control-Allow-Origin');
+    headers.set('Access-Control-Expose-Headers', 'ETag, X-Request-Id, X-Preview-Status');
 
   } else if (env?.ENVIRONMENT === 'test') {
     headers.set('Access-Control-Allow-Origin', '*');

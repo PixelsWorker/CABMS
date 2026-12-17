@@ -38,6 +38,15 @@ export const G01_MIGRATION_MANIFEST = [
   ['0030_quotation_line_item_immutability.sql', 'c6a57ae9253ee2b4cf6fa14ba3cce623c3b342c5c31835059d69d9e23fdb455a'],
   ['0031_evidence_capacity_and_quotation_state.sql', 'e6cbeb9f802aa0223056db4f99080631034152291c1eb59822d802f3cd2534cc'],
   ['0032_accounting_invoice_draft_rebuild.sql', '1f9b3906a94a508e188e507b22ea3aa1674b1cf45722b2c3a8d98e96131ab65e'],
+  ['0033_google_gmail_transport.sql', 'e5e752bdbde78731fc22ae8d70b9ebd03b1a51071a9dafc32e8526b6e9c8dd67'],
+  ['0034_google_calendar_outbox.sql', 'cb56c8332ac8848adb9c51faff97a09adc4bb979e9b5c1e86bd0ee5f4865bb6c'],
+  ['0035_synthetic_document_preview_receipts.sql', '7d1d0a6824cb9a76e9bfdfb75123e8eb4c306c58ae20ea4878a928bec861995a'],
+  ['0037_protected_user_management.sql', 'fa089a76cbaf1cfd33279dc96e70ef81cb63e0337e8d9918166b738e7340b845'],
+  ['0038_single_person_visit_assignment.sql', 'ef77233e6ccb629a8fa9d3b2518a73969156c5c21d78e3c5c8d0d8f5e0a65dc3'],
+  ['0039_quote_first_job_conversion.sql', '2ab13642dfa81846e0b164bffce5d9e5faa37a63efc1e85e6b511480f881c40e'],
+  ['0040_compliance_signing_sessions.sql', '0c6fde43c775d5369ae67bd23d9112411c760b4a44292006324f5d055882291c'],
+  ['0041_synthetic_preview_job_record_retention.sql', '975c0f9c0bb314c7c2e31b67d625c8a86e51766d942fc2323b7e8f543e3844b6'],
+  ['0042_allow_published_smoke_preview_retention.sql', '849e2a552f02f64da2437bd94b799eb6371d85b5d15fec916bd9bebed47498bd'],
 ] as const;
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../migrations');

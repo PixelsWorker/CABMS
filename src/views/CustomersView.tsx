@@ -560,7 +560,7 @@ export const CustomersView: React.FC = () => {
             <div className="flex items-center space-x-2">
               <FontAwesomeIcon icon={faUsers} className="w-5 h-5 text-sky-400" />
               <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">
-                Customer Directory & MYOB Business Master
+                Customers
               </h1>
               <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-800">
                 MYOB SANDBOX
@@ -635,7 +635,9 @@ export const CustomersView: React.FC = () => {
         <div className="relative w-full sm:w-80">
           <FontAwesomeIcon icon={faMagnifyingGlass} className="w-4 h-4 text-(--cabms-text-secondary) absolute left-3 top-2.5" />
           <input
+            id="customer-directory-search"
             type="text"
+            aria-label="Search customers"
             placeholder="Search by name, email, phone, MYOB Card ID..."
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
@@ -644,8 +646,10 @@ export const CustomersView: React.FC = () => {
         </div>
 
         <div className="flex items-center space-x-2 w-full sm:w-auto">
-          <span className="text-xs text-(--cabms-text-secondary)">Brand:</span>
+          <label htmlFor="customer-directory-brand" className="text-xs text-(--cabms-text-secondary)">Brand:</label>
           <select
+            id="customer-directory-brand"
+            aria-label="Filter customers by brand affiliation"
             value={filterBrand}
             onChange={e => setFilterBrand(e.target.value)}
             className="cabms-card-subtle rounded px-2.5 py-1 text-xs text-(--cabms-text-primary) cursor-pointer"

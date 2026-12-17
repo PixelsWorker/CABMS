@@ -5,7 +5,7 @@ import { runLocalMigrations } from '../../backend/db/migrate.ts';
 import { createWorker } from '../../backend/index.ts';
 import { createAuthenticationService } from '../../backend/workers/auth.ts';
 import { createFirebaseFixture } from '../support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, revokeG01TestMembership, setG01TestAccountDisabled } from '../support/g01SyntheticFixtures.ts';
 
 for (const resource of ['settings', 'legal-details'] as const) {
   test(`${resource}: revocation before the update denies the write without audit`, async () => {
@@ -23,7 +23,8 @@ for (const resource of ['settings', 'legal-details'] as const) {
         batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
           if (statements.some(s => new RegExp(`^\\s*UPDATE\\s+${table}\\b`, 'i').test(s.query))) {
             assert.equal(revoked, false);
-            await db.prepare('DELETE FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?').bind(actor.userId, 'solarcell').run();
+            if(resource==='settings') await revokeG01TestMembership(db,{userId:actor.userId,workspaceId:'solarcell'});
+            else await db.prepare("UPDATE privileged_identity_approvals SET revoked_at=datetime('now'),revoked_by='test-operator' WHERE user_id=? AND workspace_id='solarcell' AND role='super_admin' AND revoked_at IS NULL").bind(actor.userId).run();
             revoked = true;
           }
           return db.batch<T>(statements);
@@ -62,7 +63,7 @@ for (const event of ['disable', 'remove-mapping', 'revoke-approval'] as const) {
         batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
           if (statements.some(s => /^\s*UPDATE\s+workspace_settings\b/i.test(s.query))) {
             assert.equal(fired, false);
-            if (event === 'disable') await db.prepare('UPDATE users SET disabled = 1 WHERE id = ?').bind(actor.userId).run();
+            if (event === 'disable') await setG01TestAccountDisabled(db,{userId:actor.userId,disabled:1});
             else if (event === 'remove-mapping') await db.prepare("DELETE FROM user_identity_mappings WHERE provider_id = 'firebase' AND provider_subject_id = ?").bind(actor.uid).run();
             else await db.prepare("UPDATE privileged_identity_approvals SET revoked_at = datetime('now'), revoked_by = 'test-operator' WHERE user_id = ? AND workspace_id = 'solarcell' AND role = 'owner_admin' AND revoked_at IS NULL").bind(actor.userId).run();
             fired = true;

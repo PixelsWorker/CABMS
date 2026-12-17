@@ -9,10 +9,12 @@ import {generateUuid} from '../utils/uuid.ts';
 import {JobInvoicePanel} from './JobInvoicePanel.tsx';
 import {BillingCustomerPicker,JobBillingCustomer} from './JobBillingCustomer.tsx';
 import type {invoicesClient} from '../services/invoicesClient.ts';
+import {clearComplianceResume,saveComplianceResume} from '../services/complianceResume.ts';
 
 type Screen='dashboard'|'jobs'|'compliance';
-type Props={actorId:string;initialJob?:Pick<Job,'workspace_id'|'id'>;onForm?:()=>void;activeWorkspace?:string;onWorkspace?:(id:string)=>void;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;memberships:Membership[];screen:Screen;onJobs:()=>void;onLogin:()=>Promise<void>};
+type Props={actorId:string;initialJob?:Pick<Job,'workspace_id'|'id'>;initialOccurrenceKey?:string;resumeNotice?:string;onResumeResolved?:()=>void;onForm?:()=>void;activeWorkspace?:string;onWorkspace?:(id:string)=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;memberships:Membership[];screen:Screen;onJobs:()=>void;onLogin:()=>Promise<void>;isCurrentActor?:()=>boolean};
 const statusLabel={OPEN:'Open',SCHEDULED:'Scheduled',IN_PROGRESS:'In progress',COMPLETED:'Completed',CANCELLED:'Cancelled'};
+const dashboardStatusKeys:readonly (keyof typeof statusLabel)[]=['OPEN','SCHEDULED','IN_PROGRESS'];
 function jobStatuses(job:Job):string[]{
  if(job.status!=='OPEN')return [job.status];
  return ['OPEN',...(job.scheduled?['SCHEDULED']:[]),...(job.started?['IN_PROGRESS']:[])];
@@ -50,15 +52,21 @@ function Control({field,value,onChange}:{field:Field;value:unknown;onChange:(v:u
  </label>;
 }
 function toLocalDateTime(value:string){const d=new Date(value);return Number.isNaN(d.getTime())?'':new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);}
-export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,activeWorkspace,onWorkspace,onForm,initialJob,invoiceApi}:Props){
+export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,activeWorkspace,onWorkspace,onOpenDocuments,onForm,initialJob,initialOccurrenceKey,resumeNotice,onResumeResolved,invoiceApi,isCurrentActor}:Props){
  const [business,setBusiness]=useState('all'),[filter,setFilter]=useState('OPEN'),[jobs,setJobs]=useState<Job[]>([]),[selected,select]=useState<Pick<Job,'workspace_id'|'id'>|null>(initialJob??null);
- const [detail,setDetail]=useState<Detail|null>(null),[slot,setSlot]=useState(''),[loading,setLoading]=useState(true),[error,setError]=useState(''),[tick,reload]=useState(0);
+ const [detail,setDetail]=useState<Detail|null>(null),[slot,setSlot]=useState(initialOccurrenceKey??''),[loading,setLoading]=useState(true),[error,setError]=useState(''),[tick,reload]=useState(0);
+ const [resumeMessage,setResumeMessage]=useState(resumeNotice??'');
  const [offline,setOffline]=useState(!navigator.onLine);
  useEffect(()=>{const update=()=>setOffline(!navigator.onLine);window.addEventListener('offline',update);window.addEventListener('online',update);return()=>{window.removeEventListener('offline',update);window.removeEventListener('online',update);};},[]);
  const activeJob=useRef(selected);
  activeJob.current=selected;
+ useEffect(()=>{if(resumeNotice)setResumeMessage(resumeNotice);},[resumeNotice]);
+ useEffect(()=>{if(initialOccurrenceKey)setSlot(initialOccurrenceKey);},[initialOccurrenceKey]);
  useEffect(()=>{
-  if(selected&&activeWorkspace&&selected.workspace_id!==activeWorkspace){select(null);setDetail(null);setSlot('');}
+  if(selected&&activeWorkspace&&selected.workspace_id!==activeWorkspace){
+   if(initialJob?.id===selected.id&&initialJob.workspace_id===selected.workspace_id)return;
+   select(null);setDetail(null);setSlot('');
+  }
  },[activeWorkspace,selected]);
  const list=screen==='dashboard'||!selected;
  const scope=memberships.map(m=>m.workspace_id).join(',');
@@ -66,11 +74,33 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
   let live=true;setLoading(true);setError('');
   const work=Promise.all([
    Promise.all(scope.split(',').filter(w=>w&&(business==='all'||business===w)).map(w=>api.list(w))).then(p=>{if(live)setJobs(p.flat());}),
-   !list&&selected?api.detail(selected.workspace_id,selected.id).then(d=>{if(live)setDetail(d);}):Promise.resolve()
+   !list&&selected?api.detail(selected.workspace_id,selected.id).then(d=>{
+    if(!live)return;
+    if(initialOccurrenceKey){
+     const sameJob=d.job.workspace_id===selected.workspace_id&&d.job.id===selected.id;
+     const sameForm=d.requirements.some(requirement=>requirement.occurrence_key===initialOccurrenceKey);
+     if(!sameJob||!sameForm){
+      setResumeMessage('Sign-in succeeded, but this job or form is no longer available in this workspace. Any unsaved answers remain in this browser tab; reopen the job only if you still have access.');
+      onResumeResolved?.();
+      setDetail(d);setSlot('');
+      return;
+     }
+     setResumeMessage('Returned to your workspace, job and form. Your saved answers are preserved. Review them and confirm again before signing.');
+     onResumeResolved?.();
+    }
+    setDetail(d);
+   }).catch(e=>{
+    if(!live)return;
+    if(initialOccurrenceKey&&e instanceof JobError&&[401,403,404].includes(e.status)){
+     setResumeMessage('Sign-in succeeded, but CABMS could not reopen this workspace, job or form. Any unsaved answers remain in this browser tab; verify your account access before reopening it.');
+     onResumeResolved?.();
+    }
+    throw e;
+   }):Promise.resolve()
   ]);
   work.catch(e=>{if(live)setError(describe(e));}).finally(()=>{if(live)setLoading(false);});
   return()=>{live=false;};
- },[api,scope,list,selected,business,tick]);
+ },[api,scope,list,selected,business,tick,initialOccurrenceKey,onResumeResolved]);
  const open=(j:Job)=>{onWorkspace?.(j.workspace_id);setDetail(null);select(j);setSlot('');onJobs();};
  const back=()=>{select(null);setSlot('');};
  const role=memberships.find(m=>m.workspace_id===selected?.workspace_id)?.role;
@@ -81,8 +111,15 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
  const [query,setQuery]=useState('');
  const hasStatus=(j:Job,status:string)=>status==='all'||jobStatuses(j).includes(status);
  const matches=jobs.filter(j=>hasStatus(j,filter)&&[j.title,j.customer_name,j.site_address,j.technician].some(value=>value?.toLowerCase().includes(query.trim().toLowerCase())));
+ useEffect(()=>{
+  if(screen==='jobs'&&!loading&&!selected&&matches.length>0&&typeof api.detail==='function'&&typeof window!=='undefined'&&window.innerWidth>=1024){
+   select({workspace_id:matches[0].workspace_id,id:matches[0].id});
+  }
+ },[screen,loading,selected,matches,api]);
  const register=(rows=matches)=><div className="cabms-card cw-panel">{rows.length===0?<p>No jobs match these filters.</p>:rows.map(j=><button className="cw-row" key={j.workspace_id+j.id} onClick={()=>open(j)}><span><Brand id={j.workspace_id}/><strong>{j.title}</strong><small>{j.technician||j.assignee_id||'Unassigned'}</small></span><span className="flex flex-wrap justify-end gap-1">{jobStatuses(j).map(status=><span key={status} className="cw-pill">{statusLabel[status as keyof typeof statusLabel]??status}</span>)}</span><span aria-hidden="true">›</span></button>)}</div>;
+ const complianceJobs=activeWorkspace?jobs.filter(j=>j.workspace_id===activeWorkspace):jobs;
  return <section className="cw space-y-6" aria-label="Compliance operations">
+ {resumeMessage&&<p role={resumeNotice?'alert':'status'} className="cw-alert">{resumeMessage}</p>}
  {offline&&<p role="status" className="cw-alert">Offline. Draft answers can be edited. Reconnect to save them to the job.</p>}
  {screen!=='dashboard'&&<nav aria-label="Job breadcrumb" className="cw-crumb"><span>Operations</span><span aria-hidden="true">/</span>
  <button onClick={back}>Jobs &amp; Operations</button>{!list&&<><span>/</span><button onClick={()=>setSlot('')}>Job detail</button></>}{!list&&slot&&<span>/ Form</span>}</nav>}
@@ -91,8 +128,16 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
   businessName={brands[creationWorkspace]??memberships.find(m=>m.workspace_id===creationWorkspace)?.name??creationWorkspace}
   canSubmit={allowedDestination(creationWorkspace)&&destination===creationWorkspace} api={api}
   close={()=>setCreationWorkspace(null)} created={()=>{setCreationWorkspace(null);reload(n=>n+1);}}/>}
- {screen==='compliance'&&<section className="cabms-card p-5 shadow-sm"><h1 className="text-xl font-bold">Mobile Technician Compliance Forms &amp; Documents</h1><label>Current Work Order <select value={selected?.id??''} onChange={e=>{const j=jobs.find(item=>item.id===e.target.value);if(j){if(j.workspace_id!==workspace)onWorkspace?.(j.workspace_id);setDetail(null);select(j);setSlot('');}else{setDetail(null);select(null);setSlot('');}}}><option value="">Select work order</option>{jobs.map(j=><option key={j.id} value={j.id}>[{brands[j.workspace_id]??j.workspace_id}] {j.title}</option>)}</select></label></section>}
- {screen==='dashboard'&&<><h1 className="cabms-sr-only">Operations dashboard</h1><div className="grid grid-cols-2 lg:grid-cols-5 gap-4">{Object.entries(statusLabel).map(([status,name])=><button className="cabms-card p-5 text-left" aria-pressed={filter===status} key={status} onClick={()=>setFilter(status)}><span>{name} jobs</span><strong className="block text-2xl font-black">{loading||error?'...':jobs.filter(j=>hasStatus(j,status)).length}</strong></button>)}</div><p className="cw-sub">Scheduled and in-progress jobs are included in Open. A job can be both.</p></>}
+ {screen==='compliance'&&<section className="cabms-card cw-compliance-header" aria-labelledby="compliance-work-title">
+  <div><p className="cw-eyebrow">WORKSPACE OPERATIONS</p><h1 id="compliance-work-title">Compliance &amp; Forms</h1>
+   <p className="cw-sub">Review job requirements, save answers, attach verified evidence and sign the current version.</p></div>
+  <label className="cw-field min-w-0 max-w-full" htmlFor="compliance-work-order">Current work order
+   <select id="compliance-work-order" className="min-w-0 w-full max-w-full truncate" value={selected?.id??''} onChange={e=>{const j=complianceJobs.find(item=>item.id===e.target.value);if(j){if(j.workspace_id!==workspace)onWorkspace?.(j.workspace_id);setDetail(null);select(j);setSlot('');}else{setDetail(null);select(null);setSlot('');}}}>
+    <option value="">Select a work order</option>{complianceJobs.map(j=><option key={j.id} value={j.id}>[{brands[j.workspace_id]??j.workspace_id}] {j.title}</option>)}
+   </select>
+  </label>
+ </section>}
+ {screen==='dashboard'&&<><h1 className="cabms-sr-only">Operations dashboard</h1><div className="grid grid-cols-1 sm:grid-cols-3 gap-4">{dashboardStatusKeys.map(status=><button data-testid={`dashboard-status-card-${status.toLowerCase()}`} className="cabms-card p-5 text-left" aria-pressed={filter===status} key={status} onClick={()=>setFilter(status)}><span>{statusLabel[status]} jobs</span><strong className="block text-2xl font-black">{loading||error?'...':jobs.filter(j=>hasStatus(j,status)).length}</strong></button>)}</div><p className="cw-sub">Scheduled and in-progress jobs are included in Open. A job can be both.</p></>}
  {screen==='dashboard'&&<p className="cw-sub">Live MYOB, communications and enquiry metrics are unavailable.</p>}
  {screen!=='compliance'&&<div className="cw-toolbar"><label>Business<select aria-label="Business" title="Filter jobs by business" value={business} onChange={e=>{setBusiness(e.target.value);back();}}><option value="all">All authorized businesses</option>{memberships.map(m=><option key={m.workspace_id} value={m.workspace_id}>{brands[m.workspace_id]??m.name}</option>)}</select></label>
  <label>Status<select aria-label="Status" value={filter} onChange={e=>setFilter(e.target.value)}>{Object.entries(statusLabel).map(([v,label])=><option value={v} key={v}>{label}</option>)}<option value="all">All statuses</option></select></label></div>}
@@ -103,15 +148,16 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
  <div className={screen==='jobs'?'grid grid-cols-1 lg:grid-cols-12 gap-6':''}>
  {screen==='jobs'&&<aside className={(!list?'hidden lg:block ':'')+'lg:col-span-5 space-y-3'} aria-label="Job directory"><JobSearch searchQuery={query} setSearchQuery={setQuery}/>{!loading&&!error&&register()}</aside>}
  {screen==='jobs'&&list&&!loading&&!error&&<p className="lg:col-span-7 cabms-card p-6">Select a work order to view job details.</p>}
- {screen==='compliance'&&list&&!loading&&!error&&(jobs.length>0?<p className="cabms-card p-6 text-sm text-(--cabms-text-secondary)">Select a work order above to view its compliance forms and documents.</p>:<p className="cabms-card p-6 text-sm text-(--cabms-text-secondary)">No accessible work orders in this workspace.</p>)}
+ {screen==='compliance'&&list&&!loading&&!error&&(complianceJobs.length>0?<p className="cabms-card p-4 text-sm text-(--cabms-text-secondary)">No work order selected. Choose a work order above to view its compliance forms and documents.</p>:<p className="cabms-card p-4 text-sm text-(--cabms-text-secondary)">No accessible work orders in this workspace.</p>)}
  <div className={screen==='jobs'&&!list?'lg:col-span-7 cabms-card p-6 space-y-6':''}>
- {!list&&detail&&!error&&<JobWork key={detail.job.id} {...{actorId,detail,slot,role,api,onLogin,offline,back,invoiceApi}} setSlot={s=>{setSlot(s);if(s)onForm?.();else onJobs();}} refresh={async()=>{const d=await api.detail(detail.job.workspace_id,detail.job.id);if(activeJob.current?.id===d.job.id&&activeJob.current.workspace_id===d.job.workspace_id){setDetail(d);setJobs(items=>items.map(item=>item.workspace_id===d.job.workspace_id&&item.id===d.job.id?d.job:item));}}}/>}
+  {!list&&detail&&!error&&<JobWork key={detail.job.id} {...{actorId,detail,slot,role,api,onLogin,offline,back,invoiceApi,isCurrentActor,onOpenDocuments}} setSlot={s=>{setSlot(s);if(s)onForm?.();else onJobs();}} refresh={async()=>{const d=await api.detail(detail.job.workspace_id,detail.job.id);if(activeJob.current?.id===d.job.id&&activeJob.current.workspace_id===d.job.workspace_id){setDetail(d);setJobs(items=>items.map(item=>item.workspace_id===d.job.workspace_id&&item.id===d.job.id?d.job:item));}}}/>}
  </div></div></section>;
 }
-type WorkProps={actorId:string;detail:Detail;slot:string;setSlot:(s:string)=>void;role?:string;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;onLogin:()=>Promise<void>;offline:boolean;back:()=>void;refresh:()=>Promise<void>};
+type WorkProps={actorId:string;detail:Detail;slot:string;setSlot:(s:string)=>void;role?:string;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;onLogin:()=>Promise<void>;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;isCurrentActor?:()=>boolean;offline:boolean;back:()=>void;refresh:()=>Promise<void>};
 function JobWork(p:WorkProps){
  const {detail,slot,setSlot,role,api,offline,refresh}=p,{job,requirements}=detail;
  const [busy,setBusy]=useState(false),[notice,message]=useState(''),[problem,setProblem]=useState<JobError|null>(null);
+ const [reauthBusy,setReauthBusy]=useState(false);
  const latch=useRef(false);
  const formName=(f:Requirement)=>{const occurrences=requirements.filter(other=>other.revision_id===f.revision_id);return occurrences.length>1?f.title+' ('+(occurrences.indexOf(f)+1)+' of '+occurrences.length+')':f.title;};
  const r=requirements.find(f=>f.occurrence_key===slot);
@@ -127,6 +173,60 @@ function JobWork(p:WorkProps){
   finally{latch.current=false;setBusy(false);}
  };
  const pick=(s:string)=>{setSlot(s);message('');setProblem(null);};
+ const signInAgain=async()=>{
+  if(reauthBusy)return;
+  const requirement=requirements.find(item=>item.occurrence_key===slot);
+  if(!requirement){message('This form is no longer selected. Reopen it before signing in again.');return;}
+   const stored=saveComplianceResume({actorId:p.actorId,workspaceId:job.workspace_id,jobId:job.id,
+   occurrenceKey:requirement.occurrence_key,answerVersion:requirement.answer_version});
+   if(!stored){message('The return location could not be saved. Your form is still open; keep this tab open and retry when browser storage is available.');return;}
+  setReauthBusy(true);message('');
+  try{
+   await p.onLogin();
+   if(p.isCurrentActor&&!p.isCurrentActor()){
+     try{if(typeof api.revokeSigningSession==='function')await api.revokeSigningSession(p.actorId,job.workspace_id,job.id,'ACCOUNT_CHANGED');}catch{/* Any unavailable revoke remains fail-closed and expires within 30 minutes. */}
+     clearComplianceResume();setProblem(null);
+     api.clearSigningSession(p.actorId,job.workspace_id,job.id);
+     message('Sign-in completed with a different CABMS account. This job and form were not resumed; the original draft remains in this browser tab.');
+     return;
+    }
+   const current=await api.detail(job.workspace_id,job.id);
+   if(current.job.id!==job.id||current.job.workspace_id!==job.workspace_id||
+      !current.requirements.some(item=>item.occurrence_key===requirement.occurrence_key)){
+    clearComplianceResume();setProblem(null);
+    message('Sign-in succeeded, but CABMS could not reopen this job and form. Any unsaved answers remain in this browser tab; verify your workspace access before reopening it.');
+    return;
+   }
+   await refresh();
+   let extendedSession=false;
+   try{
+    if(await api.signingSessionsEnabled(job.workspace_id,job.id)){
+     const issued=await api.issueSigningSession(p.actorId,job.workspace_id,job.id,requirement.occurrence_key,generateUuid());
+     extendedSession=issued.enabled;
+    }
+   }catch{/* Migration 0040 is not active everywhere; the existing five-minute sign-in gate remains available. */}
+   clearComplianceResume();setProblem(null);
+   message('Sign-in verified. You are back at this job and form. '+(extendedSession?'A protected signing session is active for up to 30 minutes.':'The standard recent sign-in window is active.')+' Saved answers are preserved; any unsaved changes remain in this browser tab. Review and save them before confirming again to sign.');
+  }catch(error){
+   const code=(error as {code?:string}|null)?.code;
+    if(code==='auth/popup-closed-by-user'||code==='auth/cancelled-popup-request'){
+     clearComplianceResume();
+    message('Sign-in was cancelled. Your current job, form and saved answers are still here. Click “Sign in again” when ready to retry.');
+    }else if(code==='auth/popup-blocked'){
+     clearComplianceResume();
+     message('The sign-in popup was blocked. Allow popups for this site, then retry. Your current job, form and unsaved drafts are still here.');
+   }else if(error instanceof JobError&&[401,403,404].includes(error.status)){
+    clearComplianceResume();setProblem(null);
+    message('Sign-in completed, but CABMS could not resume this workspace, job or form. Any unsaved answers remain in this browser tab; verify the same account and workspace access.');
+    }else if(error instanceof JobError){
+     clearComplianceResume();
+     message('Sign-in was accepted, but the form could not be reloaded. Your current work remains in this tab. Retry loading the form before signing.');
+    }else{
+     clearComplianceResume();
+     message('Sign-in did not complete. Your current job, form and unsaved drafts remain in this tab; retry when ready.');
+   }
+  }finally{setReauthBusy(false);}
+ };
  const required=requirements.filter(f=>f.required),signed=required.filter(f=>f.signed_digest&&!f.needs_answer_review).length;
  const frozen=offline||busy||!!problem?.reconcile;
  return <><Brand id={job.workspace_id}/><h1 className="cw-work-title">{r?formName(r):job.title}</h1>
@@ -140,7 +240,7 @@ function JobWork(p:WorkProps){
  {problem?.reconcile&&<button onClick={()=>void run(problem.reconcile!,'Operation confirmed.')}>Recover operation</button>}
  {problem?.status===412&&<button onClick={()=>void run(refresh,'Latest version loaded. Review before saving.')}>Reload saved version</button>}
  {problem?.problem.blockers?.length? <section className="cw-blockers" aria-label="Completion blockers"><h2>What needs attention</h2><ul>{problem.problem.blockers.map((b,i)=><li key={i}>{blockerLabel[b.code]??b.code.replaceAll('_',' ')}{b.field?' '+(requirements.find(f=>f.occurrence_key===b.occurrence_key)?.fields.find(f=>f.key===b.field)?.label??b.field):''}{b.occurrence_key&&requirements.some(f=>f.occurrence_key===b.occurrence_key)&&<button onClick={()=>{pick(b.occurrence_key!);if(b.field)requestAnimationFrame(()=>document.getElementById('cw-field-'+b.field)?.focus());}}>Open {formName(requirements.find(f=>f.occurrence_key===b.occurrence_key)!)}</button>}</li>)}</ul>
- {problem.problem.blockers.some(b=>b.code==='RECENT_SIGN_IN_REQUIRED')&&<button onClick={()=>void run(p.onLogin,'Signed in. Review the form and confirm again.')}>Sign in again</button>}</section>:null}
+ {problem.problem.blockers.some(b=>b.code==='RECENT_SIGN_IN_REQUIRED')&&<button disabled={reauthBusy} onClick={()=>void signInAgain()}>{reauthBusy?'Signing in…':'Sign in again'}</button>}</section>:null}
  {r?<FormWork key={r.occurrence_key+'-'+r.answer_version} actorId={p.actorId} {...{r,job,api,run,offline}} disabled={busy||!!problem?.reconcile||job.status!=='OPEN'}/>:<>
  <section className="cabms-card cw-panel"><div className="cw-heading"><h2>Required compliance forms</h2><span>{signed} of {required.length} signed</span></div><progress aria-label="Required forms signed" value={signed} max={required.length||1}/>
  {!requirements.length&&<p>No forms assigned. Completion checks the pinned policy.</p>}
@@ -165,34 +265,57 @@ function JobWork(p:WorkProps){
  </section>
  {job.status==='COMPLETED'&&p.invoiceApi&&role&&role!=='technician'&&<JobInvoicePanel workspaceId={job.workspace_id} jobId={job.id}
   api={p.invoiceApi} canManage={role==='owner_admin'||role==='super_admin'} offline={offline}/>}
+ {job.status==='COMPLETED'&&p.onOpenDocuments&&(role==='owner_admin'||role==='super_admin')&&<section className="cabms-card cw-panel" aria-label="Completed job documents">
+  <h2>Compliance documents</h2>
+  <p>Open the signed document preview workflow for this completed job. Invoice actions remain in the panel above.</p>
+  <button className="cw-primary" data-testid="open-completed-job-documents" onClick={()=>p.onOpenDocuments?.({id:job.id,workspace_id:job.workspace_id,title:job.title})}>Open compliance documents &amp; invoices</button>
+ </section>}
  <button className="cw-back" onClick={p.back}>← Back to jobs</button></>}
- {r&&<Findings key={r.occurrence_key} {...{job,r,api,run,role}} disabled={frozen||job.status!=='OPEN'}/>}
+ {r&&<Findings key={r.occurrence_key} {...{actorId:p.actorId,job,r,api,run,role}} disabled={frozen||job.status!=='OPEN'}/>}
  {r&&job.status==='OPEN'&&r.origin==='ADDITIONAL'&&role&&role!=='technician'&&
   <Withdrawal key={r.occurrence_key+'-'+Boolean(r.withdrawal_reason)} {...{job,r,api,run,role}} disabled={frozen} withdrawn={()=>setSlot('')}/>}
  </>;
 }
-function Findings({job,r,api,run,role,disabled}:{
- job:Job;r:Requirement;api:JobsClient;run:(op:()=>Promise<unknown>,success:string)=>Promise<boolean>;role?:string;disabled:boolean;
+function Findings({actorId,job,r,api,run,role,disabled}:{
+ actorId:string;job:Job;r:Requirement;api:JobsClient;run:(op:()=>Promise<unknown>,success:string)=>Promise<boolean>;role?:string;disabled:boolean;
 }){
- const [reason,setReason]=useState('');
- const [target,setTarget]=useState('');
+ const draftKey='cabms:finding-draft:'+JSON.stringify([actorId,job.workspace_id,job.id,r.occurrence_key]);
+ const [initialDraft]=useState(()=>{
+  try{
+   const value=JSON.parse(window.sessionStorage.getItem(draftKey)??'null') as {reason?:unknown;target?:unknown}|null;
+   return {reason:typeof value?.reason==='string'?value.reason:'',target:typeof value?.target==='string'?value.target:''};
+  }catch{return {reason:'',target:''};}
+ });
+ const [reason,setReason]=useState(initialDraft.reason);
+ const [target,setTarget]=useState(initialDraft.target);
+ const [draftStorageError,setDraftStorageError]=useState(false);
+ const persistDraft=(nextReason:string,nextTarget:string)=>{
+  try{
+   if(nextReason||nextTarget)window.sessionStorage.setItem(draftKey,JSON.stringify({reason:nextReason,target:nextTarget}));
+   else window.sessionStorage.removeItem(draftKey);
+   setDraftStorageError(false);
+  }catch{setDraftStorageError(true);}
+ };
  const mayResolve=role==='owner_admin'||role==='super_admin';
  const findings=r.findings??[];
  return <section className="cabms-card cw-panel"><h2>Compliance findings</h2>
   {findings.length===0&&<p>No findings recorded.</p>}
   {findings.map(f=><div key={f.id}><p>{f.reason}</p><p>{f.resolution?'Resolved · '+f.resolution:'Open'}</p>
-   {mayResolve&&!f.resolution&&job.status==='OPEN'&&<button type="button" disabled={disabled} onClick={()=>{setReason('');setTarget(f.id);}}>Record resolution</button>}
+    {mayResolve&&!f.resolution&&job.status==='OPEN'&&<button type="button" disabled={disabled||!!reason.trim()} onClick={()=>{setTarget(f.id);persistDraft('',f.id);}}>Record resolution</button>}
   </div>)}
   {job.status==='OPEN'&&<form onSubmit={async e=>{e.preventDefault();if(!reason.trim())return;
-   if(await run(()=>api.finding(job,r,reason.trim(),generateUuid(),target||undefined),target?'Resolution recorded.':'Finding recorded.')){
-    setReason('');setTarget('');
+    if(await run(()=>api.finding(job,r,reason.trim(),generateUuid(),target||undefined),target?'Resolution recorded.':'Finding recorded.')){
+     setReason('');setTarget('');persistDraft('','');
    }
   }}>
    <label className="cw-field">{target?'Resolution for '+findings.find(f=>f.id===target)?.reason:'New finding'}
-    <textarea value={reason} required maxLength={2000} disabled={disabled} onChange={e=>setReason(e.target.value)}/>
+     <textarea value={reason} required maxLength={2000} disabled={disabled} onChange={e=>{setReason(e.target.value);persistDraft(e.target.value,target);}}/>
    </label>
    <button disabled={disabled||!reason.trim()} type="submit">{target?'Save resolution':'Record finding'}</button>
-   {target&&<button type="button" onClick={()=>{setReason('');setTarget('');}}>Cancel resolution</button>}
+    {(reason||target)&&<button type="button" onClick={()=>{setReason('');setTarget('');persistDraft('','');}}>Discard draft</button>}
+    {target&&<button type="button" onClick={()=>{setReason('');setTarget('');persistDraft('','');}}>Cancel resolution</button>}
+    {reason&&<p role="status">Unsaved finding text is kept in this browser tab until recorded or discarded.</p>}
+    {draftStorageError&&<p role="alert">Browser storage is unavailable. Keep this form open until the finding is recorded or discarded.</p>}
   </form>}
  </section>;
 }
@@ -223,13 +346,18 @@ function FormWork({actorId,r,job,api,run,offline,disabled}:{
  actorId:string;r:Requirement;job:Job;api:JobsClient;run:(op:()=>Promise<unknown>,success:string)=>Promise<boolean>;offline:boolean;disabled:boolean;
 }){
  const draftKey='cabms-form-draft:'+JSON.stringify([actorId,job.workspace_id,job.id,r.occurrence_key,r.answer_version]);
- const [draft,setDraft]=useState<Record<string,unknown>>(()=>{
+ const [initialDraft]=useState(()=>{
   try{
-   const stored=JSON.parse(sessionStorage.getItem(draftKey)??'null');
-   if(stored&&typeof stored==='object'&&!Array.isArray(stored))return applicableFormAnswers(r.fields,stored).answers;
+   const stored=JSON.parse(window.sessionStorage.getItem(draftKey)??'null');
+   if(stored&&typeof stored==='object'&&!Array.isArray(stored)){
+    const answers=applicableFormAnswers(r.fields,stored).answers;
+    return {answers,restored:JSON.stringify(answers)!==JSON.stringify(r.answers)};
+   }
   }catch{/* Storage can be disabled in the browser. */}
-  return r.answers;
+  return {answers:r.answers,restored:false};
  });
+ const [draft,setDraft]=useState<Record<string,unknown>>(initialDraft.answers);
+ const [restoredDraft,setRestoredDraft]=useState(initialDraft.restored);
  const [confirmed,confirm]=useState(false),[editing,edit]=useState(!r.signed_digest||JSON.stringify(draft)!==JSON.stringify(r.answers));
  const [draftStorageError,setDraftStorageError]=useState(false);
  const [links,setLinks]=useState<Record<string,string[]>>({}),[uploading,upload]=useState(false);
@@ -238,18 +366,18 @@ function FormWork({actorId,r,job,api,run,offline,disabled}:{
  );
  const dirty=JSON.stringify(editableAnswers(draft))!==JSON.stringify(editableAnswers(r.answers)),locked=disabled||!editing;
  useEffect(()=>{
-  try{if(dirty)sessionStorage.setItem(draftKey,JSON.stringify(draft));else sessionStorage.removeItem(draftKey);setDraftStorageError(false);}
+  try{if(dirty)window.sessionStorage.setItem(draftKey,JSON.stringify(draft));else window.sessionStorage.removeItem(draftKey);setDraftStorageError(false);}
   catch{setDraftStorageError(true);}
  },[dirty,draft,draftKey]);
  const visible=applicableFormAnswers(r.fields,draft).applicable;
  const photoFields=visible.filter(f=>['PHOTO','FILE'].includes(f.type));
  const chosen=(f:string)=>links[f]??(photoFields.length===1?r.photos.map(photo=>photo.id):[]);
  return <><p className="cw-sub">{dirty?'Unsaved changes':r.signed_digest?'Signed':r.answer_version?'Saved version '+r.answer_version:'New form'}</p>
- <section className="cabms-card cw-panel"><h2>Form answers</h2><fieldset disabled={locked}><div className="cw-form-grid">{visible.filter(f=>!['PHOTO','FILE','SIGNATURE'].includes(f.type)).map(f=><div key={f.key} className={['LONG_TEXT','REPEATABLE_TABLE'].includes(f.type)?'cw-field-full':''}><Control field={f} value={draft[f.key]} onChange={v=>{setDraft(old=>applicableFormAnswers(r.fields,{...old,[f.key]:v}).answers);confirm(false);}}/></div>)}</div></fieldset>
+ <section className="cabms-card cw-panel"><h2>Form answers</h2>{restoredDraft&&<p role="status">Unsaved answers were restored from this browser tab. Review and save them before signing.</p>}<fieldset disabled={locked}><div className="cw-form-grid">{visible.filter(f=>!['PHOTO','FILE','SIGNATURE'].includes(f.type)).map(f=><div key={f.key} className={['LONG_TEXT','REPEATABLE_TABLE'].includes(f.type)?'cw-field-full':''}><Control field={f} value={draft[f.key]} onChange={v=>{setDraft(old=>{const next=applicableFormAnswers(r.fields,{...old,[f.key]:v}).answers;try{if(JSON.stringify(next)!==JSON.stringify(r.answers))window.sessionStorage.setItem(draftKey,JSON.stringify(next));else window.sessionStorage.removeItem(draftKey);}catch{/* The draft warning below explains the storage failure. */}return next;});confirm(false);}}/></div>)}</div></fieldset>
  {r.needs_answer_review&&<p role="status">This saved version contains answers for fields that no longer apply. Review and save a new version before signing.</p>}
  {draftStorageError&&<p role="status">Local draft storage is unavailable. Keep this form open until you can save it.</p>}
  {!editing&&r.signed_digest?<button disabled={disabled} onClick={()=>edit(true)}>Start a correction</button>:<button disabled={locked||offline||(!dirty&&!!r.answer_version&&!r.needs_answer_review)} onClick={()=>void run(async()=>{await api.save(job,r,editableAnswers(draft),generateUuid());
-  try{sessionStorage.removeItem(draftKey);}catch{/* The answer version still protects against stale drafts. */}
+  try{window.sessionStorage.removeItem(draftKey);setRestoredDraft(false);}catch{/* The answer version still protects against stale drafts. */}
  },'Answers saved.')}>Save answers</button>}</section>
  <section className="cabms-card cw-panel"><div className="cw-heading"><h2>Photo evidence</h2><span>{job.photo_count} / 20</span></div>
  <p>{!job.photo_cap?'Uploads unavailable until this business has a validated file-size limit.':!r.answer_version||dirty?'Save the current answers before adding photos.':r.signed_digest?'Signed evidence is retained with this version.':'Photos are resized toward 500 KiB and verified before signing.'}</p>
@@ -261,7 +389,7 @@ function FormWork({actorId,r,job,api,run,offline,disabled}:{
  <section className="cabms-card cw-panel"><h2>Sign form</h2>{r.signed_digest?<p>{r.needs_answer_review?'Earlier signature retained. Save a corrected answer version to sign again.':'Signed snapshot recorded.'}</p>:<>
  <label className="cw-check"><input type="checkbox" checked={confirmed} disabled={locked||!r.may_sign||dirty||!r.answer_version||r.needs_answer_review} onChange={e=>confirm(e.target.checked)}/>{signIntent}</label>
  {!r.may_sign&&<p>You need signing authorization for this form revision.</p>}
- <button className="cw-primary" disabled={locked||offline||!r.may_sign||!confirmed||dirty||!r.answer_version||r.needs_answer_review} onClick={()=>void run(()=>api.sign(job,r,Object.fromEntries(photoFields.filter(f=>chosen(f.key).length).map(f=>[f.key,chosen(f.key)])),generateUuid()),'Form signed.')}>Sign current version</button></>}</section></>;
+ <button className="cw-primary" disabled={locked||offline||!r.may_sign||!confirmed||dirty||!r.answer_version||r.needs_answer_review} onClick={()=>void run(()=>api.sign(actorId,job,r,Object.fromEntries(photoFields.filter(f=>chosen(f.key).length).map(f=>[f.key,chosen(f.key)])),generateUuid()),'Form signed.')}>Sign current version</button></>}</section></>;
 }
 function PhotoPreview({api,job,requirement,photo,index,offline}:{
  api:JobsClient;job:Job;requirement:Requirement;photo:Requirement['photos'][number];index:number;offline:boolean;
@@ -334,6 +462,13 @@ function CreateJob({workspace,businessName,canSubmit,api,close,created}:{workspa
   : <label className="cw-field">Customer name<input required maxLength={200} value={customerName} disabled={!editable} onChange={e=>setCustomerName(e.target.value)}/></label>}
  <label className="cw-field">Service site address<input required maxLength={500} value={siteAddress} disabled={!editable} onChange={e=>setSiteAddress(e.target.value)}/></label>
  <label className="cw-field">Assigned technician<select value={assignee} disabled={!editable} onChange={e=>setAssignee(e.target.value)}><option value="">Unassigned</option>{techs.map(t=><option key={t.id} value={t.id}>{t.display_name}</option>)}</select></label>
+ {selected&&<section className="cabms-card-subtle space-y-2 p-3" aria-label="Compliance requirements before job creation">
+  <h3 className="font-semibold">Compliance forms for this job type</h3>
+  <div><strong>Required</strong><ul>{selected.required_forms.map(form=><li key={'required-'+form.code}>{form.title??form.code}{form.mapped?' — published':' — missing approved mapping'}</li>)}</ul></div>
+  {selected.optional_forms.length>0&&<div><strong>Optional</strong><ul>{selected.optional_forms.map(form=><li key={'optional-'+form.code}>{form.title??form.code}{form.mapped?' — published':' — not mapped'}</li>)}</ul></div>}
+  {selected.missing_mandatory_forms.length>0&&<p role="alert">Job creation is blocked until required forms are published and mapped: {selected.missing_mandatory_forms.join(', ')}.</p>}
+  <p className="text-(--cabms-text-secondary)">Forms shown come from this workspace’s published job policy.</p>
+ </section>}
  {error&&<p role="alert">{error}</p>}
  {!error&&!types&&<p role="status">Loading published job types...</p>}
  {types?.length===0&&<p>No published job policy is available for this business.</p>}

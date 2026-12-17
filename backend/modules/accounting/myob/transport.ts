@@ -1,5 +1,6 @@
 import {
-  assertSandboxSettings, MyobError, normalizeGuid, providerRecord, retrySeconds, sha256,
+  assertSandboxSettings, classifyExceptionHint, hasControlOrCrlf, isRedirectResponse, MyobError,
+  normalizeGuid, providerRecord, redirectUpstreamStatus, retrySeconds, safeExceptionName, sha256,
   type MyobSandboxSettings,
 } from './security.ts';
 
@@ -147,32 +148,58 @@ export class SandboxMyobTransport implements AccountingInvoiceProvider {
     const write = method !== 'GET';
     if (write && !this.settings.allowSandboxWrites) throw new MyobError('WRITE_DISABLED');
     const token = await this.accessToken();
+    if (hasControlOrCrlf(token) || hasControlOrCrlf(this.settings.clientId) ||
+        (this.settings.companyFileToken !== undefined && hasControlOrCrlf(this.settings.companyFileToken))) {
+      throw new MyobError('INVALID_REQUEST', undefined, undefined, 'local_exception', undefined, undefined, 'invalid_header');
+    }
     const headers: HeadersInit = {
       'Authorization': `Bearer ${token}`, 'x-myobapi-version': 'v2', 'x-myobapi-key': this.settings.clientId,
       'Accept': 'application/json',
     };
     if (this.settings.companyFileToken) headers['x-myobapi-cftoken'] = this.settings.companyFileToken;
     if (body) headers['Content-Type'] = 'application/json';
+    let signal: AbortSignal;
     try {
-      return await this.fetcher(`${API}/accountright/${guid}${path}`, {
-        method, headers, body: body ? JSON.stringify(body) : undefined,
-        redirect: 'error', signal: AbortSignal.timeout(10_000),
-      });
-    } catch {
+      signal = AbortSignal.timeout(10_000);
+    } catch (error) {
       if (write) return null;
-      throw new MyobError('PROVIDER_UNAVAILABLE');
+      throw new MyobError('PROVIDER_UNAVAILABLE', undefined, undefined, 'local_exception', safeExceptionName(error), undefined, classifyExceptionHint(error));
     }
+    let response: Response;
+    const fetcher = this.fetcher;
+    try {
+      response = await fetcher(`${API}/accountright/${guid}${path}`, {
+        method, headers, body: body ? JSON.stringify(body) : undefined,
+        redirect: 'manual', signal,
+      });
+    } catch (error) {
+      if (write) return null;
+      throw new MyobError('PROVIDER_UNAVAILABLE', undefined, undefined, 'fetch_rejected', safeExceptionName(error), undefined, classifyExceptionHint(error));
+    }
+    if (isRedirectResponse(response)) {
+      if (write) return null;
+      throw new MyobError('PROVIDER_UNAVAILABLE', undefined, redirectUpstreamStatus(response), 'upstream_redirect');
+    }
+    return response;
   }
 
   async verifyCustomerAccess(workspace: string) {
     const response = await this.request(workspace, CUSTOMERS + '?' + new URLSearchParams({ '$top': '1', '$select': 'UID' }), 'GET');
     if (!response?.ok) {
       const result = response && failure(response, false);
-      if (result?.kind === 'rejected' && result.code === 'RATE_LIMITED') throw new MyobError('RATE_LIMITED', result.retryAfterSeconds);
-      if (result?.kind === 'rejected' && result.code === 'PROVIDER_UNAVAILABLE') throw new MyobError('PROVIDER_UNAVAILABLE');
-      throw new MyobError('AUTHORIZATION_REQUIRED');
+      const upstreamStatus = response && response.status >= 100 && response.status <= 599 ? response.status : undefined;
+      if (result?.kind === 'rejected' && result.code === 'RATE_LIMITED') {
+        throw new MyobError('RATE_LIMITED', result.retryAfterSeconds, upstreamStatus, 'upstream_http_error');
+      }
+      if (result?.kind === 'rejected' && result.code === 'PROVIDER_UNAVAILABLE') {
+        throw new MyobError('PROVIDER_UNAVAILABLE', undefined, upstreamStatus, 'upstream_http_error');
+      }
+      throw new MyobError('AUTHORIZATION_REQUIRED', undefined, upstreamStatus, 'upstream_http_error');
     }
-    if (!Array.isArray((await parseBody(response)).Items)) throw new MyobError('PROVIDER_UNAVAILABLE');
+    if (!Array.isArray((await parseBody(response)).Items)) {
+      throw new MyobError('PROVIDER_UNAVAILABLE', undefined, response.status, 'response_validation_failed');
+    }
+    return response.status;
   }
 
   private async find(workspace: string, path: string, field: string, value: string, sales = false): Promise<Result<Record<string, unknown>>> {

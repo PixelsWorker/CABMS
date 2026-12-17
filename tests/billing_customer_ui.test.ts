@@ -21,16 +21,28 @@ test('billing customer options from the previous workspace are hidden while the 
       : second,
   } as any;
   const root = createRoot(dom.window.document.getElementById('root')!);
+  let selectedId = '';
   const render = (workspace: string) => root.render(React.createElement(BillingCustomerPicker, {
-    api, workspace, brand: 'solarcell', value: '', select: () => {}, disabled: false,
+    api, workspace, brand: 'solarcell', value: selectedId, select: (id: string) => { selectedId = id; }, disabled: false,
   }));
   try {
     await act(async () => { render('solarcell'); await new Promise(resolve => setTimeout(resolve, 0)); });
+    const search = dom.window.document.querySelector<HTMLInputElement>('#billing-customer-search');
+    assert.ok(search, 'billing customer picker is a search input');
+    assert.equal(search?.getAttribute('role'), 'combobox');
+    const searchProps = Object.entries(search!).find(([key]) => key.startsWith('__reactProps$'))?.[1] as { onFocus?: () => void } | undefined;
+    await act(async () => { searchProps?.onFocus?.(); });
+    assert.equal(dom.window.document.querySelectorAll('[role="option"]').length, 1);
     assert.match(dom.window.document.body.textContent ?? '', /Private Solarcell Customer/);
+    await act(async () => { (dom.window.document.querySelector('[role="option"]') as HTMLButtonElement).click(); });
+    assert.equal(selectedId, 'old-customer', 'selecting a visible result reports its customer id to the job form');
     await act(async () => { render('cctv'); await Promise.resolve(); });
     assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Private Solarcell Customer/);
     releaseSecond({ customers: [{ id: 'new-customer', name: 'CCTV Customer' }] });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const cctvSearch = dom.window.document.querySelector<HTMLInputElement>('#billing-customer-search')!;
+    const cctvSearchProps = Object.entries(cctvSearch).find(([key]) => key.startsWith('__reactProps$'))?.[1] as { onFocus?: () => void } | undefined;
+    await act(async () => { cctvSearchProps?.onFocus?.(); });
     assert.match(dom.window.document.body.textContent ?? '', /CCTV Customer/);
   } finally {
     releaseSecond({ customers: [] });

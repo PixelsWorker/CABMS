@@ -5,7 +5,7 @@ import {createRoot} from 'react-dom/client';
 import {JSDOM} from 'jsdom';
 import {SessionContext,type Session} from '../src/context/G01Session.tsx';
 import {CabmsProvider, useCabms} from '../src/context/CabmsContext.tsx';
-import {SyntheticScheduleFixture as ScheduleView} from '../src/views/ScheduleView.tsx';
+import {ScheduleView as PersistentScheduleView,SyntheticScheduleFixture as ScheduleView} from '../src/views/ScheduleView.tsx';
 import {setApiBase,resetApiBase} from '../src/services/g01Client.ts';
 import {createLocalD1Database,type LocalD1Database} from '../backend/db/d1.ts';
 import {runLocalMigrations} from '../backend/db/migrate.ts';
@@ -13,6 +13,38 @@ import {createWorker} from '../backend/index.ts';
 import {createAuthenticationService} from '../backend/workers/auth.ts';
 import {createFirebaseFixture} from './support/firebaseTokens.ts';
 import {G01_TEST_AUTH,installG01TestAuthFixtures} from './support/g01SyntheticFixtures.ts';
+
+test('persistent Schedule switches between one-day and seven-day views without changing the selected day',async t=>{
+ const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost'}),keys=['window','document','navigator','HTMLElement','HTMLInputElement','IS_REACT_ACT_ENVIRONMENT'];
+ const saved=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+ for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:k==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[k]});
+ t.after(()=>{mock.restoreAll();resetApiBase();dom.window.close();for(const k of keys){const d=saved.get(k);if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k];}});
+ mock.method(globalThis,'fetch',async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const request=new Request(input,init),url=new URL(request.url);
+  if(url.pathname.endsWith('/visits'))return Response.json([]);
+  if(url.pathname.endsWith('/compliance-jobs')&&url.searchParams.get('view')==='technicians')return Response.json([]);
+  if(url.pathname.endsWith('/compliance-jobs'))return Response.json({jobs:[],after:null});
+  return Response.json({detail:'Unexpected schedule request'},{status:404});
+ });setApiBase('http://localhost');
+ const actor=G01_TEST_AUTH.officeStaff;
+ const session:Session={profile:{user:{id:actor.userId,email:actor.email,display_name:actor.name},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=> 'synthetic-test-token',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+ const container=dom.window.document.getElementById('root')!,root=createRoot(container),flush=async()=>act(async()=>{await new Promise(r=>setTimeout(r,20));});
+ await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(PersistentScheduleView)));});await flush();
+ const strip=()=>container.querySelector('[data-testid="calendar-date-strip"]')!;
+ const selected=()=>container.querySelector('input[type="date"]') as HTMLInputElement;
+ const week=container.querySelector('[data-testid="calendar-view-week"]') as HTMLButtonElement;
+ await act(async()=>week.click());
+ assert.equal(strip().querySelectorAll('button').length,7,'week view exposes seven dates');
+ assert.equal(week.getAttribute('aria-pressed'),'true');
+ const day=container.querySelector('[data-testid="calendar-view-day"]') as HTMLButtonElement;
+ await act(async()=>day.click());
+ assert.equal(strip().querySelectorAll('button').length,1,'day view exposes only the selected date');
+ assert.equal(day.getAttribute('aria-pressed'),'true');
+ assert.match(container.textContent??'',/Agenda for/);
+ await act(async()=>week.click());
+ assert.equal(strip().querySelectorAll('button').length,7,'returning to week view restores the seven-day strip');
+ await act(async()=>root.unmount());
+});
 
 test('authenticated synthetic scheduling creates, reschedules with new times and cancels the same saved job appointment',async t=>{
  const db=createLocalD1Database() as LocalD1Database;t.after(()=>db.getSqliteHandle().close());
@@ -211,7 +243,7 @@ test('production environment 404 displays disabled message and suppresses appoin
 
  assert.match(container.textContent!,/Synthetic scheduling is disabled in this environment/);
  assert.equal(container.querySelector('form'),null,'creation form is not displayed in production environment');
- assert.match(container.textContent!,/Field Service Dispatch & Calendar Scheduling/,'production session retains simulated dispatch calendar view');
+ assert.match(container.textContent!,/Schedule/,'production session retains simulated dispatch calendar view');
  await act(async()=>root.unmount());
 });
 
@@ -305,7 +337,7 @@ test('authenticated technician session routes to simulated schedule view with te
 
  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(TechnicianScopingRig))));});await flush();
 
- assert.match(container.textContent!,/Field Service Dispatch & Calendar Scheduling/);
+ assert.match(container.textContent!,/Schedule/);
  assert.doesNotMatch(container.textContent!,/Synthetic demo appointments/);
 
  // Technician scoping: assigned jobs for TECH-001 (Dave Miller) in solarcell are visible
@@ -460,7 +492,7 @@ test('disabled-environment state persists across same-workspace profile and role
  // Initial 404 disables synthetic scheduling and displays fallback simulated calendar
  assert.match(container.textContent!,/Synthetic scheduling is disabled in this environment/);
  assert.equal(container.querySelector('form'),null,'creation form is suppressed in disabled environment');
- assert.match(container.textContent!,/Field Service Dispatch & Calendar Scheduling/,'simulated fallback calendar is rendered');
+ assert.match(container.textContent!,/Schedule/,'simulated fallback calendar is rendered');
 
  // Profile refresh with role update where subsequent read encounters transient 500 failure
  failWith500=true;
@@ -470,7 +502,7 @@ test('disabled-environment state persists across same-workspace profile and role
  // Disabled environment state and message persist across same-workspace role update and non-404 failure
  assert.match(container.textContent!,/Synthetic scheduling is disabled in this environment/,'disabled message preserved across role update and transient failure');
  assert.equal(container.querySelector('form'),null,'creation form remains suppressed');
- assert.match(container.textContent!,/Field Service Dispatch & Calendar Scheduling/,'fallback calendar remains rendered');
+ assert.match(container.textContent!,/Schedule/,'fallback calendar remains rendered');
  assert.doesNotMatch(container.textContent!,/Unable to load synthetic appointments/,'generic load error does not overwrite disabled environment status');
 
  // Environment recovery: subsequent read succeeds with 200
@@ -491,7 +523,7 @@ test('disabled-environment state persists across same-workspace profile and role
  assert.notEqual(container.querySelector('form'),null,'creation form is restored after recovery');
  assert.notEqual(container.querySelector('input'),null,'UTC inputs are restored after recovery');
  assert.equal(Array.from(container.querySelectorAll('button')).some(b=>b.textContent==='Refresh appointments'),true,'Refresh appointments button restored');
- assert.doesNotMatch(container.textContent!,/Field Service Dispatch & Calendar Scheduling/,'fallback simulated calendar is unmounted once live controls recover');
+ assert.doesNotMatch(container.textContent!,/Schedule/,'fallback simulated calendar is unmounted once live controls recover');
 
  await act(async()=>root.unmount());
 });

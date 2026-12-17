@@ -1355,7 +1355,7 @@ export const ComplianceFormsView: React.FC = () => {
                       </span>
                     </div>
                     <div className="p-2 flex items-center justify-between text-[11px]">
-                      <span className="text-(--cabms-text-secondary) font-medium truncate">{item.title}</span>
+                      <span className="min-w-0 flex-1 break-words text-(--cabms-text-secondary) font-medium">{item.title}</span>
                       {!isCurrentFormSigned && (
                         <button
                           onClick={() => removeSampleFromJobForm(currentJob.id, activeFormTab, item.id)}

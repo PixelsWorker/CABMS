@@ -101,6 +101,62 @@ test('failed JWKS fetch fails closed and does not poison future refresh', async 
   assert.ok((await service.getGoogleJwks()).fixture);
 });
 
+test('authentication failures correlate route and request without logging credentials', async () => {
+  const db = createLocalD1Database() as LocalD1Database;
+  const originalInfo = console.info;
+  const entries: string[] = [];
+  try {
+    const authentication = createAuthenticationService(async () => { throw new Error('unused'); });
+    const worker = createWorker(authentication);
+    const fixture = await createFirebaseFixture();
+    const wrongProjectToken = await fixture.token('staff_uid', 'staff@example.test', { aud: 'cabms-other' });
+    console.info = (message?: unknown) => { entries.push(String(message)); };
+    const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test', MYOB_ACCOUNTING_MODE: 'production' as const };
+    const authMe = await worker.fetch(new Request('http://localhost/api/v1/auth/me'), env);
+    const myobStatus = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/myob/status'), env);
+    const projectMismatch = await worker.fetch(new Request('http://localhost/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${wrongProjectToken}` },
+    }), env);
+    assert.equal(authMe.status, 401);
+    assert.equal(myobStatus.status, 401);
+    assert.equal(projectMismatch.status, 401);
+    assert.equal(entries.length, 3, JSON.stringify({ authMe: authMe.status, myobStatus: myobStatus.status, projectMismatch: projectMismatch.status, entries }));
+    const authMeEntry = JSON.parse(entries[0]) as Record<string, unknown>;
+    const myobEntry = JSON.parse(entries[1]) as Record<string, unknown>;
+    assert.equal(authMeEntry.request_id, authMe.headers.get('X-Request-Id'));
+    assert.equal(authMeEntry.route, 'auth/me');
+    assert.equal(authMeEntry.reason, 'missing_bearer');
+    assert.equal(authMeEntry.authorization_header_present, false);
+    assert.equal(myobEntry.request_id, myobStatus.headers.get('X-Request-Id'));
+    assert.equal(myobEntry.route, 'myob/status');
+    assert.equal(myobEntry.reason, 'missing_bearer');
+    assert.equal(myobEntry.authorization_header_present, false);
+    const mismatchEntry = JSON.parse(entries[2]) as Record<string, unknown>;
+    assert.equal(mismatchEntry.request_id, projectMismatch.headers.get('X-Request-Id'));
+    assert.equal(mismatchEntry.reason, 'firebase_project_audience_mismatch');
+    assert.equal(mismatchEntry.authorization_header_present, true);
+    assert.doesNotMatch(entries.join('\n'), /access_token|refresh_token|secret|admin@|Bearer\s/i);
+  } finally {
+    console.info = originalInfo;
+    db.getSqliteHandle().close();
+  }
+});
+
+test('Firebase signing-key service outage returns 503 instead of an authentication 401', async () => {
+  const db = createLocalD1Database() as LocalD1Database;
+  try {
+    const fixture = await createFirebaseFixture();
+    const token = await fixture.token('test_user_uid', 'user@example.test');
+    const authentication = createAuthenticationService(async () => { throw new Error('identity provider unavailable'); });
+    const worker = createWorker(authentication);
+    const response = await worker.fetch(new Request('http://localhost/api/v1/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    }), { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json() as { code: string }).code, 'SERVICE_UNAVAILABLE');
+  } finally { db.getSqliteHandle().close(); }
+});
+
 test('unknown signing key refresh is shared and bounded, including provider failures', async () => {
  const keys=await Promise.all([0,1].map(()=>crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify'])));
  const jwks=await Promise.all(keys.map(async (key,i)=>({...await crypto.subtle.exportKey('jwk',key.publicKey),kid:`kid${i}`})));

@@ -73,6 +73,8 @@ export interface SendEmailInput {
   subject: string;
   bodyText: string;
   bodyHtml?: string | null;
+  /** Verified PDF bytes are passed in memory only and are never persisted in D1. */
+  attachments?: EmailAttachment[];
   jobId?: string | null;
   actorUserId?: string | null;
   requestId: string;
@@ -82,6 +84,46 @@ export interface SendEmailInput {
   beforeProviderDispatch?: () => Promise<boolean>;
   /** Honored ONLY in SANDBOX_SYNTHETIC mode for deterministic failure/timeout testing */
   simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
+}
+
+export interface EmailAttachment {
+  filename: string;
+  contentType: 'application/pdf';
+  bytes: Uint8Array;
+  sha256?: string;
+}
+
+const MAX_EMAIL_ATTACHMENT_COUNT = 5;
+const MAX_EMAIL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_EMAIL_ATTACHMENTS_TOTAL_BYTES = 20 * 1024 * 1024;
+
+function validateEmailAttachments(attachments: EmailAttachment[] | undefined): string | null {
+  if (!attachments?.length) return null;
+  if (attachments.length > MAX_EMAIL_ATTACHMENT_COUNT) return 'Too many email attachments.';
+  let total = 0;
+  const names = new Set<string>();
+  for (const attachment of attachments) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.pdf$/i.test(attachment.filename)
+      || attachment.contentType !== 'application/pdf'
+      || !(attachment.bytes instanceof Uint8Array) || attachment.bytes.byteLength === 0
+      || attachment.bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES
+      || new TextDecoder().decode(attachment.bytes.subarray(0, 5)) !== '%PDF-'
+      || names.has(attachment.filename.toLowerCase())) return 'Email attachment is invalid.';
+    names.add(attachment.filename.toLowerCase());
+    total += attachment.bytes.byteLength;
+    if (total > MAX_EMAIL_ATTACHMENTS_TOTAL_BYTES) return 'Email attachments exceed the size limit.';
+  }
+  return null;
+}
+
+async function verifyEmailAttachmentDigests(attachments: EmailAttachment[] | undefined): Promise<boolean> {
+  for (const attachment of attachments ?? []) {
+    if (!attachment.sha256) continue;
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', attachment.bytes.slice().buffer as ArrayBuffer)),
+      value => value.toString(16).padStart(2, '0')).join('');
+    if (digest !== attachment.sha256) return false;
+  }
+  return true;
 }
 
 export interface SendTestEmailInput {
@@ -164,6 +206,8 @@ export interface EmailDeliveryResult {
 
 export interface RetryEmailOptions {
   simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
+  /** Rehydrated from current verified private artifacts; attachment bytes are never stored in D1. */
+  attachments?: EmailAttachment[];
 }
 
 export interface DispatchReviewRequestInput {
@@ -310,11 +354,8 @@ async function resolveWorkspaceTransport(
     const cfg = await db
       .prepare(
         `SELECT c.smtp_host, c.smtp_port, c.smtp_username, c.smtp_use_tls, c.smtp_transport_mode,
-                c.sender_name, c.sender_email,
-                s.secret_value AS smtp_secret
+                c.sender_name, c.sender_email
          FROM workspace_provider_configs c
-         LEFT JOIN workspace_provider_secrets s
-           ON s.workspace_id = c.workspace_id AND s.secret_key = 'smtp_secret'
          WHERE c.workspace_id = ?`
       )
       .bind(workspaceId)
@@ -326,7 +367,6 @@ async function resolveWorkspaceTransport(
         smtp_transport_mode: string;
         sender_name: string;
         sender_email: string | null;
-        smtp_secret: string | null;
       }>();
 
     if (cfg) {
@@ -371,7 +411,7 @@ async function resolveWorkspaceTransport(
         const host = cfg.smtp_host?.trim() ?? '';
         const port = Number(cfg.smtp_port) || 587;
         const user = cfg.smtp_username?.trim() ?? '';
-        const pass = cfg.smtp_secret ?? '';
+        const pass = env?.SMTP_PASS?.trim() ?? '';
         const useTls = cfg.smtp_use_tls === 1;
 
         if (host && user && pass && useTls) {
@@ -392,7 +432,7 @@ async function resolveWorkspaceTransport(
             configured_providers: ['SANDBOX_SYNTHETIC'],
             reason: !useTls
               ? 'SMTP live transport disabled: TLS (smtp_use_tls=1) is required before authenticating.'
-              : 'SMTP live transport disabled: host, username, and server-side smtp_secret are required.',
+              : 'SMTP live transport disabled: host, username, and Worker SMTP_PASS are required.',
           },
         };
       }
@@ -528,7 +568,7 @@ interface TransportDispatchOutcome {
   errorMessage: string | null;
 }
 
-async function dispatchViaHttpsRelay(
+export async function dispatchViaHttpsRelay(
   env: EmailEnv,
   payload: {
     fromName: string;
@@ -563,7 +603,17 @@ async function dispatchViaHttpsRelay(
         html: payload.bodyHtml || undefined,
       }),
       signal: AbortSignal.timeout(10000),
+      redirect: 'manual',
     });
+
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      return {
+        status: 'UNCERTAIN',
+        providerMessageId: null,
+        errorCode: 'RELAY_REDIRECT',
+        errorMessage: 'HTTPS email relay returned a redirect; delivery outcome is uncertain.',
+      };
+    }
 
     if (response.ok) {
       let msgId = `relay_${crypto.randomUUID()}`;
@@ -626,6 +676,7 @@ export async function dispatchViaSmtpTcp(
     subject: string;
     bodyText: string;
     bodyHtml?: string | null;
+    attachments?: EmailAttachment[];
   },
   smtpOverride?: ResolvedSmtpConfig,
   connectOverride?: SmtpConnectFn
@@ -637,6 +688,8 @@ export async function dispatchViaSmtpTcp(
       /[<>]/.test(payload.fromEmail + payload.toEmail)) {
     return {status:'FAILED',providerMessageId:null,errorCode:'SMTP_INVALID_HEADER',errorMessage:'SMTP header or envelope value is invalid.'};
   }
+  const attachmentError = validateEmailAttachments(payload.attachments);
+  if (attachmentError) return { status: 'FAILED', providerMessageId: null, errorCode: 'SMTP_INVALID_ATTACHMENT', errorMessage: attachmentError };
   const host = (smtpOverride?.host ?? env?.SMTP_HOST ?? '').trim();
   const port = smtpOverride?.port ?? (Number.parseInt(env?.SMTP_PORT || '587', 10) || 587);
   const user = (smtpOverride?.user ?? env?.SMTP_USER ?? '').trim();
@@ -676,13 +729,35 @@ export async function dispatchViaSmtpTcp(
   }
 
   const useImplicitTls = port === 465;
-  const socket = connectFn(
-    { hostname: host, port },
-    { secureTransport: useImplicitTls ? 'on' : 'starttls', allowHalfOpen: false }
-  );
-  let activeSocket: SmtpSocketLike = socket;
-  let writer = activeSocket.writable.getWriter();
-  let reader = activeSocket.readable.getReader();
+  let activeSocket!: SmtpSocketLike;
+  let writer!: WritableStreamDefaultWriter<Uint8Array>;
+  let reader!: ReadableStreamDefaultReader<Uint8Array>;
+  {
+    let initSocket: SmtpSocketLike | null = null;
+    let initWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+    let initReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      initSocket = connectFn(
+        { hostname: host, port },
+        { secureTransport: useImplicitTls ? 'on' : 'starttls', allowHalfOpen: false }
+      );
+      initWriter = initSocket.writable.getWriter();
+      initReader = initSocket.readable.getReader();
+      activeSocket = initSocket;
+      writer = initWriter;
+      reader = initReader;
+    } catch {
+      try { initWriter?.releaseLock(); } catch { /* ignore */ }
+      try { initReader?.releaseLock(); } catch { /* ignore */ }
+      try { await initSocket?.close(); } catch { /* ignore */ }
+      return {
+        status: 'FAILED',
+        providerMessageId: null,
+        errorCode: 'SMTP_CONNECT_FAILED',
+        errorMessage: 'SMTP socket initialization failed before message dispatch.',
+      };
+    }
+  }
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -803,32 +878,39 @@ export async function dispatchViaSmtpTcp(
       `Message-ID: ${messageId}`,
       `MIME-Version: 1.0`,
     ];
-    let bodySection: string[];
+    const encodeBase64 = (bytes: Uint8Array) => {
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+      }
+      return btoa(binary).replace(/.{1,76}/g, '$&\r\n').trimEnd();
+    };
+    const alternativeBoundary = `cabms_alt_${crypto.randomUUID().replace(/-/g, '')}`;
+    const mixedBoundary = `cabms_mix_${crypto.randomUUID().replace(/-/g, '')}`;
+    let content: string;
     if (payload.bodyHtml && payload.bodyHtml.trim()) {
-      const boundary = `cabms_${crypto.randomUUID().replace(/-/g, '')}`;
-      bodySection = [
-        `Content-Type: multipart/alternative; boundary="${boundary}"`,
-        '',
-        `--${boundary}`,
-        'Content-Type: text/plain; charset=utf-8',
-        '',
-        payload.bodyText.replace(/^\./gm, '..'),
-        `--${boundary}`,
-        'Content-Type: text/html; charset=utf-8',
-        '',
-        payload.bodyHtml.replace(/^\./gm, '..'),
-        `--${boundary}--`,
-        '.',
-      ];
+      content = [
+        `Content-Type: multipart/alternative; boundary="${alternativeBoundary}"`, '',
+        `--${alternativeBoundary}`, 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit', '',
+        payload.bodyText,
+        `--${alternativeBoundary}`, 'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: 8bit', '',
+        payload.bodyHtml, `--${alternativeBoundary}--`,
+      ].join('\r\n');
     } else {
-      bodySection = [
-        'Content-Type: text/plain; charset=utf-8',
-        '',
-        payload.bodyText.replace(/^\./gm, '..'),
-        '.',
-      ];
+      content = ['Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit', '', payload.bodyText].join('\r\n');
     }
-    const rawMsg = [...headers, ...bodySection].join('\r\n');
+    if (payload.attachments?.length) {
+      const parts = [`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`, '', `--${mixedBoundary}`, content];
+      for (const attachment of payload.attachments) {
+        parts.push(`--${mixedBoundary}`, `Content-Type: ${attachment.contentType}; name="${attachment.filename}"`,
+          'Content-Transfer-Encoding: base64', `Content-Disposition: attachment; filename="${attachment.filename}"`, '',
+          encodeBase64(attachment.bytes));
+      }
+      parts.push(`--${mixedBoundary}--`);
+      content = parts.join('\r\n');
+    }
+    const rawMessage = [...headers, content].join('\r\n');
+    const rawMsg = `${rawMessage.replace(/(^|\r\n)\./g, '$1..')}\r\n.`;
     const dataDone = await sendCmd(rawMsg);
     await sendCmd('QUIT').catch(() => undefined);
 
@@ -927,10 +1009,16 @@ async function executeTransportDispatch(
     subject: string;
     bodyText: string;
     bodyHtml: string | null;
+    attachments?: EmailAttachment[];
     requestId: string;
     simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
   }
 ): Promise<TransportDispatchOutcome> {
+  if (payload.attachments?.length && (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API'
+      || resolvedTransport.status.mode === 'HTTPS_RELAY')) {
+    return { status: 'FAILED', providerMessageId: null, errorCode: 'EMAIL_ATTACHMENT_TRANSPORT_UNSUPPORTED',
+      errorMessage: 'This provider transport has no verified attachment contract; the message was not dispatched.' };
+  }
   if (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' && env) {
     return dispatchViaGoogleGmail(env, payload.workspaceId, {
       fromName: payload.fromName,
@@ -967,6 +1055,7 @@ async function executeTransportDispatch(
         subject: payload.subject,
         bodyText: payload.bodyText,
         bodyHtml: payload.bodyHtml,
+        attachments: payload.attachments,
       },
       resolvedTransport.smtpConfig
     );
@@ -994,6 +1083,9 @@ export async function prepareEmailDelivery(
   if (!input.bodyText.trim()) {
     throw new Error('Email body is required');
   }
+  const attachmentError = validateEmailAttachments(input.attachments);
+  if (attachmentError) throw new Error(attachmentError);
+  if (!await verifyEmailAttachmentDigests(input.attachments)) throw new Error('Email attachment integrity check failed.');
 
   const resolvedTransport = await resolveWorkspaceTransport(db, input.workspaceId, env);
   const transport = resolvedTransport.status;
@@ -1052,6 +1144,7 @@ export async function prepareEmailDelivery(
       subject: input.subject.trim(),
       bodyText: input.bodyText,
       bodyHtml: input.bodyHtml ?? null,
+      attachments: input.attachments,
       requestId: input.requestId,
       simulateOutcome: input.simulateOutcome,
     });
@@ -1111,6 +1204,10 @@ export async function prepareEmailDelivery(
         error_code: outcome.errorCode,
         error_message: outcome.errorMessage,
         is_synthetic: transport.is_synthetic,
+        ...(input.attachments?.length ? { attachment_manifest: input.attachments.map(attachment => ({
+          filename: attachment.filename, content_type: attachment.contentType, byte_length: attachment.bytes.byteLength,
+          sha256: attachment.sha256 ?? null,
+        })) } : {}),
       },
       now: finishedAt,
     });
@@ -1213,6 +1310,13 @@ export async function retryEmailDelivery(
   }
   if (existing.category === 'ENQUIRY_REPLY') {
     return { ok: false, code: 'INVALID_STATE', message: 'Enquiry acknowledgements must be managed through the enquiry workflow.' };
+  }
+  if (existing.category === 'CERTIFICATE' && !options?.attachments?.length) {
+    return { ok: false, code: 'INVALID_STATE', message: 'Certificate retry requires the same verified private PDF attachment.' };
+  }
+  const attachmentError = validateEmailAttachments(options?.attachments);
+  if (attachmentError || !await verifyEmailAttachmentDigests(options?.attachments)) {
+    return { ok: false, code: 'INVALID_STATE', message: 'Verified email attachments are unavailable or failed integrity checks.' };
   }
   if (existing.status !== 'FAILED') {
     return {
@@ -1354,6 +1458,7 @@ export async function retryEmailDelivery(
       subject: existing.subject,
       bodyText: existing.body_text,
       bodyHtml: existing.body_html,
+      attachments: options?.attachments,
       requestId,
       simulateOutcome: options?.simulateOutcome ?? 'SENT',
     });

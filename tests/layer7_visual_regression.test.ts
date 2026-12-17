@@ -115,7 +115,7 @@ test('LAYER 7: Mounted persona matrix exercises four actual roles and denied vie
       const nav = container.querySelector('nav[aria-label="Main navigation"]')!;
       assert.equal(nav.querySelectorAll('button').length, expectedVisible[persona]);
       assert.equal(nav.querySelectorAll('button[title^="Access Denied"]').length, 0);
-      const quotes = nav.querySelector('button[aria-label="Quotations & Terms"]');
+      const quotes = nav.querySelector('button[aria-label="Quotes"]');
       assert.equal(Boolean(quotes), persona !== 'technician');
       // Exercise direct view selection independently of the hidden menu destination.
       await act(async () => { ctx.setActiveTab('quotes'); });

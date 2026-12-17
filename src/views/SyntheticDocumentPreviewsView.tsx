@@ -8,12 +8,13 @@ type PreviewDestination = 'templates' | 'compliance' | 'jobs';
 const workflowSteps = ['Select document', 'Verify details', 'Generate', 'Preview'] as const;
 
 export function SyntheticDocumentPreviewsView({
-  workspaceId, role, token, onNavigate,
+  workspaceId, role, token, onNavigate, initialJob,
 }: {
   workspaceId: string;
   role: string | undefined;
   token: () => Promise<string>;
   onNavigate?: (destination: PreviewDestination) => void;
+  initialJob?: { id: string; workspace_id: string; title: string };
 }) {
   const scopeKey = JSON.stringify([workspaceId, role]);
   const scopeRevision = React.useRef({ key: scopeKey, revision: 0 });
@@ -46,7 +47,15 @@ export function SyntheticDocumentPreviewsView({
   const serverValidated = serverValidatedState.scopeKey === scopeKey && serverValidatedState.value;
   const busy = busyState.scopeKey === scopeKey && busyState.value;
   const message = messageState.scopeKey === scopeKey ? messageState.value : '';
-  const templateRevisions = options?.template_revisions.filter(item => item.document_type_id === documentTypeId) ?? [];
+  const signoffKeyFor = (item: SyntheticPreviewOptions['completed_signoffs'][number]) =>
+    `${item.job_id}\0${item.occurrence_key}\0${item.answer_version}`;
+  const templateRevisionsForType = options?.template_revisions.filter(item => item.document_type_id === documentTypeId) ?? [];
+  const templateRevisions = templateRevisionsForType.filter(item => item.compatible_signoff_keys.length > 0
+    && (!signoffKey || item.compatible_signoff_keys.includes(signoffKey)));
+  const selectedTemplate = options?.template_revisions.find(item => item.template_revision_id === templateId
+    && item.document_type_id === documentTypeId);
+  const compatibleSignoffs = options?.completed_signoffs.filter(item => !selectedTemplate
+    || selectedTemplate.compatible_signoff_keys.includes(signoffKeyFor(item))) ?? [];
   const documentTypes = Array.from(new Map((options?.template_revisions ?? []).map(item => [item.document_type_id, {
     id: item.document_type_id,
     code: item.document_type_code,
@@ -83,6 +92,24 @@ export function SyntheticDocumentPreviewsView({
     void syntheticDocumentPreviewsClient.options(token, workspaceId).then(value => {
       if (!active || !currentScope()) return;
       setOptionsState({ scopeKey, value });
+      const jobSignoff = initialJob?.workspace_id === workspaceId
+        ? value.completed_signoffs.find(item => item.job_id === initialJob.id)
+        : undefined;
+      const jobSignoffKey = jobSignoff ? signoffKeyFor(jobSignoff) : '';
+      const matchingTemplate = jobSignoffKey
+        ? value.template_revisions.find(item => item.compatible_signoff_keys.includes(jobSignoffKey))
+        : undefined;
+      if (jobSignoff && matchingTemplate) {
+        setSignoffKey(jobSignoffKey);
+        setDocumentTypeId(matchingTemplate.document_type_id);
+        setTemplateId(matchingTemplate.template_revision_id);
+      } else {
+        // Do not pin an unsupported occurrence. It would filter all template
+        // choices and make the document selectors appear locked after navigation.
+        setSignoffKey('');
+        setDocumentTypeId('');
+        setTemplateId('');
+      }
     }).catch(error => {
       if (active && currentScope()) setMessageState({
         scopeKey,
@@ -90,7 +117,7 @@ export function SyntheticDocumentPreviewsView({
       });
     });
     return () => { active = false; };
-  }, [allowed, token, workspaceId, scopeKey, reloadVersion]);
+  }, [allowed, token, workspaceId, scopeKey, reloadVersion, initialJob?.id, initialJob?.workspace_id]);
 
   React.useEffect(() => () => {
     if (previewState?.url && activePreviewUrl.current === previewState.url) {
@@ -99,13 +126,14 @@ export function SyntheticDocumentPreviewsView({
     }
   }, [previewState]);
 
-  const selectedSignoff = options?.completed_signoffs.find(item =>
-    `${item.job_id}\0${item.occurrence_key}\0${item.answer_version}` === signoffKey);
-  const selectionReady = Boolean(documentTypeId && templateId && selectedSignoff);
+  const selectedSignoff = compatibleSignoffs.find(item => signoffKeyFor(item) === signoffKey);
+  const selectionReady = Boolean(documentTypeId && selectedTemplate && selectedSignoff);
   const activeStep = previewUrl ? 4 : busy ? 3 : selectionReady && serverValidated ? 3 :
     (documentTypeId || templateId || signoffKey) ? 2 : 1;
-  const hasPublishedRevisions = (options?.template_revisions.length ?? 0) > 0;
-  const hasSignedRecords = (options?.completed_signoffs.length ?? 0) > 0;
+  const hasPublishedRevisions = (options?.published_template_count ?? options?.template_revisions.length ?? 0) > 0;
+  const hasSignedRecords = (options?.verified_signoff_count ?? options?.completed_signoffs.length ?? 0) > 0;
+  const compatiblePairCount = options?.compatible_pair_count
+    ?? options?.template_revisions.reduce((sum, item) => sum + item.compatible_signoff_keys.length, 0) ?? 0;
 
   const resetGeneratedState = () => {
     setReceiptState(null);
@@ -118,16 +146,21 @@ export function SyntheticDocumentPreviewsView({
   const changeDocumentType = (nextType: string) => {
     setDocumentTypeId(nextType);
     setTemplateId('');
+    setSignoffKey('');
     resetGeneratedState();
   };
 
   const changeTemplate = (nextTemplate: string) => {
     setTemplateId(nextTemplate);
+    const next = options?.template_revisions.find(item => item.template_revision_id === nextTemplate);
+    if (signoffKey && next && !next.compatible_signoff_keys.includes(signoffKey)) setSignoffKey('');
     resetGeneratedState();
   };
 
   const changeSignoff = (nextSignoff: string) => {
     setSignoffKey(nextSignoff);
+    const current = options?.template_revisions.find(item => item.template_revision_id === templateId);
+    if (nextSignoff && current && !current.compatible_signoff_keys.includes(nextSignoff)) setTemplateId('');
     resetGeneratedState();
   };
 
@@ -169,7 +202,7 @@ export function SyntheticDocumentPreviewsView({
       setPreviewState({ scopeKey, url });
       setReceiptState({ scopeKey, value: created });
       idempotency.current = null;
-      setMessageState({ scopeKey, value: 'Private synthetic preview verified. This PDF is marked PREVIEW_ONLY and has not been issued or delivered.' });
+      setMessageState({ scopeKey, value: 'Private synthetic preview verified. PREVIEW_ONLY: this PDF is not eligible for customer delivery and has not been issued.' });
     } catch (error) {
       if (currentScope()) setMessageState({
         scopeKey,
@@ -189,10 +222,14 @@ export function SyntheticDocumentPreviewsView({
           <FontAwesomeIcon icon={faFileLines} className="h-5 w-5 cabms-brand-accent-text" />
         </span>
         <div className="min-w-0">
-          <h1 id="synthetic-preview-title" className="text-xl font-bold text-(--cabms-text-primary)">Compliance Documents</h1>
-          <p className="mt-1 text-sm text-(--cabms-text-secondary)">Generate and review document previews from workspace compliance records.</p>
+          <h1 id="synthetic-preview-title" className="text-xl font-bold text-(--cabms-text-primary)">Compliance Documents &amp; Invoices</h1>
+          <p className="mt-1 text-sm text-(--cabms-text-secondary)">Generate synthetic compliance previews from signed workspace records. Invoice actions are available from completed jobs.</p>
         </div>
       </div>
+      {initialJob?.workspace_id === workspaceId && <div className="cabms-card-subtle flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm" role="status">
+        <span>Opened from completed job: <strong>{initialJob.title}</strong> ({initialJob.id}).{options?.completed_signoffs.some(item => item.job_id === initialJob.id) ? ' Its signed records are selected below.' : ' No completed signed record is available for preview yet.'}</span>
+        <button type="button" className="cabms-input min-h-11 rounded-md px-4 py-2 font-semibold" disabled={!onNavigate || busy} onClick={() => onNavigate?.('jobs')}>Return to job and invoice</button>
+      </div>}
       <p className="cabms-card-subtle px-4 py-3 text-sm font-semibold">SYNTHETIC TEST ISSUER (NO LEGAL ENTITY) <span aria-hidden="true">·</span> PREVIEW ONLY</p>
     </header>
 
@@ -243,15 +280,15 @@ export function SyntheticDocumentPreviewsView({
             <div>
               <label htmlFor="synthetic-template-revision" className="mb-1.5 block text-sm font-semibold">Published template revision</label>
               <select id="synthetic-template-revision" className="cabms-input min-h-11 w-full rounded-md px-3 py-2" value={templateId} disabled={busy || !documentTypeId || templateRevisions.length === 0} onChange={event => changeTemplate(event.target.value)}>
-                <option value="">{!documentTypeId ? 'Select a document type first' : templateRevisions.length ? 'Select published revision' : 'No published revisions for this type'}</option>
+                <option value="">{!documentTypeId ? 'Select a document type first' : templateRevisions.length ? 'Select compatible published revision' : signoffKey ? 'No revision linked to this signed form' : 'No compatible published revisions for this type'}</option>
                 {templateRevisions.map(item => <option key={item.template_revision_id} value={item.template_revision_id}>{item.template_name} · {item.template_version}</option>)}
               </select>
             </div>
             <div>
               <label htmlFor="synthetic-compliance-record" className="mb-1.5 block text-sm font-semibold">Completed signed compliance record</label>
-              <select id="synthetic-compliance-record" className="cabms-input min-h-11 w-full rounded-md px-3 py-2" value={signoffKey} disabled={busy || !hasSignedRecords} onChange={event => changeSignoff(event.target.value)}>
-                <option value="">{hasSignedRecords ? 'Select completed record' : 'No completed signed records'}</option>
-                {options.completed_signoffs.map(item => <option key={`${item.job_id}-${item.occurrence_key}-${item.answer_version}`} value={`${item.job_id}\0${item.occurrence_key}\0${item.answer_version}`}>{item.job_title} · {item.occurrence_key} · answer {item.answer_version}</option>)}
+              <select id="synthetic-compliance-record" className="cabms-input min-h-11 w-full rounded-md px-3 py-2" value={signoffKey} disabled={busy || !selectedTemplate || compatibleSignoffs.length === 0} onChange={event => changeSignoff(event.target.value)}>
+                <option value="">{!hasSignedRecords ? 'No completed signed records' : !selectedTemplate ? 'Select a template revision first' : compatibleSignoffs.length ? 'Select compatible signed record' : 'No signed record matches this revision'}</option>
+                {compatibleSignoffs.map(item => <option key={`${item.job_id}-${item.occurrence_key}-${item.answer_version}`} value={signoffKeyFor(item)}>{item.job_title} · {item.occurrence_key} · answer {item.answer_version}</option>)}
               </select>
             </div>
           </div>
@@ -268,9 +305,10 @@ export function SyntheticDocumentPreviewsView({
                 <span>{hasSignedRecords ? 'Completed signed compliance record available' : 'Complete and authorize a compliance sign-off'}</span>
               </li>
             </ul>
-            {(!hasPublishedRevisions || !hasSignedRecords) && <div className="flex flex-wrap gap-2 border-t border-(--cabms-border-base) pt-3">
-              {!hasPublishedRevisions && <button type="button" className="cabms-btn-primary inline-flex min-h-10 items-center gap-2 rounded-md px-3 py-2 text-sm" disabled={!onNavigate || busy} onClick={() => onNavigate?.('templates')}>Open Templates &amp; Content <FontAwesomeIcon icon={faArrowRight} className="h-3 w-3" aria-hidden="true" /></button>}
-              {!hasSignedRecords && <>
+            {hasPublishedRevisions && hasSignedRecords && compatiblePairCount === 0 && <p className="text-sm text-(--cabms-text-secondary)">Published templates and signed records are available, but none share the same form revision. Link a published template to a signed form revision or complete a sign-off for a matching revision.</p>}
+            {(!hasPublishedRevisions || !hasSignedRecords || compatiblePairCount === 0) && <div className="flex flex-wrap gap-2 border-t border-(--cabms-border-base) pt-3">
+              {(!hasPublishedRevisions || (hasPublishedRevisions && hasSignedRecords && compatiblePairCount === 0)) && <button type="button" className="cabms-btn-primary inline-flex min-h-10 items-center gap-2 rounded-md px-3 py-2 text-sm" disabled={!onNavigate || busy} onClick={() => onNavigate?.('templates')}>Open Templates &amp; Content <FontAwesomeIcon icon={faArrowRight} className="h-3 w-3" aria-hidden="true" /></button>}
+              {(!hasSignedRecords || (hasPublishedRevisions && hasSignedRecords && compatiblePairCount === 0)) && <>
                 <button type="button" className="cabms-btn-primary inline-flex min-h-10 items-center gap-2 rounded-md px-3 py-2 text-sm" disabled={!onNavigate || busy} onClick={() => onNavigate?.('compliance')}>Open Compliance &amp; Forms <FontAwesomeIcon icon={faArrowRight} className="h-3 w-3" aria-hidden="true" /></button>
                 <button type="button" className="cabms-input inline-flex min-h-10 items-center gap-2 rounded-md px-3 py-2 text-sm font-semibold" disabled={!onNavigate || busy} onClick={() => onNavigate?.('jobs')}>Open Jobs <FontAwesomeIcon icon={faArrowRight} className="h-3 w-3" aria-hidden="true" /></button>
               </>}
@@ -279,15 +317,17 @@ export function SyntheticDocumentPreviewsView({
 
           {selectionReady && <div className="cabms-card-subtle mt-4 p-4 text-sm" role="note">
             <h3 className="font-semibold">Verify details</h3>
-            <p className="mt-1 text-(--cabms-text-secondary)">The published revision and signed record are listed independently. Selecting one of each does not confirm that they are compatible; the server validates the request when you generate.</p>
+            <p className="mt-1 text-(--cabms-text-secondary)">Before it creates a PDF, the Worker checks that the template is linked to the exact form revision in this signed occurrence. A different or missing link is rejected.</p>
             {serverValidated && <p className="mt-2 flex items-center gap-2 font-semibold cabms-accent-success"><FontAwesomeIcon icon={faCircleCheck} className="h-4 w-4" aria-hidden="true" />The server accepted this preview request.</p>}
           </div>}
         </section>
 
         <section className="cabms-card min-w-0 p-5" aria-labelledby="document-preview-panel-title">
           <h2 id="document-preview-panel-title" className="text-base font-bold">Document preview</h2>
-          <div className="cabms-card-subtle mt-4 flex min-h-[20rem] flex-col items-center justify-center overflow-hidden p-4 text-center sm:min-h-[26rem]">
-            {previewUrl && receipt ? <iframe title="Private synthetic compliance PDF preview" src={previewUrl} className="h-[65vh] min-h-[20rem] w-full rounded-md border border-(--cabms-border-base) bg-white" /> : <div className="max-w-sm">
+          <div className="cabms-card-subtle mt-4 flex min-h-[20rem] min-w-0 flex-col items-center justify-center p-4 text-center sm:min-h-[26rem]">
+            {previewUrl && receipt ? <div data-testid="private-pdf-preview-surface" className="relative isolate z-0 w-full min-w-0 overflow-hidden rounded-md border border-(--cabms-border-base) bg-white">
+              <iframe title="Private synthetic compliance PDF preview" src={previewUrl} referrerPolicy="no-referrer" className="relative z-0 block h-[65vh] min-h-[20rem] w-full max-w-full border-0 bg-white" />
+            </div> : <div className="max-w-sm">
               <FontAwesomeIcon icon={faFileLines} className="h-8 w-8 cabms-brand-accent-text" aria-hidden="true" />
               <p className="mt-4 font-semibold">Your generated PDF will appear here</p>
               <p className="mt-2 text-sm text-(--cabms-text-secondary)">No document is shown until the Worker confirms the request and private PDF retrieval succeeds.</p>
@@ -295,7 +335,7 @@ export function SyntheticDocumentPreviewsView({
             </div>}
           </div>
           {receipt && previewUrl && <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-            <p className="text-sm text-(--cabms-text-secondary)">Private preview verified · PREVIEW_ONLY</p>
+            <p className="text-sm text-(--cabms-text-secondary)">Private preview verified · PREVIEW_ONLY · NOT ELIGIBLE FOR CUSTOMER DELIVERY</p>
             <a className="cabms-btn-primary inline-flex min-h-11 items-center justify-center rounded-md px-4 py-2" href={previewUrl} download={`synthetic-preview-${receipt.receipt_id}.pdf`}>Download preview PDF</a>
           </div>}
         </section>

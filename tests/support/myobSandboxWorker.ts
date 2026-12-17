@@ -2,7 +2,7 @@ import { createAuthenticationService } from '../../backend/workers/auth.ts';
 import { createWorker } from '../../backend/index.ts';
 import { createWorkspaceMyobConnection, type MyobSandboxEnvironment } from '../../backend/modules/accounting/myob/routes.ts';
 
-const company = '11111111-1111-4111-8111-111111111111';
+const company = 'ed1538a2-94c4-4188-81c6-c21ee5bff73c';
 const uid = '22222222-2222-4222-8222-222222222222';
 type FixtureEnv = MyobSandboxEnvironment & { TEST_PUBLIC_JWKS: string; TEST_SECRET: string };
 let persistedCard: Record<string, unknown> | null = null;

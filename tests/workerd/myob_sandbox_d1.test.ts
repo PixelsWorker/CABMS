@@ -12,7 +12,7 @@ import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01Synthet
 
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
 const migration = process.env.CABMS_MYOB_PROPOSED_MIGRATION;
-const companyGuid = '11111111-1111-4111-8111-111111111111';
+const companyGuid = 'ed1538a2-94c4-4188-81c6-c21ee5bff73c';
 const rejectedGuid = '33333333-3333-4333-8333-333333333333';
 const callbackUrl = 'https://cabms.test/oauth/myob';
 
@@ -36,8 +36,9 @@ test('disposable Workerd/Sandbox fixture exercises authentication, token rotatio
       d1_databases: [{ binding: 'DB', database_name: 'myob-disposable', database_id: randomUUID(), migrations_dir: migrants }],
       vars: {
         ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test', TEST_PUBLIC_JWKS: JSON.stringify(fixture.jwks()), TEST_SECRET: secret,
+        MYOB_ACCOUNTING_MODE: 'sandbox',
         MYOB_SANDBOX_WORKSPACE: 'solarcell', MYOB_SANDBOX_COMPANY_GUID: companyGuid,
-        MYOB_FORBIDDEN_PRODUCTION_GUID: rejectedGuid, MYOB_CLIENT_ID: 'fixture-id', MYOB_CLIENT_SECRET: 'fixture-secret',
+        MYOB_CLIENT_ID: 'fixture-id', MYOB_CLIENT_SECRET: 'fixture-secret',
         MYOB_CALLBACK_URI: callbackUrl, MYOB_TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32),
         MYOB_SANDBOX_APPROVED_WRITES: 'true',
         MYOB_SANDBOX_TEST_CUSTOMER_IDS: 'CUST-ALLOWED,CUST-FOREIGN,CUST-COLLISION,CUST-CONFLICT-OWNER',
@@ -69,14 +70,26 @@ test('disposable Workerd/Sandbox fixture exercises authentication, token rotatio
       assert.equal(start.status, 200);
       const { authorization_url } = await start.json() as { authorization_url: string };
       const state = new URL(authorization_url).searchParams.get('state')!;
-      function callback(id: string) {
-        return { callback_url: callbackUrl + '?' + new URLSearchParams({ businessId: id, businessName: 'MYOB Shared Sandbox 04', code: 'fixture-code', state }) };
+      function callback(id: string, callbackState = state) {
+        return { callback_url: callbackUrl + '?' + new URLSearchParams({ businessId: id, businessName: 'MYOB Shared Sandbox 04', code: 'fixture-code', state: callbackState }) };
       }
-      assert.equal((await call('/api/v1/workspaces/solarcell/myob/callback', admin, callback(rejectedGuid))).status, 403);
+      const wrongCompany = await call('/api/v1/workspaces/solarcell/myob/callback', admin, callback(rejectedGuid));
+      assert.equal(wrongCompany.status, 403);
+      assert.equal((await wrongCompany.json() as { code: string }).code, 'COMPANY_NOT_AUTHORIZED');
       assert.equal((await stat()).exchanges, 0);
       assert.equal((await call('/api/v1/workspaces/solarcell/myob/callback', admin, callback(companyGuid))).status, 200);
       assert.equal((await call('/api/v1/workspaces/solarcell/myob/callback', admin, callback(companyGuid))).status, 403);
       assert.equal((await stat()).exchanges, 1);
+      const reconnect = await call('/api/v1/workspaces/solarcell/myob/authorize', admin, {});
+      const reconnectState = new URL((await reconnect.json() as { authorization_url: string }).authorization_url).searchParams.get('state')!;
+      const failedChange = await call('/api/v1/workspaces/solarcell/myob/callback', admin, callback(rejectedGuid, reconnectState));
+      assert.equal(failedChange.status, 403);
+      assert.equal((await failedChange.json() as { code: string }).code, 'COMPANY_NOT_AUTHORIZED');
+      assert.equal((await stat()).exchanges, 1);
+      const preserved = await (await call('/api/v1/workspaces/solarcell/myob/status', admin)).json() as { mode: string; connection_status: string; company_name: string | null };
+      assert.equal(preserved.mode, 'sandbox');
+      assert.equal(preserved.connection_status, 'CONNECTED_SANDBOX');
+      assert.equal(preserved.company_name, 'MYOB Shared Sandbox 04');
       assert.equal((await call('/api/v1/workspaces/smart_home/myob/authorize', superAdmin, {})).status, 409);
       assert.equal((await stat()).exchanges, 1);
       const envelope = await db.prepare("SELECT token_ciphertext FROM myob_sandbox_connections WHERE workspace_id='solarcell'").first<string>('token_ciphertext');

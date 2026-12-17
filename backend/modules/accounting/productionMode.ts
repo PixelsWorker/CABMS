@@ -1,4 +1,4 @@
-import { normalizeGuid } from './myob/security.ts';
+import { MYOB_SHARED_SANDBOX_04_GUID, normalizeGuid } from './myob/security.ts';
 
 /** Production is an isolated deployment mode. These values must come from its
  * own Worker environment and must never be inferred from sandbox settings. */
@@ -45,7 +45,7 @@ export function productionAccountingConfig(env: ProductionAccountingEnvironment)
   const abn = env.MYOB_PRODUCTION_ISSUER_ABN;
   const workspaceIds = env.MYOB_PRODUCTION_WORKSPACES?.split(',').map(id => id.trim()) ?? [];
   if (workspaceIds.length !== 3 || new Set(workspaceIds).size !== 3 || workspaceIds.some(id => !/^[\w-]{1,128}$/.test(id)) || !companyGuid ||
-      !validText(env.MYOB_PRODUCTION_COMPANY_NAME) || !validText(env.MYOB_PRODUCTION_ISSUER_NAME) ||
+      companyGuid === MYOB_SHARED_SANDBOX_04_GUID || !validText(env.MYOB_PRODUCTION_COMPANY_NAME) || !validText(env.MYOB_PRODUCTION_ISSUER_NAME) ||
       !abn || !/^\d{11}$/.test(abn) || !validUid(env.MYOB_PRODUCTION_SALES_ACCOUNT_UID) ||
       !validUid(env.MYOB_PRODUCTION_GST_TAX_CODE_UID) || !validUid(env.MYOB_PRODUCTION_GST_FREE_TAX_CODE_UID)) return null;
   return {

@@ -8,8 +8,8 @@ import { DocumentTypeCatalog } from '../src/components/DocumentTypeCatalog.tsx';
 import { CatalogPolicyEditor } from '../src/components/CatalogPolicyEditor.tsx';
 import { resetApiFetchHandler, setApiFetchHandler } from '../src/services/g01Client.ts';
 
-function makeSession(workspaceId: 'solarcell' | 'smart_home'): Session {
-  return { profile: { user: { id: 'operator', email: 'operator@example.invalid', display_name: null }, memberships: [{ workspace_id: workspaceId, role: 'owner_admin', name: workspaceId }] }, loading: false, error: '', login: async () => {}, logout: async () => {}, token: async () => 'synthetic-token', workspaceId, selectWorkspace: () => {}, invalidate: () => {} };
+function makeSession(workspaceId: 'solarcell' | 'smart_home', role: 'owner_admin' | 'super_admin' | 'office_staff' = 'owner_admin'): Session {
+  return { profile: { user: { id: 'operator', email: 'operator@example.invalid', display_name: null }, memberships: [{ workspace_id: workspaceId, role, name: workspaceId }] }, loading: false, error: '', login: async () => {}, logout: async () => {}, token: async () => 'synthetic-token', workspaceId, selectWorkspace: () => {}, invalidate: () => {} };
 }
 function mountDom() {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' });
@@ -37,6 +37,26 @@ test('document type catalog discards an old workspace response after a workspace
     assert.match(ui.container.textContent || '', /smart_home type/);
     assert.doesNotMatch(ui.container.textContent || '', /stale Solarcell type/);
   } finally { release(Response.json([])); await act(async () => ui.root.unmount()); resetApiFetchHandler(); ui.restore(); }
+});
+
+test('document type Publish action is visible only to workspace owner admins and Super Admins', async () => {
+  setApiFetchHandler(async () => Response.json([{ id: 'jsa-type', code: 'JSA', title: 'JSA', status: 'REVIEW' }]));
+  try {
+    for (const role of ['office_staff', 'owner_admin', 'super_admin'] as const) {
+      const ui = mountDom();
+      try {
+        await act(async () => {
+          ui.root.render(React.createElement(SessionContext.Provider, { value: makeSession('solarcell', role) }, React.createElement(DocumentTypeCatalog)));
+          await new Promise(resolve => setTimeout(resolve, 0));
+        });
+        const actions = Array.from(ui.container.querySelectorAll('button')).map(button => button.textContent?.trim());
+        assert.equal(actions.includes('Publish'), role === 'owner_admin' || role === 'super_admin', `${role} publication action visibility`);
+      } finally {
+        await act(async () => ui.root.unmount());
+        ui.restore();
+      }
+    }
+  } finally { resetApiFetchHandler(); }
 });
 
 test('catalog policy editor treats an absent exact code as conditional when predecessor mapping details are unavailable', async () => {

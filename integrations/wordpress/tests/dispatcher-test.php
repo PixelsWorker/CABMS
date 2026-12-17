@@ -127,7 +127,7 @@ if (!function_exists('wp_remote_post')) {
     function wp_remote_post($url, $args = []) {
         global $WP_REMOTE_POST_HANDLER, $WP_REMOTE_CALLS;
         $WP_REMOTE_CALLS[] = ['url' => $url, 'args' => $args];
-        if ($WP_REMOTE_POST_HANDLER) {
+        if (is_callable($WP_REMOTE_POST_HANDLER)) {
             return $WP_REMOTE_POST_HANDLER($url, $args);
         }
         return new WP_Error('test_no_handler', 'No remote post handler configured');
@@ -731,7 +731,6 @@ assert_eq(8192, strlen($bounded_mapped['customer_name']), 'Mapped scalar field a
 $mapping_fixture_fields['name_key']['value'] .= 'N';
 assert_eq(array(), CABMS_Form_Mapping::map_provider_fields('elementor', $mapping_fixture_fields, $elementor_map), 'Mapped scalar over 8,192 bytes is rejected before local processing');
 $utf16_length = new ReflectionMethod('CABMS_Form_Mapping', 'worker_string_length');
-$utf16_length->setAccessible(true);
 $emoji = json_decode('"\\uD83D\\uDE00"');
 assert_eq(120, $utf16_length->invoke(null, str_repeat($emoji, 60)), 'UTF-16 validation counts supplementary characters as two code units');
 assert_eq(122, $utf16_length->invoke(null, str_repeat($emoji, 61)), 'UTF-16 limit rejects an extra supplementary character');
@@ -741,12 +740,20 @@ assert_true(!CABMS_Form_Mapping::cctv_form_id_matches($cctv_options, 'spoofed-fo
 assert_true(!CABMS_Form_Mapping::cctv_form_id_matches(array('workspace_id' => 'smart_home', 'cctv_form_id' => 'verified-cctv-form'), 'verified-cctv-form'), 'CCTV form ID is rejected on another workspace');
 assert_eq(array(
     'customer_name' => 'CCTV Fixture', 'email' => 'cctv@example.invalid', 'phone' => '0412345678',
-    'suburb' => 'Southport', 'service_requested' => 'Residential Home', 'notes' => 'Synthetic request',
+    'suburb' => 'Southport', 'service_requested' => 'General CCTV Enquiry',
+    'notes' => "Property type: Residential Home\n\nSynthetic request",
 ), CABMS_Form_Mapping::map_cctv_standalone_fields(array(
     'name' => 'CCTV Fixture', 'email' => 'cctv@example.invalid', 'phone' => '0412345678',
     'suburb' => 'Southport', 'property_type' => 'Residential Home', 'message' => 'Synthetic request',
+    'website_address_hp' => '', 'street' => 'must not be invented', 'postcode' => 'must not be invented',
     'unmapped_field' => 'must not be inferred',
-)), 'Standalone CCTV keys map exactly; unrelated fields are ignored');
+)), 'CCTV uses a fixed service, preserves property type in notes, and ignores honeypot and unmapped fields');
+assert_eq(array(
+    'customer_name' => 'CCTV Fixture', 'email' => 'cctv@example.invalid', 'phone' => '0412345678',
+    'suburb' => 'Southport', 'service_requested' => 'General CCTV Enquiry', 'notes' => '',
+), CABMS_Form_Mapping::map_cctv_standalone_fields(array(
+    'name' => 'CCTV Fixture', 'email' => 'cctv@example.invalid', 'phone' => '0412345678', 'suburb' => 'Southport',
+)), 'Optional property type and message do not block a valid CCTV enquiry');
 assert_eq(array(), CABMS_Form_Mapping::map_cctv_standalone_fields(array('name' => 'CCTV Fixture', 'email' => 'bad', 'phone' => '1', 'suburb' => '', 'property_type' => '', 'message' => '')), 'Standalone CCTV fields must satisfy Worker-required validation');
 assert_true(!CABMS_Form_Hooks::verify_shortcode_workspace_nonce('cctv', 'cached-expired-nonce'), 'Expired cached shortcode nonce is rejected');
 try { CABMS_Form_Hooks::ajax_issue_cctv_mirror_nonce(); $mirror_nonce_rejected = false; }
@@ -783,6 +790,23 @@ try { CABMS_Form_Hooks::ajax_issue_cctv_mirror_nonce(); $wrong_cctv_nonce_respon
 catch (WP_Ajax_Test_Response $response) { $wrong_cctv_nonce_response = $response; }
 assert_true($wrong_cctv_nonce_response instanceof WP_Ajax_Test_Response && !$wrong_cctv_nonce_response->success && $wrong_cctv_nonce_response->status_code === 403, 'Wrong CCTV form ID cannot obtain a nonce');
 assert_eq(false, $GLOBALS['WP_NOCACHE_HEADERS_CALLED'], 'Rejected CCTV form does not receive nonce headers or a nonce');
+
+// Honeypot submissions may receive a neutral same-site response but must not
+// create a local audit row or reach the CABMS Worker.
+set_test_options(array('workspace_id' => 'cctv', 'cctv_form_id' => 'verified-cctv-form', 'enable_relay' => true, 'enable_email_backup' => false));
+CABMS_Lead_DB::reset();
+$GLOBALS['WP_REMOTE_CALLS'] = array();
+$_POST = array(
+    'cctv_form_id' => 'verified-cctv-form', 'cabms_mirror_nonce' => 'nonce:cabms_cctv_mirror_verified-cctv-form',
+    'website_address_hp' => 'synthetic-spam', 'name' => 'Spam Fixture', 'email' => 'spam@example.invalid',
+    'phone' => '0412345678', 'suburb' => 'Southport', 'message' => 'Synthetic spam',
+);
+try { CABMS_Form_Hooks::ajax_handle_cctv_mirror(); $cctv_spam_response = null; }
+catch (WP_Ajax_Test_Response $response) { $cctv_spam_response = $response; }
+assert_true($cctv_spam_response instanceof WP_Ajax_Test_Response && $cctv_spam_response->success, 'CCTV honeypot gets a neutral same-site response');
+assert_eq(0, count(CABMS_Lead_DB::$submissions), 'CCTV honeypot never becomes a local CABMS enquiry');
+assert_eq(0, count($GLOBALS['WP_REMOTE_CALLS']), 'CCTV honeypot never reaches the CABMS Worker');
+$_POST = array();
 
 echo "\n=== CCTV custom POST shares canonical contact and address validation ===\n";
 $_SERVER['REQUEST_METHOD'] = 'POST';
@@ -1305,13 +1329,18 @@ $deduplicated = CABMS_Lead_Dispatcher::dispatch_to_cabms(null, array('workspace_
 assert_eq(true, $deduplicated['success'], 'HTTP 200 with enquiry.id is a valid deduplication receipt');
 $GLOBALS['WP_REMOTE_POST_HANDLER'] = function() { return array('code' => 409, 'body' => json_encode(array('code' => array('malformed'), 'type' => array('invalid'), 'detail' => array('invalid')))); };
 $malformed_problem_threw = false;
+/** @var array|null $malformed_problem */
+$malformed_problem = null;
 try {
     $malformed_problem = CABMS_Lead_Dispatcher::dispatch_to_cabms(null, array('workspace_id' => 'solarcell', 'customer_name' => 'Synthetic', 'email' => 'x@example.invalid', 'phone' => '', 'service_requested' => 'Fixture'), 'receipt-malformed-problem', $receipt_options['base_api_url'], 'receipt-test-token', 'solarcell');
 } catch (Throwable $error) {
     $malformed_problem_threw = true;
 }
 assert_eq(false, $malformed_problem_threw, 'Malformed non-string Worker fields do not throw');
-assert_eq(false, $malformed_problem['retryable'], 'Malformed 409 problem fields remain terminal by HTTP status');
+assert_true(is_array($malformed_problem) && array_key_exists('retryable', $malformed_problem), 'Malformed 409 problem returns a dispatch result');
+if (is_array($malformed_problem) && array_key_exists('retryable', $malformed_problem)) {
+    assert_eq(false, $malformed_problem['retryable'], 'Malformed 409 problem fields remain terminal by HTTP status');
+}
 $GLOBALS['WP_REMOTE_POST_HANDLER'] = function() { return array('code' => 422, 'body' => json_encode(array('detail' => 'Enquiry validation failed.', 'errors' => array(array('pointer' => '/phone', 'code' => 'INVALID_PHONE', 'message' => 'A valid phone is required.'))))); };
 $structured_validation = CABMS_Lead_Dispatcher::dispatch_to_cabms(null, array('workspace_id' => 'solarcell', 'customer_name' => 'Synthetic', 'email' => 'x@example.invalid', 'phone' => '', 'service_requested' => 'Fixture'), 'receipt-validation-detail', $receipt_options['base_api_url'], 'receipt-test-token', 'solarcell');
 assert_contains($structured_validation['error'], '/phone: A valid phone is required.', 'Worker validation errors are retained in safe text form');

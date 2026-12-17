@@ -7,6 +7,23 @@ const { execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 
 const TEST_RELAY_DIGEST_SECRET = 'synthetic-test-only-relay-digest-secret-32chars';
+const WP_TEST_WEBHOOK_PATH = '/wp-json/cabms/v1/google-form-webhook';
+function isApprovedWpTestEndpoint(endpoint) {
+  if (typeof endpoint !== 'string' || endpoint.trim() === '') return false;
+  const authority = endpoint.match(/^https?:\/\/([^/?#]*)/i)?.[1];
+  if (!authority || authority.includes('@') || endpoint.includes('?') || endpoint.includes('#')) return false;
+  try {
+    const url = new URL(endpoint);
+    return ['http:', 'https:'].includes(url.protocol)
+      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname.toLowerCase())
+      && url.username === '' && url.password === ''
+      && url.pathname === WP_TEST_WEBHOOK_PATH
+      && url.search === '' && url.hash === '';
+  } catch {
+    return false;
+  }
+}
+
 function makeProperties(includeDigestSecret = true) {
   const values = new Map();
   if (includeDigestSecret) values.set('cabms_relay_digest_secret', TEST_RELAY_DIGEST_SECRET);
@@ -1067,8 +1084,36 @@ test('A verified manual receipt safely migrates an unchanged legacy pending reco
   assert.equal(migrated.d, context.relayPayloadDigest(key, record.payload));
 });
 
+test('Google Forms persistence test endpoint is limited to loopback webhook URLs', () => {
+  for (const endpoint of [
+    'http://127.0.0.1:8090/wp-json/cabms/v1/google-form-webhook',
+    'https://localhost/wp-json/cabms/v1/google-form-webhook',
+    'http://[::1]:8090/wp-json/cabms/v1/google-form-webhook',
+  ]) {
+    assert.equal(isApprovedWpTestEndpoint(endpoint), true, endpoint);
+  }
+  for (const endpoint of [
+    'https://example.invalid/wp-json/cabms/v1/google-form-webhook',
+    'http://127.0.0.1.evil.invalid/wp-json/cabms/v1/google-form-webhook',
+    'http://user@127.0.0.1/wp-json/cabms/v1/google-form-webhook',
+    'http://@127.0.0.1/wp-json/cabms/v1/google-form-webhook',
+    'http://127.0.0.1/wp-json/cabms/v1/google-form-webhook/extra',
+    'http://127.0.0.1/wp-json/cabms/v1/google-form-webhook?redirect=https://example.invalid',
+    'http://127.0.0.1/wp-json/cabms/v1/google-form-webhook?',
+    'http://127.0.0.1/wp-json/cabms/v1/google-form-webhook#fragment',
+    'http://127.0.0.1/wp-json/cabms/v1/google-form-webhook#',
+    'ftp://127.0.0.1/wp-json/cabms/v1/google-form-webhook',
+    'not a URL',
+  ]) {
+    assert.equal(isApprovedWpTestEndpoint(endpoint), false, endpoint);
+  }
+});
+
 test('Google Forms blank service reaches local WordPress review_required persistence', { skip: !process.env.CABMS_WP_TEST_E2E }, async () => {
   const endpoint = process.env.CABMS_WP_TEST_E2E;
+  if (!isApprovedWpTestEndpoint(endpoint)) {
+    throw new Error('CABMS_WP_TEST_E2E must be an HTTP(S) loopback URL for the exact WordPress webhook path.');
+  }
   const container = process.env.CABMS_WP_TEST_CONTAINER || 'cabms-wp-test-wordpress';
   const secret = 'synthetic-wp-hmac-secret';
   const properties = makeProperties();

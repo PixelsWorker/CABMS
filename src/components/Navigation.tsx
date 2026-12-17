@@ -40,14 +40,14 @@ const office: readonly Persona[] = ['super_admin', 'owner_admin', 'office_staff'
 export const CORE_DESTINATIONS: readonly Destination[] = [
   { id: 'dashboard', label: 'Dashboard', icon: faTableCellsLarge, roles: everyone, section: 'Operations' },
   { id: 'jobs', label: 'Jobs & Operations', icon: faBriefcase, roles: everyone, section: 'Operations' },
-  { id: 'schedule', label: 'Schedule & Calendar', icon: faCalendar, roles: everyone, section: 'Operations' },
+  { id: 'schedule', label: 'Schedule', icon: faCalendar, roles: everyone, section: 'Operations' },
   { id: 'compliance', label: 'Compliance & Forms', icon: faFileCircleCheck, roles: everyone, section: 'Operations' },
-  { id: 'customers', label: 'Customers (MYOB)', icon: faUsers, roles: office, section: 'Operations' },
-  { id: 'quotes', label: 'Quotations & Terms', icon: faFileLines, roles: office, section: 'Operations' },
+  { id: 'customers', label: 'Customers', icon: faUsers, roles: office, section: 'Operations' },
+  { id: 'quotes', label: 'Quotes', icon: faFileLines, roles: office, section: 'Operations' },
   { id: 'communications', label: 'Communications & Reviews', icon: faComment, roles: office, section: 'Operations' },
   { id: 'website_inbox', label: 'Website Enquiries', icon: faInbox, roles: office, section: 'Operations' },
   { id: 'templates', label: 'Templates & Content', icon: faSliders, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
-  { id: 'synthetic_documents', label: 'Compliance Document Previews', icon: faFilePdf, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
+  { id: 'synthetic_documents', label: 'Compliance Documents & Invoices', icon: faFilePdf, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
   { id: 'super_admin_setup', label: 'System & Workspace Settings', icon: faGear, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
 ];
 
@@ -431,10 +431,17 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
             </div>
           </div>
         </div>
-        <span className="cabms-persona">{session && persona === 'technician' ? 'Technician' : personaLabels[persona]}</span>
+        {canAccessDestination(persona, 'website_inbox') && (
+          <button type="button" className="cabms-surface-subtle border cabms-border px-3 py-2 rounded-lg text-sm font-semibold text-(--cabms-text-primary) hover:border-(--cabms-border-focus) cursor-pointer min-h-11"
+            aria-label="Open Website Enquiries" onClick={() => setActiveTab('website_inbox')}>
+            <FontAwesomeIcon icon={faInbox} aria-hidden="true" /> <span>Website Enquiries</span>
+          </button>
+        )}
         <div className="cabms-topbar-account-actions" role="group" aria-label="Account actions">
+          <div className="cabms-surface-subtle border cabms-border rounded-lg px-3 py-2 flex items-center gap-3 min-h-11">
+            <span className="text-sm font-semibold text-(--cabms-text-primary)">{session && persona === 'technician' ? 'Technician' : personaLabels[persona]}</span>
           {session?.profile && session.switchAccount && (
-            <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1 rounded text-xs font-semibold text-(--cabms-text-primary) hover:border-(--cabms-border-focus) cursor-pointer"
+            <button type="button" className="text-sm font-medium text-(--cabms-text-secondary) hover:text-(--cabms-text-primary) cursor-pointer underline underline-offset-2"
               onClick={() => { void session.switchAccount?.().catch((err: unknown) => {
                 const msg = err instanceof Error ? err.message : 'Unable to switch Google account.';
                 showDemoNotification(msg, 'error');
@@ -442,6 +449,9 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
               Switch account
             </button>
           )}
+          </div>
+        </div>
+        <div className="cabms-topbar-account-actions" role="group" aria-label="Session actions">
           <button type="button" className="cabms-icon-button" aria-label="Sign out"
             title={session?.profile ? 'Sign out' : 'Sign out of preview session'} onClick={simulateSignOut}>
             <FontAwesomeIcon icon={faRightFromBracket} aria-hidden="true" /><span className="cabms-sr-only">Sign out</span>

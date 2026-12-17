@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import React,{act} from 'react';
+import {createRoot} from 'react-dom/client';
+import {flushSync} from 'react-dom';
+import {JSDOM} from 'jsdom';
+import {ComplianceWork} from '../src/views/ComplianceWork.tsx';
+import {clearComplianceResume,complianceResumeFailureMessage,complianceResumeScreen,inspectComplianceResume,saveComplianceResume} from '../src/services/complianceResume.ts';
+import {JobError,type Detail,type Job,type Requirement} from '../src/services/complianceJobsClient.ts';
+
+const actorId='synthetic-owner';
+const workspaceId='solarcell';
+const jobId='job-resume-fixture';
+const occurrenceKey='form-occurrence-resume-fixture';
+const draftKey='cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey,1]);
+
+function fixtureDetail():Detail{
+  const job:Job={id:jobId,workspace_id:workspaceId,title:'Synthetic resume job',status:'OPEN',version:3,
+    policy_id:'policy-fixture',assignee_id:'synthetic-tech',technician:'Synthetic Tech',photo_cap:500000,photo_count:0};
+  const requirement:Requirement={occurrence_key:occurrenceKey,revision_id:'revision-fixture',title:'TCA1 inspection',origin:'INHERITED',
+    required:1,answer_version:1,signed_digest:null,may_sign:1,answers:{result:'Saved answer'},
+    fields:[{key:'result',label:'Inspection result',type:'TEXT',required:true}],photos:[],findings:[]};
+  return {job,requirements:[requirement],history:[],visit_history:[]};
+}
+
+async function mounted(run:(input:{root:ReturnType<typeof createRoot>;container:HTMLDivElement;window:JSDOM['window'];detail:Detail})=>Promise<void>,options:{api?:any;onLogin?:()=>Promise<void>;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;storedDraft?:Record<string,unknown>;workspaceId?:string;initialJob?:{workspace_id:string;id:string}|null;initialOccurrenceKey?:string|null;resumeNotice?:string;memberships?:any[];screen?:'dashboard'|'jobs'|'compliance'}={}){
+  const dom=new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>',{url:'http://localhost'});
+  const names=['window','document','navigator','sessionStorage','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
+  for(const name of names)Object.defineProperty(globalThis,name,{configurable:true,writable:true,value:name==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[name]});
+  const container=dom.window.document.getElementById('root') as HTMLDivElement;
+  const root=createRoot(container);
+  const detail=fixtureDetail();
+  if(options.storedDraft)dom.window.sessionStorage.setItem(draftKey,JSON.stringify(options.storedDraft));
+  const api=options.api??{
+    list:async()=>[detail.job],
+    detail:async()=>fixtureDetail(),
+    sign:async()=>{throw new JobError(409,{blockers:[{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:occurrenceKey}]} as any);},
+  };
+  const activeWorkspace=options.workspaceId??workspaceId;
+  const initialJob=Object.hasOwn(options,'initialJob')?options.initialJob??undefined:{workspace_id:workspaceId,id:jobId};
+  const initialOccurrenceKey=options.initialOccurrenceKey??undefined;
+  const resumeResolved=()=>{};
+  try{
+    await act(async()=>root.render(React.createElement(ComplianceWork,{actorId,initialJob,
+      initialOccurrenceKey,api,memberships:options.memberships??[{workspace_id:activeWorkspace,name:'Solarcell',role:'owner_admin'}],
+      screen:options.screen??'compliance',activeWorkspace,resumeNotice:options.resumeNotice,onJobs:()=>{},onLogin:options.onLogin??(async()=>{}),onResumeResolved:resumeResolved,onOpenDocuments:options.onOpenDocuments})));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    if(initialJob&&initialOccurrenceKey===undefined){
+      const open=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('TCA1 inspection'));
+      if(open)await act(async()=>{open.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    }
+    await run({root,container,window:dom.window,detail});
+  }finally{
+    await act(async()=>root.unmount());
+    for(const name of names){const descriptor=prior.get(name);if(descriptor)Object.defineProperty(globalThis,name,descriptor);else Reflect.deleteProperty(globalThis,name);}
+    dom.window.close();
+  }
+}
+
+test('completed job offers authorized document handoff while preserving admin-only preview access', async()=>{
+  const completed=fixtureDetail();completed.job.status='COMPLETED';completed.requirements=[];
+  const api={list:async()=>[completed.job],detail:async()=>completed};
+  let opened:{id:string;workspace_id:string;title:string}|undefined;
+  await mounted(async({container})=>{
+    const action=container.querySelector<HTMLButtonElement>('[data-testid="open-completed-job-documents"]');
+    assert.ok(action,'owner admin can open the document workflow from a completed job');
+    await act(async()=>action.click());
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},onOpenDocuments:job=>{opened=job;}});
+  assert.deepEqual(opened,{id:jobId,workspace_id:workspaceId,title:'Synthetic resume job'});
+
+  await mounted(async({container})=>{
+    assert.equal(container.querySelector('[data-testid="open-completed-job-documents"]'),null,
+      'office staff cannot navigate into the administrator-only document preview page');
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},memberships:[{workspace_id:workspaceId,name:'Solarcell',role:'office_staff'}],onOpenDocuments:()=>{}});
+});
+
+async function causeRecentSignIn(container:HTMLDivElement,window:JSDOM['window']){
+  const confirmation=container.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  assert.ok(confirmation,'signing confirmation is rendered');
+  await act(async()=>{confirmation!.click();});
+  const sign=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign current version');
+  assert.ok(sign&&!sign.disabled,'the eligible saved form can be submitted for signing');
+  await act(async()=>{sign!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+  assert.ok(container.textContent?.includes('RECENT_SIGN_IN_REQUIRED')||container.textContent?.includes('Sign in again'),
+    'the Worker recent-sign-in blocker exposes re-authentication');
+  void window;
+}
+
+function setTextareaValue(window:JSDOM['window'],textarea:HTMLTextAreaElement,value:string){
+  const setter=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value')?.set;
+  setter?.call(textarea,value);
+  const propsKey=Object.keys(textarea).find(key=>key.startsWith('__reactProps$'));
+  const props=propsKey?(textarea as any)[propsKey] as {onChange?:(event:{target:{value:string}})=>void}:undefined;
+  if(props?.onChange)props.onChange({target:{value}});
+  else textarea.dispatchEvent(new window.Event('input',{bubbles:true}));
+}
+
+test('compliance resume locator is restored only for the same authorized identity and workspace',()=>{
+  const values=new Map<string,string>();
+  const storage={getItem:(key:string)=>values.get(key)??null,setItem:(key:string,value:string)=>{values.set(key,value);},removeItem:(key:string)=>{values.delete(key);}};
+  assert.equal(saveComplianceResume({actorId,workspaceId,jobId,occurrenceKey,answerVersion:1},storage,1000),true);
+  assert.deepEqual(inspectComplianceResume(actorId,[workspaceId],storage,2000),{
+    status:'ready',target:{actorId,workspaceId,jobId,occurrenceKey,answerVersion:1,savedAt:1000},
+  });
+  assert.deepEqual(inspectComplianceResume('different-account',[workspaceId],storage,2000),{status:'cannot_resume',reason:'account_changed'});
+  assert.deepEqual(inspectComplianceResume('different-account',[workspaceId],storage,2000),
+    {status:'cannot_resume',reason:'account_changed'},
+    'the root application and compliance screen can both inspect the same failure before it is cleared');
+  assert.notEqual(storage.getItem('cabms:compliance-resume:v1'),null,
+    'inspection must not consume the locator before the compliance screen can explain the failure');
+});
+
+test('successful re-authentication returns to the same job and form and preserves saved answers',async()=>{
+  let loginCalls=0,detailCalls=0,sessionChecks=0,sessionIssues=0;
+  const detail=fixtureDetail();
+  const api={list:async()=>[detail.job],detail:async()=>{detailCalls++;return fixtureDetail();},
+    sign:async()=>{throw new JobError(409,{blockers:[{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:occurrenceKey}]} as any);},
+    signingSessionsEnabled:async(workspace:string,job:string)=>{assert.equal(workspace,workspaceId);assert.equal(job,jobId);sessionChecks++;return true;},
+    issueSigningSession:async(actor:string,workspace:string,job:string,occurrence:string)=>{assert.equal(actor,actorId);assert.equal(workspace,workspaceId);assert.equal(job,jobId);assert.equal(occurrence,occurrenceKey);sessionIssues++;return {enabled:true,expires_at_ms:Date.now()+30*60_000};}};
+  await mounted(async({container,window})=>{
+    await causeRecentSignIn(container,window);
+    window.sessionStorage.setItem(draftKey,JSON.stringify({result:'Unsaved answer before re-auth'}));
+    assert.equal(window.sessionStorage.getItem(draftKey),JSON.stringify({result:'Unsaved answer before re-auth'}));
+    const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign in again');
+    assert.ok(retry);
+    await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(loginCalls,1);
+    assert.match(container.textContent??'',/Sign-in verified\. You are back at this job and form/);
+    assert.match(container.textContent??'',/any unsaved changes remain in this browser tab/i);
+    assert.match(container.textContent??'',/protected signing session is active for up to 30 minutes/i);
+    assert.match(container.textContent??'',/TCA1 inspection/);
+    assert.equal(window.sessionStorage.getItem(draftKey),JSON.stringify({result:'Unsaved answer before re-auth'}));
+    assert.equal(detailCalls>=3,true,'the same job and form are reloaded after sign-in');
+    assert.equal(sessionChecks,1,'session support is read only after the re-authenticated job is verified');
+    assert.equal(sessionIssues,1,'a fresh session is issued only after successful re-authentication and target verification');
+    assert.equal(window.sessionStorage.getItem('cabms:compliance-resume:v1'),null,'resume pointer is cleared after the form is confirmed');
+  },{api,onLogin:async()=>{loginCalls++;}});
+});
+
+test('pre-migration environment keeps the standard recent-sign-in window without calling session issuance',async()=>{
+  let issueCalls=0;
+  const api={list:async()=>[fixtureDetail().job],detail:async()=>fixtureDetail(),
+    sign:async()=>{throw new JobError(409,{blockers:[{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:occurrenceKey}]} as any);},
+    signingSessionsEnabled:async()=>false,issueSigningSession:async()=>{issueCalls++;throw new Error('must not issue before migration');}};
+  await mounted(async({container,window})=>{
+    await causeRecentSignIn(container,window);
+    const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign in again');assert.ok(retry);
+    await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/standard recent sign-in window is active/i);
+    assert.equal(issueCalls,0);
+  },{api,onLogin:async()=>{}});
+});
+
+test('mounted compliance UI survives auth-shell remount, restores navigation, and keeps a New finding draft',async()=>{
+  const dom=new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>',{url:'http://localhost'});
+  const names=['window','document','navigator','sessionStorage','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
+  for(const name of names)Object.defineProperty(globalThis,name,{configurable:true,writable:true,value:name==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[name]});
+  const container=dom.window.document.getElementById('root') as HTMLDivElement;
+  const root=createRoot(container);
+  const detail=fixtureDetail();let detailCalls=0;let activeTab='compliance';let mountedCompliance=false;
+  const api={list:async()=>[detail.job],detail:async()=>{detailCalls++;return fixtureDetail();},
+    sign:async()=>{throw new JobError(409,{blockers:[{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:occurrenceKey}]} as any);}};
+  function AppLifecycle(){
+    const [shell,setShell]=React.useState<'application'|'sign-in'>('application');
+    const [membership,setMembership]=React.useState(workspaceId);
+    const resume=inspectComplianceResume(actorId,[membership]);
+    const screen=complianceResumeScreen(activeTab,resume);
+    if(shell==='sign-in'){mountedCompliance=false;return React.createElement('p',null,'Signing in');}
+    if(screen==='compliance')mountedCompliance=true;
+    const target=resume.status==='ready'?resume.target:null;
+    return React.createElement(React.Fragment,null,
+      React.createElement('p',{'data-testid':'active-tab'},screen),
+      resume.status==='cannot_resume'&&React.createElement('p',{role:'alert'},complianceResumeFailureMessage(resume.reason)),
+      screen==='compliance'&&React.createElement(ComplianceWork,{actorId,initialJob:target?{workspace_id:target.workspaceId,id:target.jobId}:{workspace_id:workspaceId,id:jobId},
+        initialOccurrenceKey:target?.occurrenceKey,api:api as any,memberships:[{workspace_id:membership,name:'Workspace',role:'owner_admin'}],
+        screen:'compliance',activeWorkspace:membership,onJobs:()=>{},onLogin:async()=>{
+          flushSync(()=>setShell('sign-in'));activeTab='synthetic_documents';await new Promise(resolve=>setTimeout(resolve,0));
+          flushSync(()=>{setMembership(workspaceId);setShell('application');});
+        },onResumeResolved:()=>{clearComplianceResume();activeTab='compliance';}}));
+  }
+  try{
+    await act(async()=>root.render(React.createElement(AppLifecycle)));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    const open=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('TCA1 inspection'));assert.ok(open,container.textContent);
+    await act(async()=>{open!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    await causeRecentSignIn(container,dom.window);
+    const finding=container.querySelector<HTMLTextAreaElement>('textarea');assert.ok(finding,'New finding editor is mounted');
+    await act(async()=>{setTextareaValue(dom.window,finding!,'Unsafe switchboard cover');});
+    assert.equal(finding!.value,'Unsafe switchboard cover');
+    const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign in again');assert.ok(retry);
+    await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,10));});
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(mountedCompliance,true,'the application routed back to the compliance view after remount');
+    assert.equal(container.querySelector('[data-testid="active-tab"]')?.textContent,'compliance','a stale previews tab cannot take over the return');
+    assert.match(container.textContent??'',/Returned to your workspace, job and form/);
+    assert.equal(container.querySelector<HTMLTextAreaElement>('textarea')?.value,'Unsafe switchboard cover','the unsaved finding draft survives the actual component remount');
+    assert.ok(detailCalls>=3,'the returned job and form were reloaded from the API');
+    assert.equal(dom.window.sessionStorage.getItem('cabms:compliance-resume:v1'),null,'the resume pointer clears after verified return');
+    const discard=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Discard draft');assert.ok(discard);
+    await act(async()=>discard!.click());
+    assert.equal(container.querySelector<HTMLTextAreaElement>('textarea')?.value,'');
+    assert.equal(Array.from({length:dom.window.sessionStorage.length},(_,index)=>dom.window.sessionStorage.key(index)).some(key=>key?.startsWith('cabms:finding-draft:')),false,
+      'a finding draft is removed only after the user explicitly discards it');
+  }finally{
+    await act(async()=>root.unmount());
+    for(const name of names){const descriptor=prior.get(name);if(descriptor)Object.defineProperty(globalThis,name,descriptor);else Reflect.deleteProperty(globalThis,name);}
+    dom.window.close();activeTab='synthetic_documents';
+  }
+});
+
+test('cancelled re-authentication keeps the blocker, current form and saved work available',async()=>{
+  const api={list:async()=>[fixtureDetail().job],detail:async()=>fixtureDetail(),
+    sign:async()=>{throw new JobError(409,{blockers:[{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:occurrenceKey}]} as any);}};
+  await mounted(async({container,window})=>{
+    await causeRecentSignIn(container,window);
+    const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign in again');
+    assert.ok(retry);
+    await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/Sign-in was cancelled/);
+    assert.ok(Array.from(container.querySelectorAll('button')).some(button=>button.textContent?.trim()==='Sign in again'),
+      'the recent-sign-in blocker remains actionable after cancellation');
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Saved answer');
+    assert.equal(window.sessionStorage.getItem('cabms:compliance-resume:v1'),null,'a cancelled popup leaves no stale return route');
+  },{api,onLogin:async()=>{throw Object.assign(new Error('closed'),{code:'auth/popup-closed-by-user'});}});
+});
+
+test('blocked popup reports one failure, keeps the form mounted, and preserves New finding text',async()=>{
+  const api={list:async()=>[fixtureDetail().job],detail:async()=>fixtureDetail(),
+    sign:async()=>{throw new JobError(409,{blockers:[{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:occurrenceKey}]} as any);}};
+  await mounted(async({container})=>{
+    await causeRecentSignIn(container,window as unknown as JSDOM['window']);
+    const finding=container.querySelector<HTMLTextAreaElement>('textarea');assert.ok(finding);
+    await act(async()=>{setTextareaValue(window as unknown as JSDOM['window'],finding!,'Loose outlet');});
+    const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign in again');assert.ok(retry);
+    await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const text=container.textContent??'';
+    assert.match(text,/popup was blocked/i);
+    assert.doesNotMatch(text,/Returned to your workspace|Sign-in completed/i,'a failed popup must never claim that a return was verified');
+    assert.equal(container.querySelector<HTMLTextAreaElement>('textarea')?.value,'Loose outlet');
+    assert.ok(Array.from(container.querySelectorAll('button')).some(button=>button.textContent?.trim()==='Sign in again'));
+    assert.equal(window.sessionStorage.getItem('cabms:compliance-resume:v1'),null,'failed popup does not leave a stale navigation request');
+  },{api,onLogin:async()=>{throw Object.assign(new Error('blocked'),{code:'auth/popup-blocked'});}});
+});
+
+test('a form draft survives component remount and an inaccessible session gets a clear resume message',async()=>{
+  const api={list:async()=>[fixtureDetail().job],detail:async()=>fixtureDetail()};
+  await mounted(async({container})=>{
+    assert.match(container.textContent??'',/Unsaved answers were restored from this browser tab/);
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Unsaved local answer');
+    assert.match(container.textContent??'',/Unsaved changes/);
+  },{api,storedDraft:{result:'Unsaved local answer'}});
+
+  const values=new Map<string,string>();
+  const storage={getItem:(key:string)=>values.get(key)??null,setItem:(key:string,value:string)=>{values.set(key,value);},removeItem:(key:string)=>{values.delete(key);}};
+  saveComplianceResume({actorId,workspaceId,jobId,occurrenceKey,answerVersion:1},storage,1000);
+  assert.deepEqual(inspectComplianceResume(actorId,['cctv'],storage,2000),{status:'cannot_resume',reason:'workspace_unavailable'});
+  clearComplianceResume(storage);
+});
+
+test('successful sign-in reports when the saved workspace job or form cannot be resumed',async()=>{
+  let detailCalls=0;
+  const api={list:async()=>[fixtureDetail().job],detail:async()=>{if(++detailCalls>1)throw new JobError(403,{detail:'Access denied'});return fixtureDetail();},
+    sign:async()=>{throw new JobError(409,{blockers:[{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:occurrenceKey}]} as any);}};
+  await mounted(async({container,window})=>{
+    await causeRecentSignIn(container,window);
+    const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign in again');
+    assert.ok(retry);
+    await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/could not resume this workspace, job or form/i);
+    assert.equal(window.sessionStorage.getItem('cabms:compliance-resume:v1'),null);
+  },{api,onLogin:async()=>{}});
+});
+
+test('an inaccessible workspace routes the mounted application to a clear failure instead of a false return message',async()=>{
+  const values=new Map<string,string>();
+  const storage={getItem:(key:string)=>values.get(key)??null,setItem:(key:string,value:string)=>{values.set(key,value);},removeItem:(key:string)=>{values.delete(key);}};
+  saveComplianceResume({actorId,workspaceId,jobId,occurrenceKey,answerVersion:1},storage,1000);
+  const result=inspectComplianceResume(actorId,['cctv'],storage,2000);
+  assert.deepEqual(result,{status:'cannot_resume',reason:'workspace_unavailable'});
+  assert.deepEqual(inspectComplianceResume(actorId,['cctv'],storage,2000),result,
+    'AppContent may inspect first; AuthenticatedCompliance must still see the same inaccessible-workspace result');
+  assert.notEqual(storage.getItem('cabms:compliance-resume:v1'),null,
+    'the failure remains available until the compliance screen has rendered its explanation');
+  const screen=complianceResumeScreen('synthetic_documents',result);
+  assert.equal(screen,'compliance');
+  const message=complianceResumeFailureMessage(result.reason);
+  await mounted(async({container})=>{
+    assert.match(container.querySelector('[role="alert"]')?.textContent??'',/no longer has access to its workspace/i);
+    assert.doesNotMatch(container.textContent??'',/Returned to your workspace/);
+  },{screen,workspaceId:'cctv',initialJob:null,initialOccurrenceKey:null,resumeNotice:message,
+    memberships:[{workspace_id:'cctv',name:'CCTV',role:'owner_admin'}],api:{list:async()=>[],detail:async()=>{throw new Error('must not request inaccessible Solarcell data');}}});
+  assert.equal(values.has('cabms:compliance-resume:v1'),true,
+    'the inaccessible locator remains for AuthenticatedCompliance to render and then clear after acknowledgement');
+});

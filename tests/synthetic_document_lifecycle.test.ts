@@ -17,7 +17,27 @@ const request = {
   answer_version: 1, template_revision_id: 'revision-cotc-v1', idempotency_key: 'synthetic-receipt-0001',
 };
 
-function fakeD1(options: { documentCode?: string } = {}) {
+const signoffSnapshot = { schema_version: 1, workspace_id: 'solarcell', job_id: 'job-synthetic-1',
+  occurrence_key: 'form-cotc', form_revision_id: 'form-revision-cotc', answer_version: 1,
+  answers: { inspection_result: 'PASS - synthetic saved answer', site_address: '1 Example Street [SYNTHETIC]' },
+  signer: 'synthetic-user-1', signed_at: '2026-12-17T10:00:00.000Z' };
+const canonicalJson = (value: unknown): string => Array.isArray(value) ? `[${value.map(canonicalJson).join(',')}]`
+  : value !== null && typeof value === 'object' ? `{${Object.keys(value as object).sort()
+    .map(key => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(',')}}`
+    : JSON.stringify(value);
+async function signoffDigest(value: unknown) {
+  const bytes = new TextEncoder().encode(canonicalJson(value));
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+async function legacySourceDigest(value: unknown) {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function fakeD1(options: { documentCode?: string; linkedFormRevisionId?: string | null; signoffRevisionId?: string; signoffDigest?: string;
+  withdrawn?: boolean; hasNewerSignoff?: boolean;
+  signoffSnapshotOverrides?: Partial<{ schema_version: number; workspace_id: string; job_id: string; occurrence_key: string;
+    form_revision_id: string; answer_version: number }> } = {}) {
   const receipts = new Map<string, Record<string, unknown>>();
   const byIdempotency = new Map<string, string>();
   let revisionCode = options.documentCode ?? 'COTC';
@@ -28,12 +48,25 @@ function fakeD1(options: { documentCode?: string } = {}) {
         bind(...values: unknown[]) { params = values; return stmt; },
         async first<T>() {
           if (query.includes('FROM template_revisions r')) {
-            if (params[0] !== 'revision-cotc-v1' && params[0] !== 'revision-tca2-v1') return null;
+            if (!['revision-cotc-v1','revision-tca2-v1','revision-jsa-v1','revision-smoke-v1'].includes(String(params[0]))) return null;
             return { id: params[0], version: 'v1', content: 'COMPLIANCE CERTIFICATE\n[[CUSTOMER_NAME]]\n[[SITE_ADDRESS]]\nTEST TEMPLATE ONLY',
-              document_type_id: revisionCode === 'TCA2' ? 'doc-tca2' : 'doc-cotc',
-              document_type_code: revisionCode, document_title: revisionCode === 'TCA2' ? 'TCA2 synthetic notice' : 'Certificate of Test and Compliance' } as T;
+              document_type_id: revisionCode === 'TCA2' ? 'doc-tca2' : revisionCode === 'JSA' ? 'doc-jsa' : revisionCode === 'SMOKE_ALARM' ? 'doc-smoke' : 'doc-cotc',
+              document_type_code: revisionCode, document_title: revisionCode === 'TCA2' ? 'TCA2 synthetic notice' : revisionCode === 'JSA' ? 'Synthetic JSA' : revisionCode === 'SMOKE_ALARM' ? 'Synthetic smoke alarm certificate' : 'Certificate of Test and Compliance',
+              linked_form_revision_id: options.linkedFormRevisionId === undefined ? 'form-revision-cotc' : options.linkedFormRevisionId } as T;
           }
-          if (query.includes('FROM compliance_signoffs')) return { digest: 'a'.repeat(64), snapshot_json: '{"answers":{}}' } as T;
+          if (query.includes('FROM compliance_signoffs')) {
+            if (options.withdrawn || options.hasNewerSignoff) return null;
+            assert.match(query, /j\.workspace_id=s\.workspace_id/, 'job customer snapshot joins on workspace and job');
+            assert.match(query, /WHERE s\.workspace_id=\? AND s\.job_id=\?/, 'signoff lookup binds the requested workspace');
+            const snapshot = { ...signoffSnapshot, workspace_id: String(params[0]), job_id: String(params[1]),
+              occurrence_key: String(params[2]), answer_version: Number(params[3]),
+              form_revision_id: options.signoffRevisionId ?? 'form-revision-cotc',
+              ...options.signoffSnapshotOverrides };
+            return { digest: options.signoffDigest ?? await signoffDigest(snapshot), snapshot_json: JSON.stringify(snapshot),
+              revision_id: options.signoffRevisionId ?? 'form-revision-cotc',
+              customer_name: String(params[0]) === 'solarcell' ? 'Solarcell synthetic customer' : 'CCTV-only customer',
+              site_address: String(params[0]) === 'solarcell' ? '1 Solar Street [SYNTHETIC]' : '9 Camera Road [SYNTHETIC]' } as T;
+          }
           if (query.includes('FROM synthetic_document_preview_receipts')) {
             const row = query.includes('idempotency_key=?')
               ? receipts.get(byIdempotency.get(`${params[0]}\0${params[1]}`) ?? '')
@@ -43,6 +76,13 @@ function fakeD1(options: { documentCode?: string } = {}) {
             return { ...row } as T;
           }
           throw new Error(`Unexpected first query: ${query}`);
+        },
+        async all<T>() {
+          if (query.includes('FROM form_sections s JOIN form_fields f')) return { results: [
+            { key: 'inspection_result', label: 'Inspection result', type: 'PASS_FAIL', section: 'Tests' },
+            { key: 'site_address', label: 'Site address', type: 'TEXT', section: 'Property' },
+          ] as T[] };
+          throw new Error(`Unexpected all query: ${query}`);
         },
         async run() {
           if (query.includes('INSERT INTO synthetic_document_preview_receipts')) {
@@ -72,6 +112,70 @@ function fakeD1(options: { documentCode?: string } = {}) {
   } as unknown as Env['DB'];
   return { DB, receipts, setDocumentCode(code: string) { revisionCode = code; } };
 }
+
+test('synthetic lifecycle rejects a published output linked to a different signed form revision', async () => {
+  const db = fakeD1({ linkedFormRevisionId: 'form-revision-v2', signoffRevisionId: 'form-revision-v1' });
+  const bucket = fakeBucket();
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'REVISION_UNAVAILABLE');
+  assert.equal(db.receipts.size, 0);
+  assert.equal(bucket.objects.size, 0);
+});
+
+test('synthetic lifecycle rejects an absent published form revision', async () => {
+  const db = fakeD1({ linkedFormRevisionId: null });
+  const bucket = fakeBucket();
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'REVISION_UNAVAILABLE');
+  assert.equal(db.receipts.size, 0);
+  assert.equal(bucket.objects.size, 0);
+});
+
+test('synthetic lifecycle rejects withdrawn or superseded signoffs before persistence', async t => {
+  for (const [label, options] of [['withdrawn', { withdrawn: true }], ['superseded', { hasNewerSignoff: true }]] as const) {
+    await t.test(label, async () => {
+      const db = fakeD1(options);
+      const bucket = fakeBucket();
+      const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+      await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+        (error: unknown) => error instanceof PdfPreviewError && error.code === 'SIGNOFF_REQUIRED');
+      assert.equal(db.receipts.size, 0);
+      assert.equal(bucket.objects.size, 0);
+    });
+  }
+});
+
+test('synthetic lifecycle rejects a signoff whose snapshot does not match its stored digest', async () => {
+  const db = fakeD1({ signoffDigest: 'a'.repeat(64) });
+  const bucket = fakeBucket();
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'SIGNOFF_REQUIRED');
+  assert.equal(db.receipts.size, 0);
+  assert.equal(bucket.objects.size, 0);
+});
+
+test('synthetic lifecycle rejects validly hashed snapshots with mismatched identity or version', async t => {
+  const cases = [
+    ['schema version', { schema_version: 2 }],
+    ['workspace', { workspace_id: 'cctv' }],
+    ['job', { job_id: 'job-other' }],
+    ['occurrence', { occurrence_key: 'other-form' }],
+    ['form revision', { form_revision_id: 'form-revision-other' }],
+    ['answer version', { answer_version: 2 }],
+  ] as const;
+  for (const [label, signoffSnapshotOverrides] of cases) await t.test(label, async () => {
+    const db = fakeD1({ signoffSnapshotOverrides });
+    const bucket = fakeBucket();
+    const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+    await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+      (error: unknown) => error instanceof PdfPreviewError && error.code === 'SIGNOFF_REQUIRED');
+    assert.equal(db.receipts.size, 0);
+    assert.equal(bucket.objects.size, 0);
+  });
+});
 
 function fakeBucket(options: { failFirstPut?: boolean } = {}) {
   const objects = new Map<string, Uint8Array>();
@@ -108,6 +212,14 @@ test('synthetic issue lifecycle pins revision/signoff, stores verified bytes, an
   const db = fakeD1(); const bucket = fakeBucket();
   const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
   const first = await createSyntheticDocumentLifecycle(env, actor, request, { now: () => Date.UTC(2026, 11, 13) });
+  const legacySource = {
+    workspace_id: request.workspace_id, job_id: request.job_id, occurrence_key: request.occurrence_key,
+    answer_version: request.answer_version, signoff_digest: await signoffDigest(signoffSnapshot),
+    template_revision_id: request.template_revision_id, template_version: 'v1',
+    template_content: 'COMPLIANCE CERTIFICATE\n[[CUSTOMER_NAME]]\n[[SITE_ADDRESS]]\nTEST TEMPLATE ONLY',
+    document_type_id: 'doc-cotc', idempotency_key: request.idempotency_key,
+  };
+  assert.equal(first.source_sha256, await legacySourceDigest(legacySource), 'receipt hash retains the legacy JSON.stringify encoding');
   assert.equal(first.state, 'READY_FOR_TEST_DELIVERY');
   assert.equal(first.issuer_label, 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)');
   assert.equal(first.retention_until_ms, Date.UTC(2031, 11, 13));
@@ -127,6 +239,13 @@ test('synthetic issue lifecycle pins revision/signoff, stores verified bytes, an
   for (const expected of ['SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)', '5 years', 'NOT POPULATED', 'Template revision']) {
     assert.ok(rendered.includes(Buffer.from(expected, 'ascii').toString('hex').toUpperCase()), `synthetic PDF includes ${expected}`);
   }
+  for (const expected of ['PASS - synthetic saved answer', '1 Example Street [SYNTHETIC]', 'synthetic-user-1', '2026-12-17T10:00:00.000Z']) {
+    assert.ok(rendered.includes(Buffer.from(expected, 'ascii').toString('hex').toUpperCase()), `signed snapshot data is bound into the PDF: ${expected}`);
+  }
+  assert.ok(rendered.includes(Buffer.from('Solarcell synthetic customer', 'ascii').toString('hex').toUpperCase()));
+  assert.ok(rendered.includes(Buffer.from('1 Solar Street [SYNTHETIC]', 'ascii').toString('hex').toUpperCase()));
+  assert.equal(rendered.includes(Buffer.from('CCTV-only customer', 'ascii').toString('hex').toUpperCase()), false,
+    'another workspace customer cannot appear in the preview');
   bucket.objects.set(first.storage_key, Uint8Array.from([...bytes, 0]));
   await assert.rejects(() => retrieveSyntheticDocumentLifecycle(env, actor, 'solarcell', first.id),
     (error: unknown) => error instanceof PdfPreviewError && error.code === 'STORAGE_VERIFY_FAILED');
@@ -148,6 +267,15 @@ test('TCA2 synthetic receipt retains at least 12 months and RESERVED storage ret
   assert.ok(rendered.includes(Buffer.from('12 months', 'ascii').toString('hex').toUpperCase()));
 });
 
+test('JSA and Smoke Alarm previews retain the five-year general job/compliance record period', async t => {
+  for (const [code, revisionId] of [['JSA','revision-jsa-v1'],['SMOKE_ALARM','revision-smoke-v1']] as const) await t.test(code, async () => {
+    const db=fakeD1();db.setDocumentCode(code);const bucket=fakeBucket();
+    const env={DB:db.DB,ENVIRONMENT:'test',SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED:'true',PRIVATE_EVIDENCE:bucket.store as never};
+    const created=await createSyntheticDocumentLifecycle(env,actor,{...request,template_revision_id:revisionId,idempotency_key:`synthetic-${code.toLowerCase()}-0001`},{now:()=>Date.UTC(2026,11,17)});
+    assert.equal(created.retention_until_ms,Date.UTC(2031,11,17));
+  });
+});
+
 test('synthetic lifecycle denies production, cross-workspace, and non-admin writes before persistence', async () => {
   const db = fakeD1(); const bucket = fakeBucket();
   const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
@@ -167,18 +295,27 @@ test('proposal receipt table enforces synthetic identity, bounded retention, and
     CREATE TABLE users(id TEXT PRIMARY KEY);
     CREATE TABLE template_revisions(id TEXT PRIMARY KEY, status TEXT NOT NULL, template_id TEXT NOT NULL, version TEXT NOT NULL, content TEXT NOT NULL);
     CREATE TABLE document_templates(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, status TEXT NOT NULL);
-    CREATE TABLE template_revision_output(revision_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, category TEXT NOT NULL, document_type_id TEXT NOT NULL);
+    CREATE TABLE template_revision_output(revision_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, category TEXT NOT NULL, linked_form_revision_id TEXT, document_type_id TEXT NOT NULL);
     CREATE TABLE document_type_catalog(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, status TEXT NOT NULL, code TEXT NOT NULL, title TEXT NOT NULL, UNIQUE(workspace_id,id));
-    CREATE TABLE compliance_jobs(workspace_id TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(workspace_id,id));
-    CREATE TABLE compliance_signoffs(workspace_id TEXT NOT NULL, job_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, answer_version INTEGER NOT NULL, digest TEXT NOT NULL, snapshot_json TEXT NOT NULL, PRIMARY KEY(workspace_id,job_id,occurrence_key,answer_version));`);
+    CREATE TABLE form_sections(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,revision_id TEXT NOT NULL,title TEXT NOT NULL,display_order INTEGER NOT NULL);
+    CREATE TABLE form_fields(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,section_id TEXT NOT NULL,field_key TEXT NOT NULL,label TEXT NOT NULL,field_type TEXT NOT NULL,display_order INTEGER NOT NULL);
+    CREATE TABLE compliance_jobs(workspace_id TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL,
+      customer_name TEXT, site_address TEXT, PRIMARY KEY(workspace_id,id));
+    CREATE TABLE compliance_requirements(workspace_id TEXT NOT NULL,job_id TEXT NOT NULL,occurrence_key TEXT NOT NULL,revision_id TEXT NOT NULL,PRIMARY KEY(workspace_id,job_id,occurrence_key));
+    CREATE TABLE compliance_signoffs(workspace_id TEXT NOT NULL, job_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, answer_version INTEGER NOT NULL, digest TEXT NOT NULL, snapshot_json TEXT NOT NULL, PRIMARY KEY(workspace_id,job_id,occurrence_key,answer_version));
+    CREATE TABLE compliance_decisions(workspace_id TEXT NOT NULL, job_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, kind TEXT NOT NULL);`);
   await db.exec(readFileSync(resolve(process.cwd(), 'proposals/0035_synthetic_document_preview_receipts.proposed.sql'), 'utf8'));
   await db.exec(`INSERT INTO workspaces VALUES('solarcell'); INSERT INTO users VALUES('issuer-test-owner');
     INSERT INTO document_templates VALUES('template-cotc','solarcell','ACTIVE');
     INSERT INTO template_revisions VALUES('revision-cotc-v1','PUBLISHED','template-cotc','v1','SYNTHETIC COMPLIANCE TEMPLATE\n[[CUSTOMER]]\n[[SITE]]');
     INSERT INTO document_type_catalog VALUES('doc-cotc','solarcell','PUBLISHED','COTC','Certificate of Test and Compliance');
-    INSERT INTO template_revision_output VALUES('revision-cotc-v1','solarcell','Compliance','doc-cotc');
-    INSERT INTO compliance_jobs VALUES('solarcell','job-synthetic-1','COMPLETED');
-    INSERT INTO compliance_signoffs VALUES('solarcell','job-synthetic-1','form-cotc',1,'${'c'.repeat(64)}','{"answers":{}}');`);
+    INSERT INTO template_revision_output VALUES('revision-cotc-v1','solarcell','Compliance','form-revision-cotc','doc-cotc');
+    INSERT INTO compliance_jobs VALUES('solarcell','job-synthetic-1','COMPLETED','Synthetic customer','1 Example Street [SYNTHETIC]');
+    INSERT INTO compliance_requirements VALUES('solarcell','job-synthetic-1','form-cotc','form-revision-cotc');
+    INSERT INTO form_sections VALUES('section-cotc','solarcell','form-revision-cotc','Inspection',0);
+    INSERT INTO form_fields VALUES('field-result','solarcell','section-cotc','inspection_result','Inspection result','PASS_FAIL',0);
+    INSERT INTO form_fields VALUES('field-site','solarcell','section-cotc','site_address','Site address','TEXT',1);
+    INSERT INTO compliance_signoffs VALUES('solarcell','job-synthetic-1','form-cotc',1,'${await signoffDigest(signoffSnapshot)}','${JSON.stringify(signoffSnapshot)}');`);
   const sqlBucket = fakeBucket();
   const sqlEnv = { DB: db, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: sqlBucket.store as never };
   const sqlReceipt = await createSyntheticDocumentLifecycle(sqlEnv, actor, request, { now: () => 1000 });

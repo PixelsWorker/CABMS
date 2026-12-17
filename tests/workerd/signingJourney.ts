@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
 import type {D1Database} from '../../backend/db/d1.ts';
 import type {Env} from '../../backend/types.ts';
+import {lookupSigningSession} from '../../backend/workers/routes/complianceSigningSessions.ts';
 
 export async function signingJourney(url:string,base:string,db:D1Database,bucket:NonNullable<Env['PRIVATE_EVIDENCE']>,
  roles:{technician:string;office:string;owner:string;superAdmin:string;staleTech:string}){
@@ -48,6 +49,38 @@ export async function signingJourney(url:string,base:string,db:D1Database,bucket
  await save(slot,0,{});
  await expect(await sign(slot,'no-grant',input(1)),403);
  await db.prepare("INSERT INTO compliance_signer_grants VALUES('solarcell','guard-rev',?)").bind(techId).run();
+ const sessionPath=base+'/'+job+'/signing-sessions';
+ const ready=await call(sessionPath,'GET',technician,randomUUID());await expect(ready,200);assert.deepEqual(await ready.json(),{enabled:true});
+ const revokedSecret=randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
+ const staleIssue=await call(sessionPath,'POST',roles.staleTech,'stale-session-key',{session_secret:revokedSecret,occurrence_key:slot});await expect(staleIssue,428);
+ const issueRevoked=()=>call(sessionPath,'POST',technician,'session-revoked-key',{session_secret:revokedSecret,occurrence_key:slot});
+ await expect(await issueRevoked(),201);
+ const idempotencyHash=createHash('sha256').update('session-revoked-key').digest('hex');
+ const storedSession=await db.prepare('SELECT session_id_hash,expires_at_ms,actor_id,workspace_id,job_id FROM compliance_signing_sessions WHERE idempotency_key_hash=?')
+  .bind(idempotencyHash).first<{session_id_hash:string;expires_at_ms:number;actor_id:string;workspace_id:string;job_id:string}>();
+ assert.ok(storedSession);assert.notEqual(storedSession.session_id_hash,revokedSecret);assert.equal(storedSession.actor_id,techId);assert.equal(storedSession.workspace_id,'solarcell');assert.equal(storedSession.job_id,job);
+ assert.ok(storedSession.expires_at_ms>Date.now()&&storedSession.expires_at_ms<=Date.now()+30*60_000);
+ const replaySession=await issueRevoked();await expect(replaySession,200);assert.equal((await replaySession.json() as {replay:boolean}).replay,true);
+ const differentSecret=randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
+ await expect(await call(sessionPath,'POST',technician,'session-revoked-key',{session_secret:differentSecret,occurrence_key:slot}),409);
+ await expect(await call(sessionPath+'/revoke','POST',technician,randomUUID(),{session_secret:revokedSecret,reason:'OWNER_REQUEST'}),200);
+ await codes(await sign(slot,'revoked-session',input(1),technician,{'X-CABMS-Signing-Session':revokedSecret}),'RECENT_SIGN_IN_REQUIRED',slot);
+ const activeSecret=randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
+ const activeIssue=await call(sessionPath,'POST',technician,'session-valid-key',{session_secret:activeSecret,occurrence_key:slot});await expect(activeIssue,201);
+ const activeReceipt=await activeIssue.json() as {expires_at_ms:number};
+ assert.ok(await lookupSigningSession({DB:db} as Env,activeSecret,'solarcell',job,techId,activeReceipt.expires_at_ms-1));
+ assert.equal(await lookupSigningSession({DB:db} as Env,activeSecret,'solarcell',job,techId,activeReceipt.expires_at_ms),null,'server expiry is exclusive at 30 minutes');
+ assert.equal(await lookupSigningSession({DB:db} as Env,activeSecret,'cctv',job,techId,Date.now()),null,'session cannot cross workspace scope');
+ assert.equal(await lookupSigningSession({DB:db} as Env,activeSecret,'solarcell',job,'test_g01_usr_office_staff',Date.now()),null,'session is actor-bound');
+ await db.prepare("DELETE FROM compliance_signer_grants WHERE workspace_id='solarcell' AND revision_id='guard-rev' AND user_id=?").bind(techId).run();
+ await expect(await sign(slot,'removed-signer-grant',input(1),technician,{'X-CABMS-Signing-Session':activeSecret}),403);
+ await db.prepare("INSERT INTO compliance_signer_grants VALUES('solarcell','guard-rev',?)").bind(techId).run();
+ const changedSecret=randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
+ await expect(await call(sessionPath,'POST',technician,'account-change-session',{session_secret:changedSecret,occurrence_key:slot}),201);
+ await expect(await call(sessionPath+'/revoke','POST',office,randomUUID(),{session_secret:changedSecret,reason:'ACCOUNT_CHANGED'}),200);
+ assert.equal(await db.prepare("SELECT reason FROM compliance_signing_session_events WHERE session_id_hash=(SELECT session_id_hash FROM compliance_signing_sessions WHERE idempotency_key_hash=?) AND event_type='REVOKED'")
+  .bind(createHash('sha256').update('account-change-session').digest('hex')).first('reason'),'ACCOUNT_CHANGED');
+ await codes(await sign(slot,'account-changed-session',input(1),technician,{'X-CABMS-Signing-Session':changedSecret}),'RECENT_SIGN_IN_REQUIRED',slot);
  await codes(await sign(slot,'expired-auth',input(1),roles.staleTech),'RECENT_SIGN_IN_REQUIRED');
  await codes(await sign(slot,'missing',input(1)),'ANSWER_INVALID',slot);
  await save(slot,1,{result:'FAIL'});
@@ -81,11 +114,12 @@ export async function signingJourney(url:string,base:string,db:D1Database,bucket
  await codes(await sign(slot,'finding',input(3,id)),'UNRESOLVED_FINDING',slot);
  await codes(await complete(job,'finding'),'UNRESOLVED_FINDING',slot);
  await mutation('FINDING','r3-resolve',"INSERT INTO compliance_resolutions VALUES('r3','Correction confirmed','r3-resolve')");
- await expect(await sign(slot,'lost',input(3,id),technician,{'X-Test-Response-Loss':'after-commit'}),504);
+ await expect(await sign(slot,'lost',input(3,id),technician,{'X-Test-Response-Loss':'after-commit','X-CABMS-Signing-Session':activeSecret}),504);
  const record=await call(form(slot)+'/sign','GET',technician,'lost');
  await expect(record,200);
  assert.deepEqual(await record.json(),await (await sign(slot,'lost',input(3,id))).json());
  const snap=await db.prepare('SELECT snapshot_json,digest FROM compliance_signoffs WHERE job_id=? AND occurrence_key=?').bind(job,slot).first<{snapshot_json:string;digest:string}>();assert.ok(snap);
+ assert.equal(await db.prepare('SELECT count(*) AS n FROM compliance_signing_session_uses WHERE job_id=? AND occurrence_key=?').bind(job,slot).first('n'),1);
  assert.equal(createHash('sha256').update(snap.snapshot_json).digest('hex'),snap.digest);
  assert.deepEqual(JSON.parse(snap.snapshot_json).answers,{result:'PASS'});
  assert.equal(JSON.parse(snap.snapshot_json).evidence_by_field.proof[0],id);

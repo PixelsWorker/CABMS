@@ -8,6 +8,8 @@ export interface SyntheticPreviewTemplate {
   document_type_id: string;
   document_type_code: string;
   document_title: string;
+  linked_form_revision_id: string | null;
+  compatible_signoff_keys: string[];
 }
 
 export interface SyntheticPreviewSignoff {
@@ -15,12 +17,16 @@ export interface SyntheticPreviewSignoff {
   job_title: string;
   occurrence_key: string;
   answer_version: number;
+  form_revision_id: string;
 }
 
 export interface SyntheticPreviewOptions {
   workspace_id: string;
   status: 'SYNTHETIC_PREVIEW_MODE';
   notice: string;
+  published_template_count: number;
+  verified_signoff_count: number;
+  compatible_pair_count: number;
   template_revisions: SyntheticPreviewTemplate[];
   completed_signoffs: SyntheticPreviewSignoff[];
 }
@@ -36,6 +42,7 @@ export interface SyntheticPreviewReceipt {
   content_sha256: string;
   byte_length: number;
   status: 'PREVIEW_ONLY';
+  delivery_eligible?: false;
   preview_state: 'READY_FOR_TEST_DELIVERY';
   retention_until_ms: number;
   content_path: string;

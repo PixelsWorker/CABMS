@@ -10,7 +10,7 @@ import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { verifyPersonaAccess } from '../src/utils/cabmsLogic.ts';
 import { AccessDeniedView } from '../src/components/AccessDeniedView.tsx';
 import { SignInScreen } from '../src/components/SignInScreen.tsx';
-import { Navigation, canAccessDestination } from '../src/components/Navigation.tsx';
+import { Navigation, CORE_DESTINATIONS, canAccessDestination } from '../src/components/Navigation.tsx';
 import { CustomersView } from '../src/views/CustomersView.tsx';
 import { CommunicationsView } from '../src/views/CommunicationsView.tsx';
 import { WebsiteInboxView } from '../src/views/WebsiteInboxView.tsx';
@@ -186,6 +186,17 @@ test('LAYER 3: Gate S — hidden destinations remain denied by the actual App bo
 
 test('LAYER 3: synthetic document previews remain an administrator-only destination', () => {
   assert.equal(canAccessDestination('super_admin', 'synthetic_documents'), true);
+  assert.equal(canAccessDestination('owner_admin', 'synthetic_documents'), true);
+  assert.equal(canAccessDestination('office_staff', 'synthetic_documents'), false);
+  assert.equal(canAccessDestination('technician', 'synthetic_documents'), false);
+});
+
+test('LAYER 3: updated module names retain their existing navigation IDs and permissions', () => {
+  const labels = Object.fromEntries(CORE_DESTINATIONS.map(item => [item.id, item.label]));
+  assert.equal(labels.customers, 'Customers');
+  assert.equal(labels.quotes, 'Quotes');
+  assert.equal(labels.schedule, 'Schedule');
+  assert.equal(labels.synthetic_documents, 'Compliance Documents & Invoices');
   assert.equal(canAccessDestination('owner_admin', 'synthetic_documents'), true);
   assert.equal(canAccessDestination('office_staff', 'synthetic_documents'), false);
   assert.equal(canAccessDestination('technician', 'synthetic_documents'), false);

@@ -40,12 +40,13 @@ import { CompletionValidationResult } from '../utils/cabmsLogic.ts';
 
 export function JobSearch({searchQuery,setSearchQuery}:{searchQuery:string;setSearchQuery:(q:string)=>void}){return (
             <div className="relative">
-              <FontAwesomeIcon icon={faMagnifyingGlass} className="w-4 h-4 text-(--cabms-text-secondary) absolute left-3 top-2.5" />
+              <FontAwesomeIcon icon={faMagnifyingGlass} className="w-4 h-4 text-(--cabms-text-secondary) absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 aria-label="Search jobs" placeholder="Search jobs..."
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
+                style={{ paddingInlineStart: '2.25rem' }}
                 className="cabms-job-search w-full pl-9 pr-3 py-1.5 cabms-card-subtle text-xs text-(--cabms-text-primary) placeholder-slate-500 focus:outline-none focus:border-amber-500"
               />
             </div>
@@ -105,6 +106,7 @@ const SimulatedJobsView: React.FC = () => {
   } = useCabms();
 
   const [businessFilter, setBusinessFilter] = useState<'all' | BrandId>(activeBrandId);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   useEffect(() => {
     setBusinessFilter(activeBrandId);
   }, [activeBrandId]);
@@ -138,9 +140,28 @@ const SimulatedJobsView: React.FC = () => {
   // New Job Form State
   const [newTitle, setNewTitle] = useState('');
   const [newCustId, setNewCustId] = useState(customers[0]?.id || '');
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [customerPickerOpen, setCustomerPickerOpen] = useState(false);
+  const brandCustomers = customers.filter(customer => customer.brandAffiliations.includes(activeBrandId));
+  const selectedCustomerId = brandCustomers.some(customer => customer.id === newCustId)
+    ? newCustId
+    : '';
+  const selectedCustomer = brandCustomers.find(customer => customer.id === selectedCustomerId);
+  const filteredBrandCustomers = brandCustomers.filter(customer => {
+    const query = customerSearch.trim().toLocaleLowerCase();
+    return !query || [customer.name, customer.id, customer.email, customer.phone]
+      .some(value => value?.toLocaleLowerCase().includes(query));
+  });
   const [selectedJobTypeId, setSelectedJobTypeId] = useState<string>(jobTypes[0]?.id || '');
   const brandJobTypes = jobTypes.filter(jobType => jobType.brandId === activeBrandId);
   const selectedJobType = brandJobTypes.find(jobType => jobType.id === selectedJobTypeId) || brandJobTypes[0];
+
+  useEffect(() => {
+    const firstCustomer = brandCustomers[0];
+    setNewCustId(firstCustomer?.id || '');
+    setCustomerSearch(firstCustomer?.name || '');
+    setCustomerPickerOpen(false);
+  }, [activeBrandId]);
 
   useEffect(() => {
     if (selectedJobType) {
@@ -240,10 +261,10 @@ const SimulatedJobsView: React.FC = () => {
     e.preventDefault();
     if (!newTitle) return;
 
-    const matchedCust = customers.find(c => c.id === newCustId) || customers[0];
+    const matchedCust = brandCustomers.find(c => c.id === selectedCustomerId);
     const tech = technicians.find(t => t.id === newAssignedTechId);
     const selectedJt = selectedJobType;
-    if (!selectedJt) return;
+    if (!selectedJt || !matchedCust) return;
 
     const created = createJob({
       brandId: activeBrandId,
@@ -302,11 +323,11 @@ const SimulatedJobsView: React.FC = () => {
       {/* Main Two-Pane Layout: Job List & Job Detail */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Pane: Job Directory / List (5 cols) */}
-        <div className="lg:col-span-5 space-y-3">
+        <div className={`${mobileDetailOpen && selectedJob ? 'hidden lg:block ' : ''}lg:col-span-5 space-y-3`}>
           {/* Search, Business Switcher/Filter, and Status Filter */}
           <div className="cabms-card p-3 space-y-2">
             <JobSearch searchQuery={searchQuery} setSearchQuery={setSearchQuery}/>
-            <div className="flex items-center justify-between text-xs text-(--cabms-text-secondary)">
+            <div className="flex flex-col gap-2 text-xs text-(--cabms-text-secondary) sm:flex-row sm:items-center sm:justify-between">
               <label htmlFor="jobs-active-business">Active business:</label>
               <select
                 id="jobs-active-business"
@@ -314,14 +335,14 @@ const SimulatedJobsView: React.FC = () => {
                 title="Switch active business (updates header, theme, and new-job destination)"
                 value={activeBrandId}
                 onChange={e => setActiveBrandId(e.target.value as BrandId)}
-                className="cabms-input rounded px-2 py-1 text-(--cabms-text-primary) text-xs font-medium cursor-pointer"
+                className="cabms-input w-full max-w-full rounded px-2 py-1 text-(--cabms-text-primary) text-xs font-medium cursor-pointer sm:w-auto"
               >
                 {Object.values(brands).map(b => (
                   <option key={b.id} value={b.id}>{b.name}</option>
                 ))}
               </select>
             </div>
-            <div className="flex items-center justify-between text-xs text-(--cabms-text-secondary)">
+            <div className="flex flex-col gap-2 text-xs text-(--cabms-text-secondary) sm:flex-row sm:items-center sm:justify-between">
               <label htmlFor="jobs-filter-business">Filter jobs by business:</label>
               <select
                 id="jobs-filter-business"
@@ -329,7 +350,7 @@ const SimulatedJobsView: React.FC = () => {
                 title="Filter displayed jobs by business"
                 value={businessFilter}
                 onChange={e => setBusinessFilter(e.target.value as 'all' | BrandId)}
-                className="cabms-input rounded px-2 py-1 text-(--cabms-text-primary) text-xs font-medium cursor-pointer"
+                className="cabms-input w-full max-w-full rounded px-2 py-1 text-(--cabms-text-primary) text-xs font-medium cursor-pointer sm:w-auto"
               >
                 <option value="all">All authorized businesses</option>
                 {Object.values(brands).map(b => (
@@ -337,12 +358,13 @@ const SimulatedJobsView: React.FC = () => {
                 ))}
               </select>
             </div>
-            <div className="flex items-center justify-between text-xs text-(--cabms-text-secondary)">
-              <span>Status:</span>
+            <div className="flex flex-col gap-2 text-xs text-(--cabms-text-secondary) sm:flex-row sm:items-center sm:justify-between">
+              <label htmlFor="jobs-status-filter">Status:</label>
               <select
+                id="jobs-status-filter"
                 value={statusFilter}
                 onChange={e => setStatusFilter(e.target.value)}
-                className="cabms-card-subtle rounded px-2 py-1 text-(--cabms-text-primary) text-xs font-medium cursor-pointer"
+                className="cabms-card-subtle w-full max-w-full rounded px-2 py-1 text-(--cabms-text-primary) text-xs font-medium cursor-pointer sm:w-auto"
               >
                 <option value="open">Open (Active &amp; Scheduled)</option>
                 <option value="all">All Statuses</option>
@@ -361,10 +383,12 @@ const SimulatedJobsView: React.FC = () => {
             {filteredJobs.map(job => {
               const isSelected = selectedJob?.id === job.id;
               return (
-                <div
+                <button
+                  type="button"
                   key={job.id}
-                  onClick={() => setSelectedJobId(job.id)}
-                  className={`cabms-card p-4 transition cursor-pointer ${
+                  onClick={() => { setSelectedJobId(job.id); setMobileDetailOpen(true); }}
+                  aria-pressed={isSelected}
+                  className={`cabms-card w-full p-4 text-left transition cursor-pointer ${
                     isSelected
                       ? 'border-amber-500 shadow-md ring-1 ring-amber-500/50'
                       : 'hover:border-(--cabms-border-focus)'
@@ -408,7 +432,7 @@ const SimulatedJobsView: React.FC = () => {
                       ))
                     )}
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -416,7 +440,14 @@ const SimulatedJobsView: React.FC = () => {
 
         {/* Right Pane: Selected Job Detail (7 cols) */}
         {selectedJob ? (
-          <div className="lg:col-span-7 cabms-card p-6 space-y-6">
+          <div className={`${!mobileDetailOpen ? 'hidden lg:block ' : ''}lg:col-span-7 cabms-card p-6 space-y-6`}>
+            <button
+              type="button"
+              onClick={() => setMobileDetailOpen(false)}
+              className="lg:hidden cabms-surface-subtle border cabms-border px-3 py-1.5 rounded text-xs font-medium"
+            >
+              ← Back to jobs
+            </button>
             {/* Top Job Action Bar */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-800 gap-3">
               <div>
@@ -808,16 +839,56 @@ const SimulatedJobsView: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block text-(--cabms-text-secondary) font-semibold mb-1">Customer</label>
-                  <select
-                    value={newCustId}
-                    onChange={e => setNewCustId(e.target.value)}
-                    className="w-full p-2 cabms-input rounded text-(--cabms-text-primary) cursor-pointer"
-                  >
-                    {customers.map(c => (
-                      <option key={c.id} value={c.id}>{c.name}</option>
-                    ))}
-                  </select>
+                  <label htmlFor="job-billing-customer-search" className="block text-(--cabms-text-secondary) font-semibold mb-1">Billing customer</label>
+                  <div className="relative">
+                    <input
+                      id="job-billing-customer-search"
+                      type="search"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-controls="job-billing-customer-options"
+                      aria-expanded={customerPickerOpen}
+                      autoComplete="off"
+                      value={customerSearch}
+                      onFocus={() => setCustomerPickerOpen(true)}
+                      onChange={event => {
+                        const query = event.target.value;
+                        setCustomerSearch(query);
+                        const exactMatch = brandCustomers.find(customer => customer.name.toLocaleLowerCase() === query.trim().toLocaleLowerCase());
+                        setNewCustId(exactMatch?.id || '');
+                        setCustomerPickerOpen(true);
+                      }}
+                      placeholder="Search this business's customers"
+                      className="w-full min-h-11 p-2 cabms-input rounded text-(--cabms-text-primary)"
+                    />
+                    {customerPickerOpen && brandCustomers.length > 0 && (
+                      <ul id="job-billing-customer-options" role="listbox" aria-label="Billing customer results" className="absolute z-30 mt-1 max-h-56 w-full overflow-y-auto rounded border cabms-border cabms-surface shadow-xl">
+                        {filteredBrandCustomers.length ? filteredBrandCustomers.map(customer => (
+                          <li key={customer.id} role="presentation">
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={customer.id === selectedCustomerId}
+                              onMouseDown={event => event.preventDefault()}
+                              onClick={() => {
+                                setNewCustId(customer.id);
+                                setCustomerSearch(customer.name);
+                                setCustomerPickerOpen(false);
+                              }}
+                              className="w-full min-h-11 px-3 py-2 text-left text-(--cabms-text-primary) hover:bg-(--cabms-surface-raised) focus:bg-(--cabms-surface-raised)"
+                            >
+                              <span className="block font-medium">{customer.name}</span>
+                              <span className="block text-sm text-(--cabms-text-secondary)">{customer.email || customer.id}</span>
+                            </button>
+                          </li>
+                        )) : <li role="option" aria-disabled="true" className="px-3 py-3 text-sm text-(--cabms-text-secondary)">No matching customers in this business.</li>}
+                      </ul>
+                    )}
+                  </div>
+                  {selectedCustomer && <p className="mt-1 text-sm text-(--cabms-text-secondary)">Selected: {selectedCustomer.name}</p>}
+                  {brandCustomers.length === 0 && (
+                    <p role="status" className="mt-1 text-amber-300">No customers are available for this business. Add a customer before creating a work order.</p>
+                  )}
                 </div>
 
                 <div>
@@ -944,6 +1015,7 @@ const SimulatedJobsView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
+                  disabled={!selectedCustomerId}
                   className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-slate-950 rounded font-bold transition shadow-sm cursor-pointer"
                 >
                   Create Work Order

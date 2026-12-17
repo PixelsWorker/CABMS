@@ -21,7 +21,15 @@ const guardName = '0014_c1_null_safe_guards.sql';
 const verifiedMigrations = new Map(loadVerifiedMigrations().map(m => [m.name, Buffer.from(m.bytes)]));
 const guard = verifiedMigrations.get(guardName)!;
 const compliance = verifiedMigrations.get('0015_persistent_job_compliance.sql')!;
+const userManagement = verifiedMigrations.get('0037_protected_user_management.sql')!;
+const signingSessions = verifiedMigrations.get('0040_compliance_signing_sessions.sql')!;
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
+
+function migrationStatements(sql: string): string[] {
+  const withoutComments=sql.replace(/^\s*--.*$/gm,'').trim();
+  return withoutComments.split(/;\s*(?=(?:CREATE|ALTER|DROP|PRAGMA)\b)/g)
+    .map(statement=>statement.trim()).filter(Boolean);
+}
 
 async function inventory(db: D1Database) {
   const tables = await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'compliance_%' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('d1_migrations','_cf_METADATA') ORDER BY name").all<{name:string}>();
@@ -46,7 +54,7 @@ async function exercise(db: D1Database, install: () => Promise<unknown>, file?: 
   await assert.rejects(() => db.prepare("UPDATE job_type_required_forms SET required=0 WHERE policy_version_id='pol-solar-install-v1'").run(), /cannot be modified/);
   await assert.rejects(() => db.prepare("DELETE FROM job_type_required_forms WHERE policy_version_id='pol-solar-install-v1'").run(), /cannot be deleted/);
   await db.prepare("INSERT INTO users(id,email,created_at,updated_at) VALUES('job-fixture','job-fixture@example.invalid','2026','2026')").run();
-  await db.prepare("INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at) VALUES('job-fixture','solarcell','job-fixture','office_staff','2026','2026')").run();
+  await db.prepare("INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at) VALUES('job-fixture','solarcell','job-fixture','owner_admin','2026','2026')").run();
 
   const seed = [
     "INSERT INTO form_definitions(id,workspace_id,brand_id,code,title,created_at,updated_at) VALUES('guard-form','solarcell','solarcell','GUARD-FORM','Switchboard safety inspection','2026','2026')",
@@ -101,11 +109,25 @@ async function exercise(db: D1Database, install: () => Promise<unknown>, file?: 
 
   await db.prepare("INSERT INTO users(id,email,created_at,updated_at) VALUES('second-admin','second-admin@example.invalid','2026','2026')").run();
   await db.prepare("INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at) VALUES('second-admin','solarcell','second-admin','owner_admin','2026','2026')").run();
-  await db.prepare("UPDATE workspace_memberships SET role='owner_admin' WHERE id='job-fixture'").run();
   await assert.rejects(() => db.batch([operation('withdraw-denied','WITHDRAW',1),db.prepare(
     "INSERT INTO compliance_decisions VALUES('solarcell','fixture','visit-2','WITHDRAW','Added by mistake','job-fixture',1,'withdraw-denied')"
   )]), /EXCEPTION_DENIED/);
   await db.prepare("UPDATE users SET disabled=1 WHERE id='second-admin'").run();
+  // The policy/race fixture intentionally starts from 0013 and applies 0014/0015
+  // directly. Install the current auth/project-pinning migration only after its
+  // compliance dependency exists and all legacy seed edits are complete.
+  await db.batch(migrationStatements(userManagement.toString('utf8')).map(statement=>db.prepare(statement)));
+  await db.batch(migrationStatements(signingSessions.toString('utf8')).map(statement=>db.prepare(statement)));
+  for (const [userId,uid] of [
+    ['job-fixture','race-uid-job-fixture'],
+    ['second-admin','race-uid-second-admin'],
+  ]) {
+    await db.prepare("INSERT INTO user_identity_mappings(id,user_id,provider_id,provider_subject_id,created_at,firebase_project_id) VALUES(?,?,'firebase',?,datetime('now'),'cabms-test')")
+      .bind(`map-${userId}`,userId,uid).run();
+    await db.prepare("INSERT INTO privileged_identity_approvals(id,user_id,provider_id,provider_subject_id,workspace_id,role,granted_at,granted_by) VALUES(?,?,'firebase',?,'solarcell','owner_admin',datetime('now'),'fixture')")
+      .bind(`approval-${userId}`,userId,uid).run();
+  }
+  await installG01TestAuthFixtures(db);
   await withdrawalRace(db,file);
   await policyDrift(db);
   const answer = db.prepare("INSERT INTO compliance_answers VALUES('solarcell','fixture','visit-1',1,'{}','answer')");
@@ -133,12 +155,12 @@ async function exercise(db: D1Database, install: () => Promise<unknown>, file?: 
   )]);
   const finish = (id: string) => db.prepare("UPDATE compliance_jobs SET version=2,status='COMPLETED',operation_id=? WHERE id='fixture'").bind(id);
   await assert.rejects(() => db.batch([operation('blocked','COMPLETE',1),finish('blocked')]), /COMPLETION_BLOCKED/);
-  await db.prepare("UPDATE workspace_memberships SET role='owner_admin' WHERE id='job-fixture'").run();
   await db.batch([operation('resolved','FINDING',1),db.prepare(
     "INSERT INTO compliance_resolutions VALUES('finding','Verified correction','resolved')"
   )]);
-  await db.batch([operation('withdraw','WITHDRAW',1),db.prepare(
-    "INSERT INTO compliance_decisions VALUES('solarcell','fixture','visit-2','WITHDRAW','Added by mistake','job-fixture',1,'withdraw')"
+  await db.batch([db.prepare("INSERT INTO compliance_operations VALUES('withdraw','solarcell',?,'WITHDRAW','fixture',1,?)")
+    .bind(G01_TEST_AUTH.ownerAdmin.userId,'a'.repeat(64)),db.prepare(
+    "INSERT INTO compliance_decisions VALUES('solarcell','fixture','visit-2','WITHDRAW','Added by mistake','job-fixture',0,'withdraw')"
   )]);
   assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_active_requirements WHERE occurrence_key='visit-2'").first('n'),0);
 
@@ -234,7 +256,6 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
   ]);
 
   await t.test('authenticated compliance create, read, replay and workspace restrictions', async authTest => {
-    await installG01TestAuthFixtures(db);
     const root = '/api/v1/workspaces/';
     const base = root + 'solarcell/compliance-jobs';
     const auth = async (role: keyof typeof G01_TEST_AUTH) => {
@@ -360,7 +381,8 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
       const assignmentUrl=base+'/'+id+'?operation=ASSIGN';
       const assign=(assignee_id:string|null)=>req(assignmentUrl,{method:'POST',headers:{Authorization:office,'Content-Type':'application/json','Idempotency-Key':randomUUID(),'If-Match':'"1"'},body:JSON.stringify({assignee_id})});
       const key=randomUUID();
-      assert.equal((await call(office,original,key)).status,200);
+      const scheduled=await call(office,original,key);
+      assert.equal(scheduled.status,200,JSON.stringify(await scheduled.clone().json().catch(()=>null)));
       const unassign=await assign(null);
       assert.equal((await unassign.json() as {code?:string}).code,'SCHEDULED_VISIT_ASSIGNMENT_CONFLICT');
       assert.equal((await call(office,original,key)).status,200);

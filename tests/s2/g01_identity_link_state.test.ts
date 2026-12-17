@@ -5,12 +5,12 @@
  */
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { createLocalD1Database, LocalD1Database, type D1Database, type D1PreparedStatement } from '../../backend/db/d1.ts';
+import { createLocalD1Database, LocalD1Database, type D1Database } from '../../backend/db/d1.ts';
 import { runLocalMigrations } from '../../backend/db/migrate.ts';
 import { createWorker } from '../../backend/index.ts';
 import { createAuthenticationService } from '../../backend/workers/auth.ts';
 import { createFirebaseFixture } from '../support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, setG01TestAccountDisabled } from '../support/g01SyntheticFixtures.ts';
 
 type Snapshot = Record<string, string[]>;
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -68,37 +68,13 @@ async function request(h: Awaited<ReturnType<typeof harness>>, db: D1Database, u
   }), { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' });
 }
 
-/** Inject a deterministic state change immediately before a mapping INSERT runs. */
-function beforeMappingInsert(db: D1Database, hook: () => Promise<void>): D1Database {
-  let fired = false;
-  const isMappingInsert = (query: string) => /\binsert\b[\s\S]*\buser_identity_mappings\b/i.test(query);
-  const fire = async () => { if (!fired) { fired = true; await hook(); } };
-  const wrap = (stmt: D1PreparedStatement): D1PreparedStatement => new Proxy(stmt, {
-    get(target, property) {
-      if (property === 'bind') return (...values: unknown[]) => wrap(target.bind(...values));
-      if (property === 'run' && isMappingInsert(target.query)) return async () => { await fire(); return target.run(); };
-      const value: unknown = Reflect.get(target, property, target);
-      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
-    },
-  });
-  return {
-    prepare: (query: string) => wrap(db.prepare(query)),
-    batch: async <T = unknown>(statements: D1PreparedStatement[]) => {
-      if (statements.some(stmt => isMappingInsert(stmt.query))) await fire();
-      return db.batch<T>(statements);
-    },
-    exec: sql => db.exec(sql),
-    dump: () => db.dump(),
-  };
-}
-
 describe('S2: Firebase email linking and denied-request state', { concurrency: false }, () => {
   test('disabled unmapped staff with verified email returns 401 without writing', async () => {
     const h = await harness();
     try {
       const staff = G01_TEST_AUTH.officeStaff;
+      await setG01TestAccountDisabled(h.db,{userId:staff.userId,disabled:1});
       await h.db.prepare("DELETE FROM user_identity_mappings WHERE provider_id = 'firebase' AND user_id = ?").bind(staff.userId).run();
-      await h.db.prepare('UPDATE users SET disabled = 1 WHERE id = ?').bind(staff.userId).run();
       await assertEligibleStaff(h.db, staff.userId, staff.email, 1);
       const uid = 'test_s2_denied_disabled_unmapped';
       assert.deepEqual(await userFirebaseMappings(h.db, staff.userId), []);
@@ -115,7 +91,7 @@ describe('S2: Firebase email linking and denied-request state', { concurrency: f
     const h = await harness();
     try {
       const staff = G01_TEST_AUTH.officeStaff;
-      await h.db.prepare('UPDATE users SET disabled = 1 WHERE id = ?').bind(staff.userId).run();
+      await setG01TestAccountDisabled(h.db,{userId:staff.userId,disabled:1});
       await assertEligibleStaff(h.db, staff.userId, staff.email, 1);
       assert.deepEqual(await userFirebaseMappings(h.db, staff.userId), [{ provider_subject_id: staff.uid }]);
       const uid = 'test_s2_denied_second_uid';
@@ -144,7 +120,7 @@ describe('S2: Firebase email linking and denied-request state', { concurrency: f
     } finally { h.close(); }
   });
 
-  test('enabled unmapped staff with verified email links to the exact user', async () => {
+  test('enabled unmapped staff with verified email is denied without writing', async () => {
     const h = await harness();
     try {
       const staff = G01_TEST_AUTH.technician;
@@ -153,15 +129,12 @@ describe('S2: Firebase email linking and denied-request state', { concurrency: f
       const uid = 'test_s2_allowed_staff';
       assert.deepEqual(await userFirebaseMappings(h.db, staff.userId), []);
       assert.deepEqual(await firebaseMappings(h.db, uid), []);
+      const before = await snapshot(h.db);
       const response = await request(h, h.db, uid, staff.email);
-      assert.equal(response.status, 200);
-      const body = await response.json() as { user: { id: string }; memberships: Array<{ workspace_id: string; role: string }> };
-      assert.equal(body.user.id, staff.userId);
-      assert.equal(body.memberships.length, 1);
-      assert.equal(body.memberships[0].workspace_id, 'solarcell');
-      assert.equal(body.memberships[0].role, 'technician');
-      assert.deepEqual(await firebaseMappings(h.db, uid), [{ user_id: staff.userId, provider_subject_id: uid }]);
-      assert.deepEqual(await userFirebaseMappings(h.db, staff.userId), [{ provider_subject_id: uid }]);
+      assert.equal(response.status, 401);
+      assert.deepEqual(await firebaseMappings(h.db, uid), []);
+      assert.deepEqual(await userFirebaseMappings(h.db, staff.userId), []);
+      assert.deepEqual(await snapshot(h.db), before);
     } finally { h.close(); }
   });
 
@@ -169,7 +142,7 @@ describe('S2: Firebase email linking and denied-request state', { concurrency: f
     const h = await harness();
     try {
       const staff = G01_TEST_AUTH.officeStaff;
-      await h.db.prepare('UPDATE users SET disabled = 1 WHERE id = ?').bind(staff.userId).run();
+      await setG01TestAccountDisabled(h.db,{userId:staff.userId,disabled:1});
       await assertEligibleStaff(h.db, staff.userId, staff.email, 1);
       const before = await snapshot(h.db);
       assert.equal((await request(h, h.db, staff.uid, staff.email)).status, 401);
@@ -218,78 +191,6 @@ describe('S2: Firebase email linking and denied-request state', { concurrency: f
       assert.equal(response.status, 401);
       assert.deepEqual(await firebaseMappings(h.db, uid), []);
       assert.deepEqual(await snapshot(h.db), before);
-    } finally { h.close(); }
-  });
-
-  test('staff disabled immediately before mapping insertion is denied without a mapping', async () => {
-    const h = await harness();
-    try {
-      const staff = G01_TEST_AUTH.officeStaff;
-      await h.db.prepare("DELETE FROM user_identity_mappings WHERE provider_id = 'firebase' AND user_id = ?").bind(staff.userId).run();
-      await assertEligibleStaff(h.db, staff.userId, staff.email, 0);
-      const uid = 'test_s2_disable_at_insert';
-      assert.deepEqual(await firebaseMappings(h.db, uid), []);
-      let hookCount = 0;
-      let afterDisable: Snapshot | undefined;
-      const intercepted = beforeMappingInsert(h.db, async () => {
-        hookCount++;
-        await assertEligibleStaff(h.db, staff.userId, staff.email, 0);
-        await h.db.prepare('UPDATE users SET disabled = 1 WHERE id = ?').bind(staff.userId).run();
-        afterDisable = await snapshot(h.db);
-      });
-      const response = await request(h, intercepted, uid, staff.email);
-      assert.equal(hookCount, 1, 'must intercept the actual mapping insertion path');
-      assert.equal(response.status, 401);
-      assert.deepEqual(await firebaseMappings(h.db, uid), []);
-      assert.deepEqual(await userFirebaseMappings(h.db, staff.userId), []);
-      assert.ok(afterDisable);
-      assert.deepEqual(await snapshot(h.db), afterDisable);
-    } finally { h.close(); }
-  });
-
-  test('ineligible state introduced inside linking batch rolls back the mapping', async () => {
-    const h = await harness();
-    try {
-      const staff = G01_TEST_AUTH.officeStaff;
-      const uid = 'test_s2_after_insert_disable';
-      await h.db.prepare("DELETE FROM user_identity_mappings WHERE provider_id = 'firebase' AND user_id = ?").bind(staff.userId).run();
-      await assertEligibleStaff(h.db, staff.userId, staff.email, 0);
-      await h.db.exec(`CREATE TRIGGER s2_disable_on_link AFTER INSERT ON user_identity_mappings
-        WHEN NEW.provider_subject_id = 'test_s2_after_insert_disable'
-        BEGIN UPDATE users SET disabled = 1 WHERE id = NEW.user_id; END;`);
-      const before = await snapshot(h.db);
-      const response = await request(h, h.db, uid, staff.email);
-      assert.equal(response.status, 500);
-      assert.deepEqual(await firebaseMappings(h.db, uid), []);
-      assert.deepEqual(await snapshot(h.db), before);
-    } finally { h.close(); }
-  });
-
-  test('concurrent UID conflict preserves the mapping created for another user', async () => {
-    const h = await harness();
-    try {
-      const target = G01_TEST_AUTH.officeStaff;
-      const other = G01_TEST_AUTH.technician;
-      await h.db.prepare("DELETE FROM user_identity_mappings WHERE provider_id = 'firebase' AND user_id = ?").bind(target.userId).run();
-      await assertEligibleStaff(h.db, target.userId, target.email, 0);
-      await assertEligibleStaff(h.db, other.userId, other.email, 0);
-      const uid = 'test_s2_uid_conflict';
-      assert.deepEqual(await firebaseMappings(h.db, uid), []);
-      let hookCount = 0;
-      let afterCompetitor: Snapshot | undefined;
-      const intercepted = beforeMappingInsert(h.db, async () => {
-        hookCount++;
-        await h.db.prepare("INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at) VALUES (?, ?, 'firebase', ?, datetime('now'))")
-          .bind('test_s2_competing_mapping', other.userId, uid).run();
-        afterCompetitor = await snapshot(h.db);
-      });
-      const response = await request(h, intercepted, uid, target.email);
-      assert.equal(hookCount, 1, 'must intercept the link insertion');
-      assert.equal(response.status, 401);
-      assert.deepEqual(await firebaseMappings(h.db, uid), [{ user_id: other.userId, provider_subject_id: uid }]);
-      assert.deepEqual(await userFirebaseMappings(h.db, target.userId), []);
-      assert.ok(afterCompetitor);
-      assert.deepEqual(await snapshot(h.db), afterCompetitor);
     } finally { h.close(); }
   });
 

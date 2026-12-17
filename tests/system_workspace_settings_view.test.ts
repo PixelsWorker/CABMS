@@ -8,7 +8,8 @@ import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { SystemWorkspaceSettingsView } from '../src/views/SystemWorkspaceSettingsView.tsx';
 import { resetApiBase, resetApiFetchHandler, setApiBase, setApiFetchHandler } from '../src/services/g01Client.ts';
 
-function mountSettings(role: 'super_admin' | 'owner_admin') {
+function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff') {
+  const accountEvents: Array<{ path: string; body: Record<string, unknown> }> = [];
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost:3000' });
   const keys = ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'IS_REACT_ACT_ENVIRONMENT'];
   const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -23,10 +24,11 @@ function mountSettings(role: 'super_admin' | 'owner_admin') {
   Object.defineProperty(globalThis, 'fetch', {
     configurable: true,
     writable: true,
-    value: async (input: RequestInfo | URL) => {
-      const url = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url);
+    value: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url, 'http://localhost');
+      const request = input instanceof Request ? input : new Request(url, init);
       if (url.pathname.endsWith('/myob/status')) {
-        return Response.json({ configured: true, connection_status: 'CONNECTED_SANDBOX', writes_enabled: false });
+        return Response.json({ mode: 'sandbox', configured: true, connection_status: 'CONNECTED_SANDBOX', writes_enabled: false });
       }
       if (url.pathname.endsWith('/provider-settings')) {
         return Response.json({
@@ -42,6 +44,16 @@ function mountSettings(role: 'super_admin' | 'owner_admin') {
         }, { headers: { ETag: '"1"' } });
       }
       if (url.pathname.endsWith('/provider-settings/audit')) return Response.json({ events: [] });
+      if (url.pathname.endsWith('/user-management') && request.method === 'GET') return Response.json({ members: [
+        { user_id:'target_staff',email:'staff@example.invalid',display_name:'Fixture Staff',role:'office_staff',membership_status:'ACTIVE',disabled:0 },
+      ] });
+      if (url.pathname.endsWith('/user-management/pending')) return Response.json({ requests: [] });
+      if (url.pathname.endsWith('/user-management/audit')) return Response.json({ events: [] });
+      if (/\/user-management\/members\/target_staff$/.test(url.pathname) && request.method === 'POST') {
+        const body = await request.json() as Record<string, unknown>;
+        accountEvents.push({ path:url.pathname,body });
+        return Response.json({ event_id:'account-event-fixture',account_status:body.operation==='ACCOUNT_ACTIVATE'?'ACTIVE':'SUSPENDED' });
+      }
       return Response.json({ code: 'NOT_CONFIGURED' }, { status: 404 });
     },
   });
@@ -85,6 +97,7 @@ function mountSettings(role: 'super_admin' | 'owner_admin') {
   const settle = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)); });
   return {
     dom, container, render, settle,
+    accountEvents,
     close: async () => {
       await act(async () => root.unmount());
       resetApiFetchHandler(); resetApiBase();
@@ -122,8 +135,9 @@ test('System & Integrations groups supported controls and unavailable dependenci
     assert.match(hub.textContent || '', /Test Calendar \(Sandbox\).*simulation/i);
     assert.match(hub.textContent || '', /Gmail OAuth connection controls are not implemented/i);
     assert.match(hub.textContent || '', /credentials are write-only/i);
-    assert.match(hub.textContent || '', /accounting policy API is not implemented/i);
-    assert.match(hub.textContent || '', /User listing, invitation, provisioning, and membership-management APIs are not implemented/i);
+    assert.match(hub.textContent || '', /Workspace Settings now provides explicit, workspace-scoped invoice policy settings/i);
+    assert.match(mounted.container.querySelector('[data-testid="workspace-user-management"]')?.textContent || '', /Pending access requests/i);
+    assert.match(mounted.container.querySelector('[data-testid="workspace-user-management"]')?.textContent || '', /Current members/i);
     assert.doesNotMatch(hub.textContent || '', /Disconnect MYOB|Discover MYOB companies|Test live Calendar|Connect Gmail OAuth/i);
     assert.equal(hub.querySelectorAll('input').length, 0, 'the hub does not duplicate secret or provider inputs');
     assert.equal(mounted.container.querySelectorAll('#legal-legal_issuer_name').length, 1, 'the existing legal issuer form is reused once');
@@ -133,8 +147,9 @@ test('System & Integrations groups supported controls and unavailable dependenci
     assert.equal(mounted.container.querySelector('#workspace-settings-panel')?.hasAttribute('hidden'), false);
     assert.equal(mounted.container.querySelector('#system-integrations-panel')?.hasAttribute('hidden'), true);
     assert.equal(mounted.container.querySelector<HTMLInputElement>('#ws-trading-name')?.value, 'Solarcell');
-    assert.match(mounted.container.querySelector('[aria-label="MYOB Shared Sandbox 04 connection"]')?.textContent || '', /Connected to MYOB Shared Sandbox 04/);
-    assert.match(mounted.container.querySelector('[aria-label="MYOB Shared Sandbox 04 connection"]')?.textContent || '', /Reconnect MYOB/);
+    assert.match(mounted.container.querySelector('[aria-label="MYOB Shared Sandbox 04 connection"]')?.textContent || '', /Connected — Sandbox/);
+    assert.match(mounted.container.querySelector('[aria-label="MYOB Shared Sandbox 04 connection"]')?.textContent || '', /Reconnect Account/);
+    assert.match(mounted.container.querySelector('[aria-label="MYOB Shared Sandbox 04 connection"]')?.textContent || '', /Refresh Status/);
 
     await clickText(mounted.container, 'System & Integrations'); await mounted.settle();
     await clickText(mounted.container, 'Open Workspace Settings for calendar mapping'); await mounted.settle();
@@ -142,12 +157,47 @@ test('System & Integrations groups supported controls and unavailable dependenci
   } finally { await mounted.close(); }
 });
 
+test('Office Staff sees workspace MYOB status and refresh, but no shared-account reconnect control', async () => {
+  const mounted = mountSettings('office_staff');
+  try {
+    await mounted.render(); await mounted.settle();
+    const connection = mounted.container.querySelector<HTMLElement>('[aria-label="MYOB Shared Sandbox 04 connection"]');
+    assert.ok(connection, 'authorized office staff can view the server-recorded connection state');
+    assert.equal(mounted.container.querySelector('[data-testid="workspace-user-management"]'), null);
+    assert.match(connection.textContent || '', /Connected — Sandbox/);
+    assert.match(connection.textContent || '', /Refresh Status/);
+    assert.match(connection.textContent || '', /Only this workspace's Owner Admin or a Super Admin/);
+    assert.doesNotMatch(connection.textContent || '', /Reconnect MYOB|Connect MYOB/);
+  } finally { await mounted.close(); }
+});
+
 test('Workspace Admin cannot open the Super Admin system hub', async () => {
   const mounted = mountSettings('owner_admin');
   try {
     await mounted.render(); await mounted.settle();
+    assert.ok(mounted.container.querySelector('[data-testid="workspace-user-management"]'), 'Owner Admin can manage users in the selected workspace');
     await clickText(mounted.container, 'System & Integrations'); await mounted.settle();
     assert.equal(mounted.container.querySelector('[data-testid="system-integration-capability-hub"]'), null);
     assert.match(mounted.container.textContent || '', /Super Admin Only/);
   } finally { await mounted.close(); }
+});
+
+test('only Super Admin sees global account controls and actions use the audited API', async () => {
+  const superAdmin = mountSettings('super_admin');
+  try {
+    await superAdmin.render(); await superAdmin.settle();
+    await clickText(superAdmin.container, 'System & Integrations'); await superAdmin.settle();
+    await clickText(superAdmin.container, 'Open Workspace Settings for MYOB'); await superAdmin.settle();
+    assert.match(superAdmin.container.textContent || '', /Account: ACTIVE/);
+    await clickText(superAdmin.container, 'Suspend account'); await superAdmin.settle();
+    assert.equal(superAdmin.accountEvents.length,1);
+    assert.equal(superAdmin.accountEvents[0].body.operation,'ACCOUNT_SUSPEND');
+    assert.equal(superAdmin.accountEvents[0].body.expected_disabled,0);
+  } finally { await superAdmin.close(); }
+
+  const ownerAdmin = mountSettings('owner_admin');
+  try {
+    await ownerAdmin.render(); await ownerAdmin.settle();
+    assert.doesNotMatch(ownerAdmin.container.textContent || '', /Suspend account|Reactivate account/);
+  } finally { await ownerAdmin.close(); }
 });

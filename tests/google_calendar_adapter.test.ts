@@ -58,3 +58,49 @@ test('Google Calendar adapter rejects a refresh token response without the confi
   await assert.rejects(() => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', 'events', {}, transport), (error: unknown) => error instanceof CalendarProviderError && error.code === 'OAUTH_FAILED');
   assert.deepEqual(calls, ['https://oauth2.googleapis.com/token'], 'scope mismatch is rejected before Calendar API access');
 });
+
+test('Google Calendar adapter classifies OAuth HTTP, invalid JSON, transport, permission, and 302 redirect failures', async () => {
+  const mkInit = (fn: (url: string, init?: RequestInit) => Promise<Response>): typeof fetch =>
+    (input, init) => fn(String(input), init);
+
+  // 1. OAuth HTTP 401 -> providerStatus: 401, failureKind: 'provider_response'
+  await assert.rejects(
+    () => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', 'events', {}, mkInit(async (_u, init) => {
+      assert.equal(init?.redirect, 'manual');
+      return new Response('unauthorized', { status: 401 });
+    })),
+    (err: unknown) => err instanceof CalendarProviderError && err.code === 'OAUTH_FAILED' && err.providerStatus === 401 && err.failureKind === 'provider_response',
+  );
+
+  // 2. OAuth invalid JSON -> providerStatus: 200, failureKind: 'invalid_response'
+  await assert.rejects(
+    () => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', 'events', {}, mkInit(async () =>
+      new Response('not-json', { status: 200 }),
+    )),
+    (err: unknown) => err instanceof CalendarProviderError && err.code === 'OAUTH_FAILED' && err.providerStatus === 200 && err.failureKind === 'invalid_response',
+  );
+
+  // 3. OAuth network throw -> failureKind: 'transport'
+  await assert.rejects(
+    () => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', 'events', {}, mkInit(async () => {
+      throw new TypeError('network down');
+    })),
+    (err: unknown) => err instanceof CalendarProviderError && err.code === 'OAUTH_FAILED' && err.providerStatus === undefined && err.failureKind === 'transport',
+  );
+
+  // 4. OAuth 302 redirect -> failureKind: 'transport', providerStatus: 302
+  await assert.rejects(
+    () => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', 'events', {}, mkInit(async () =>
+      new Response(null, { status: 302, headers: { Location: 'https://evil.example/' } }),
+    )),
+    (err: unknown) => err instanceof CalendarProviderError && err.code === 'OAUTH_FAILED' && err.providerStatus === 302 && err.failureKind === 'transport',
+  );
+
+  // 5. OAuth missing scope -> failureKind: 'permission', providerStatus: 200
+  await assert.rejects(
+    () => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', 'events', {}, mkInit(async () =>
+      Response.json({ access_token: 'tok', scope: 'https://www.googleapis.com/auth/calendar.readonly' }),
+    )),
+    (err: unknown) => err instanceof CalendarProviderError && err.code === 'OAUTH_FAILED' && err.providerStatus === 200 && err.failureKind === 'permission',
+  );
+});

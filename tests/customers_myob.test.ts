@@ -8,7 +8,7 @@ import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { handleCustomers } from '../backend/workers/routes/customers.ts';
 import { SandboxMyobGateway } from '../src/services/myobGateway.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, setG01TestMembershipRole } from './support/g01SyntheticFixtures.ts';
 
 async function setupCustomerTestDb(): Promise<LocalD1Database> {
   const db = createLocalD1Database() as LocalD1Database;
@@ -421,7 +421,7 @@ test('customer creation rechecks membership at the claim write', async t => {
   gateway.writeThroughCustomer=async (...args)=>{calls++;return dispatch(...args)};
   const call=makeCall(db,auth,token,gateway); const batch=db.batch.bind(db);
   db.batch=async statements=>{
-    if(statements.some(s=>s.query.includes('INSERT INTO customers'))) await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run();
+    if(statements.some(s=>s.query.includes('INSERT INTO customers'))) await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell',nextRole:'technician'});
     return batch(statements);
   };
   const response=await call('solarcell','',{method:'POST',body:{name:'Demotion',email:'demoted@example.invalid',brand_affiliations:['solarcell']}});
@@ -439,7 +439,7 @@ test('customer reconciliation rechecks permission at the write boundary', async 
   const call=makeCall(db,auth,token,gateway);
   const created=await (await call('solarcell','',{method:'POST',body:{name:'Permission race',email:'permission-race@example.invalid',brand_affiliations:['solarcell'],simulated_outcome:'UNCERTAIN'}})).json() as {customer:{id:string}};
   const pending=call('solarcell',`${created.customer.id}/reconcile`,{method:'POST',body:{confirm_synced:true}}); await started;
-  await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run();
+  await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell',nextRole:'technician'});
   release(); assert.equal((await pending).status,409);
   assert.equal((await db.prepare('SELECT sync_status FROM customers WHERE id=?').bind(created.customer.id).first<{sync_status:string}>())?.sync_status,'UNCERTAIN');
 });
@@ -587,7 +587,7 @@ test('customer investigation checks administrator permission and operation state
     if(!intercepted && query.includes('INSERT INTO customer_sync_investigations')) {
       intercepted=true; const bind=stmt.bind.bind(stmt);
       stmt.bind=(...args:unknown[])=>{const bound=bind(...args),run=bound.run.bind(bound); bound.run=async <T=unknown>()=>{
-        await prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+        await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.ownerAdmin.userId,workspaceId:'solarcell',nextRole:'office_staff'});
         return run<T>();
       };return bound;};
     }
@@ -601,10 +601,10 @@ test('customer investigation checks administrator permission and operation state
 test('customer PATCH rejects stale version or permission changes without partial writes', async t=>{
  const db=await setupCustomerTestDb();t.after(()=>db.getSqliteHandle().close());const fixture=await createFirebaseFixture(),auth=createAuthenticationService(fixture.transport),token=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email),call=makeCall(db,auth,token);
  for(const mode of ['stale-form','concurrent','permission'] as const){
-  await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run();
+   await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell',nextRole:'office_staff'});
   const created=await call('solarcell','',{method:'POST',body:{name:`Synthetic ${mode}`,email:`${mode}@example.invalid`,brand_affiliations:['solarcell']}});assert.equal(created.status,201);const row=(await created.json() as {customer:{id:string;version:number}}).customer;
   if(mode==='stale-form')await db.prepare("UPDATE customers SET phone='updated',version=version+1 WHERE id=?").bind(row.id).run();
-  const originalBatch=db.batch.bind(db);let inject=mode!=='stale-form';(db as any).batch=async(statements:any[])=>{if(inject && statements.some(s=>/UPDATE customers\s+SET name/.test(s.query??''))){inject=false;if(mode==='concurrent')await db.prepare("UPDATE customers SET sync_status='PENDING',version=version+1 WHERE id=?").bind(row.id).run();else await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run()}return originalBatch(statements)};
+   const originalBatch=db.batch.bind(db);let inject=mode!=='stale-form';(db as any).batch=async(statements:any[])=>{if(inject && statements.some(s=>/UPDATE customers\s+SET name/.test(s.query??''))){inject=false;if(mode==='concurrent')await db.prepare("UPDATE customers SET sync_status='PENDING',version=version+1 WHERE id=?").bind(row.id).run();else await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell',nextRole:'technician'})}return originalBatch(statements)};
   const res=await call('solarcell',row.id,{method:'PATCH',body:{name:'Stale write',brand_affiliations:['smart_home'],expected_version:row.version}});(db as any).batch=originalBatch;
   assert.ok(res.status===409||res.status===403,`${mode} must be rejected`);assert.equal(await db.prepare('SELECT name FROM customers WHERE id=?').bind(row.id).first('name'),`Synthetic ${mode}`);assert.equal(await db.prepare("SELECT count(*) FROM customer_myob_sync_log WHERE customer_id=? AND operation='UPDATE'").bind(row.id).first('count(*)'),0);assert.equal(await db.prepare("SELECT count(*) FROM customer_brand_affiliations WHERE customer_id=? AND brand_id='smart_home'").bind(row.id).first('count(*)'),0);
  }

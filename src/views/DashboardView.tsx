@@ -4,7 +4,6 @@
  */
 
 import React from 'react';
-import { isInBusinessWeek } from '../utils/businessTime.ts';
 import { useCabms } from '../context/CabmsContext.tsx';
 import { useG01Session } from '../context/G01Session.tsx';
 import { demoDataMessage, useWorkspaceDemoData } from '../hooks/useWorkspaceDemoData.ts';
@@ -44,10 +43,24 @@ export function OperationalJobsPanel({heading,description,onViewAll,action='View
 
 {children}</div>);}
 
-export const DashboardView: React.FC = () => {
-  const session = useG01Session();
+function SavedWorkspaceDataPanel({ onRetry }: { onRetry: () => void }) {
   const saved = useWorkspaceDemoData(true);
   const savedMessage = demoDataMessage(saved);
+  const canRetry = saved.status === 'unavailable' || saved.status === 'error';
+
+  return (
+    <section className="cabms-card p-4 space-y-2" aria-label="Saved demo data">
+      <h2 className="font-bold">Saved demo data — current workspace</h2>
+      {savedMessage && <p role={saved.status === 'loading' ? 'status' : 'alert'}>{savedMessage}</p>}
+      {canRetry && <button type="button" onClick={onRetry} className="text-sm font-semibold underline underline-offset-2">Try again</button>}
+      {saved.status === 'ready' && <p>Saved enquiries: <strong>{saved.enquiries.length}</strong> · Saved jobs: <strong>{saved.jobs.length}</strong></p>}
+    </section>
+  );
+}
+
+export const DashboardView: React.FC = () => {
+  const session = useG01Session();
+  const [savedDataGeneration, setSavedDataGeneration] = React.useState(0);
   const {
     activeBrand,
     activeBrandId,
@@ -67,11 +80,10 @@ export const DashboardView: React.FC = () => {
   const brandJobs = jobs.filter(j =>
     j.brandId === activeBrandId && (persona !== 'technician' || j.assignedTechId === 'TECH-001')
   );
-  const pendingSyncs = customers.filter(c => c.syncStatus !== 'SYNCED').length;
+  const pendingSyncs = customers.filter(c => c.brandAffiliations.includes(activeBrandId) && c.syncStatus !== 'SYNCED').length;
   const pendingEnquiries = websiteEnquiries.filter(e => e.brandId === activeBrandId && e.status === 'PENDING_REVIEW').length;
   const inProgressJobs = brandJobs.filter(j => j.status === 'IN_PROGRESS').length;
   const needsRevisitJobs = brandJobs.filter(j => j.status === 'NEEDS_REVISIT').length;
-  const completedJobs = brandJobs.filter(j => j.status === 'COMPLETED' && isInBusinessWeek(j.completedAt, demoClock)).length;
   const isTechnician = persona === 'technician';
   const outstandingJobs = jobs.filter(j =>
     j.status !== 'COMPLETED' &&
@@ -98,11 +110,7 @@ export const DashboardView: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      {session && <section className="cabms-card p-4 space-y-2" aria-label="Saved demo data">
-        <h2 className="font-bold">Saved demo data — current workspace</h2>
-        {savedMessage && <p role={saved.status === 'loading' ? 'status' : 'alert'}>{savedMessage}</p>}
-        {saved.status === 'ready' && <p>Saved enquiries: <strong>{saved.enquiries.length}</strong> · Saved jobs: <strong>{saved.jobs.length}</strong></p>}
-      </section>}
+      {session && <SavedWorkspaceDataPanel key={savedDataGeneration} onRetry={() => setSavedDataGeneration(value => value + 1)} />}
       <p className="cabms-card p-4 text-sm text-(--cabms-text-primary)">The operational figures, sample jobs and workflows below are simulated G00 data. Saved demo enquiries and jobs are shown in Website Enquiries and Jobs &amp; Operations.</p>
       {/* Metric Cards Grid */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -112,9 +120,6 @@ export const DashboardView: React.FC = () => {
             <FontAwesomeIcon icon={faBriefcase} className="w-4 h-4 cabms-accent-warning" />
           </div>
           <div className="text-2xl lg:text-3xl font-black text-(--cabms-text-primary) mt-2">{inProgressJobs}</div>
-          <div className="text-xs text-(--cabms-text-secondary) mt-2 flex items-center gap-1.5 leading-normal">
-            <span data-testid="weekly-completed" className="cabms-accent-success font-bold">{completedJobs}</span> completed this week (Brisbane)
-          </div>
         </div>
 
         <div className="cabms-card p-5">
@@ -130,14 +135,14 @@ export const DashboardView: React.FC = () => {
 
         <div className="cabms-card p-5">
           <div className="flex items-center justify-between text-(--cabms-text-secondary) text-sm font-medium">
-            <span>MYOB Write-Through</span>
+            <span>MYOB Demo Connection</span>
             <FontAwesomeIcon icon={faDatabase} className="w-4 h-4 cabms-accent-info" />
           </div>
           <div className="text-2xl lg:text-3xl font-black cabms-accent-info mt-2">
-            {myobConnection.status === 'CONNECTED' ? 'Online' : 'Offline'}
+            Simulated: {myobConnection.status === 'CONNECTED' ? 'Connected' : myobConnection.status === 'FAILED' ? 'Failed' : 'Disconnected'}
           </div>
           <div className="text-xs text-(--cabms-text-secondary) mt-2 leading-normal">
-            {pendingSyncs > 0 ? `${pendingSyncs} draft awaiting sync` : 'All customer records synced'}
+            {pendingSyncs > 0 ? `${pendingSyncs} sample customer record${pendingSyncs === 1 ? '' : 's'} need sync attention` : 'No sample sync issues'} · Simulation
           </div>
         </div>
 
@@ -273,10 +278,10 @@ export const DashboardView: React.FC = () => {
                           >
                             {jobBrand.name}
                           </span>
-                          <span className="text-(--cabms-text-primary) font-bold text-sm truncate">{job.title}</span>
+                          <span className="min-w-0 break-words text-(--cabms-text-primary) font-bold text-sm">{job.title}</span>
                           {getStatusBadge(job.status)}
                         </div>
-                        <div className="text-xs text-(--cabms-text-secondary) truncate">
+                        <div className="break-words text-xs text-(--cabms-text-secondary)">
                           {job.siteAddress} • Contact: {job.siteContact} • Tech: {job.assignedTechName || 'Unassigned'}
                         </div>
                       </div>

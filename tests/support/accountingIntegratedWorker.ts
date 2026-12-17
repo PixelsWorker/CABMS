@@ -3,7 +3,7 @@ import { createWorkspaceMyobConnection } from '../../backend/modules/accounting/
 import type { MyobSandboxEnvironment } from '../../backend/modules/accounting/myob/routes.ts';
 import { createAuthenticationService } from '../../backend/workers/auth.ts';
 
-const TEST_COMPANY = '11111111-1111-4111-8111-111111111111';
+const TEST_COMPANY = 'ed1538a2-94c4-4188-81c6-c21ee5bff73c';
 const TEST_CUSTOMER = '22222222-2222-4222-8222-222222222222';
 const TEST_INVOICE = '44444444-4444-4444-8444-444444444444';
 type FixtureEnv = MyobSandboxEnvironment & { TEST_PUBLIC_JWKS: string; TEST_SETUP_SECRET: string };

@@ -259,6 +259,7 @@ export const TemplatesSettingsView: React.FC = () => {
   const [editingJobTypeId, setEditingJobTypeId] = useState<string | null>(null);
   const [isAddJobTypeOpen, setIsAddJobTypeOpen] = useState(false);
   const [confirmDeleteJobTypeId, setConfirmDeleteJobTypeId] = useState<string | null>(null);
+  const [jobTypeDeletePending, setJobTypeDeletePending] = useState(false);
   const [jobTypeFilter, setJobTypeFilter] = useState<'ALL' | 'ACTIVE' | 'ARCHIVED'>('ACTIVE');
 
   // New Job Type Form
@@ -528,6 +529,27 @@ export const TemplatesSettingsView: React.FC = () => {
     } catch (error) { if (active) setCatalogError(error instanceof Error ? error.message : 'Unable to load approved forms.'); } })();
     return () => { active = false; };
   }, [isAddTemplateOpen,session?.workspaceId,session?.profile?.user.id]);
+  useEffect(() => {
+    if (!isAddTemplateOpen || !session?.workspaceId || !session.profile) return;
+    const workspace = session.workspaceId;
+    let active = true;
+    const refreshPublishedTypes = async (event: Event) => {
+      const detail = (event as CustomEvent<{workspaceId?: string}>).detail;
+      if (detail?.workspaceId !== workspace || session.workspaceId !== workspace) return;
+      try {
+        const types = await apiDocumentTypes<Array<{id:string;title:string;code:string}>>(
+          workspace, await session.token(), '?published=1');
+        if (!active || session.workspaceId !== workspace || !types.ok || !Array.isArray(types.data)) return;
+        setDocumentTypes(types.data);
+        setDocumentTypeId(current => types.data!.some(type => type.id === current) ? current : '');
+      } catch {
+        // Preserve current selection/options on transient refresh failure; the
+        // operator can close and reopen the editor to retry.
+      }
+    };
+    window.addEventListener('cabms:document-types-updated', refreshPublishedTypes);
+    return () => { active = false; window.removeEventListener('cabms:document-types-updated', refreshPublishedTypes); };
+  }, [isAddTemplateOpen, session?.workspaceId, session?.profile?.user.id]);
 
   const authenticated = Boolean(session?.workspaceId && session?.profile);
   const loadMatchesWorkspace = templateLoad?.workspace === session?.workspaceId && templateLoad?.user === session?.profile?.user.id;
@@ -863,6 +885,13 @@ export const TemplatesSettingsView: React.FC = () => {
         return;
       }
       const refreshed = await refreshServerTemplate(currentTemplate.id).catch(() => null);
+      // A document type may have been published during this modal session.
+      // Refresh its options without requiring workspace navigation.
+      if (isAddTemplateOpen && session.workspaceId) {
+        const types = await apiDocumentTypes<Array<{id:string;title:string;code:string}>>(
+          session.workspaceId, token, '?published=1');
+        if (types.ok && Array.isArray(types.data)) setDocumentTypes(types.data);
+      }
       showDemoNotification(refreshed
         ? 'Template version published. Full revision and review audit history retained.'
         : 'Template version published. Template details could not be refreshed.', 'success');
@@ -1195,8 +1224,11 @@ export const TemplatesSettingsView: React.FC = () => {
             <tbody className="divide-y divide-(--cabms-border-base) bg-transparent">
               {filteredJobTypes.map(jt => {
                 const isArchived = jt.status === 'ARCHIVED';
-                const isDraft = jt.status === 'DRAFT' || jt.policyStatus === 'DRAFT';
-                const isReview = jt.policyStatus === 'REVIEW';
+                const pendingPolicy = jt.revisionHistory?.find(revision => revision.status === 'DRAFT' || revision.status === 'REVIEW');
+                const matrixVersion = pendingPolicy?.version || jt.version;
+                const matrixPolicyStatus = pendingPolicy?.status || jt.policyStatus;
+                const isDraft = jt.status === 'DRAFT' || matrixPolicyStatus === 'DRAFT';
+                const isReview = matrixPolicyStatus === 'REVIEW';
                 const brandDisplayName = getBrandDisplayName(jt.brandId);
 
                 return (
@@ -1253,7 +1285,7 @@ export const TemplatesSettingsView: React.FC = () => {
                     </td>
                     <td className="p-3 text-(--cabms-text-secondary) font-mono">
                       <div className="flex items-center gap-1.5">
-                        <span>{jt.version}</span>
+                        <span>{matrixVersion}</span>
                         {isReview && (
                           <span className="text-[10px] bg-purple-950 text-purple-300 border border-purple-800 px-1 py-0.2 rounded font-bold">
                             Review
@@ -1390,7 +1422,7 @@ export const TemplatesSettingsView: React.FC = () => {
         <div className="lg:col-span-5 cabms-card p-5 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-bold text-(--cabms-text-secondary) uppercase tracking-wider">
-              Template Library & Sample Selection
+              Choose a document template
             </h3>
             <button
               type="button"
@@ -1403,7 +1435,7 @@ export const TemplatesSettingsView: React.FC = () => {
           </div>
 
           <p className="text-xs text-(--cabms-text-secondary)">
-            Select a template to inspect content snapshots and version states.
+            Choose a document on the left to review its wording and sample. Edit a draft, submit it for review, then publish it when approved.
           </p>
 
           <DocumentTypeCatalog />
@@ -1615,10 +1647,10 @@ export const TemplatesSettingsView: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <span className="text-[10px] font-bold uppercase tracking-wider text-(--cabms-text-secondary)">
-                      Sample File &amp; Dynamic Field Mapping
+                      Sample document and field links
                     </span>
                     <div className="text-(--cabms-text-primary) font-medium mt-0.5">
-                      File: <span className="font-mono">{activeSampleFile}</span> • Mapping:{' '}
+                      Example document: <span className="font-mono">{activeSampleFile}</span> • Field links:{' '}
                       <span className="text-sky-400 font-semibold">{activeMappingStatus}</span>
                     </div>
                   </div>
@@ -1751,7 +1783,7 @@ export const TemplatesSettingsView: React.FC = () => {
                 {placeholders.length > 0 ? (
                   <div className="space-y-1.5 pt-1 border-t border-slate-800/60">
                     <span className="text-[11px] font-semibold text-(--cabms-text-secondary) block">
-                      Detected Placeholders ({placeholders.length})
+                      Fields to fill from CABMS ({placeholders.length})
                     </span>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {placeholders.map(ph => (
@@ -1799,7 +1831,7 @@ export const TemplatesSettingsView: React.FC = () => {
           {/* Bounded Text Content Editor */}
           <div className="space-y-2 text-xs">
             <label className="block text-(--cabms-text-secondary) font-semibold">
-              Supported Standard Wording & Form Clauses (Sample Regulatory Wording):
+              Document wording
             </label>
             <textarea
               rows={5}
@@ -2597,7 +2629,7 @@ export const TemplatesSettingsView: React.FC = () => {
         if (!target) return null;
 
         return (
-          <TemplateModal onClose={() => setConfirmDeleteJobTypeId(null)} titleId="delete-job-type-title" maxWidthClass="max-w-sm">
+          <TemplateModal onClose={() => { if (!jobTypeDeletePending) setConfirmDeleteJobTypeId(null); }} titleId="delete-job-type-title" maxWidthClass="max-w-sm">
               <div className="flex items-center space-x-2 text-rose-400">
                 <FontAwesomeIcon icon={faTriangleExclamation} className="w-5 h-5" />
                 <h3 id="delete-job-type-title" className="text-base font-bold text-(--cabms-text-primary)">Delete Draft Job Type?</h3>
@@ -2609,6 +2641,7 @@ export const TemplatesSettingsView: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={jobTypeDeletePending}
                   onClick={() => setConfirmDeleteJobTypeId(null)}
                   className="px-3 py-1.5 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) font-semibold rounded-lg"
                 >
@@ -2616,13 +2649,20 @@ export const TemplatesSettingsView: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    deleteJobTypeDraft(target.id);
-                    setConfirmDeleteJobTypeId(null);
+                  disabled={jobTypeDeletePending}
+                  onClick={async () => {
+                    if (jobTypeDeletePending) return;
+                    setJobTypeDeletePending(true);
+                    try {
+                      const result = await deleteJobTypeDraft(target.id);
+                      if (result.success) setConfirmDeleteJobTypeId(null);
+                    } finally {
+                      setJobTypeDeletePending(false);
+                    }
                   }}
                   className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-lg shadow-sm"
                 >
-                  Confirm Delete
+                  {jobTypeDeletePending ? 'Deleting…' : 'Confirm Delete'}
                 </button>
               </div>
           </TemplateModal>

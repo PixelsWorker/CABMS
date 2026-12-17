@@ -11,6 +11,8 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
   scopeRef.current = scope;
   const [loaded, setLoaded] = useState<{scope: string; customers: Choice[]} | null>(null);
   const customers = loaded?.scope === scope ? loaded.customers : null;
+  const [query, setQuery] = useState('');
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -29,6 +31,17 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
     });
     return () => { live = false; mounted.current = false; };
   }, [api, workspace, brand, scope]);
+  useEffect(() => {
+    if (!customers) return;
+    const selected = customers.find(customer => customer.id === value);
+    setQuery(selected?.name || '');
+    setPickerOpen(false);
+  }, [customers, value, scope]);
+
+  const filteredCustomers = (customers ?? []).filter(customer => {
+    const search = query.trim().toLocaleLowerCase();
+    return !search || customer.name.toLocaleLowerCase().includes(search) || customer.id.toLocaleLowerCase().includes(search);
+  });
 
   async function create() {
     if (pending || disabled || !name.trim() || !email.trim()) return;
@@ -50,12 +63,46 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
   }
 
   return <div className="space-y-2">
-    <label className="cw-field">Billing customer
-      <select value={value} onChange={e=>select(e.target.value)} disabled={disabled || pending || !customers}>
-        <option value="">Choose a customer</option>
-        {customers?.map(customer=><option key={customer.id} value={customer.id}>{customer.name} ({customer.id})</option>)}
-      </select>
-    </label>
+    <div className="cw-field">
+      <label htmlFor="billing-customer-search">Billing customer</label>
+      <div className="relative">
+        <input
+          id="billing-customer-search"
+          type="search"
+          role="combobox"
+          aria-autocomplete="list"
+          aria-controls="billing-customer-options"
+          aria-expanded={pickerOpen}
+          autoComplete="off"
+          placeholder={customers ? 'Search customers in this business' : 'Loading customers…'}
+          value={query}
+          disabled={disabled || pending || !customers}
+          onFocus={() => setPickerOpen(true)}
+          onKeyDown={event => { if (event.key === 'Escape') setPickerOpen(false); }}
+          onChange={event => { setQuery(event.target.value); setPickerOpen(true); }}
+        />
+        {pickerOpen && customers && (
+          <ul id="billing-customer-options" role="listbox" aria-label="Billing customer results" className="absolute z-30 mt-1 max-h-56 w-full overflow-y-auto rounded border cabms-border cabms-surface shadow-xl">
+            {filteredCustomers.length ? filteredCustomers.map(customer => (
+              <li key={customer.id} role="presentation">
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={customer.id === value}
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={() => { select(customer.id); setQuery(customer.name); setPickerOpen(false); }}
+                  className="w-full min-h-11 px-3 py-2 text-left text-(--cabms-text-primary) hover:bg-(--cabms-surface-raised) focus:bg-(--cabms-surface-raised)"
+                >
+                  <span className="block font-medium">{customer.name}</span>
+                  <span className="block text-sm text-(--cabms-text-secondary)">{customer.id}</span>
+                </button>
+              </li>
+            )) : <li role="option" aria-disabled="true" className="px-3 py-3 text-sm text-(--cabms-text-secondary)">No matching customers in this business.</li>}
+          </ul>
+        )}
+      </div>
+      {value && customers?.some(customer => customer.id === value) && <p className="text-sm text-(--cabms-text-secondary)">Selected: {customers.find(customer => customer.id === value)?.name}</p>}
+    </div>
     {customers && !creating && <button type="button" disabled={disabled} onClick={()=>setCreating(true)}>Create billing customer</button>}
     {creating && <fieldset disabled={disabled || pending}>
       <legend>New billing customer</legend>

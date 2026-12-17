@@ -5,7 +5,7 @@ import { runLocalMigrations } from '../backend/db/migrate.ts';
 import { createWorker } from '../backend/index.ts';
 import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, revokeG01TestMembership, revokeG01TestMembershipSync } from './support/g01SyntheticFixtures.ts';
 import { createEnquiry } from '../backend/modules/demoJourney/demoJourneyRepo.ts';
 
 test('demo enquiry conversion persists once, isolates workspaces, and rejects unauthorised users', async t => {
@@ -62,7 +62,7 @@ test('demo enquiry conversion persists once, isolates workspaces, and rejects un
  await db.prepare("UPDATE demo_job_steps SET state='pending' WHERE id=?").bind(detail.steps[0].id).run();
  assert.equal((await db.prepare('SELECT state FROM demo_job_steps WHERE id=?').bind(detail.steps[0].id).first<{state:string}>())?.state,'pending');
  let revoked=false;
- const guardedDb={prepare:(sql:string)=>{if(!revoked && sql.startsWith('UPDATE demo_job_steps')) {db.getSqliteHandle().prepare('DELETE FROM workspace_memberships WHERE user_id=? AND workspace_id=?').run(G01_TEST_AUTH.officeStaff.userId,'solarcell');revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
+ const guardedDb={prepare:(sql:string)=>{if(!revoked && sql.startsWith('UPDATE demo_job_steps')) {revokeG01TestMembershipSync(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell'});revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
  const denied=await worker.fetch(new Request(`http://local/api/v1/workspaces/solarcell/jobs/${jobId}/steps/${step}`,{method:'PATCH',headers:{Authorization:`Bearer ${staff}`,'Content-Type':'application/json'},body:JSON.stringify({state:'done'})}),{...env,DB:guardedDb});
  assert.equal(revoked,true);assert.equal(denied.status,403);
  assert.equal((await db.prepare('SELECT state FROM demo_job_steps WHERE id=?').bind(detail.steps[0].id).first<{state:string}>())?.state,'pending');
@@ -88,7 +88,7 @@ test('write boundary refuses an identity whose membership was revoked after an e
  await runLocalMigrations(db,{disposableTest:true}); await installG01TestAuthFixtures(db);
  const actor=G01_TEST_AUTH.officeStaff;
  const auth={userId:actor.userId,email:actor.email,displayName:actor.name,providerId:'firebase',providerSubjectId:actor.uid};
- await db.prepare('DELETE FROM workspace_memberships WHERE workspace_id=? AND user_id=?').bind('solarcell',actor.userId).run();
+ await revokeG01TestMembership(db,{userId:actor.userId,workspaceId:'solarcell'});
  assert.equal(await createEnquiry(db,'solarcell',auth,{customer_name:'Synthetic',service:'test'}),null);
  assert.equal((await db.prepare('SELECT COUNT(*) AS count FROM demo_enquiries').first<{count:number}>())?.count,0);
 });
@@ -114,7 +114,7 @@ for (const target of ['SELECT j.* FROM demo_jobs j','SELECT s.* FROM demo_job_st
  const enquiry=await (await call('enquiries','POST',{customer_name:'Synthetic',service:'Demo'})).json() as {id:string};
  const job=await (await call(`enquiries/${enquiry.id}/conversion`,'POST')).json() as {id:string};
  let revoked=false;
- const guardedDb={prepare:(sql:string)=>{if(!revoked && sql.startsWith(target)){db.getSqliteHandle().prepare('DELETE FROM workspace_memberships WHERE user_id=? AND workspace_id=?').run(actor.userId,'solarcell');revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
+ const guardedDb={prepare:(sql:string)=>{if(!revoked && sql.startsWith(target)){revokeG01TestMembershipSync(db,{userId:actor.userId,workspaceId:'solarcell'});revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
  const response=await worker.fetch(new Request(`http://local/api/v1/workspaces/solarcell/jobs/${job.id}`,{headers:{Authorization:`Bearer ${token}`}}),{...env,DB:guardedDb});
  assert.equal(revoked,true);assert.equal(response.status,403);
  const body=await response.text();assert.doesNotMatch(body,/Synthetic|review_details|enquiry_id/);

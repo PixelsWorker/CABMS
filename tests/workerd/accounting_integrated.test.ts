@@ -7,11 +7,13 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import type { D1Database } from '../../backend/db/d1.ts';
+import type { AuthenticationService } from '../../backend/workers/auth.ts';
+import { fingerprint, handleComplianceJobs, handleJobBillingCustomer } from '../../backend/workers/routes/complianceJobs.ts';
 import { createFirebaseFixture } from '../support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
 
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
-const companyId = '11111111-1111-4111-8111-111111111111';
+const companyId = 'ed1538a2-94c4-4188-81c6-c21ee5bff73c';
 const providerCustomerId = '22222222-2222-4222-8222-222222222222';
 const allowedJob = 'accounting-allowed-job';
 const otherJob = 'accounting-other-job';
@@ -43,6 +45,7 @@ test('authenticated Worker routes share the verified customer identity from OAut
     d1_databases: [{binding: 'DB', database_name: name, database_id: randomUUID(), migrations_dir: migrations}],
     vars: {
       ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test', TEST_PUBLIC_JWKS: JSON.stringify(firebase.jwks()),
+      MYOB_ACCOUNTING_MODE: 'sandbox',
       TEST_SETUP_SECRET: setup, MYOB_SANDBOX_WORKSPACE: 'solarcell', MYOB_SANDBOX_COMPANY_GUID: companyId,
       MYOB_FORBIDDEN_PRODUCTION_GUID: '33333333-3333-4333-8333-333333333333', MYOB_CLIENT_ID: 'unusable-fixture-id',
       MYOB_CLIENT_SECRET: 'unusable-fixture-secret', MYOB_CALLBACK_URI: callback, MYOB_TOKEN_ENCRYPTION_KEY: 'ab'.repeat(32),
@@ -129,6 +132,136 @@ test('authenticated Worker routes share the verified customer identity from OAut
     ]);
     for (const foreign of ['billing-wrong-brand','billing-wrong-workspace']) {
       assert.equal((await call(workspace+'/compliance-jobs','POST',{...jobInput,billing_customer_id:foreign})).status,422);
+      const rejected = await call(billingPath,'PUT',{customer_id:foreign,reason:'Reject foreign billing customer'},2);
+      assert.equal(rejected.status,422,JSON.stringify(rejected.body));
+      assert.equal(rejected.body.code,'INVALID_FIELD');
+    }
+    const billingAfterForeignAttempts = await call(billingPath);
+    assert.equal(billingAfterForeignAttempts.body.customer_id,createdCustomer.body.customer.id,
+      'rejected foreign customer attempts leave the in-workspace billing choice unchanged');
+    assert.equal(billingAfterForeignAttempts.body.version,2);
+
+    // Simulate affiliation removal after the route's user-facing validation but before its write.
+    const workerEnv = await worker.getEnv();
+    let affiliationRemoved = false;
+    let writeContainsAtomicAffiliationGuard = false;
+    let observedScopeSql = '';
+    const raceDb = new Proxy(workerEnv.DB, {
+      get(target, property) {
+        if (property === 'prepare') return (sql: string) => {
+          const statement = target.prepare(sql);
+          const isScopeQuery = sql.trimStart().startsWith('SELECT 1 FROM customers c');
+          if (isScopeQuery) observedScopeSql = sql;
+          if (isScopeQuery && !affiliationRemoved) {
+            const wrapStatement = (inner: ReturnType<typeof target.prepare>): ReturnType<typeof target.prepare> =>
+              new Proxy(inner, {
+                get(statementTarget, method) {
+                  if (method === 'bind') return (...args: unknown[]) => wrapStatement(statementTarget.bind(...args));
+                  if (method === 'first') return async (colName?: string) => {
+                    const row = await statementTarget.first(colName);
+                    await target.prepare(`DELETE FROM customer_brand_affiliations
+                      WHERE workspace_id='solarcell' AND customer_id=? AND brand_id='solarcell'`)
+                      .bind(customerId).run();
+                    affiliationRemoved = true;
+                    return row;
+                  };
+                  const value = Reflect.get(statementTarget, method, statementTarget);
+                  return typeof value === 'function' ? value.bind(statementTarget) : value;
+                },
+              });
+            return wrapStatement(statement);
+          }
+          if (sql.includes('INSERT INTO accounting_job_billing_events')) {
+            writeContainsAtomicAffiliationGuard = /AND EXISTS\s*\(SELECT 1 FROM customers c\s+JOIN customer_brand_affiliations a/i.test(sql);
+          }
+          return statement;
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as D1Database;
+    try {
+      const raced = await handleJobBillingCustomer(new Request('http://cabms.test/billing-customer', {
+        method: 'PUT', headers: { 'If-Match': '"2"', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customer_id: customerId, reason: 'Synthetic affiliation race check' }),
+      }), { ...workerEnv, DB: raceDb }, 'solarcell', manual.body.job_id, 'race-check', {
+        authenticateRequest: async () => ({ userId: actor.userId, email: actor.email, displayName: null,
+          providerId: 'firebase', providerSubjectId: actor.uid }),
+      } as unknown as AuthenticationService);
+      assert.ok(affiliationRemoved,`the test removed the affiliation after the route validation query: ${observedScopeSql}`);
+      assert.ok(writeContainsAtomicAffiliationGuard,'the conditional insert rechecks workspace and brand affiliation atomically');
+      assert.equal(raced.status,412,await raced.clone().text());
+      const afterRace = await call(billingPath);
+      assert.equal(afterRace.body.customer_id,createdCustomer.body.customer.id,'the stale customer was not committed');
+      assert.equal(afterRace.body.version,2,'the failed race did not advance billing history');
+    } finally {
+      await db.prepare(`INSERT OR IGNORE INTO customer_brand_affiliations(customer_id,workspace_id,brand_id,created_at)
+        VALUES(?,'solarcell','solarcell',?)`).bind(customerId,now).run();
+    }
+
+    // Remove the billing customer's business mapping after the precheck but before the create batch.
+    const createKey = randomUUID();
+    const createOperationId = await fingerprint(['solarcell',actor.userId,'CREATE',createKey]);
+    let createAffiliationRemoved = false;
+    let operationInsertHasAtomicCustomerGuard = false;
+    let billingInsertHasCustomerGuard = false;
+    const createRaceDb = new Proxy(db, {
+      get(target, property) {
+        if (property === 'prepare') return (sql: string) => {
+          const statement = target.prepare(sql);
+          const isCustomerPrecheck = sql.trimStart().startsWith('SELECT c.name FROM customers c');
+          if (isCustomerPrecheck && !createAffiliationRemoved) {
+            const wrapStatement = (inner: ReturnType<typeof target.prepare>): ReturnType<typeof target.prepare> =>
+              new Proxy(inner, {
+                get(statementTarget, method) {
+                  if (method === 'bind') return (...args: unknown[]) => wrapStatement(statementTarget.bind(...args));
+                  if (method === 'first') return async (colName?: string) => {
+                    const row = await statementTarget.first(colName);
+                    await target.prepare(`DELETE FROM customer_brand_affiliations
+                      WHERE workspace_id='solarcell' AND customer_id=? AND brand_id='solarcell'`).bind(customerId).run();
+                    createAffiliationRemoved = true;
+                    return row;
+                  };
+                  const value = Reflect.get(statementTarget, method, statementTarget);
+                  return typeof value === 'function' ? value.bind(statementTarget) : value;
+                },
+              });
+            return wrapStatement(statement);
+          }
+          if (sql.trimStart().startsWith('INSERT INTO compliance_operations')) {
+            operationInsertHasAtomicCustomerGuard = /AND EXISTS\s*\(SELECT 1 FROM customers c\s+JOIN customer_brand_affiliations a/i.test(sql);
+          }
+          if (sql.trimStart().startsWith('INSERT INTO accounting_job_billing_events')) {
+            billingInsertHasCustomerGuard = /JOIN customer_brand_affiliations a\s+ON a\.workspace_id=c\.workspace_id AND a\.customer_id=c\.id AND a\.brand_id=t\.brand_id/i.test(sql);
+          }
+          return statement;
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as D1Database;
+    const jobsBeforeCreateRace = await db.prepare("SELECT count(*) FROM compliance_jobs WHERE workspace_id='solarcell'").first<number>('count(*)');
+    try {
+      const racedCreate = await handleComplianceJobs(new Request('http://cabms.test/compliance-jobs', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': createKey },
+        body: JSON.stringify({ title: 'Atomic job creation affiliation race', job_type_id: 'jt-solar-service',
+          expected_policy_id: 'pol-solar-service-v1', assignee_id: G01_TEST_AUTH.technician.userId,
+          customer_name: 'Synthetic race customer', site_address: 'Synthetic race site', billing_customer_id: customerId }),
+      }), { ...workerEnv, DB: createRaceDb }, 'solarcell', undefined, 'create-race-check', {
+        authenticateRequest: async () => ({ userId: actor.userId, email: actor.email, displayName: null,
+          providerId: 'firebase', providerSubjectId: actor.uid }),
+      } as unknown as AuthenticationService);
+      assert.equal(racedCreate.status,422,await racedCreate.clone().text());
+      assert.ok(createAffiliationRemoved,'the billing customer lost its business mapping after precheck');
+      assert.ok(operationInsertHasAtomicCustomerGuard,'the create operation insert rechecks customer business scope');
+      assert.ok(billingInsertHasCustomerGuard,'the billing event insert is tied to the created job business');
+      assert.equal(await db.prepare("SELECT count(*) FROM compliance_jobs WHERE workspace_id='solarcell'").first<number>('count(*)'),jobsBeforeCreateRace,
+        'the failed create batch leaves no job');
+      assert.equal(await db.prepare('SELECT count(*) FROM compliance_operations WHERE id=?').bind(createOperationId).first<number>('count(*)'),0,
+        'the failed create batch leaves no operation receipt');
+    } finally {
+      await db.prepare(`INSERT OR IGNORE INTO customer_brand_affiliations(customer_id,workspace_id,brand_id,created_at)
+        VALUES(?,'solarcell','solarcell',?)`).bind(customerId,now).run();
     }
     await db.prepare(`INSERT INTO website_enquiries(id,workspace_id,customer_name,email,phone,service_requested,dedup_fingerprint,status,matched_customer_id,converted_job_id)
       VALUES('billing-conflicting-enquiry','solarcell','Synthetic fixture','link@example.test','0400000000','Synthetic QA service',?,

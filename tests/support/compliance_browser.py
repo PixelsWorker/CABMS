@@ -82,7 +82,7 @@ with sync_playwright() as pw:
     expect(admin.get_by_text('Destination business: Gold Coast CCTV')).to_be_visible()
     expect(admin.get_by_role('list',name='Unavailable job types')).to_contain_text('JSA')
     expect(admin.get_by_label('Customer name')).to_be_disabled()
-    expect(admin.get_by_role('button',name='Create job',exact=True)).to_be_disabled()
+    expect(admin.get_by_role('button',name='Save work order',exact=True)).to_be_disabled()
     admin.get_by_role('button',name='Cancel',exact=True).click()
     admin.get_by_label('Business',exact=True).select_option('all')
     admin.get_by_role('button',name='Create New Job').click()
@@ -91,7 +91,7 @@ with sync_playwright() as pw:
     admin.get_by_label('Job title').fill('Must stay scoped to Solarcell')
     admin.get_by_label('Active Brand Workspace Selector').select_option('smart_home',force=True)
     expect(admin.get_by_text('The business context changed.',exact=False)).to_be_visible()
-    expect(admin.get_by_role('button',name='Create job',exact=True)).to_be_disabled()
+    expect(admin.get_by_role('button',name='Save work order',exact=True)).to_be_disabled()
     expect(admin.get_by_label('Job title')).to_have_value('Must stay scoped to Solarcell')
     admin.get_by_role('button',name='Cancel',exact=True).click()
     admin.get_by_label('Business',exact=True).select_option('solarcell')
@@ -102,7 +102,7 @@ with sync_playwright() as pw:
     admin.get_by_label('Customer name').fill('Scoped fixture customer')
     admin.get_by_label('Service site address').fill('Scoped fixture site')
     with admin.expect_response(lambda response: response.request.method=='POST' and '/solarcell/compliance-jobs' in response.url) as creation:
-        admin.get_by_role('button',name='Create job',exact=True).click()
+        admin.get_by_role('button',name='Save work order',exact=True).click()
     assert creation.value.status==201
     assert creation.value.request.post_data_json['expected_policy_id']=='pol-solar-service-v1'
     try:
@@ -132,7 +132,7 @@ with sync_playwright() as pw:
     expect(admin.get_by_text('9 Smart Home Street',exact=True)).to_be_visible()
     # Switch header to cctv and verify root attributes, computed theme, and workspace-scoped API request.
     with admin.expect_response(lambda r: r.request.method=='GET' and r.url.split('?')[0].endswith('/api/v1/workspaces/smart_home/compliance-jobs')) as previous_workspace_list:
-        with admin.expect_response(lambda r: r.request.method=='GET' and '/api/v1/workspaces/cctv/' in r.url) as cctv_req:
+        with admin.expect_response(lambda r: r.request.method=='GET' and '/api/v1/workspaces/cctv/' in r.url and r.status == 200) as cctv_req:
             admin.get_by_label('Active Brand Workspace Selector').select_option('cctv')
     assert cctv_req.value.status == 200
     assert previous_workspace_list.value.status==200
@@ -181,7 +181,7 @@ with sync_playwright() as pw:
     policy=office.get_by_label('Published job type')
     policy.select_option('jt-solar-install')
     with office.expect_response(lambda response: response.request.method=='POST' and '/api/v1/workspaces/solarcell/compliance-jobs' in response.url) as created:
-        office.get_by_role('button',name='Create job',exact=True).click()
+        office.get_by_role('button',name='Save work order',exact=True).click()
     assert created.value.status==201
     created_job_id=created.value.json()['job_id']
     # Confirm the Worker list endpoint exposes the committed row to this same
@@ -268,8 +268,8 @@ with sync_playwright() as pw:
     expect(office.get_by_text('cancel · Test G01 Office',exact=False)).to_be_visible()
     office.reload()
     open_job(office)
-    office.get_by_role('button',name='Complete job',exact=True).click()
-    expect(office.get_by_role('heading',name='What needs attention')).to_be_visible()
+    expect(office.get_by_role('button',name='Complete job',exact=True)).to_be_disabled()
+    expect(office.get_by_text('Sign all required forms before completing (0 of 1 signed).',exact=False)).to_be_visible()
     shot(office,'02-office-blockers.png')
     tech=page_for('tech',390,844)
     tech.get_by_role('button',name='Open navigation').click()

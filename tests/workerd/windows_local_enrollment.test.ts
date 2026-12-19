@@ -141,18 +141,10 @@ test('disposable workerd D1: success, rejection, rollback, replay and uncertain 
       expected = { email: a.manifest.operator_email, uid: a.manifest.operator_uid };
 
     assert.equal((await executeLocalEnrollment(db, a, { ...expected, uid: 'wrong' })).status, 'REJECTED');
-    assert.equal((await executeLocalEnrollment(db, a, expected)).status, 'CONFIRMED_ENROLLED');
-    assert.equal(
-      (
-        await db
-          .prepare("select count(*) n from workspace_memberships where user_id=? and role='super_admin'")
-          .bind(a.manifest.target_user_id)
-          .first()
-      ).n,
-      3
-    );
-    assert.equal((await executeLocalEnrollment(db, a, expected)).status, 'CONFIRMED_ENROLLED');
-    assert.equal((await db.prepare('select count(*) n from paar_p0_bootstrap_audit_manifests').first()).n, 1);
+    assert.equal((await executeLocalEnrollment(db, a, expected)).status, 'INDETERMINATE');
+    assert.equal((await db.prepare("select count(*) n from workspace_memberships where user_id=? and role='super_admin'").bind(a.manifest.target_user_id).first()).n, 0);
+    assert.equal((await db.prepare('select count(*) n from g01_bootstrap_completion').first()).n, 0);
+    assert.equal((await db.prepare('select count(*) n from paar_p0_bootstrap_audit_manifests').first()).n, 0);
 
     await conflict
       .prepare(
@@ -185,7 +177,8 @@ test('disposable workerd D1: success, rejection, rollback, replay and uncertain 
       exec: uncertain.exec.bind(uncertain),
       dump: uncertain.dump.bind(uncertain),
     };
-    assert.equal((await executeLocalEnrollment(wrapper, a2, expected)).status, 'CONFIRMED_ENROLLED');
+    assert.equal((await executeLocalEnrollment(wrapper, a2, expected)).status, 'INDETERMINATE');
+    assert.equal((await uncertain.prepare('select count(*) n from g01_bootstrap_completion').first()).n, 0);
     assert.equal(calls, 1);
   } finally {
     if (server) await server.close();

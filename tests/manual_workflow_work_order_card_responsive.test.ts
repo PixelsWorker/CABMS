@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { chromium } from 'playwright-core';
 
-const chromiumPath = process.env.CABMS_CHROMIUM_PATH ?? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const explicitChromiumPath = process.env.CABMS_CHROMIUM_PATH ?? process.env.CABMS_CHROME_PATH;
+const windowsChromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const chromiumExecutablePath = explicitChromiumPath || (process.platform === 'win32' && existsSync(windowsChromePath) ? windowsChromePath : undefined);
 
 // Isolated browser fixture: applies the exact production compliance stylesheet to synthetic markup
 // matching the existing embedded workflow ancestor and register card structure. It is not an app integration check.
 test('embedded work-order directory cards wrap responsively without clipping', { timeout: 30_000 }, async () => {
   const css = readFileSync(new URL('../src/complianceWork.css', import.meta.url), 'utf8');
-  const browser = await chromium.launch({ headless: true, executablePath: chromiumPath });
+  const browser = await chromium.launch({ headless: true, ...(chromiumExecutablePath ? { executablePath: chromiumExecutablePath } : {}) });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.setContent(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>

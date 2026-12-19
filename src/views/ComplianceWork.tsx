@@ -190,7 +190,7 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
  {offline&&<p role="status" className="cw-alert">Offline. Draft answers can be edited. Reconnect to save them to the job.</p>}
  {!workflowEmbedded&&screen!=='dashboard'&&<nav aria-label="Job breadcrumb" className="cw-crumb"><span>Operations</span><span aria-hidden="true">/</span>
  <button onClick={back}>Jobs &amp; Operations</button>{!list&&<><span>/</span><button onClick={()=>setSlot('')}>Job detail</button></>}{!list&&slot&&<span>/ Form</span>}</nav>}
- {screen==='jobs'&&<WorkOrdersHeader operational embedded={workflowEmbedded} onCreate={destination&&allowedDestination(destination)?()=>onStartManualWorkflow?onStartManualWorkflow({workspaceId:destination}):setCreationWorkspace(destination):undefined}/>}
+ {screen==='jobs'&&<WorkOrdersHeader operational embedded={workflowEmbedded} onCreate={destination&&allowedDestination(destination)?()=>setCreationWorkspace(destination):undefined} onStartManualWorkflow={destination&&allowedDestination(destination)&&onStartManualWorkflow?()=>onStartManualWorkflow({workspaceId:destination}):undefined}/>}
   {creationWorkspace&&screen==='jobs'&&<CreateJob key={creationWorkspace} workspace={creationWorkspace} canManageFormDefinitions={canManageFormDefinitions} initialCustomer={creationCustomer} initialJobTypeId={initialJobTypeId} onJobTypeSelected={onJobTypeSelected} onCustomerSelectionConsumed={onCustomerSelectionConsumed} onCustomerSelectionRejected={onCustomerSelectionRejected} workflowEmbedded={workflowEmbedded}
   businessName={brands[creationWorkspace]??memberships.find(m=>m.workspace_id===creationWorkspace)?.name??creationWorkspace}
   canSubmit={allowedDestination(creationWorkspace)&&destination===creationWorkspace} api={api}

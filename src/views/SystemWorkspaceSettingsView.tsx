@@ -17,10 +17,12 @@ import { faBuilding, faGear, faLock } from '@fortawesome/free-solid-svg-icons';
 import { buildApiUrl } from '../services/g01Client.ts';
 import { useSettingsResource } from '../services/useSettingsResource.ts';
 import { WorkflowHelpTooltip } from '../components/WorkflowHelpTooltip.tsx';
+import { ManualBaselineAdministration } from '../components/ManualBaselineAdministration.tsx';
 
 export const SystemWorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   const session = useG01Session();
-  const { persona } = useCabms();
+  const { persona, activeBrandId } = useCabms();
+  const activeRole = session?.profile?.memberships.find(item => item.workspace_id === session.workspaceId)?.role ?? '';
   const [activeSubTab, setActiveSubTab] = useState<'workspace' | 'system'>('workspace');
   const workspaceTabRef = useRef<HTMLButtonElement>(null);
 
@@ -91,9 +93,12 @@ export const SystemWorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ 
       <div>
         <div id="workspace-settings-panel" hidden={activeSubTab !== 'workspace'}>
           <WorkspaceSettingsView isActive={isActive} />
-          {session?.profile && session.workspaceId && ['owner_admin', 'super_admin'].includes(
+          {session?.profile && session.workspaceId && ['owner_admin', 'super_admin', 'office_staff'].includes(
             session.profile.memberships.find(item => item.workspace_id === session.workspaceId)?.role ?? '',
           ) && <>
+            <ManualBaselineAdministration key={`${session.workspaceId}:${activeBrandId}:${activeRole}`} session={session} brandId={activeBrandId} role={activeRole} isActive={isActive && activeSubTab === 'workspace'} />
+          </>}
+          {session?.profile && session.workspaceId && ['owner_admin', 'super_admin'].includes(activeRole) && <>
             <PhotoUploadLimitSettings session={session} isActive={isActive} />
             <WorkspaceUserManagement session={session} />
           </>}

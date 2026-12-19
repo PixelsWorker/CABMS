@@ -8,8 +8,15 @@ import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { SystemWorkspaceSettingsView } from '../src/views/SystemWorkspaceSettingsView.tsx';
 import { resetApiBase, resetApiFetchHandler, setApiBase, setApiFetchHandler } from '../src/services/g01Client.ts';
 
-function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff') {
+type PhotoSettingsFixture = { photoMaxBytes: number | null; version: number; getCount: number; patchIfMatch: string[] };
+
+function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', photoSettings: PhotoSettingsFixture = {
+  photoMaxBytes: null, version: 1, getCount: 0, patchIfMatch: [],
+}) {
   const accountEvents: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const technicianProfileEvents: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const settingsValue: Record<string, unknown> = { default_technician_user_id: null, version: 1 };
+  let profileEnabled = false;
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost:3000' });
   const keys = ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'IS_REACT_ACT_ENVIRONMENT'];
   const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -31,6 +38,18 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff') {
         return Response.json({ mode: 'sandbox', configured: true, connection_status: 'CONNECTED_SANDBOX', writes_enabled: false });
       }
       if (url.pathname.endsWith('/provider-settings')) {
+        if (request.method === 'PATCH') {
+          photoSettings.patchIfMatch.push(request.headers.get('If-Match') ?? '');
+          const expectedEtag = `"${photoSettings.version}"`;
+          if (request.headers.get('If-Match') !== expectedEtag) {
+            return Response.json({ code: 'PRECONDITION_FAILED' }, { status: 412, headers: { ETag: expectedEtag } });
+          }
+          const body = await request.json() as { photo_max_bytes?: number };
+          if (typeof body.photo_max_bytes === 'number') photoSettings.photoMaxBytes = body.photo_max_bytes;
+          photoSettings.version += 1;
+        } else {
+          photoSettings.getCount += 1;
+        }
         return Response.json({
           workspace_id: 'solarcell', sender_name: 'Fixture Sender', sender_email: null, reply_to_email: null,
           smtp_host: null, smtp_port: 465, smtp_username: null, smtp_use_tls: true, smtp_transport_mode: 'sandbox',
@@ -40,12 +59,15 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff') {
           myob_last_test_at: null, myob_last_test_message: null,
           calendar_provider: 'sandbox_local', primary_hub_calendar: null, fleet_calendar_name: null,
           fleet_calendar_id: null, holiday_region: 'brisbane', calendar_sync_status: 'UNCONFIGURED',
-          calendar_last_test_at: null, calendar_last_test_message: null, version: 1, updated_at: '2026-01-01',
-        }, { headers: { ETag: '"1"' } });
+          calendar_last_test_at: null, calendar_last_test_message: null, version: photoSettings.version, updated_at: '2026-01-01',
+          photo_max_bytes: photoSettings.photoMaxBytes,
+          photo_limit_validated_at: photoSettings.photoMaxBytes === null ? null : '2026-12-18T00:00:00.000Z',
+        }, { headers: { ETag: `"${photoSettings.version}"` } });
       }
       if (url.pathname.endsWith('/provider-settings/audit')) return Response.json({ events: [] });
       if (url.pathname.endsWith('/user-management') && request.method === 'GET') return Response.json({ members: [
         { user_id:'target_staff',email:'staff@example.invalid',display_name:'Fixture Staff',role:'office_staff',membership_status:'ACTIVE',disabled:0 },
+        { user_id:'target_super_admin',email:'admin@example.invalid',display_name:'Fixture Admin',role:'super_admin',membership_status:'ACTIVE',disabled:0,technician_eligible:profileEnabled?1:0,technician_profile_active:profileEnabled?1:0,technician_profile_version:profileEnabled?1:0,technician_display_name:profileEnabled?'Mark Thompson':null },
       ] });
       if (url.pathname.endsWith('/user-management/pending')) return Response.json({ requests: [] });
       if (url.pathname.endsWith('/user-management/audit')) return Response.json({ events: [] });
@@ -54,6 +76,12 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff') {
         accountEvents.push({ path:url.pathname,body });
         return Response.json({ event_id:'account-event-fixture',account_status:body.operation==='ACCOUNT_ACTIVATE'?'ACTIVE':'SUSPENDED' });
       }
+      if (/\/user-management\/technician-profiles\/target_super_admin$/.test(url.pathname) && request.method === 'POST') {
+        const body = await request.json() as Record<string, unknown>;
+        technicianProfileEvents.push({ path:url.pathname,body });
+        profileEnabled = body.operation !== 'REVOKE';
+        return Response.json({user_id:'target_super_admin',workspace_id:'solarcell',display_name:body.display_name || 'Fixture Admin',active:body.operation!=='REVOKE',version:Number(body.expected_version)+1});
+      }
       return Response.json({ code: 'NOT_CONFIGURED' }, { status: 404 });
     },
   });
@@ -61,14 +89,18 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff') {
   setApiFetchHandler(async request => {
     const url = new URL(request.url);
     if (url.pathname.endsWith('/settings')) {
+      if (request.method === 'PATCH') {
+        Object.assign(settingsValue, await request.json() as Record<string, unknown>);
+        settingsValue.version = Number(settingsValue.version) + 1;
+      }
       return Response.json({
         workspace_id: 'solarcell', trading_name: 'Solarcell', tagline: null,
         primary_color: '#ffae14', accent_color: '#ffae14', logo_glyph: 'SC',
         preferred_preset: 'dark_company', contact_email: null, contact_phone: null,
         operational_address: null, operating_hours: null, holiday_region: 'brisbane',
         review_url: null, calendar_mapping_name: null, quote_template_name: null,
-        invoice_template_name: null, version: 1, transition_nonce: 'test-nonce', updated_at: '2026-01-01',
-      }, { headers: { ETag: '"1"' } });
+        invoice_template_name: null, ...settingsValue, transition_nonce: 'test-nonce', updated_at: '2026-01-01',
+      }, { headers: { ETag: `"${settingsValue.version}"` } });
     }
     if (url.pathname.endsWith('/legal-details')) {
       return Response.json({
@@ -97,7 +129,7 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff') {
   const settle = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)); });
   return {
     dom, container, render, settle,
-    accountEvents,
+    accountEvents, technicianProfileEvents, settingsValue,
     close: async () => {
       await act(async () => root.unmount());
       resetApiFetchHandler(); resetApiBase();
@@ -121,6 +153,78 @@ const clickText = async (container: HTMLElement, name: string) => {
   await act(async () => { button.click(); });
 };
 
+test('Super Admin can opt in one workspace technician profile and select it as the saved default', async () => {
+  const mounted = mountSettings('super_admin');
+  try {
+    await mounted.render(); await mounted.settle();
+    const nameInput = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile label for admin@example.invalid"]');
+    assert.ok(nameInput);
+    const setter = Object.getOwnPropertyDescriptor(mounted.dom.window.HTMLInputElement.prototype, 'value')?.set;
+    setter?.call(nameInput, 'Mark Thompson');
+    await act(async () => {
+      const key = Object.keys(nameInput).find(item => item.startsWith('__reactProps$'));
+      const props = key ? (nameInput as any)[key] as {onChange?:(event:{target:{value:string}})=>void} : undefined;
+      props?.onChange?.({target:{value:'Mark Thompson'}});
+    });
+    const enable = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Enable technician profile for admin@example.invalid"]');
+    assert.ok(enable);
+    await act(async () => { enable.click(); }); await new Promise(resolve => setTimeout(resolve,80)); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents.length,1);
+    assert.equal(mounted.technicianProfileEvents[0].body.operation,'CREATE');
+    assert.equal(mounted.technicianProfileEvents[0].body.display_name,'Mark Thompson');
+
+    const select = mounted.container.querySelector<HTMLSelectElement>('select[aria-label="Default assigned technician"]');
+    assert.ok(select);
+    assert.ok(Array.from(select.options).some(option => option.value==='target_super_admin' && option.textContent==='Mark Thompson'));
+    const selectSetter = Object.getOwnPropertyDescriptor(mounted.dom.window.HTMLSelectElement.prototype, 'value')?.set;
+    selectSetter?.call(select,'target_super_admin');
+    await act(async () => {
+      const key = Object.keys(select).find(item => item.startsWith('__reactProps$'));
+      const props = key ? (select as any)[key] as {onChange?:(event:{target:{value:string}})=>void} : undefined;
+      props?.onChange?.({target:{value:'target_super_admin'}});
+    });
+    await clickText(mounted.container,'Save default'); await mounted.settle();
+    assert.equal(mounted.settingsValue.default_technician_user_id,'target_super_admin');
+    assert.match(mounted.container.textContent || '',/does not change.*signing/i);
+  } finally { await mounted.close(); }
+});
+
+test('Compliance photo limit survives a fresh mount by reading the saved workspace value', async () => {
+  const persisted: PhotoSettingsFixture = { photoMaxBytes: null, version: 1, getCount: 0, patchIfMatch: [] };
+  const first = mountSettings('super_admin', persisted);
+  try {
+    await first.render(); await first.settle();
+    const input = first.container.querySelector<HTMLInputElement>('#workspace-photo-limit-mib');
+    assert.ok(input, 'authorized admin sees the photo-limit control');
+    assert.equal(input.value, '1', 'unsaved workspaces retain the existing 1 MiB fallback');
+    const valueSetter = Object.getOwnPropertyDescriptor(first.dom.window.HTMLInputElement.prototype, 'value')?.set;
+    valueSetter?.call(input, '2');
+    await act(async () => {
+      const propsKey = Object.keys(input).find(key => key.startsWith('__reactProps$'));
+      const props = propsKey ? (input as any)[propsKey] as { onChange?: (event: { target: { value: string } }) => void } : undefined;
+      if (props?.onChange) props.onChange({ target: { value: '2' } });
+      else {
+        input.dispatchEvent(new first.dom.window.Event('input', { bubbles: true }));
+        input.dispatchEvent(new first.dom.window.Event('change', { bubbles: true }));
+      }
+    });
+    assert.equal(input.value, '2', 'the controlled input reflects the entered value before save');
+    await clickText(first.container, 'Save photo limit'); await first.settle();
+    assert.equal(persisted.photoMaxBytes, 2 * 1024 * 1024);
+    assert.deepEqual(persisted.patchIfMatch, ['"1"'], 'save uses the strong ETag from the loaded workspace');
+    assert.match(first.container.querySelector('[aria-labelledby="photo-upload-limit-heading"] [role="status"]')?.textContent || '', /saved and audited/i);
+  } finally { await first.close(); }
+
+  const beforeReloadGets = persisted.getCount;
+  const reloaded = mountSettings('super_admin', persisted);
+  try {
+    await reloaded.render(); await reloaded.settle();
+    assert.ok(persisted.getCount > beforeReloadGets, 'a new mount performs a fresh GET');
+    assert.equal(reloaded.container.querySelector<HTMLInputElement>('#workspace-photo-limit-mib')?.value, '2');
+    assert.match(reloaded.container.querySelector('[aria-labelledby="photo-upload-limit-heading"]')?.textContent || '', /Current: 2 MiB/);
+  } finally { await reloaded.close(); }
+});
+
 test('System & Integrations groups supported controls and unavailable dependencies without duplicating settings', async () => {
   const mounted = mountSettings('super_admin');
   try {
@@ -138,6 +242,14 @@ test('System & Integrations groups supported controls and unavailable dependenci
     assert.match(hub.textContent || '', /Workspace Settings now provides explicit, workspace-scoped invoice policy settings/i);
     assert.match(mounted.container.querySelector('[data-testid="workspace-user-management"]')?.textContent || '', /Pending access requests/i);
     assert.match(mounted.container.querySelector('[data-testid="workspace-user-management"]')?.textContent || '', /Current members/i);
+    const users = mounted.container.querySelector('[data-testid="workspace-user-management"]');
+    assert.ok(users?.querySelector('table'), 'workspace users use the responsive member table');
+    for (const heading of ['Name', 'Email', 'Role', 'Account status']) assert.ok(
+      Array.from(users?.querySelectorAll('th') ?? []).some(cell => cell.textContent?.trim() === heading), `member table includes ${heading}`,
+    );
+    assert.ok(users?.querySelector('[aria-label="Search workspace users"]'));
+    assert.ok(users?.querySelector('[aria-label="Filter workspace users by role"]'));
+    assert.ok(users?.querySelector('[aria-label="Filter workspace users by status"]'));
     assert.doesNotMatch(hub.textContent || '', /Disconnect MYOB|Discover MYOB companies|Test live Calendar|Connect Gmail OAuth/i);
     assert.equal(hub.querySelectorAll('input').length, 0, 'the hub does not duplicate secret or provider inputs');
     assert.equal(mounted.container.querySelectorAll('#legal-legal_issuer_name').length, 1, 'the existing legal issuer form is reused once');
@@ -188,7 +300,8 @@ test('only Super Admin sees global account controls and actions use the audited 
     await superAdmin.render(); await superAdmin.settle();
     await clickText(superAdmin.container, 'System & Integrations'); await superAdmin.settle();
     await clickText(superAdmin.container, 'Open Workspace Settings for MYOB'); await superAdmin.settle();
-    assert.match(superAdmin.container.textContent || '', /Account: ACTIVE/);
+    const staffRow = Array.from(superAdmin.container.querySelectorAll('tbody tr')).find(row => row.textContent?.includes('staff@example.invalid'));
+    assert.equal(staffRow?.querySelectorAll('td')[3]?.textContent?.trim(), 'Active');
     await clickText(superAdmin.container, 'Suspend account'); await superAdmin.settle();
     assert.equal(superAdmin.accountEvents.length,1);
     assert.equal(superAdmin.accountEvents[0].body.operation,'ACCOUNT_SUSPEND');

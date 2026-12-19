@@ -10,7 +10,7 @@ async function withJobsView(run: (
   context: ReturnType<typeof useCabms>,
   container: HTMLDivElement,
   window: JSDOM['window'],
-) => Promise<void>) {
+ ) => Promise<void>, onStartManualWorkflow?: (context: { workspaceId: string }) => void) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost:3000' });
   Object.defineProperty(globalThis, 'window', { value: dom.window, configurable: true, writable: true });
   Object.defineProperty(globalThis, 'document', { value: dom.window.document, configurable: true, writable: true });
@@ -19,7 +19,7 @@ async function withJobsView(run: (
   dom.window.document.body.appendChild(container);
   const root = createRoot(container);
   let current!: ReturnType<typeof useCabms>;
-  function Observer() { current = useCabms(); return React.createElement(JobsView); }
+  function Observer() { current = useCabms(); return React.createElement(JobsView, { onStartManualWorkflow }); }
 
   await act(async () => { root.render(React.createElement(CabmsProvider, null, React.createElement(Observer))); });
   try { await run(currentProxy(), container, dom.window); }
@@ -32,6 +32,18 @@ async function withJobsView(run: (
     return new Proxy({} as ReturnType<typeof useCabms>, { get: (_, key) => (current as any)[key] });
   }
 }
+
+test('JobsView exposes the complete workflow entry point with the active business workspace', async () => {
+  let handedOff: { workspaceId: string } | undefined;
+  await withJobsView(async (context, container) => {
+    const button = Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+      .find(item => item.textContent?.includes('Complete Workflow'));
+    assert.ok(button, 'complete workflow action is rendered when the host provides a callback');
+    await act(async () => { button!.click(); });
+    assert.deepEqual(handedOff, { workspaceId: context.activeBrandId });
+    assert.ok(container.querySelector('button')?.textContent?.includes('Complete Workflow'));
+  }, context => { handedOff = context; });
+});
 
 function setReactInputValue(input: HTMLInputElement, value: string) {
   const props = Object.entries(input).find(([key]) => key.startsWith('__reactProps$'))?.[1] as { onChange?: (event: unknown) => void } | undefined;

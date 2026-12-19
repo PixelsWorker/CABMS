@@ -3,9 +3,9 @@ import type { BillingCustomer, Job, JobsClient } from '../services/complianceJob
 import { generateUuid } from '../utils/uuid.ts';
 
 type Choice = {id: string; name: string};
-type PickerProps = {api: JobsClient; workspace: string; brand: string; value: string; select(id: string): void; disabled: boolean};
+type PickerProps = {api: JobsClient; workspace: string; brand: string; value: string; select(id: string): void; disabled: boolean; rejectUnavailablePrefill?: boolean; onUnavailablePrefill?: () => void; onValueVerified?: (valid: boolean) => void};
 
-export function BillingCustomerPicker({api, workspace, brand, value, select, disabled}: PickerProps) {
+export function BillingCustomerPicker({api, workspace, brand, value, select, disabled, rejectUnavailablePrefill=false, onUnavailablePrefill, onValueVerified}: PickerProps) {
   const scope = `${workspace}\u001f${brand}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
@@ -27,16 +27,23 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
     api.billingCustomers(workspace, brand).then(result => {
       if (live) setLoaded({scope, customers: result.customers});
     }).catch(() => {
-      if (live) setError('Billing customers could not be loaded.');
+      if (live) { setError('Billing customers could not be loaded.'); onValueVerified?.(false); }
     });
     return () => { live = false; mounted.current = false; };
-  }, [api, workspace, brand, scope]);
+  }, [api, workspace, brand, scope, onValueVerified]);
   useEffect(() => {
     if (!customers) return;
     const selected = customers.find(customer => customer.id === value);
     setQuery(selected?.name || '');
     setPickerOpen(false);
-  }, [customers, value, scope]);
+    onValueVerified?.(!!selected);
+    if (rejectUnavailablePrefill && value && !selected) {
+      // A Manual Workflow selection is only a prefill. The authenticated brand-scoped
+      // billing list is authoritative; clear a customer that is not valid for this job type.
+      select('');
+      onUnavailablePrefill?.();
+    }
+  }, [customers, value, scope, rejectUnavailablePrefill, select, onUnavailablePrefill, onValueVerified]);
 
   const filteredCustomers = (customers ?? []).filter(customer => {
     const search = query.trim().toLocaleLowerCase();
@@ -53,7 +60,7 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
       const {customer} = await api.createBillingCustomer(workspace,brand,name.trim(),email.trim(),operation.current.key);
       if (!mounted.current || scopeRef.current !== scope) return;
       setLoaded(current => ({scope, customers: [...(current?.scope === scope ? current.customers : []).filter(item => item.id!==customer.id),customer]}));
-      select(customer.id);
+      select(customer.id); onValueVerified?.(true);
       setCreating(false);
     } catch (e) {
       if (mounted.current) setError(e instanceof Error ? e.message : 'Customer creation could not be confirmed.');
@@ -90,7 +97,7 @@ export function BillingCustomerPicker({api, workspace, brand, value, select, dis
                   role="option"
                   aria-selected={customer.id === value}
                   onMouseDown={event => event.preventDefault()}
-                  onClick={() => { select(customer.id); setQuery(customer.name); setPickerOpen(false); }}
+                  onClick={() => { select(customer.id); onValueVerified?.(true); setQuery(customer.name); setPickerOpen(false); }}
                   className="w-full min-h-11 px-3 py-2 text-left text-(--cabms-text-primary) hover:bg-(--cabms-surface-raised) focus:bg-(--cabms-surface-raised)"
                 >
                   <span className="block font-medium">{customer.name}</span>

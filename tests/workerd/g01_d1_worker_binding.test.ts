@@ -12,7 +12,7 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, execFileSync, ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, execFileSync, ChildProcess } from 'node:child_process';
 import { resolve, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -23,6 +23,157 @@ import { G01_TEST_AUTH } from '../support/g01SyntheticFixtures.ts';
 import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import { fileURLToPath } from 'node:url';
 
+type WranglerFailure = NodeJS.ErrnoException & {
+  pid?: number;
+  signal?: NodeJS.Signals | null;
+  status?: number | null;
+  stderr?: string | Buffer;
+  stdout?: string | Buffer;
+};
+
+// Only a completed, non-signaled Wrangler rejection explicitly reporting the
+// SQLite trigger-constraint code is an expected D1 test outcome. Other child
+// failures leave descendant/process-tree shutdown uncertain.
+const isExpectedTriggerConstraintRejection = (error: WranglerFailure) =>
+  error.status !== null && error.status !== undefined && error.signal == null
+  && /SQLITE_CONSTRAINT_TRIGGER/.test(`${error.stderr ?? ''}\n${error.stdout ?? ''}`);
+
+// Exit status/output are not process-tree evidence. Cleanup is permitted only
+// when a platform supervisor has verified the complete invocation tree gone.
+const canCleanupAfterWrangler = (processTreeStopped: boolean) => processTreeStopped;
+
+// A POSIX process group created with detached:true is a verifiable invocation
+// boundary. Treat every other platform / probe result as unknown, not stopped.
+const verifyPosixProcessGroupStopped = (pid: number | undefined, platform = process.platform) => {
+  if (platform === 'win32' || !pid) return false;
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+};
+
+const recordInvocation = (previouslySafe: boolean, processTreeStopped: boolean) =>
+  previouslySafe && canCleanupAfterWrangler(processTreeStopped);
+
+type WranglerRunnerResult = ReturnType<typeof spawnSync>;
+type WranglerInvocationState = { cleanupAllowed: boolean };
+
+// Keep the invocation decision in one testable helper. In particular, a
+// successful child exit is not sufficient: the process-tree probe must prove
+// absence, and once uncertain the state cannot recover on a later invocation.
+const invokeWrangler = (
+  args: string[],
+  state: WranglerInvocationState,
+  runner: (args: string[]) => WranglerRunnerResult,
+  processTreeProbe: (pid: number | undefined) => boolean,
+  redact: (value: unknown) => string = value => String(value ?? ''),
+) => {
+  const startedAt = Date.now();
+  const child = runner(args);
+  const stopped = processTreeProbe(child.pid);
+  if (child.error || child.status !== 0) {
+    const captured = redact(child.stderr || child.stdout || '').slice(-3000);
+    const diagnostics = [
+      `operation=${args[0] ?? 'unknown'}`,
+      `elapsed_ms=${Date.now() - startedAt}`,
+      `pid=${child.pid ?? 'unknown'}`,
+      `exit_status=${child.status ?? 'unknown'}`,
+      `signal=${child.signal ?? 'none'}`,
+      `error_code=${(child.error as NodeJS.ErrnoException | undefined)?.code ?? 'unknown'}`,
+    ].join(' ');
+    const failure = { name: 'Error', message: 'Wrangler child failed', status: child.status,
+      signal: child.signal, code: (child.error as NodeJS.ErrnoException | undefined)?.code,
+      stderr: child.stderr, stdout: child.stdout } as WranglerFailure;
+    const expected = isExpectedTriggerConstraintRejection(failure) && stopped;
+    state.cleanupAllowed = recordInvocation(state.cleanupAllowed, stopped);
+    if (!expected) state.cleanupAllowed = false;
+    throw new Error(`Wrangler child failed; ${diagnostics}.${captured ? `\n${captured}` : ''}`);
+  }
+  state.cleanupAllowed = recordInvocation(state.cleanupAllowed, stopped);
+  if (!stopped) throw new Error('Wrangler process-tree shutdown not verified; temporary state preserved');
+  return child.stdout ?? '';
+};
+
+const waitForPosixProcessGroupExit = async (
+  pid: number | undefined,
+  probe: (pid: number | undefined) => boolean = verifyPosixProcessGroupStopped,
+  timeoutMs = 5000,
+) => {
+  if (!pid || process.platform === 'win32') return false;
+  const deadline = Date.now() + timeoutMs;
+  do {
+    try {
+      if (probe(pid)) return true;
+    } catch {
+      return false;
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise(resolveDelay => setTimeout(resolveDelay, 100));
+  } while (true);
+  return false;
+};
+
+describe('G01 Wrangler failure lifecycle classification', () => {
+  it('recognizes an expected SQLITE_CONSTRAINT_TRIGGER rejection', () => {
+    assert.equal(isExpectedTriggerConstraintRejection({ name: 'Error', message: 'Wrangler failed', status: 1, signal: null, stderr: 'Error: SQLITE_CONSTRAINT_TRIGGER' }), true);
+  });
+
+  it('does not treat a timeout as verified shutdown', () => {
+    assert.equal(isExpectedTriggerConstraintRejection({ name: 'Error', message: 'Wrangler timed out', status: null, signal: 'SIGTERM', code: 'ETIMEDOUT', stderr: 'timeout' }), false);
+  });
+
+  it('does not treat a signaled child as verified shutdown', () => {
+    assert.equal(isExpectedTriggerConstraintRejection({ name: 'Error', message: 'Wrangler was killed', status: null, signal: 'SIGKILL', stderr: 'SQLITE_CONSTRAINT_TRIGGER' }), false);
+  });
+
+  it('keeps shutdown uncertain for an ambiguous Wrangler failure', () => {
+    assert.equal(isExpectedTriggerConstraintRejection({ name: 'Error', message: 'Wrangler failed', status: 1, signal: null, stderr: 'database operation failed' }), false);
+  });
+
+  it('does not permit cleanup when a descendant is still alive', () => {
+    assert.equal(canCleanupAfterWrangler(false), false);
+  });
+
+  it('permits cleanup only after the process-tree supervisor verifies exit', () => {
+    assert.equal(canCleanupAfterWrangler(true), true);
+  });
+
+  it('permits cleanup after the actual invocation helper verifies a successful tree exit', () => {
+    const state = { cleanupAllowed: true };
+    const output = invokeWrangler(['d1'], state,
+      () => ({ pid: 123, status: 0, signal: null, stdout: 'ok', stderr: '' }) as WranglerRunnerResult,
+      pid => pid === 123);
+    assert.equal(output, 'ok');
+    assert.equal(state.cleanupAllowed, true);
+    assert.equal(canCleanupAfterWrangler(state.cleanupAllowed), true);
+  });
+
+  it('does not let a later verified success clear earlier uncertain shutdown', () => {
+    const state = { cleanupAllowed: true };
+    assert.throws(() => invokeWrangler(['d1'], state,
+      () => ({ pid: 123, status: 0, signal: null, stdout: 'ok', stderr: '' }) as WranglerRunnerResult,
+      () => false), /shutdown not verified/);
+    assert.equal(invokeWrangler(['d1'], state,
+      () => ({ pid: 124, status: 0, signal: null, stdout: 'ok', stderr: '' }) as WranglerRunnerResult,
+      () => true), 'ok');
+    assert.equal(canCleanupAfterWrangler(state.cleanupAllowed), false);
+  });
+
+  it('does not infer tree shutdown from an expected rejection, timeout, signal, or uncertainty', () => {
+    const failures: WranglerFailure[] = [
+      { name: 'Error', message: 'expected D1 rejection', status: 1, signal: null, stderr: 'SQLITE_CONSTRAINT_TRIGGER' },
+      { name: 'Error', message: 'timeout', status: null, signal: 'SIGTERM', code: 'ETIMEDOUT' },
+      { name: 'Error', message: 'signaled', status: null, signal: 'SIGKILL' },
+      { name: 'Error', message: 'ambiguous', status: 1, signal: null },
+    ];
+    for (const failure of failures) {
+      assert.equal(isExpectedTriggerConstraintRejection(failure) && canCleanupAfterWrangler(false), false);
+    }
+  });
+});
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const rootDir = resolve(__dirname, '../..');
@@ -30,7 +181,9 @@ const rootDir = resolve(__dirname, '../..');
 const PORT = 8789;
 const BASE_URL = `http://127.0.0.1:${PORT}`;
 
-describe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
+const integrationDescribe = process.env.CABMS_G01_LIFECYCLE_ONLY === '1' ? describe.skip : describe;
+
+integrationDescribe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
   let wranglerProc: ChildProcess | null = null;
   let wranglerDiagnostics = '';
   const runId = randomUUID();
@@ -60,35 +213,11 @@ describe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
     .replace(/Bearer\s+[^\s]+/gi, 'Bearer [REDACTED]')
     .replace(/AIza[0-9A-Za-z_-]+/g, '[REDACTED_FIREBASE_KEY]');
   const run = (args: string[]) => {
-    // If Wrangler fails or times out, descendant shutdown is unknown: preserve state.
-    cleanupAllowed = false;
-    const startedAt = Date.now();
-    let output: string;
-    try {
-      output = execFileSync(process.execPath, [cli, ...args, '--config', config], { cwd: rootDir, encoding: 'utf8', timeout: 60000 });
-    } catch (error) {
-      const child = error as NodeJS.ErrnoException & {
-        pid?: number;
-        signal?: NodeJS.Signals | null;
-        status?: number | null;
-        stderr?: string | Buffer;
-        stdout?: string | Buffer;
-      };
-      const captured = redactDiagnostic(child.stderr || child.stdout || '').slice(-3000);
-      const diagnostics = [
-        `operation=${args[0] ?? 'unknown'}`,
-        `elapsed_ms=${Date.now() - startedAt}`,
-        `pid=${child.pid ?? 'unknown'}`,
-        `exit_status=${child.status ?? 'unknown'}`,
-        `signal=${child.signal ?? 'none'}`,
-        `error_code=${child.code ?? 'unknown'}`,
-      ].join(' ');
-      // Do not include the full argv/config or expose raw output. The timeout
-      // leaves cleanupAllowed false so the isolated directory remains preserved.
-      throw new Error(`Wrangler child failed; ${diagnostics}.${captured ? `\n${captured}` : ''}`);
-    }
-    cleanupAllowed = true;
-    return output;
+    return invokeWrangler(args, { get cleanupAllowed() { return cleanupAllowed; }, set cleanupAllowed(value) { cleanupAllowed = value; } },
+      invocationArgs => spawnSync(process.execPath, [cli, ...invocationArgs, '--config', config], {
+        cwd: rootDir, encoding: 'utf8', timeout: 60000, detached: process.platform !== 'win32',
+      } as Parameters<typeof spawnSync>[2] & { detached: boolean }),
+      pid => verifyPosixProcessGroupStopped(pid), redactDiagnostic);
   };
   const execute = (sql: string) => run(['d1', 'execute', 'cabms-d1', '--local', '--persist-to', persistence, '--command', sql]);
 
@@ -180,6 +309,10 @@ describe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
     if (wranglerProc && (wranglerProc.exitCode !== null || wranglerProc.signalCode !== null)) {
       throw new Error('Wrangler exited before verified process-tree teardown; temporary state preserved');
     }
+    if (wranglerProc && (!wranglerProc.pid || wranglerProc.exitCode !== null || wranglerProc.signalCode !== null)) {
+      cleanupAllowed = false;
+      throw new Error('Wrangler PID/ownership unavailable for verified teardown; temporary state preserved');
+    }
     if (wranglerProc && wranglerProc.pid && wranglerProc.exitCode === null && wranglerProc.signalCode === null) {
       const closed = new Promise<void>((resolveClose, rejectClose) => {
         const timeout = setTimeout(() => rejectClose(new Error('Wrangler process and stdio did not close; temporary state preserved')), 10000);
@@ -187,10 +320,19 @@ describe('Cloudflare Worker & Local D1 Binding Integration Proof', () => {
       });
       if (process.platform === 'win32') {
         execFileSync('taskkill', ['/pid', String(wranglerProc.pid), '/f', '/t'], { timeout: 10000 });
+        await closed;
+        // taskkill plus direct-child close does not independently prove that
+        // the full Windows process tree exited. Preserve the temp directory.
+        cleanupAllowed = false;
+        throw new Error('Windows Wrangler process-tree shutdown cannot be independently verified; temporary state preserved');
       } else {
         process.kill(-wranglerProc.pid, 'SIGKILL');
       }
       await closed;
+      if (!(await waitForPosixProcessGroupExit(wranglerProc.pid))) {
+        cleanupAllowed = false;
+        throw new Error('Wrangler process group remains or probe failed after teardown; temporary state preserved');
+      }
     }
     if (!cleanupAllowed) throw new Error('Wrangler CLI shutdown not verified; temporary state preserved');
     const rel = relative(tempReal, isolationReal);

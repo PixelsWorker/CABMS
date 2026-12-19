@@ -32,7 +32,10 @@ export async function revokeSigningSessionsForLogout(actorId:string,getToken:()=
 }
 
 export type Membership={workspace_id:string;role:string;name:string};
-export type Job={started?:number;scheduled?:number|null;id:string;workspace_id:string;title:string;status:string;version:number;policy_id:string;assignee_id:string|null;technician:string|null;photo_cap:number|null;photo_count:number;customer_name?:string|null;site_address?:string|null};
+export type Job={started?:number;scheduled?:number|null;id:string;workspace_id:string;title:string;status:string;version:number;workflow_kind?:'TYPED'|'MANUAL';brand_id?:string|null;manual_context?:string|null;manual_baseline_id?:string|null;manual_baseline_version?:number|null;job_type_id?:string|null;policy_id:string|null;assignee_id:string|null;technician:string|null;photo_cap:number|null;photo_count:number;customer_id?:string|null;customer_name?:string|null;site_address?:string|null};
+export type ManualJobCreateInput={workflow_kind:'MANUAL';brand_id:string;customer_id:string;customer_name:string;title:string;site_address:string;assignee_id:string|null};
+export type ManualJobReceipt={job_id:string;operation_id:string;status:'DRAFT'|'OPEN';version:number};
+export type ManualDraftSaveReceipt=ManualJobReceipt & {skipped_baseline_revision_ids:string[]};
 export type VisitWrite={visit_id:string;version:number;job_id:string;technician_id:string;starts_at:string;duration_minutes:number;status:'SCHEDULED'|'CANCELLED';reason:string};
 export type Visit=VisitWrite & {title:string;technician:string;job_status:string};
 export type Field={key:string;label:string;type:string;required?:boolean;choices?:string[];visible_when?:{field:string;equals:unknown};validation?:{columns?:Field[];max_rows?:number}};
@@ -40,7 +43,7 @@ export type Finding={id:string;reason:string;resolution:string|null};
 export type Requirement={occurrence_key:string;revision_id:string;title:string;origin:string;required:number;answer_version:number;signed_digest:string|null;has_signed_history?:number;withdrawal_reason?:string|null;may_sign:number;answers:Record<string,unknown>;needs_answer_review?:boolean;fields:Field[];photos:{id:string;bytes:number}[];findings?:Finding[]};
 type VisitEvent=Pick<Visit,'visit_id'|'version'|'status'|'reason'|'starts_at'|'technician'|'duration_minutes'> & {actor:string;occurred_at:string};
 export type BillingCustomer={brand_id:string;customer_id:string|null;customer_name:string|null;version:number;state:'UNLINKED'|'LINKED'|'CONFLICT';frozen:number};
-export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];billing_customer?:BillingCustomer;job:Job;requirements:Requirement[]};
+export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];billing_customer?:BillingCustomer;job:Job;requirements:Requirement[];manual_baseline_revision_ids?:string[]};
 export type Blocker={code:string;occurrence_key?:string;field?:string;evidence_id?:string};
 type Problem={code?:string;detail?:string;request_id?:string;blockers?:Blocker[]};
 export class JobError extends Error {
@@ -69,13 +72,13 @@ export function jobsClient(token:()=>Promise<string>){
  }
  const path=(w:string,j?:string)=>part(w)+'/compliance-jobs'+(j?'/'+part(j):'');
  const form=(w:string,j:string,s:string)=>path(w,j)+'/forms/'+part(s);
- async function mutation(url:string,method:string,data:unknown,key:string,lookup:string,headers:Record<string,string>={},verifyTarget?:()=>Promise<void>){
-  const write=()=>request(url,method,data,{'Idempotency-Key':key,...headers});
-  const read=()=>request(lookup,'GET',undefined,{'Idempotency-Key':key});
-  try {await write();}
+ async function mutation<T=unknown>(url:string,method:string,data:unknown,key:string,lookup:string,headers:Record<string,string>={},verifyTarget?:()=>Promise<void>):Promise<T>{
+  const write=()=>request<T>(url,method,data,{'Idempotency-Key':key,...headers});
+  const read=()=>request<T>(lookup,'GET',undefined,{'Idempotency-Key':key});
+  try {return await write();}
   catch(e){
    if(e instanceof JobError && e.status<500)throw e;
-   try{await read();}
+   try{return await read();}
    catch{
     throw new JobError(503,{code:'UNKNOWN_RESULT',detail:'Save outcome unknown. Recover this operation using its original reference.'},async()=>{
      try{await read();}
@@ -119,8 +122,15 @@ export function jobsClient(token:()=>Promise<string>){
     const url=path(job.workspace_id,job.id)+'?operation='+action;
     return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job));
   },
+  openManual:(job:Job,key:string)=>{
+   if(job.workflow_kind!=='MANUAL')return Promise.reject(new TypeError('Only a manual draft can be opened for scheduling.'));
+   const url=path(job.workspace_id,job.id)+'?operation=OPEN';
+   return mutation<ManualJobReceipt>(url,'POST',{},key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job));
+  },
+  manualBaseline:(job:Job)=>request<{configured:boolean;revision_ids:string[]}>(path(job.workspace_id)+'?view=manual-baseline&brand_id='+part(job.brand_id??'')+'&context_key='+part(job.manual_context??'GENERAL')+'&baseline_id='+part(job.manual_baseline_id??'')+'&version='+part(String(job.manual_baseline_version??''))),
   formOptions:(job:Job)=>request<{id:string;title:string;version:string;display_version:string}[]>(path(job.workspace_id,job.id)+'?view=form-options'),
-  technicians:(w:string)=>request<{id:string;display_name:string}[]>(path(w)+'?view=technicians'),
+  technicians:(w:string)=>request<{id:string;display_name?:string|null}[]>(path(w)+'?view=technicians'),
+  createManual:(w:string,input:ManualJobCreateInput,key:string)=>request<ManualJobReceipt>(path(w),'POST',input,{'Idempotency-Key':key}),
   create:(w:string,title:string,type:string,policy:string,key:string,assignee:string|null,customer_name:string,site_address:string,billing_customer_id?:string)=>request<{job_id:string}>(path(w),'POST',
    {title,job_type_id:type,expected_policy_id:policy,assignee_id:assignee,customer_name,site_address,billing_customer_id},{'Idempotency-Key':key}),
   billingCustomers:(w:string,brand:string)=>request<{customers:{id:string;name:string}[]}>(part(w)+'/customers?brand='+part(brand)),
@@ -225,4 +235,41 @@ export async function resizePhoto(file:File,cap:number):Promise<Blob>{
   }
   throw Error('This photo exceeds the configured upload limit after resizing.');
  }finally{image.close();}
+}
+
+export type ManualDraftAttempt={input:ManualJobCreateInput;revisionIds:readonly string[];explicitRepeatRevisionIds:readonly string[];createKey:string;addKeys:readonly string[];workspace:string;receipt?:ManualJobReceipt};
+export function createManualDraftAttempt(input:ManualJobCreateInput,revisionIds:readonly string[],createKey:string,explicitRepeatRevisionIds:readonly string[]=[]):ManualDraftAttempt {
+ return {input:{...input},revisionIds:[...revisionIds],explicitRepeatRevisionIds:[...explicitRepeatRevisionIds],createKey,addKeys:revisionIds.map(()=>generateUuid()),workspace:''};
+}
+export async function saveManualDraftWithForms(api:Pick<JobsClient,'createManual'|'detail'|'updateJob'>,workspace:string,attempt:ManualDraftAttempt):Promise<ManualDraftSaveReceipt> {
+ const target=attempt.workspace||workspace;
+ if(attempt.workspace&&attempt.workspace!==workspace)throw new TypeError('Manual draft recovery workspace mismatch.');
+ let receipt=attempt.receipt;
+ if(!receipt) { receipt=await api.createManual(target,attempt.input,attempt.createKey); attempt.receipt=receipt; attempt.workspace=target; }
+ if(!attempt.workspace)attempt.workspace=target;
+ let detail=await api.detail(target,receipt.job_id);
+ if(detail.job.id!==receipt.job_id||detail.job.workspace_id!==target||detail.job.workflow_kind!=='MANUAL')throw new TypeError('Manual draft target mismatch.');
+ let current=detail.job;
+ const pinnedBaselineRevisions=current.workflow_kind==='MANUAL'?(detail.manual_baseline_revision_ids??[]):[];
+ const skippedBaselineRevisionIds:string[]=[];
+ for(let i=0;i<attempt.revisionIds.length;i++) {
+  const revisionId=attempt.revisionIds[i];
+  const occurrenceKey=(attempt.explicitRepeatRevisionIds.includes(revisionId)?'manual-repeat:':'manual-extra:')+attempt.createKey+':'+i;
+  const addKey=attempt.addKeys[i];
+  // These attachments are automatic create-selection. Avoid turning a pinned
+  // or pending sealed baseline occurrence into a second ADDITIONAL occurrence.
+  // Explicit repeats remain a separate user action/occurrence, never inferred here.
+  if(pinnedBaselineRevisions.includes(revisionId)&&!attempt.explicitRepeatRevisionIds.includes(revisionId)){
+   skippedBaselineRevisionIds.push(revisionId);continue;
+  }
+  if(!addKey||!/^[A-Za-z0-9_-]{1,128}$/.test(addKey))throw new TypeError('Invalid manual draft attachment operation key.');
+  if(detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))continue;
+  try { await api.updateJob(current,'ADD',{revision_id:revisionId,occurrence_key:occurrenceKey,reason:'Added during manual draft setup',required:true},addKey); }
+  catch(error) { detail=await api.detail(target,receipt.job_id); if(!detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))throw error; }
+  detail=await api.detail(target,receipt.job_id);
+  if(!detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))throw new Error('Manual draft attachment could not be confirmed.');
+  current=detail.job;
+ }
+ detail=await api.detail(target,receipt.job_id);
+ return {...receipt,version:detail.job.version,status:detail.job.status as 'DRAFT'|'OPEN',skipped_baseline_revision_ids:skippedBaselineRevisionIds};
 }

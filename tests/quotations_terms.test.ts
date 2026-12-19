@@ -51,7 +51,7 @@ async function setupQuotationDb(t: test.TestContext): Promise<LocalD1Database> {
     await db.batch([
       db.prepare("INSERT INTO compliance_operations VALUES(?,'solarcell',?,'CREATE',?,0,?)")
         .bind(operationId, G01_TEST_AUTH.officeStaff.userId, id, 'a'.repeat(64)),
-      db.prepare("INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address) VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1',?,?,'Test customer','Test address')")
+      db.prepare("INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address,brand_id) VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1',?,?,'Test customer','Test address','solarcell')")
         .bind(id, id, operationId),
     ]);
   }
@@ -168,8 +168,8 @@ test('quotation creation rejects existing foreign-workspace job and customer ide
     VALUES('policy-foreign','jt-foreign','v1','PUBLISHED','2026','2026')`).run();
   await db.prepare("INSERT INTO compliance_operations VALUES('foreign-op','cctv',?,'CREATE','JOB-FOREIGN',0,?)")
     .bind(G01_TEST_AUTH.superAdmin.userId, 'a'.repeat(64)).run();
-  await db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address)
-    VALUES('JOB-FOREIGN','cctv','jt-foreign','policy-foreign','Foreign job','foreign-op','Foreign customer','Fixture address')`).run();
+  await db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address,brand_id)
+    VALUES('JOB-FOREIGN','cctv','jt-foreign','policy-foreign','Foreign job','foreign-op','Foreign customer','Fixture address','cctv')`).run();
   const items = [{ description: 'Inspection', quantity: 1, unit_price: 100 }];
   for (const body of [
     { job_id: 'JOB-FOREIGN', title: 'Foreign job', line_items: items },
@@ -2104,6 +2104,8 @@ test('quote-first draft records an immutable job intent and converts once only a
   assert.equal((await h.callPublic(sent.acceptance_token,'accept','POST',{confirmed:true,accepted_by_name:'Quote First Customer'})).status,200);
   const converted=await h.callWorkspace('solarcell',`${created.quotation.id}/create-job`,'POST',{},staff);assert.equal(converted.status,201);
   const job=await converted.json() as {job_id:string;already_converted:boolean};assert.equal(job.already_converted,false);
+  assert.equal(await db.prepare('SELECT brand_id FROM compliance_jobs WHERE id=?').bind(job.job_id).first('brand_id'),'solarcell',
+    'accepted quote conversion pins the workspace-validated job type brand onto the typed job');
   const stored=await db.prepare('SELECT job_id,acceptance_status FROM quotations WHERE id=?').bind(created.quotation.id).first<{job_id:string;acceptance_status:string}>();
   assert.equal(stored?.job_id,job.job_id);assert.equal(stored?.acceptance_status,'ACCEPTED');
   const retry=await h.callWorkspace('solarcell',`${created.quotation.id}/create-job`,'POST',{},staff);assert.equal(retry.status,200);const retryBody=await retry.json() as {job_id:string;already_converted:boolean};assert.equal(retryBody.job_id,job.job_id);assert.equal(retryBody.already_converted,true,'idempotent retry returns the existing job without creating another');

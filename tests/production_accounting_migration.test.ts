@@ -91,9 +91,9 @@ async function productionGrantFixture() {
     .bind(PROD_COMPANY,issuer.id,issuer.version,'12345678901','Australia/Brisbane',14,TEST_UIDS.account,TEST_UIDS.gst,
       TEST_UIDS.gstFree,owner,TEST_NOW).run();
 
-  const policy = await db.prepare(`SELECT p.id,p.job_type_id,t.workspace_id FROM job_type_compliance_policies p
+  const policy = await db.prepare(`SELECT p.id,p.job_type_id,t.workspace_id,t.brand_id FROM job_type_compliance_policies p
     JOIN job_types t ON t.id=p.job_type_id WHERE t.workspace_id='solarcell' AND p.status='PUBLISHED' LIMIT 1`)
-    .first<{id: string; job_type_id: string; workspace_id: string}>();
+    .first<{id: string; job_type_id: string; workspace_id: string; brand_id: string}>();
   assert.ok(policy);
   const jobTriggers = await db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='compliance_jobs'")
     .all<{name: string}>();
@@ -107,8 +107,8 @@ async function productionGrantFixture() {
   const operationId = 'operation-production-grant-fixture';
   await db.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
     VALUES(?,?,?,'CREATE',?,0,?)`).bind(operationId,policy.workspace_id,owner,jobId,'a'.repeat(64)).run();
-  await db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id)
-    VALUES(?,?,?,?,?,?)`).bind(jobId,policy.workspace_id,policy.job_type_id,policy.id,'Synthetic grant fixture',operationId).run();
+  await db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,brand_id)
+    VALUES(?,?,?,?,?,?,?)`).bind(jobId,policy.workspace_id,policy.job_type_id,policy.id,'Synthetic grant fixture',operationId,policy.brand_id).run();
   const invoiceId = 'invoice-production-grant-fixture';
   await db.prepare(`INSERT INTO accounting_invoices(id,workspace_id,job_id,customer_id,company_guid,customer_uid,
     provider_mode,quote_id,job_policy_id,configuration_version,direct_price_version,reference,snapshot_json,status,version,

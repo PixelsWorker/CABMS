@@ -1,0 +1,1561 @@
+{
+  "info": {
+    "_postman_id": "411fa92b-a5f0-43d3-9edc-a588b3e147eb",
+    "name": "MYOB Business API v2 - Sandbox Read-Only (#44)",
+    "description": "Read-only (GET-only) MYOB Business API v2 collection for #44 sandbox verification. Contains zero secrets and zero customer data.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "createdAt": "2026-12-18T06:18:49.000Z",
+    "updatedAt": "2026-12-18T10:35:49.000Z",
+    "lastUpdatedBy": "52420544",
+    "uid": "52420544-411fa92b-a5f0-43d3-9edc-a588b3e147eb"
+  },
+  "item": [
+    {
+      "name": "Company Files",
+      "item": [
+        {
+          "name": "GET List Company Files",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "b0e9f02b-bcfb-45d9-8f82-04b68f645d1f",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:34:41.000Z",
+          "uid": "52420544-b0e9f02b-bcfb-45d9-8f82-04b68f645d1f"
+        },
+        {
+          "name": "GET Company Info",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "2ef9c9a9-d5dc-4d34-91d5-3f76409a294c",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Company",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Company"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:34:52.000Z",
+          "uid": "52420544-2ef9c9a9-d5dc-4d34-91d5-3f76409a294c"
+        }
+      ],
+      "id": "3561784c-af36-4397-a2a8-1e01fe6d5ab0",
+      "createdAt": "2026-12-18T06:18:49.000Z",
+      "updatedAt": "2026-12-18T06:18:49.000Z",
+      "uid": "52420544-3561784c-af36-4397-a2a8-1e01fe6d5ab0"
+    },
+    {
+      "name": "Contact / Customer",
+      "item": [
+        {
+          "name": "GET Customers (Page 1, $top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "ef79891e-b47e-4cb6-9cf6-f75303f4b267",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Contact/Customer?$top=10&$skip=0",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Contact",
+                "Customer"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                },
+                {
+                  "key": "$skip",
+                  "value": "0"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:34:53.000Z",
+          "uid": "52420544-ef79891e-b47e-4cb6-9cf6-f75303f4b267"
+        },
+        {
+          "name": "GET Customer by Email (OData $filter)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "d1e2ed9c-9b02-402f-a78e-b6fd538e49f8",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Contact/Customer?$filter=Addresses/any(a: a/Email eq '{{sample_customer_email}}')&$top=2",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Contact",
+                "Customer"
+              ],
+              "query": [
+                {
+                  "key": "$filter",
+                  "value": "Addresses/any(a: a/Email eq '{{sample_customer_email}}')"
+                },
+                {
+                  "key": "$top",
+                  "value": "2"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:34:54.000Z",
+          "uid": "52420544-d1e2ed9c-9b02-402f-a78e-b6fd538e49f8"
+        },
+        {
+          "name": "GET Customer by UID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "8f18a8e5-8139-4dea-bddb-6065dddc7c3c",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Contact/Customer/{{sample_customer_uid}}",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Contact",
+                "Customer",
+                "{{sample_customer_uid}}"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:34:55.000Z",
+          "uid": "52420544-8f18a8e5-8139-4dea-bddb-6065dddc7c3c"
+        }
+      ],
+      "id": "d5b06eae-8563-431d-b69e-6c4abe8ed411",
+      "createdAt": "2026-12-18T06:18:49.000Z",
+      "updatedAt": "2026-12-18T06:18:49.000Z",
+      "uid": "52420544-d5b06eae-8563-431d-b69e-6c4abe8ed411"
+    },
+    {
+      "name": "Sale / Quote",
+      "item": [
+        {
+          "name": "GET Quotes (All Layouts, $top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "137feb93-189c-49b9-ac17-643aab281d34",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Quote?$top=10&$skip=0",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Quote"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                },
+                {
+                  "key": "$skip",
+                  "value": "0"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:33.000Z",
+          "uid": "52420544-137feb93-189c-49b9-ac17-643aab281d34"
+        },
+        {
+          "name": "GET Quotes - Item ($top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "61ad5d54-e7b1-4126-a56b-1812f5859705",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Quote/Item?$top=10",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Quote",
+                "Item"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:17.000Z",
+          "uid": "52420544-61ad5d54-e7b1-4126-a56b-1812f5859705"
+        },
+        {
+          "name": "GET Quotes - Service ($top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "37c35791-3029-47d0-890a-06a3fe26a295",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Quote/Service?$top=10",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Quote",
+                "Service"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:18.000Z",
+          "uid": "52420544-37c35791-3029-47d0-890a-06a3fe26a295"
+        },
+        {
+          "name": "GET Quote - Item by UID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "4e695db8-ac28-4d0b-95a7-a31115832539",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Quote/Item/{{sample_quote_item_uid}}",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Quote",
+                "Item",
+                "{{sample_quote_item_uid}}"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:19.000Z",
+          "uid": "52420544-4e695db8-ac28-4d0b-95a7-a31115832539"
+        },
+        {
+          "name": "GET Quote - Service by UID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "id": "a9042120-1743-4feb-817f-1b86fcea7e66",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Quote/Service/{{sample_quote_service_uid}}",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Quote",
+                "Service",
+                "{{sample_quote_service_uid}}"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T10:35:47.000Z",
+          "updatedAt": "2026-12-18T10:35:47.000Z",
+          "uid": "52420544-a9042120-1743-4feb-817f-1b86fcea7e66"
+        }
+      ],
+      "id": "d5c577f5-b37d-4c50-af8f-0fbfe1a7c32c",
+      "createdAt": "2026-12-18T06:18:49.000Z",
+      "updatedAt": "2026-12-18T10:35:47.000Z",
+      "uid": "52420544-d5c577f5-b37d-4c50-af8f-0fbfe1a7c32c"
+    },
+    {
+      "name": "Sale / Invoice",
+      "item": [
+        {
+          "name": "GET Invoices (All Layouts, $top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "4655e120-99bb-4aa5-aa75-06aef483bdd2",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Invoice?$top=10&$skip=0",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Invoice"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                },
+                {
+                  "key": "$skip",
+                  "value": "0"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:21.000Z",
+          "uid": "52420544-4655e120-99bb-4aa5-aa75-06aef483bdd2"
+        },
+        {
+          "name": "GET Invoices - Item ($top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "54716171-836e-4b56-8b96-d2efb69287a0",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Invoice/Item?$top=10",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Invoice",
+                "Item"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:22.000Z",
+          "uid": "52420544-54716171-836e-4b56-8b96-d2efb69287a0"
+        },
+        {
+          "name": "GET Invoices - Service ($top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "180c6c90-6fa5-4472-b803-261d534a200d",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Invoice/Service?$top=10",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Invoice",
+                "Service"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:34.000Z",
+          "uid": "52420544-180c6c90-6fa5-4472-b803-261d534a200d"
+        },
+        {
+          "name": "GET Invoice - Item by UID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "64c67d58-1880-455e-9f46-7cddedd6aa1f",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Invoice/Item/{{sample_invoice_item_uid}}",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Invoice",
+                "Item",
+                "{{sample_invoice_item_uid}}"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:35.000Z",
+          "uid": "52420544-64c67d58-1880-455e-9f46-7cddedd6aa1f"
+        },
+        {
+          "name": "GET Invoice - Service by UID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "id": "ea22a9e4-3f9f-4456-a380-83bb4dee0aa1",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/Invoice/Service/{{sample_invoice_service_uid}}",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "Invoice",
+                "Service",
+                "{{sample_invoice_service_uid}}"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T10:35:48.000Z",
+          "updatedAt": "2026-12-18T10:35:48.000Z",
+          "uid": "52420544-ea22a9e4-3f9f-4456-a380-83bb4dee0aa1"
+        }
+      ],
+      "id": "53ecc436-ce67-4f85-96ac-643c8a26b40f",
+      "createdAt": "2026-12-18T06:18:49.000Z",
+      "updatedAt": "2026-12-18T10:35:48.000Z",
+      "uid": "52420544-53ecc436-ce67-4f85-96ac-643c8a26b40f"
+    },
+    {
+      "name": "Sale / CustomerPayment",
+      "item": [
+        {
+          "name": "GET Customer Payments ($top=10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "1a77b053-8288-4298-a29d-b082de38227b",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/Sale/CustomerPayment?$top=10&$skip=0",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "Sale",
+                "CustomerPayment"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "10"
+                },
+                {
+                  "key": "$skip",
+                  "value": "0"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:35.000Z",
+          "uid": "52420544-1a77b053-8288-4298-a29d-b082de38227b"
+        }
+      ],
+      "id": "1cab5229-655c-42dc-97a6-edee91434b41",
+      "createdAt": "2026-12-18T06:18:49.000Z",
+      "updatedAt": "2026-12-18T06:18:49.000Z",
+      "uid": "52420544-1cab5229-655c-42dc-97a6-edee91434b41"
+    },
+    {
+      "name": "General Ledger",
+      "item": [
+        {
+          "name": "GET Tax Codes",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "e2a83850-78f7-48e8-b107-b536a7add569",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/GeneralLedger/TaxCode",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "GeneralLedger",
+                "TaxCode"
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:36.000Z",
+          "uid": "52420544-e2a83850-78f7-48e8-b107-b536a7add569"
+        },
+        {
+          "name": "GET Accounts ($top=100)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP status is 2xx\", function () {",
+                  "  pm.expect(pm.response.code).to.be.within(200, 299);",
+                  "});",
+                  "",
+                  "pm.test(\"Response is JSON and shape-only logged\", function () {",
+                  "  pm.response.to.be.json;",
+                  "  const body = pm.response.json();",
+                  "  const describeShape = (val) => {",
+                  "    if (val === null) return \"null\";",
+                  "    if (Array.isArray(val)) return val.length ? [\"array\", describeShape(val[0])] : \"array(empty)\";",
+                  "    if (typeof val === \"object\") {",
+                  "      const out = {};",
+                  "      for (const k of Object.keys(val)) out[k] = typeof val[k] === \"object\" && val[k] !== null ? (Array.isArray(val[k]) ? \"array(\" + val[k].length + \")\" : \"object\") : typeof val[k];",
+                  "      return out;",
+                  "    }",
+                  "    return typeof val;",
+                  "  };",
+                  "  const shape = Array.isArray(body)",
+                  "    ? { root: \"array\", count: body.length, itemShape: body.length ? describeShape(body[0]) : null }",
+                  "    : { root: \"object\", keys: describeShape(body), itemsCount: Array.isArray(body.Items) ? body.Items.length : undefined, firstItemShape: Array.isArray(body.Items) && body.Items.length ? describeShape(body.Items[0]) : undefined };",
+                  "  console.log(\"SHAPE_ONLY [\" + pm.info.requestName + \"]:\", JSON.stringify(shape));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "id": "36efb6e1-4fe1-4fd6-948b-d2adac0d1132",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "x-myobapi-key",
+                "value": "{{myob_client_id}}"
+              },
+              {
+                "key": "x-myobapi-version",
+                "value": "v2"
+              },
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "x-myobapi-cftoken",
+                "value": "{{myob_cf_token}}",
+                "disabled": true
+              }
+            ],
+            "url": {
+              "raw": "{{myob_api_base}}/accountright/{{myob_company_guid}}/GeneralLedger/Account?$top=100&$skip=0",
+              "host": [
+                "{{myob_api_base}}"
+              ],
+              "path": [
+                "accountright",
+                "{{myob_company_guid}}",
+                "GeneralLedger",
+                "Account"
+              ],
+              "query": [
+                {
+                  "key": "$top",
+                  "value": "100"
+                },
+                {
+                  "key": "$skip",
+                  "value": "0"
+                }
+              ]
+            },
+            "description": "Enable the x-myobapi-cftoken header only if your MYOB company file requires separate company-file username/password authentication (Base64(username:password))."
+          },
+          "response": [],
+          "createdAt": "2026-12-18T06:18:49.000Z",
+          "updatedAt": "2026-12-18T10:35:37.000Z",
+          "uid": "52420544-36efb6e1-4fe1-4fd6-948b-d2adac0d1132"
+        }
+      ],
+      "id": "82339c94-79a0-4d60-b662-56b1d3af1065",
+      "createdAt": "2026-12-18T06:18:49.000Z",
+      "updatedAt": "2026-12-18T06:18:49.000Z",
+      "uid": "52420544-82339c94-79a0-4d60-b662-56b1d3af1065"
+    }
+  ],
+  "auth": {
+    "type": "oauth2",
+    "oauth2": [
+      {
+        "key": "addTokenTo",
+        "value": "header",
+        "type": "string"
+      },
+      {
+        "key": "grant_type",
+        "value": "authorization_code",
+        "type": "string"
+      },
+      {
+        "key": "callbackUrl",
+        "value": "https://oauth.pstmn.io/v1/callback",
+        "type": "string"
+      },
+      {
+        "key": "authUrl",
+        "value": "https://secure.myob.com/oauth2/account/authorize",
+        "type": "string"
+      },
+      {
+        "key": "accessTokenUrl",
+        "value": "https://secure.myob.com/oauth2/v1/authorize",
+        "type": "string"
+      },
+      {
+        "key": "clientId",
+        "value": "{{myob_client_id}}",
+        "type": "string"
+      },
+      {
+        "key": "clientSecret",
+        "value": "{{myob_client_secret}}",
+        "type": "string"
+      },
+      {
+        "key": "scope",
+        "value": "sme-company-file sme-contacts-customer sme-sales sme-general-ledger",
+        "type": "string"
+      },
+      {
+        "key": "client_authentication",
+        "value": "body",
+        "type": "string"
+      }
+    ]
+  }
+}

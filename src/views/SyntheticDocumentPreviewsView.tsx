@@ -8,13 +8,14 @@ type PreviewDestination = 'templates' | 'compliance' | 'jobs';
 const workflowSteps = ['Select document', 'Verify details', 'Generate', 'Preview'] as const;
 
 export function SyntheticDocumentPreviewsView({
-  workspaceId, role, token, onNavigate, initialJob,
+  workspaceId, role, token, onNavigate, initialJob, embedded = false,
 }: {
   workspaceId: string;
   role: string | undefined;
   token: () => Promise<string>;
   onNavigate?: (destination: PreviewDestination) => void;
-  initialJob?: { id: string; workspace_id: string; title: string };
+  initialJob?: { id: string; workspace_id: string; title: string; status?: string };
+  embedded?: boolean;
 }) {
   const scopeKey = JSON.stringify([workspaceId, role]);
   const scopeRevision = React.useRef({ key: scopeKey, revision: 0 });
@@ -54,7 +55,9 @@ export function SyntheticDocumentPreviewsView({
     && (!signoffKey || item.compatible_signoff_keys.includes(signoffKey)));
   const selectedTemplate = options?.template_revisions.find(item => item.template_revision_id === templateId
     && item.document_type_id === documentTypeId);
-  const compatibleSignoffs = options?.completed_signoffs.filter(item => !selectedTemplate
+  const currentJobSignoffs = options?.completed_signoffs.filter(item => !embedded || !initialJob ||
+    (initialJob.workspace_id === workspaceId && item.job_id === initialJob.id)) ?? [];
+  const compatibleSignoffs = currentJobSignoffs.filter(item => !selectedTemplate
     || selectedTemplate.compatible_signoff_keys.includes(signoffKeyFor(item))) ?? [];
   const documentTypes = Array.from(new Map((options?.template_revisions ?? []).map(item => [item.document_type_id, {
     id: item.document_type_id,
@@ -222,13 +225,13 @@ export function SyntheticDocumentPreviewsView({
           <FontAwesomeIcon icon={faFileLines} className="h-5 w-5 cabms-brand-accent-text" />
         </span>
         <div className="min-w-0">
-          <h1 id="synthetic-preview-title" className="text-xl font-bold text-(--cabms-text-primary)">Compliance Documents &amp; Invoices</h1>
+          {embedded ? <h3 id="synthetic-preview-title" className="text-base font-bold text-(--cabms-text-primary)">Available document previews</h3> : <h1 id="synthetic-preview-title" className="text-xl font-bold text-(--cabms-text-primary)">Compliance Documents &amp; Invoices</h1>}
           <p className="mt-1 text-sm text-(--cabms-text-secondary)">Generate synthetic compliance previews from signed workspace records. Invoice actions are available from completed jobs.</p>
         </div>
       </div>
       {initialJob?.workspace_id === workspaceId && <div className="cabms-card-subtle flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm" role="status">
-        <span>Opened from completed job: <strong>{initialJob.title}</strong> ({initialJob.id}).{options?.completed_signoffs.some(item => item.job_id === initialJob.id) ? ' Its signed records are selected below.' : ' No completed signed record is available for preview yet.'}</span>
-        <button type="button" className="cabms-input min-h-11 rounded-md px-4 py-2 font-semibold" disabled={!onNavigate || busy} onClick={() => onNavigate?.('jobs')}>Return to job and invoice</button>
+        <span>{initialJob.status === 'COMPLETED' ? 'Opened from completed job:' : 'Work order:'} <strong>{initialJob.title}</strong> ({initialJob.id}){initialJob.status && initialJob.status !== 'COMPLETED' ? ` — ${initialJob.status}` : ''}.{options?.completed_signoffs.some(item => item.job_id === initialJob.id) ? ' Its signed records are selected below.' : ' No completed signed record is available for preview yet.'}</span>
+        {!embedded && <button type="button" className="cabms-input min-h-11 rounded-md px-4 py-2 font-semibold" disabled={!onNavigate || busy} onClick={() => onNavigate?.('jobs')}>Return to job and invoice</button>}
       </div>}
       <p className="cabms-card-subtle px-4 py-3 text-sm font-semibold">SYNTHETIC TEST ISSUER (NO LEGAL ENTITY) <span aria-hidden="true">·</span> PREVIEW ONLY</p>
     </header>
@@ -351,7 +354,7 @@ export function SyntheticDocumentPreviewsView({
           <div><dt className="text-(--cabms-text-secondary)">Retention metadata</dt><dd className="mt-1">Until {new Date(receipt.retention_until_ms).toLocaleDateString('en-AU', { timeZone: 'Australia/Brisbane' })}</dd></div>
           <div><dt className="text-(--cabms-text-secondary)">Issuer</dt><dd className="mt-1">{receipt.issuer_label}</dd></div>
         </dl>
-        <p className="mt-4 text-sm font-semibold">PREVIEW ONLY. This synthetic document is not a legal certificate and has not been issued or delivered.</p>
+        <p className="mt-4 text-sm font-semibold">PREVIEW ONLY. This synthetic document is not a legal issued customer document, has not been issued or delivered, and is not eligible for customer delivery.</p>
       </section>}
 
       <footer className="cabms-card flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:justify-between">

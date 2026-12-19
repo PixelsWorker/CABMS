@@ -56,6 +56,8 @@ interface SyntheticReceiptRow {
   preview_id: string;
   workspace_id: string;
   job_id: string;
+  occurrence_key: string;
+  answer_version: number;
   template_revision_id: string;
   document_type_id: string;
   issuer_label: typeof SYNTHETIC_ISSUER;
@@ -88,22 +90,27 @@ interface PreviewSection { heading: string; lines?: string[]; table?: { columns:
 
 function complianceTemplateSections(documentCode: string, workspaceId: string, jobId: string, retentionPolicy: string,
   contentLines: string[], answerFields: PreviewAnswerField[], identity: { signerId: string; signedAt: string;
-    customerName: string; siteAddress: string }) {
+    customerName: string; siteAddress: string; tradingName: string; brandId: string; assignedTechnician: string }) {
   const normalized = documentCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const workspaceName = workspaceId === 'solarcell' ? 'Solarcell'
     : workspaceId === 'smart_home' ? 'Gold Coast Smart Home Solutions'
       : workspaceId === 'cctv' ? 'Gold Coast CCTV' : 'Workspace details [CONFIRM]';
   const shared: PreviewSection[] = [
-    { heading: 'DRAFT - synthetic issuer and status', lines: [SYNTHETIC_ISSUER, 'SYNTHETIC DATA - NOT APPROVED OR VALID FOR ISSUE', 'NO CUSTOMER DATA OR SIGNATURE IS PRESENT'] },
+    { heading: 'DRAFT - synthetic issuer and status', lines: [SYNTHETIC_ISSUER, 'SYNTHETIC DATA - NOT APPROVED OR VALID FOR ISSUE',
+      'RECORDED CUSTOMER AND SIGNOFF VALUES ARE PREVIEW-ONLY; THIS IS NOT AN ISSUED SIGNATURE'] },
     { heading: 'Document and workspace identity - confirmation required', table: {
       columns: ['Field', 'Preview value'], rows: [
         ['Workspace trading name', `${workspaceName} [SYNTHETIC BRAND LABEL]`],
+        ['Issuing business (workspace profile)', identity.tradingName],
+        ['Job brand (workspace-scoped record)', identity.brandId],
         ['Legal entity', '[CONFIRM LEGAL ENTITY BEFORE ISSUE]'],
         ['ABN / licence / contact', '[CONFIRM AGAINST APPROVED WORKSPACE PROFILE]'],
         ['Document number / date', '[SYNTHETIC REFERENCE] / [SYNTHETIC DATE]'],
         ['Job reference', jobId],
         ['Customer recorded on job', identity.customerName],
         ['Site recorded on job', identity.siteAddress],
+        ['Assigned internal technician (active workspace membership)', identity.assignedTechnician],
+        ['Third-party technician', '[NOT RECORDED IN VERIFIED WORKSPACE RECORDS]'],
         ['Preview retention setting', retentionPolicy],
       ],
     } },
@@ -127,7 +134,7 @@ function complianceTemplateSections(documentCode: string, workspaceId: string, j
           ['Employer', '[CONFIRM WORKSPACE EMPLOYER]'],
         ] } },
         { heading: 'Customer, building and cabling work', table: { columns: ['Field', 'Synthetic example / status'], rows: [
-          ['Customer / site', 'Example Customer / 1 Example Street [SYNTHETIC]'],
+          ['Customer / site', `${identity.customerName} / ${identity.siteAddress}`],
           ['Work type', '[x] Installed  [ ] Altered  [ ] Repaired  [ ] Relocated  [x] Tested'],
           ['Cabling type and scope', 'Cat6A structured data cabling - 4 outlets [SYNTHETIC]'],
           ['Building location / supervision', '[SYNTHETIC PLACEHOLDERS]'],
@@ -146,7 +153,7 @@ function complianceTemplateSections(documentCode: string, workspaceId: string, j
       ? [
           { heading: 'Cabler, customer and inspected site', table: { columns: ['Field', 'Synthetic example / status'], rows: [
             ['Cabler', 'Synthetic cabler example - registration SYN-CABLER-0001'],
-            ['Customer / site', 'Example Customer / 1 Example Street [SYNTHETIC]'],
+            ['Customer / site', `${identity.customerName} / ${identity.siteAddress}`],
             ['Cabling type / location', 'Cat6A data outlet - office 2 [SYNTHETIC]'],
           ] } },
           { heading: 'Non-compliance and risk', lines: [
@@ -261,6 +268,9 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
   signed_at?: string;
   customer_name?: string;
   site_address?: string;
+  trading_name?: string;
+  brand_id?: string;
+  assigned_technician?: string;
 }, assets?: Env['ASSETS']): Promise<Uint8Array> {
   const normalized = input.document_code.toUpperCase().replace(/[^A-Z0-9]/g, '');
   // The built-in PDF font cannot encode an em dash. Render it as a plain
@@ -293,7 +303,10 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
       ...complianceTemplateSections(input.document_code, input.workspace_id, input.job_id,
         input.retention_policy, pdfTemplateLines, input.answer_fields ?? [],
         { signerId: input.signer_id ?? '[SIGNED USER ID UNAVAILABLE]', signedAt: input.signed_at ?? '[SIGNED TIME UNAVAILABLE]',
-          customerName: input.customer_name ?? '[NOT RECORDED ON JOB]', siteAddress: input.site_address ?? '[NOT RECORDED ON JOB]' }),
+          customerName: input.customer_name ?? '[NOT RECORDED ON JOB]', siteAddress: input.site_address ?? '[NOT RECORDED ON JOB]',
+          tradingName: input.trading_name ?? '[NOT RECORDED IN WORKSPACE PROFILE]',
+          brandId: input.brand_id ?? '[NOT VERIFIED ON JOB]',
+          assignedTechnician: input.assigned_technician ?? '[NO VERIFIED INTERNAL TECHNICIAN ASSIGNMENT]' }),
       { heading: 'Pinned source revision and completed signoff', lines: [
         `Template revision: ${input.template_revision_id}`, `Template version: ${input.template_version}`,
         `Occurrence: ${input.occurrence_key}`, `Answer version: ${input.answer_version}`,
@@ -395,16 +408,24 @@ export async function createSyntheticDocumentLifecycle(
   if (!revision) throw new PdfPreviewError('REVISION_UNAVAILABLE');
 
   const signoff = await env.DB.prepare(`SELECT s.digest, s.snapshot_json, q.revision_id,
-      j.customer_name, j.site_address FROM compliance_signoffs s
+      j.customer_name, j.site_address, j.brand_id, ws.trading_name,
+      CASE WHEN j.assignee_id IS NOT NULL AND m.user_id IS NOT NULL AND u.disabled=0
+        THEN u.display_name ELSE NULL END AS assigned_technician
+    FROM compliance_signoffs s
     JOIN compliance_jobs j ON j.workspace_id=s.workspace_id AND j.id=s.job_id AND j.status='COMPLETED'
     JOIN compliance_requirements q ON q.workspace_id=s.workspace_id AND q.job_id=s.job_id AND q.occurrence_key=s.occurrence_key
+    LEFT JOIN workspace_settings ws ON ws.workspace_id=j.workspace_id
+    LEFT JOIN workspace_memberships m ON m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id
+      AND m.role='technician' AND m.membership_status='ACTIVE'
+    LEFT JOIN users u ON u.id=m.user_id
     WHERE s.workspace_id=? AND s.job_id=? AND s.occurrence_key=? AND s.answer_version=?
       AND NOT EXISTS (SELECT 1 FROM compliance_decisions d WHERE d.workspace_id=s.workspace_id AND d.job_id=s.job_id
         AND d.occurrence_key=s.occurrence_key AND d.kind='WITHDRAW')
       AND NOT EXISTS (SELECT 1 FROM compliance_signoffs newer WHERE newer.workspace_id=s.workspace_id AND newer.job_id=s.job_id
         AND newer.occurrence_key=s.occurrence_key AND newer.answer_version>s.answer_version)`)
     .bind(input.workspace_id, input.job_id, input.occurrence_key, input.answer_version)
-    .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string }>();
+    .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
+      brand_id: string | null; trading_name: string | null; assigned_technician: string | null }>();
   if (!signoff || !await verifiedSignoffSnapshot(signoff, input, signoff.revision_id)) throw new PdfPreviewError('SIGNOFF_REQUIRED');
   if (!revision.linked_form_revision_id || revision.linked_form_revision_id !== signoff.revision_id) {
     throw new PdfPreviewError('REVISION_UNAVAILABLE');
@@ -446,11 +467,23 @@ export async function createSyntheticDocumentLifecycle(
   const source = {
     workspace_id: input.workspace_id, job_id: input.job_id, occurrence_key: input.occurrence_key,
     answer_version: input.answer_version, signoff_digest: signoff.digest,
+    job_identity: { customer_name: signoff.customer_name, site_address: signoff.site_address,
+      brand_id: signoff.brand_id, assigned_technician: signoff.assigned_technician },
+    issuer_profile: { trading_name: signoff.trading_name },
     template_revision_id: revision.id, template_version: revision.version,
     template_content: revision.content, document_type_id: revision.document_type_id,
     idempotency_key: input.idempotency_key,
   };
   const sourceDigest = await sha256(canonicalHashInput(source));
+  // Receipts written before workspace/job identity was included in source_sha256
+  // used this exact JSON.stringify payload. Keep its field order for safe replay.
+  const legacySourceDigest = await sha256(canonicalHashInput({
+    workspace_id: input.workspace_id, job_id: input.job_id, occurrence_key: input.occurrence_key,
+    answer_version: input.answer_version, signoff_digest: signoff.digest,
+    template_revision_id: revision.id, template_version: revision.version,
+    template_content: revision.content, document_type_id: revision.document_type_id,
+    idempotency_key: input.idempotency_key,
+  }));
   const nowMs = (options.now ?? Date.now)();
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new PdfPreviewError('INVALID_INPUT');
   const retention = retentionForDocument(revision.document_type_code, nowMs);
@@ -462,6 +495,9 @@ export async function createSyntheticDocumentLifecycle(
     occurrence_key: input.occurrence_key, answer_version: input.answer_version, snapshot_digest: signoff.digest,
     answer_fields: answerFields, signer_id: signedSnapshot.signer, signed_at: signedSnapshot.signed_at,
     customer_name: printableSignedAnswer(signoff.customer_name), site_address: printableSignedAnswer(signoff.site_address),
+    trading_name: signoff.trading_name ? printableSignedAnswer(signoff.trading_name) : undefined,
+    brand_id: signoff.brand_id ? printableSignedAnswer(signoff.brand_id) : undefined,
+    assigned_technician: signoff.assigned_technician ? printableSignedAnswer(signoff.assigned_technician) : undefined,
   }, env.ASSETS);
   const contentDigest = await sha256(bytes);
   const candidateId = crypto.randomUUID();
@@ -475,33 +511,62 @@ export async function createSyntheticDocumentLifecycle(
     .bind(candidateId, input.workspace_id, input.job_id, input.occurrence_key, input.answer_version,
       revision.id, revision.document_type_id, input.idempotency_key, SYNTHETIC_ISSUER, sourceDigest,
       contentDigest, candidateKey, bytes.length, actor.userId, nowMs, retention.policy, retention.until).run();
-  const reserved = await env.DB.prepare(`SELECT preview_id, workspace_id, job_id, template_revision_id,
+  const reserved = await env.DB.prepare(`SELECT preview_id, workspace_id, job_id, occurrence_key, answer_version, template_revision_id,
       document_type_id, issuer_label, source_sha256, content_sha256, private_object_key, byte_length,
       state, retention_until_ms
     FROM synthetic_document_preview_receipts WHERE workspace_id=? AND idempotency_key=?`)
     .bind(input.workspace_id, input.idempotency_key)
     .first<SyntheticReceiptRow>();
   if (!reserved) throw new PdfPreviewError('RECEIPT_UNAVAILABLE');
-  if (reserved.source_sha256 !== sourceDigest || reserved.content_sha256 !== contentDigest
-    || reserved.template_revision_id !== revision.id || reserved.job_id !== input.job_id) {
+  const receiptMatchesRequest = reserved.workspace_id === input.workspace_id && reserved.job_id === input.job_id
+    && reserved.occurrence_key === input.occurrence_key && reserved.answer_version === input.answer_version
+    && reserved.template_revision_id === revision.id && reserved.document_type_id === revision.document_type_id
+    && reserved.issuer_label === SYNTHETIC_ISSUER;
+  const legacyReplay = receiptMatchesRequest && reserved.source_sha256 === legacySourceDigest;
+  const currentReplay = receiptMatchesRequest && reserved.source_sha256 === sourceDigest
+    && reserved.content_sha256 === contentDigest && reserved.byte_length === bytes.length;
+  if (!receiptMatchesRequest || !currentReplay && !legacyReplay) {
     throw new PdfPreviewError('IDEMPOTENCY_CONFLICT');
   }
   const existing = await store.get(reserved.private_object_key);
-  if (!isStoredObject(existing) || existing.size !== undefined && existing.size !== bytes.length
-    || await sha256(new Uint8Array(await existing.arrayBuffer())) !== contentDigest) {
+  if (legacyReplay) {
+    // Legacy PDF bytes are immutable and cannot be reproduced by the newer
+    // renderer. Recover only from an already-present object matching its row;
+    // never replace a missing or corrupt object with newly rendered content.
+    if (!isStoredObject(existing) || existing.size !== undefined && existing.size !== reserved.byte_length) {
+      throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
+    }
+    const existingBytes = new Uint8Array(await existing.arrayBuffer());
+    if (existingBytes.length !== reserved.byte_length || await sha256(existingBytes) !== reserved.content_sha256) {
+      throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
+    }
+  } else if (!isStoredObject(existing)) {
     if (reserved.state !== 'RESERVED') throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
-    if (existing) await store.delete(reserved.private_object_key).catch(() => undefined);
+    // A new reservation may be recovered only by writing the exact bytes whose
+    // source/content hashes and immutable reservation metadata already match.
     await store.put(reserved.private_object_key, bytes);
+  } else if (existing.size !== undefined && existing.size !== reserved.byte_length) {
+    // Existing objects, including RESERVED ones, are never overwritten.
+    throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
+  } else {
+    const existingBytes = new Uint8Array(await existing.arrayBuffer());
+    if (existingBytes.length !== reserved.byte_length || await sha256(existingBytes) !== reserved.content_sha256) {
+    // Existing objects, including RESERVED ones, are never overwritten.
+      throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
+    }
   }
   const verified = await store.get(reserved.private_object_key);
-  if (!isStoredObject(verified) || verified.size !== undefined && verified.size !== bytes.length
-    || await sha256(new Uint8Array(await verified.arrayBuffer())) !== contentDigest) {
+  if (!isStoredObject(verified) || verified.size !== undefined && verified.size !== reserved.byte_length) {
+    throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
+  }
+  const verifiedBytes = new Uint8Array(await verified.arrayBuffer());
+  if (verifiedBytes.length !== reserved.byte_length || await sha256(verifiedBytes) !== reserved.content_sha256) {
     throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
   }
   if (reserved.state === 'RESERVED') {
     await env.DB.prepare(`UPDATE synthetic_document_preview_receipts
       SET state='READY_FOR_TEST_DELIVERY' WHERE preview_id=? AND state='RESERVED' AND content_sha256=?`)
-      .bind(reserved.preview_id, contentDigest).run();
+      .bind(reserved.preview_id, reserved.content_sha256).run();
   }
   const ready = await env.DB.prepare(`SELECT preview_id, workspace_id, job_id, template_revision_id,
       document_type_id, issuer_label, source_sha256, content_sha256, private_object_key, byte_length,

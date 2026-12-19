@@ -8,7 +8,7 @@ import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { handleCustomers } from '../backend/workers/routes/customers.ts';
 import { SandboxMyobGateway } from '../src/services/myobGateway.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures, setG01TestMembershipRole } from './support/g01SyntheticFixtures.ts';
+import { applyG01TestMembershipEvent, G01_TEST_AUTH, installG01TestAuthFixtures, setG01TestMembershipRole } from './support/g01SyntheticFixtures.ts';
 
 async function setupCustomerTestDb(): Promise<LocalD1Database> {
   const db = createLocalD1Database() as LocalD1Database;
@@ -174,6 +174,115 @@ test('customer creation claims the operation before dispatch and binds replays t
   assert.equal(dispatches, 1);
 });
 
+test('customer brand affiliations require workspace eligibility and preserve inaccessible affiliations on PATCH', async t => {
+  const db = await setupCustomerTestDb();
+  t.after(() => db.getSqliteHandle().close());
+
+  const fixture = await createFirebaseFixture();
+  const auth = createAuthenticationService(fixture.transport);
+  const staffToken = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  const adminToken = await fixture.token(G01_TEST_AUTH.superAdmin.uid, G01_TEST_AUTH.superAdmin.email);
+  const call = makeCall(db, auth, staffToken);
+
+  const deniedCreate = await call('solarcell', '', {
+    method: 'POST',
+    token: staffToken,
+    body: { name: 'Unauthorized brand create', email: 'unauthorized@example.invalid', brand_affiliations: ['solarcell', 'smart_home'] },
+  });
+  assert.equal(deniedCreate.status, 403);
+  assert.equal((await deniedCreate.json() as { code: string }).code, 'ACCESS_DENIED');
+
+  const created = await call('solarcell', '', {
+    method: 'POST',
+    token: adminToken,
+    body: { name: 'Cross-brand customer', email: 'cross-brand@example.invalid', brand_affiliations: ['solarcell', 'smart_home'] },
+  });
+  assert.equal(created.status, 201);
+  const { customer } = await created.json() as { customer: { id: string; version: number; brand_affiliations: string[] } };
+  assert.deepEqual(customer.brand_affiliations.sort(), ['smart_home', 'solarcell']);
+
+  const deniedAddition = await call('solarcell', customer.id, {
+    method: 'PATCH', token: staffToken,
+    body: { expected_version: customer.version, brand_affiliations: ['solarcell', 'cctv'] },
+  });
+  assert.equal(deniedAddition.status, 403);
+  assert.equal((await deniedAddition.json() as { code: string }).code, 'ACCESS_DENIED');
+
+  const ordinaryPatch = await call('solarcell', customer.id, {
+    method: 'PATCH', token: staffToken,
+    body: { expected_version: customer.version, name: 'Updated by solarcell staff' },
+  });
+  assert.equal(ordinaryPatch.status, 200);
+  const updated = await ordinaryPatch.json() as { customer: { id: string; version: number; name: string; brand_affiliations: string[] } };
+  assert.equal(updated.customer.id, customer.id);
+  assert.equal(updated.customer.name, 'Updated by solarcell staff');
+  assert.deepEqual(updated.customer.brand_affiliations.sort(), ['smart_home', 'solarcell']);
+
+  const authorizedPatch = await call('solarcell', customer.id, {
+    method: 'PATCH', token: adminToken,
+    body: { expected_version: updated.customer.version, brand_affiliations: ['solarcell', 'smart_home', 'cctv'] },
+  });
+  assert.equal(authorizedPatch.status, 200);
+  assert.deepEqual(((await authorizedPatch.json()) as { customer: { brand_affiliations: string[] } }).customer.brand_affiliations.sort(), ['cctv', 'smart_home', 'solarcell']);
+});
+
+test('customer PATCH does not remove an affiliation when its workspace membership is revoked before the write batch', async t => {
+  const db = await setupCustomerTestDb();
+  t.after(() => db.getSqliteHandle().close());
+  await db.prepare(`INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at)
+    VALUES('test_g01_mem_os_smart_home','smart_home',?,'office_staff','2026-12-19','2026-12-19')`)
+    .bind(G01_TEST_AUTH.officeStaff.userId).run();
+
+  const fixture = await createFirebaseFixture();
+  const auth = createAuthenticationService(fixture.transport);
+  const staffToken = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  const adminToken = await fixture.token(G01_TEST_AUTH.superAdmin.uid, G01_TEST_AUTH.superAdmin.email);
+  const call = makeCall(db, auth, staffToken);
+  const created = await call('solarcell', '', {
+    method: 'POST', token: adminToken,
+    body: { name: 'Membership-race customer', email: 'membership-race@example.invalid', brand_affiliations: ['solarcell', 'smart_home'] },
+  });
+  assert.equal(created.status, 201);
+  const customer = (await created.json() as { customer: { id: string; version: number; brand_affiliations: string[] } }).customer;
+  assert.deepEqual(customer.brand_affiliations.sort(), ['smart_home', 'solarcell']);
+
+  const batch = db.batch.bind(db);
+  let revoked = false;
+  db.batch = async statements => {
+    if (!revoked && statements.some(statement => statement.query.includes("'UPDATE'"))) {
+      revoked = true;
+      await applyG01TestMembershipEvent(db, {
+        actorUserId: G01_TEST_AUTH.superAdmin.userId,
+        userId: G01_TEST_AUTH.officeStaff.userId,
+        workspaceId: 'smart_home',
+        operation: 'ROLE_CHANGE',
+        expectedRole: 'office_staff',
+        nextRole: 'technician',
+        expectedStatus: 'ACTIVE',
+        nextStatus: 'ACTIVE',
+      });
+    }
+    return batch(statements);
+  };
+  const response = await call('solarcell', customer.id, {
+    method: 'PATCH',
+    body: { expected_version: customer.version, name: 'Must not commit', brand_affiliations: ['solarcell'] },
+  });
+  db.batch = batch;
+
+  assert.equal(revoked, true);
+  assert.equal(response.status, 409);
+  assert.equal((await response.json() as { code: string }).code, 'CUSTOMER_EDIT_CONFLICT');
+  const row = await db.prepare('SELECT name,version FROM customers WHERE workspace_id=? AND id=?')
+    .bind('solarcell', customer.id).first<{ name: string; version: number }>();
+  assert.equal(row?.name, 'Membership-race customer');
+  assert.equal(row?.version, customer.version);
+  assert.deepEqual((await db.prepare('SELECT brand_id FROM customer_brand_affiliations WHERE workspace_id=? AND customer_id=? ORDER BY brand_id')
+    .bind('solarcell', customer.id).all<{ brand_id: string }>()).results.map(row => row.brand_id), ['smart_home', 'solarcell']);
+  assert.equal(await db.prepare("SELECT count(*) FROM customer_myob_sync_log WHERE customer_id=? AND operation='UPDATE'")
+    .bind(customer.id).first<number>('count(*)'), 0);
+});
+
 test('Customers API persists to D1, enforces RBAC & workspace isolation, detects duplicates, and supports idempotent MYOB sandbox sync', async t => {
   const db = await setupCustomerTestDb();
   t.after(() => db.getSqliteHandle().close());
@@ -181,8 +290,10 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
   const fixture = await createFirebaseFixture();
   const authService = createAuthenticationService(fixture.transport);
   const staffToken = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  const adminToken = await fixture.token(G01_TEST_AUTH.superAdmin.uid, G01_TEST_AUTH.superAdmin.email);
   const techToken = await fixture.token(G01_TEST_AUTH.technician.uid, G01_TEST_AUTH.technician.email);
   const call = makeCall(db, authService, staffToken);
+  const adminCall = makeCall(db, authService, adminToken);
 
   // 1. Auth & RBAC & Workspace Isolation
   assert.equal((await call('solarcell', '', { token: 'invalid-token' })).status, 401);
@@ -193,7 +304,7 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
   assert.equal((await call('solarcell', '', { method: 'POST', body: { name: '', email: 'not-an-email' } })).status, 422);
 
   // 3. Create customer with multi-brand affiliations & Idempotency-Key
-  const createResp = await call('solarcell', '', {
+  const createResp = await adminCall('solarcell', '', {
     method: 'POST',
     headers: { 'Idempotency-Key': 'cust-create-1' },
     body: {
@@ -224,7 +335,7 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
   assert.deepEqual(createdJson.customer.brand_affiliations.sort(), ['smart_home', 'solarcell']);
 
   // Idempotent replay returns 200 with same customer and no duplicate row
-  const replayResp = await call('solarcell', '', {
+  const replayResp = await adminCall('solarcell', '', {
     method: 'POST',
     headers: { 'Idempotency-Key': 'cust-create-1' },
     body: {
@@ -269,7 +380,7 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
   assert.equal(checkDupJson.field, 'phone');
 
   // Placeholder phone 0400 000 000 must NOT trigger false phone duplicate
-  const placeholderResp = await call('solarcell', '', {
+  const placeholderResp = await adminCall('solarcell', '', {
     method: 'POST',
     body: {
       name: 'Placeholder Phone Client',
@@ -293,7 +404,7 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
   assert.equal(searchJson.customers[0].id, createdJson.customer.id);
 
   // 6. Update customer & multi-brand affiliations
-  const patchResp = await call('solarcell', createdJson.customer.id, {
+  const patchResp = await adminCall('solarcell', createdJson.customer.id, {
     method: 'PATCH',
     body: {
       name: 'Oceanic Resort Group Pty Ltd',

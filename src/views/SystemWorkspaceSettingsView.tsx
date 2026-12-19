@@ -15,6 +15,8 @@ import { AccessDeniedView } from '../components/AccessDeniedView.tsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faBuilding, faGear, faLock } from '@fortawesome/free-solid-svg-icons';
 import { buildApiUrl } from '../services/g01Client.ts';
+import { useSettingsResource } from '../services/useSettingsResource.ts';
+import { WorkflowHelpTooltip } from '../components/WorkflowHelpTooltip.tsx';
 
 export const SystemWorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActive = true }) => {
   const session = useG01Session();
@@ -33,15 +35,15 @@ export const SystemWorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ 
     <div className="space-y-6" data-testid="system-workspace-settings-hub">
       {/* Settings Hub Header with Sub-Tabs */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-(--cabms-border-base)">
-        <div>
+        <div className="flex items-center gap-2">
           <h1 className="text-2xl font-black tracking-tight text-(--cabms-text-primary)">
             {isSuperAdmin ? 'System & Workspace Settings' : 'Workspace Settings'}
           </h1>
-          <p className="text-sm text-(--cabms-text-secondary)">
+          <WorkflowHelpTooltip label={isSuperAdmin ? 'System and workspace settings' : 'Workspace settings'}>
             {isSuperAdmin
               ? 'Workspace settings, legal issuer details, and the currently supported integration controls.'
               : 'Operational contact information, facility addresses, and document appearance preferences.'}
-          </p>
+          </WorkflowHelpTooltip>
         </div>
 
         {/* Two-Tab Navigation Bar */}
@@ -236,6 +238,27 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
   const [linkExisting, setLinkExisting] = useState(false);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [profileNames, setProfileNames] = useState<Record<string, string>>({});
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberRoleFilter, setMemberRoleFilter] = useState('all');
+  const [memberStatusFilter, setMemberStatusFilter] = useState('all');
+  const settings = useSettingsResource('settings');
+
+  const roleLabel = (role: unknown) => ({
+    super_admin: 'Super Admin', owner_admin: 'Owner Admin', office_staff: 'Office Staff', technician: 'Technician',
+  } as Record<string, string>)[String(role)] ?? 'Unknown role';
+  const filteredMembers = members.filter(member => {
+    const query = memberSearch.trim().toLocaleLowerCase();
+    const matchesSearch = !query || [member.display_name, member.email, member.user_id]
+      .some(value => String(value ?? '').toLocaleLowerCase().includes(query));
+    const matchesRole = memberRoleFilter === 'all' || member.role === memberRoleFilter;
+    const matchesStatus = memberStatusFilter === 'all'
+      || (memberStatusFilter === 'membership-active' && member.membership_status === 'ACTIVE')
+      || (memberStatusFilter === 'membership-suspended' && member.membership_status === 'SUSPENDED')
+      || (memberStatusFilter === 'account-active' && Number(member.disabled) === 0)
+      || (memberStatusFilter === 'account-suspended' && Number(member.disabled) === 1);
+    return matchesSearch && matchesRole && matchesStatus;
+  });
 
   const call = async (path: string, method = 'GET', body?: Record<string, unknown>) => {
     const token = await session.token();
@@ -316,16 +339,53 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
     finally { setBusy(false); }
   };
 
+  const saveTechnicianProfile = async (member: Record<string, unknown>, revoke = false) => {
+    const userId = String(member.user_id);
+    const active = Number(member.technician_profile_active) === 1;
+    const version = Number(member.technician_profile_version || 0);
+    const operation = revoke ? 'REVOKE' : active || version > 0 ? 'UPDATE' : 'CREATE';
+    const displayName = (profileNames[userId] ?? String(member.technician_display_name || member.display_name || '')).trim();
+    setBusy(true);
+    try {
+      await call(`/api/v1/workspaces/${encodeURIComponent(workspaceId!)}/user-management/technician-profiles/${encodeURIComponent(userId)}`,
+        'POST', { operation, expected_version: version, ...(revoke ? {} : { display_name: displayName }) });
+      setMessage(revoke ? 'Workspace technician profile revoked; the account role and signing permissions were not changed.'
+        : 'Workspace technician profile saved; the account role and signing permissions were not changed.');
+      await reload();
+    } catch (error) { setMessage(error instanceof Error ? error.message : 'The technician profile was not saved.'); }
+    finally { setBusy(false); }
+  };
+
   if (!workspaceId) return null;
   return <section className="mt-6 space-y-4" aria-labelledby="workspace-user-management-heading" data-testid="workspace-user-management">
     <div className="flex items-center justify-between gap-3">
-      <div><h2 id="workspace-user-management-heading" className="text-lg font-bold">Workspace users</h2>
+      <div className="flex items-center gap-2"><div><h2 id="workspace-user-management-heading" className="text-lg font-bold">Workspace users</h2>
         <p className="text-sm text-(--cabms-text-secondary)">Requests and membership changes are reviewed for this workspace and recorded in the audit log.</p></div>
+        <WorkflowHelpTooltip label="Workspace user management">Membership roles and status are workspace-scoped. Account status applies globally. Available actions depend on your role and preserve the protected Super Admin account.</WorkflowHelpTooltip></div>
       <button type="button" onClick={() => void reload()} disabled={busy} className="rounded border px-3 py-2">Refresh</button>
     </div>
     {message && <p role="status" className="text-sm">{message}</p>}
+    <div className="rounded border p-3 space-y-2" data-testid="default-technician-settings">
+      <h3 className="font-semibold">Default assigned technician</h3>
+      <p className="text-xs text-(--cabms-text-secondary)">Only enabled members with an active technician role or an explicit workspace technician profile are eligible. This preference does not grant signing authority.</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <select aria-label="Default assigned technician" value={String(settings.value?.default_technician_user_id ?? '')}
+          disabled={settings.loading || settings.saving || !settings.value}
+          onChange={event => settings.setField('default_technician_user_id', event.target.value || null)}
+          className="rounded border bg-transparent p-2">
+          <option value="">No default</option>
+          {members.filter(member => Number(member.technician_eligible) === 1).map(member => <option key={String(member.user_id)} value={String(member.user_id)}>
+            {String(member.technician_display_name || member.display_name || member.email)}
+          </option>)}
+        </select>
+        <button type="button" disabled={!settings.dirty || settings.saving || settings.loading} onClick={() => void settings.save()} className="rounded border px-3 py-2">Save default</button>
+        <button type="button" disabled={settings.loading || settings.saving} onClick={() => void settings.reload()} className="rounded border px-3 py-2">Reload setting</button>
+      </div>
+      {settings.message && <p role={settings.error ? 'alert' : 'status'} className="text-xs">{settings.message}</p>}
+    </div>
     <div className="space-y-2">
-      <h3 className="font-semibold">Pending access requests</h3>
+      <div className="flex items-center gap-2"><h3 className="font-semibold">Pending access requests</h3>
+        <WorkflowHelpTooltip label="Pending access requests">Review the requested role and explicitly choose whether to link an existing same-email account before approving. Decisions are recorded in workspace audit history.</WorkflowHelpTooltip></div>
       {!requests.length && <p className="text-sm text-(--cabms-text-secondary)">No pending requests.</p>}
       {requests.map(request => <article key={String(request.request_id)} className="rounded border p-3 flex flex-wrap items-center gap-3">
         <div className="min-w-48 flex-1"><strong>{String(request.email)}</strong><div className="text-xs">Requested role: {String(request.requested_role)}</div></div>
@@ -339,9 +399,41 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
       </article>)}
     </div>
     <div className="space-y-2"><h3 className="font-semibold">Current members</h3>
-      {members.map(member => <article key={String(member.user_id)} className="rounded border p-3 flex items-center gap-3">
-        <div className="flex-1"><strong>{String(member.display_name || member.email)}</strong><div className="text-xs">{String(member.email)} · {String(member.role)} · {String(member.membership_status)}</div></div>
-        <span className="text-xs">Account: {Number(member.disabled) ? 'SUSPENDED' : 'ACTIVE'}</span>
+      <div className="flex flex-col gap-2 sm:flex-row">
+        <label className="min-w-0 flex-1 text-sm">Search users
+          <input aria-label="Search workspace users" type="search" value={memberSearch} onChange={event => setMemberSearch(event.target.value)} placeholder="Name, email, or user ID" className="mt-1 w-full rounded border bg-transparent p-2" />
+        </label>
+        <label className="text-sm">Filter by role
+          <select aria-label="Filter workspace users by role" value={memberRoleFilter} onChange={event => setMemberRoleFilter(event.target.value)} className="mt-1 w-full rounded border bg-transparent p-2 sm:w-auto">
+            <option value="all">All roles</option><option value="super_admin">Super Admin</option><option value="owner_admin">Owner Admin</option><option value="office_staff">Office Staff</option><option value="technician">Technician</option>
+          </select>
+        </label>
+        <label className="text-sm">Filter by status
+          <select aria-label="Filter workspace users by status" value={memberStatusFilter} onChange={event => setMemberStatusFilter(event.target.value)} className="mt-1 w-full rounded border bg-transparent p-2 sm:w-auto">
+            <option value="all">All status</option><option value="membership-active">Membership active</option><option value="membership-suspended">Membership suspended</option><option value="account-active">Account active</option><option value="account-suspended">Account suspended</option>
+          </select>
+        </label>
+      </div>
+      <div className="overflow-x-auto rounded border">
+        <table className="w-full min-w-[58rem] border-collapse text-left text-sm">
+          <thead><tr className="border-b bg-(--cabms-surface-raised)"><th scope="col" className="p-3">Name</th><th scope="col" className="p-3">Email</th><th scope="col" className="p-3">Role</th><th scope="col" className="p-3">Account status</th><th scope="col" className="p-3">Membership status</th><th scope="col" className="p-3">Actions</th></tr></thead>
+          <tbody>{filteredMembers.map(member => <tr key={String(member.user_id)} className="border-b last:border-0 align-top">
+            <td className="p-3">{String(member.display_name || member.email)}</td>
+            <td className="p-3">{String(member.email)}</td>
+            <td className="p-3">{roleLabel(member.role)}</td>
+            <td className="p-3">{Number(member.disabled) ? 'Suspended' : 'Active'}</td>
+            <td className="p-3">{String(member.membership_status)}</td>
+            <td className="p-3"><div className="flex min-w-64 flex-wrap items-center gap-2">
+        {actorRole === 'super_admin' && !Number(member.disabled) && member.membership_status === 'ACTIVE' && <div className="flex flex-wrap items-center gap-2">
+          {Number(member.technician_profile_active) === 1
+            ? <><span className="text-xs">Technician profile: {String(member.technician_display_name || '')}</span>
+                <button type="button" disabled={busy} onClick={() => void saveTechnicianProfile(member, true)} className="rounded border px-2 py-1 text-xs">Revoke profile</button></>
+            : <><label className="text-xs">Profile label <input aria-label={`Technician profile label for ${String(member.email)}`}
+                  value={profileNames[String(member.user_id)] ?? String(member.display_name || '')}
+                  onChange={event => setProfileNames(previous => ({ ...previous, [String(member.user_id)]: event.target.value }))}
+                  className="ml-1 rounded border bg-transparent px-2 py-1" /></label>
+                <button type="button" aria-label={`${Number(member.technician_profile_version) > 0 ? 'Update' : 'Enable'} technician profile for ${String(member.email)}`} disabled={busy} onClick={() => void saveTechnicianProfile(member)} className="rounded border px-2 py-1 text-xs">{Number(member.technician_profile_version) > 0 ? 'Save technician profile' : 'Enable technician profile'}</button></>}
+        </div>}
         {actorRole === 'super_admin' && member.role !== 'super_admin' && member.user_id !== session.profile?.user.id &&
           (Number(member.disabled)
             ? <button type="button" disabled={busy} onClick={() => void setAccountState(member, true)} className="rounded border px-3 py-2">Reactivate account</button>
@@ -359,7 +451,12 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
             : member.membership_status === 'SUSPENDED' && <button type="button" disabled={busy} onClick={() => void setMemberState(member, 'ACTIVE')} className="rounded border px-3 py-2">Reactivate</button>)}
         {member.role !== 'super_admin' && member.user_id !== session.profile?.user.id && roleEdits[String(member.user_id)] !== member.role &&
           <button type="button" disabled={busy} onClick={() => void setMemberRole(member)} className="rounded border px-3 py-2">Save role</button>}
-      </article>)}
+            </div></td>
+          </tr>)}
+          {!filteredMembers.length && <tr><td colSpan={6} className="p-4 text-(--cabms-text-secondary)">No users match these search and filter settings.</td></tr>}
+          </tbody>
+        </table>
+      </div>
     </div>
     <div className="space-y-2"><h3 className="font-semibold">Recent audit history</h3>
       {!auditEvents.length && <p className="text-sm text-(--cabms-text-secondary)">No user-management events are recorded for this workspace.</p>}

@@ -77,6 +77,12 @@ test('proposed mail/calendar migrations and visit route run on disposable Wrangl
   assert.equal((await saveVisit(visit)).status, 200);
   assert.equal(await db.prepare("SELECT visit_version FROM calendar_sync_outbox WHERE workspace_id='solarcell' AND visit_id=?").bind(visit.visit_id).first('visit_version'), 1);
   assert.equal((await worker.fetch('http://localhost/api/v1/workspaces/cctv/visits', { headers: { Authorization: office } })).status, 403);
+  const googleReadUrl=base+'/visits?source=google&from=2026-12-13&to=2026-12-14';
+  const googleDisabled=await worker.fetch(googleReadUrl,{headers:{Authorization:office}});
+  assert.equal(googleDisabled.status,200);
+  assert.deepEqual(await googleDisabled.json(),{status:'disabled',events:[]},'missing live provider configuration is a safe empty read-only state');
+  const crossWorkspaceGoogle=await worker.fetch('http://localhost/api/v1/workspaces/cctv/visits?source=google&from=2026-12-13&to=2026-12-14',{headers:{Authorization:office}});
+  assert.equal(crossWorkspaceGoogle.status,403,'an authenticated member cannot read another business calendar');
 
   await db.prepare("CREATE TRIGGER calendar_fixture_abort BEFORE INSERT ON calendar_sync_outbox WHEN NEW.visit_id='calendar-fixture-visit' BEGIN SELECT RAISE(ABORT,'fixture outbox failure'); END").run();
   const version2 = { ...visit, version: 2, starts_at: '2026-12-14T02:00:00.000Z' };
@@ -91,20 +97,38 @@ test('proposed mail/calendar migrations and visit route run on disposable Wrangl
   } as Env;
   await db.prepare("UPDATE workspace_provider_configs SET calendar_provider='google_calendar_sandbox' WHERE workspace_id='solarcell'").run();
   const remote = new Map<string, Record<string, unknown>>();
+  const remoteEtags = new Map<string, string>();
+  const patchIfMatches: string[] = [];
+  let rejectNextPatchWith412 = false;
   let loseCreate = true;
   const transport: typeof fetch = async (input, init) => {
     const url = String(input);
     if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'synthetic-token', scope: env.GOOGLE_CALENDAR_OAUTH_SCOPE });
     const eventId = decodeURIComponent(url.split('/events/')[1] ?? '');
-    if ((init?.method ?? 'GET') === 'GET') return remote.has(eventId) ? Response.json(remote.get(eventId)) : new Response('', { status: 404 });
+    if ((init?.method ?? 'GET') === 'GET') return remote.has(eventId)
+      ? Response.json(remote.get(eventId), { headers: { ETag: remoteEtags.get(eventId)! } })
+      : new Response('', { status: 404 });
     if (init?.method === 'POST') {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       remote.set(String(body.id), body);
+      remoteEtags.set(String(body.id), '"etag-create"');
       if (loseCreate) { loseCreate = false; throw new Error('synthetic lost response after create'); }
-      return Response.json(body);
+      return Response.json(body, { headers: { ETag: '"etag-create"' } });
     }
-    if (init?.method === 'PATCH') { remote.set(eventId, { ...remote.get(eventId), ...JSON.parse(String(init.body)) }); return Response.json(remote.get(eventId)); }
-    if (init?.method === 'DELETE') { remote.delete(eventId); return new Response(null, { status: 204 }); }
+    if (init?.method === 'PATCH') {
+      patchIfMatches.push(new Headers(init.headers).get('If-Match') ?? '');
+      if (rejectNextPatchWith412) {
+        rejectNextPatchWith412 = false;
+        remoteEtags.set(eventId, '"etag-fresh-after-412"');
+        const latest = { ...visit, version: 3, starts_at: '2026-12-15T02:00:00.000Z' };
+        assert.equal((await saveVisit(latest, randomUUID())).status, 200, 'a concurrent route update becomes the latest CABMS appointment');
+        return new Response('', { status: 412 });
+      }
+      remote.set(eventId, { ...remote.get(eventId), ...JSON.parse(String(init.body)) });
+      remoteEtags.set(eventId, '"etag-updated"');
+      return Response.json(remote.get(eventId), { headers: { ETag: '"etag-updated"' } });
+    }
+    if (init?.method === 'DELETE') { remote.delete(eventId); remoteEtags.delete(eventId); return new Response(null, { status: 204 }); }
     throw new Error('Unexpected synthetic calendar request');
   };
   assert.deepEqual(await dispatchCalendarOutbox(env, transport, () => 1_000), { considered: 1, delivered: 0, uncertain: 1, failed: 0 });
@@ -112,6 +136,25 @@ test('proposed mail/calendar migrations and visit route run on disposable Wrangl
   const eventId = await calendarEventId('solarcell', visit.visit_id);
   assert.equal(remote.has(eventId), true);
   assert.equal(await db.prepare("SELECT count(*) FROM calendar_sync_receipts WHERE workspace_id='solarcell' AND visit_id=?").bind(visit.visit_id).first('count(*)'), 2);
+
+  const updateV2 = { ...visit, version: 2, starts_at: '2026-12-14T02:00:00.000Z' };
+  assert.equal((await saveVisit(updateV2, randomUUID())).status, 200);
+  patchIfMatches.length = 0;
+  rejectNextPatchWith412 = true;
+  assert.deepEqual(await dispatchCalendarOutbox(env, transport, () => 6_000), { considered: 1, delivered: 1, uncertain: 0, failed: 0 });
+  assert.deepEqual(patchIfMatches, ['"etag-updated"', '"etag-fresh-after-412"'], 'each UPDATE PATCH uses the ETag from its immediately preceding GET');
+  assert.equal((remote.get(eventId)?.start as { dateTime: string }).dateTime, '2026-12-15T02:00:00.000Z', 'the latest routed appointment wins after the stale ETag response');
+  const updateReceipts = await db.prepare(`SELECT visit_version,attempt,outcome,error_code FROM calendar_sync_receipts
+    WHERE workspace_id='solarcell' AND visit_id=? AND visit_version IN (2,3) ORDER BY visit_version`).bind(visit.visit_id).all();
+  assert.deepEqual(updateReceipts.results, [
+    { visit_version: 2, attempt: 1, outcome: 'UNCERTAIN', error_code: 'SUPERSEDED' },
+    { visit_version: 3, attempt: 1, outcome: 'DELIVERED', error_code: null },
+  ]);
+  const updatedOutbox = await db.prepare("SELECT visit_version,attempt_count,state,last_error_code FROM calendar_sync_outbox WHERE workspace_id='solarcell' AND visit_id=?").bind(visit.visit_id).first();
+  assert.equal(updatedOutbox?.visit_version, 3);
+  assert.equal(updatedOutbox?.attempt_count, 1);
+  assert.equal(updatedOutbox?.state, 'DELIVERED');
+  assert.equal(updatedOutbox?.last_error_code, null);
 
   const cancelled = await worker.fetch(base + `/compliance-jobs/${jobId}?operation=CANCEL`, {
     method: 'POST', headers: { Authorization: office, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID(), 'If-Match': '"1"' }, body: '{}',

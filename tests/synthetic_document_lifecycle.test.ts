@@ -35,6 +35,7 @@ async function legacySourceDigest(value: unknown) {
 }
 
 function fakeD1(options: { documentCode?: string; linkedFormRevisionId?: string | null; signoffRevisionId?: string; signoffDigest?: string;
+  identityOverrides?: Partial<{ customer_name: string; site_address: string; brand_id: string; trading_name: string; assigned_technician: string | null }>;
   withdrawn?: boolean; hasNewerSignoff?: boolean;
   signoffSnapshotOverrides?: Partial<{ schema_version: number; workspace_id: string; job_id: string; occurrence_key: string;
     form_revision_id: string; answer_version: number }> } = {}) {
@@ -64,8 +65,11 @@ function fakeD1(options: { documentCode?: string; linkedFormRevisionId?: string 
               ...options.signoffSnapshotOverrides };
             return { digest: options.signoffDigest ?? await signoffDigest(snapshot), snapshot_json: JSON.stringify(snapshot),
               revision_id: options.signoffRevisionId ?? 'form-revision-cotc',
-              customer_name: String(params[0]) === 'solarcell' ? 'Solarcell synthetic customer' : 'CCTV-only customer',
-              site_address: String(params[0]) === 'solarcell' ? '1 Solar Street [SYNTHETIC]' : '9 Camera Road [SYNTHETIC]' } as T;
+              customer_name: options.identityOverrides?.customer_name ?? (String(params[0]) === 'solarcell' ? 'Solarcell synthetic customer' : 'CCTV-only customer'),
+              site_address: options.identityOverrides?.site_address ?? (String(params[0]) === 'solarcell' ? '1 Solar Street [SYNTHETIC]' : '9 Camera Road [SYNTHETIC]'),
+              brand_id: options.identityOverrides?.brand_id ?? (String(params[0]) === 'solarcell' ? 'solarcell' : 'cctv'),
+              trading_name: options.identityOverrides?.trading_name ?? (String(params[0]) === 'solarcell' ? 'Solarcell Workspace Trading' : 'CCTV Workspace Trading'),
+              assigned_technician: options.identityOverrides?.assigned_technician ?? (String(params[0]) === 'solarcell' ? 'Solarcell Technician' : null) } as T;
           }
           if (query.includes('FROM synthetic_document_preview_receipts')) {
             const row = query.includes('idempotency_key=?')
@@ -110,7 +114,11 @@ function fakeD1(options: { documentCode?: string; linkedFormRevisionId?: string 
       return stmt;
     },
   } as unknown as Env['DB'];
-  return { DB, receipts, setDocumentCode(code: string) { revisionCode = code; } };
+  return { DB, receipts, setDocumentCode(code: string) { revisionCode = code; },
+    seedReceipt(row: Record<string, unknown>) {
+      receipts.set(String(row.preview_id), row);
+      byIdempotency.set(`${row.workspace_id}\0${row.idempotency_key}`, String(row.preview_id));
+    } };
 }
 
 test('synthetic lifecycle rejects a published output linked to a different signed form revision', async () => {
@@ -180,11 +188,14 @@ test('synthetic lifecycle rejects validly hashed snapshots with mismatched ident
 function fakeBucket(options: { failFirstPut?: boolean } = {}) {
   const objects = new Map<string, Uint8Array>();
   let fail = options.failFirstPut ?? false;
+  let putCount = 0;
   return {
     objects,
+    get putCount() { return putCount; },
     store: {
       async put(key: string, value: Uint8Array) {
         if (fail) { fail = false; throw new Error('synthetic transient put failure'); }
+        putCount++;
         objects.set(key, Uint8Array.from(value));
       },
       async get(key: string) {
@@ -193,6 +204,30 @@ function fakeBucket(options: { failFirstPut?: boolean } = {}) {
       },
       async delete(key: string) { objects.delete(key); },
     },
+  };
+}
+
+async function legacyReceiptRow(state: 'RESERVED' | 'READY_FOR_TEST_DELIVERY') {
+  const legacySource = {
+    workspace_id: request.workspace_id, job_id: request.job_id, occurrence_key: request.occurrence_key,
+    answer_version: request.answer_version, signoff_digest: await signoffDigest(signoffSnapshot),
+    template_revision_id: request.template_revision_id, template_version: 'v1',
+    template_content: 'COMPLIANCE CERTIFICATE\n[[CUSTOMER_NAME]]\n[[SITE_ADDRESS]]\nTEST TEMPLATE ONLY',
+    document_type_id: 'doc-cotc', idempotency_key: request.idempotency_key,
+  };
+  const bytes = new TextEncoder().encode('%PDF-1.7\nLEGACY STORED CONTENT');
+  return {
+    row: {
+      preview_id: 'legacy-preview-0001', workspace_id: request.workspace_id, job_id: request.job_id,
+      occurrence_key: request.occurrence_key, answer_version: request.answer_version,
+      template_revision_id: request.template_revision_id, document_type_id: 'doc-cotc',
+      idempotency_key: request.idempotency_key, issuer_label: 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)',
+      source_sha256: await legacySourceDigest(legacySource),
+      content_sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join(''),
+      private_object_key: 'private/synthetic-document-previews/legacy-preview-0001.pdf', byte_length: bytes.length,
+      state, created_by: actor.userId, created_at_ms: Date.UTC(2026, 11, 13),
+      retention_policy: 'COTC_MINIMUM_5_YEARS', retention_until_ms: Date.UTC(2031, 11, 13),
+    }, bytes,
   };
 }
 
@@ -212,18 +247,30 @@ test('synthetic issue lifecycle pins revision/signoff, stores verified bytes, an
   const db = fakeD1(); const bucket = fakeBucket();
   const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
   const first = await createSyntheticDocumentLifecycle(env, actor, request, { now: () => Date.UTC(2026, 11, 13) });
-  const legacySource = {
+  const expandedSource = {
     workspace_id: request.workspace_id, job_id: request.job_id, occurrence_key: request.occurrence_key,
     answer_version: request.answer_version, signoff_digest: await signoffDigest(signoffSnapshot),
+    job_identity: { customer_name: 'Solarcell synthetic customer', site_address: '1 Solar Street [SYNTHETIC]',
+      brand_id: 'solarcell', assigned_technician: 'Solarcell Technician' },
+    issuer_profile: { trading_name: 'Solarcell Workspace Trading' },
     template_revision_id: request.template_revision_id, template_version: 'v1',
     template_content: 'COMPLIANCE CERTIFICATE\n[[CUSTOMER_NAME]]\n[[SITE_ADDRESS]]\nTEST TEMPLATE ONLY',
     document_type_id: 'doc-cotc', idempotency_key: request.idempotency_key,
   };
-  assert.equal(first.source_sha256, await legacySourceDigest(legacySource), 'receipt hash retains the legacy JSON.stringify encoding');
+  assert.equal(first.source_sha256, await legacySourceDigest(expandedSource),
+    'expanded source hash uses JSON.stringify and the seeded job/workspace identity fields');
   assert.equal(first.state, 'READY_FOR_TEST_DELIVERY');
   assert.equal(first.issuer_label, 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)');
   assert.equal(first.retention_until_ms, Date.UTC(2031, 11, 13));
   assert.equal(db.receipts.size, 1); assert.equal(bucket.objects.size, 1);
+  const legacySource = {
+    workspace_id: request.workspace_id, job_id: request.job_id, occurrence_key: request.occurrence_key,
+    answer_version: request.answer_version, signoff_digest: await signoffDigest(signoffSnapshot),
+    template_revision_id: request.template_revision_id, template_version: 'v1',
+    template_content: expandedSource.template_content, document_type_id: 'doc-cotc', idempotency_key: request.idempotency_key,
+  };
+  assert.notEqual(first.source_sha256, await legacySourceDigest(legacySource),
+    'the new receipt digest is not confused with the legacy source encoding');
   const replay = await createSyntheticDocumentLifecycle(env, actor, request, { now: () => Date.UTC(2027, 0, 1) });
   assert.equal(replay.id, first.id); assert.equal(db.receipts.size, 1); assert.equal(bucket.objects.size, 1);
   const retrieved = await retrieveSyntheticDocumentLifecycle(env, actor, 'solarcell', first.id);
@@ -231,6 +278,11 @@ test('synthetic issue lifecycle pins revision/signoff, stores verified bytes, an
   assert.equal(retrieved.bytes.length, first.byte_length);
   assert.equal(new TextDecoder().decode(retrieved.bytes.slice(0, 8)), '%PDF-1.7');
   await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, { ...request, job_id: 'job-other-2' }),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'IDEMPOTENCY_CONFLICT');
+  const changedProfileDb = fakeD1({ identityOverrides: { trading_name: 'Changed Workspace Trading' } });
+  changedProfileDb.seedReceipt(db.receipts.get(first.id)!);
+  const changedProfileEnv = { ...env, DB: changedProfileDb.DB };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(changedProfileEnv, actor, request),
     (error: unknown) => error instanceof PdfPreviewError && error.code === 'IDEMPOTENCY_CONFLICT');
   await assert.rejects(() => retrieveSyntheticDocumentLifecycle(env, { ...actor, workspaceId: 'cctv' }, 'cctv', first.id),
     (error: unknown) => error instanceof PdfPreviewError && error.code === 'RECEIPT_UNAVAILABLE');
@@ -267,6 +319,86 @@ test('TCA2 synthetic receipt retains at least 12 months and RESERVED storage ret
   assert.ok(rendered.includes(Buffer.from('12 months', 'ascii').toString('hex').toUpperCase()));
 });
 
+test('legacy READY replay preserves its original receipt, hash, and stored content without rewriting', async () => {
+  const db = fakeD1(); const bucket = fakeBucket();
+  const legacy = await legacyReceiptRow('READY_FOR_TEST_DELIVERY');
+  db.seedReceipt(legacy.row); bucket.objects.set(legacy.row.private_object_key, legacy.bytes);
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const replay = await createSyntheticDocumentLifecycle(env, actor, request);
+  assert.equal(replay.id, legacy.row.preview_id);
+  assert.equal(replay.source_sha256, legacy.row.source_sha256);
+  assert.equal(replay.content_sha256, legacy.row.content_sha256);
+  assert.equal(replay.state, 'READY_FOR_TEST_DELIVERY');
+  assert.equal(bucket.putCount, 0, 'legacy READY replay never writes or replaces stored bytes');
+  assert.deepEqual(bucket.objects.get(legacy.row.private_object_key), legacy.bytes);
+  const retrieved = await retrieveSyntheticDocumentLifecycle(env, actor, 'solarcell', replay.id);
+  assert.deepEqual(retrieved.bytes, legacy.bytes);
+});
+
+test('legacy RESERVED replay promotes only an already-present, matching immutable object', async () => {
+  const db = fakeD1(); const bucket = fakeBucket();
+  const legacy = await legacyReceiptRow('RESERVED');
+  db.seedReceipt(legacy.row); bucket.objects.set(legacy.row.private_object_key, legacy.bytes);
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const replay = await createSyntheticDocumentLifecycle(env, actor, request);
+  assert.equal(replay.id, legacy.row.preview_id);
+  assert.equal(replay.source_sha256, legacy.row.source_sha256);
+  assert.equal(replay.content_sha256, legacy.row.content_sha256);
+  assert.equal(replay.state, 'READY_FOR_TEST_DELIVERY');
+  assert.equal(db.receipts.get(replay.id)?.state, 'READY_FOR_TEST_DELIVERY');
+  assert.equal(bucket.putCount, 0, 'legacy RESERVED recovery does not regenerate or overwrite the old PDF');
+  assert.deepEqual(bucket.objects.get(legacy.row.private_object_key), legacy.bytes);
+});
+
+test('legacy replay rejects changed inputs and safely refuses missing or corrupt RESERVED objects', async t => {
+  await t.test('changed job conflicts', async () => {
+    const db = fakeD1(); const bucket = fakeBucket();
+    const legacy = await legacyReceiptRow('READY_FOR_TEST_DELIVERY');
+    db.seedReceipt(legacy.row); bucket.objects.set(legacy.row.private_object_key, legacy.bytes);
+    const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+    await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, { ...request, job_id: 'job-changed' }),
+      (error: unknown) => error instanceof PdfPreviewError && error.code === 'IDEMPOTENCY_CONFLICT');
+    assert.equal(bucket.putCount, 0);
+    assert.deepEqual(bucket.objects.get(legacy.row.private_object_key), legacy.bytes);
+  });
+  await t.test('missing RESERVED object is not reconstructed from the new renderer', async () => {
+    const db = fakeD1(); const bucket = fakeBucket();
+    const legacy = await legacyReceiptRow('RESERVED'); db.seedReceipt(legacy.row);
+    const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+    await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+      (error: unknown) => error instanceof PdfPreviewError && error.code === 'STORAGE_VERIFY_FAILED');
+    assert.equal(bucket.putCount, 0);
+    assert.equal(db.receipts.get(legacy.row.preview_id)?.state, 'RESERVED');
+  });
+  await t.test('corrupt RESERVED object is preserved and rejected, never overwritten', async () => {
+    const db = fakeD1(); const bucket = fakeBucket();
+    const legacy = await legacyReceiptRow('RESERVED');
+    const corrupt = new TextEncoder().encode('unverified replacement');
+    db.seedReceipt(legacy.row); bucket.objects.set(legacy.row.private_object_key, corrupt);
+    const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+    await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+      (error: unknown) => error instanceof PdfPreviewError && error.code === 'STORAGE_VERIFY_FAILED');
+    assert.equal(bucket.putCount, 0);
+    assert.deepEqual(bucket.objects.get(legacy.row.private_object_key), corrupt);
+    assert.equal(db.receipts.get(legacy.row.preview_id)?.state, 'RESERVED');
+  });
+});
+
+test('current RESERVED replay does not overwrite an existing object that fails its recorded hash', async () => {
+  const db = fakeD1({ documentCode: 'TCA2' }); const bucket = fakeBucket({ failFirstPut: true });
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const tcaRequest = { ...request, template_revision_id: 'revision-tca2-v1', idempotency_key: 'synthetic-tca2-corrupt-01' };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, tcaRequest), /synthetic transient put failure/);
+  const row = [...db.receipts.values()][0];
+  const corrupt = new TextEncoder().encode('existing but unverified object');
+  bucket.objects.set(String(row.private_object_key), corrupt);
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, tcaRequest),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'STORAGE_VERIFY_FAILED');
+  assert.equal(bucket.putCount, 0);
+  assert.deepEqual(bucket.objects.get(String(row.private_object_key)), corrupt);
+  assert.equal(row.state, 'RESERVED');
+});
+
 test('JSA and Smoke Alarm previews retain the five-year general job/compliance record period', async t => {
   for (const [code, revisionId] of [['JSA','revision-jsa-v1'],['SMOKE_ALARM','revision-smoke-v1']] as const) await t.test(code, async () => {
     const db=fakeD1();db.setDocumentCode(code);const bucket=fakeBucket();
@@ -292,7 +424,9 @@ test('proposal receipt table enforces synthetic identity, bounded retention, and
   const db = createLocalD1Database() as LocalD1Database; t.after(() => db.getSqliteHandle().close());
   await db.exec(`PRAGMA foreign_keys=ON;
     CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-    CREATE TABLE users(id TEXT PRIMARY KEY);
+    CREATE TABLE users(id TEXT PRIMARY KEY, display_name TEXT, disabled INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE workspace_settings(workspace_id TEXT PRIMARY KEY, trading_name TEXT NOT NULL);
+    CREATE TABLE workspace_memberships(workspace_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, membership_status TEXT NOT NULL);
     CREATE TABLE template_revisions(id TEXT PRIMARY KEY, status TEXT NOT NULL, template_id TEXT NOT NULL, version TEXT NOT NULL, content TEXT NOT NULL);
     CREATE TABLE document_templates(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, status TEXT NOT NULL);
     CREATE TABLE template_revision_output(revision_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, category TEXT NOT NULL, linked_form_revision_id TEXT, document_type_id TEXT NOT NULL);
@@ -300,17 +434,20 @@ test('proposal receipt table enforces synthetic identity, bounded retention, and
     CREATE TABLE form_sections(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,revision_id TEXT NOT NULL,title TEXT NOT NULL,display_order INTEGER NOT NULL);
     CREATE TABLE form_fields(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,section_id TEXT NOT NULL,field_key TEXT NOT NULL,label TEXT NOT NULL,field_type TEXT NOT NULL,display_order INTEGER NOT NULL);
     CREATE TABLE compliance_jobs(workspace_id TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL,
-      customer_name TEXT, site_address TEXT, PRIMARY KEY(workspace_id,id));
+      customer_name TEXT, site_address TEXT, brand_id TEXT, assignee_id TEXT, PRIMARY KEY(workspace_id,id));
     CREATE TABLE compliance_requirements(workspace_id TEXT NOT NULL,job_id TEXT NOT NULL,occurrence_key TEXT NOT NULL,revision_id TEXT NOT NULL,PRIMARY KEY(workspace_id,job_id,occurrence_key));
     CREATE TABLE compliance_signoffs(workspace_id TEXT NOT NULL, job_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, answer_version INTEGER NOT NULL, digest TEXT NOT NULL, snapshot_json TEXT NOT NULL, PRIMARY KEY(workspace_id,job_id,occurrence_key,answer_version));
     CREATE TABLE compliance_decisions(workspace_id TEXT NOT NULL, job_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, kind TEXT NOT NULL);`);
   await db.exec(readFileSync(resolve(process.cwd(), 'proposals/0035_synthetic_document_preview_receipts.proposed.sql'), 'utf8'));
-  await db.exec(`INSERT INTO workspaces VALUES('solarcell'); INSERT INTO users VALUES('issuer-test-owner');
+  await db.exec(`INSERT INTO workspaces VALUES('solarcell'); INSERT INTO users VALUES('issuer-test-owner','Test Issuer',0);
+    INSERT INTO users VALUES('assigned-tech','Solarcell Technician',0);
+    INSERT INTO workspace_settings VALUES('solarcell','Solarcell Workspace Trading');
+    INSERT INTO workspace_memberships VALUES('solarcell','assigned-tech','technician','ACTIVE');
     INSERT INTO document_templates VALUES('template-cotc','solarcell','ACTIVE');
     INSERT INTO template_revisions VALUES('revision-cotc-v1','PUBLISHED','template-cotc','v1','SYNTHETIC COMPLIANCE TEMPLATE\n[[CUSTOMER]]\n[[SITE]]');
     INSERT INTO document_type_catalog VALUES('doc-cotc','solarcell','PUBLISHED','COTC','Certificate of Test and Compliance');
     INSERT INTO template_revision_output VALUES('revision-cotc-v1','solarcell','Compliance','form-revision-cotc','doc-cotc');
-    INSERT INTO compliance_jobs VALUES('solarcell','job-synthetic-1','COMPLETED','Synthetic customer','1 Example Street [SYNTHETIC]');
+    INSERT INTO compliance_jobs VALUES('solarcell','job-synthetic-1','COMPLETED','Synthetic customer','1 Example Street [SYNTHETIC]','solarcell','assigned-tech');
     INSERT INTO compliance_requirements VALUES('solarcell','job-synthetic-1','form-cotc','form-revision-cotc');
     INSERT INTO form_sections VALUES('section-cotc','solarcell','form-revision-cotc','Inspection',0);
     INSERT INTO form_fields VALUES('field-result','solarcell','section-cotc','inspection_result','Inspection result','PASS_FAIL',0);
@@ -319,6 +456,18 @@ test('proposal receipt table enforces synthetic identity, bounded retention, and
   const sqlBucket = fakeBucket();
   const sqlEnv = { DB: db, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: sqlBucket.store as never };
   const sqlReceipt = await createSyntheticDocumentLifecycle(sqlEnv, actor, request, { now: () => 1000 });
+  const sqlExpandedSource = {
+    workspace_id: request.workspace_id, job_id: request.job_id, occurrence_key: request.occurrence_key,
+    answer_version: request.answer_version, signoff_digest: await signoffDigest(signoffSnapshot),
+    job_identity: { customer_name: 'Synthetic customer', site_address: '1 Example Street [SYNTHETIC]',
+      brand_id: 'solarcell', assigned_technician: 'Solarcell Technician' },
+    issuer_profile: { trading_name: 'Solarcell Workspace Trading' },
+    template_revision_id: request.template_revision_id, template_version: 'v1',
+    template_content: 'SYNTHETIC COMPLIANCE TEMPLATE\n[[CUSTOMER]]\n[[SITE]]',
+    document_type_id: 'doc-cotc', idempotency_key: request.idempotency_key,
+  };
+  assert.equal(sqlReceipt.source_sha256, await legacySourceDigest(sqlExpandedSource),
+    'disposable SQLite receipt digest includes the actually seeded job and workspace identity values via JSON.stringify');
   assert.equal(sqlReceipt.state, 'READY_FOR_TEST_DELIVERY');
   assert.equal(sqlReceipt.retention_until_ms, 157766401000);
   assert.equal((await retrieveSyntheticDocumentLifecycle(sqlEnv, actor, 'solarcell', sqlReceipt.id)).receipt.id, sqlReceipt.id);

@@ -297,6 +297,81 @@ async function decodeAndValidateToken(
   return verifyFirebaseToken(token, env.FIREBASE_PROJECT_ID, onReject, onProviderFailure);
 }
 
+type FirebaseLookupUser = { localId?: string; disabled?: boolean; validSince?: string };
+type FirebaseLookupOutcome =
+  | { ok: true; user: FirebaseLookupUser }
+  | { ok: false; reason: 'TOKEN_REVOKED' };
+
+const ACCOUNT_LOOKUP_TIMEOUT_MS = 8000;
+const ACCOUNT_LOOKUP_MAX_ATTEMPTS = 2;
+const ACCOUNT_LOOKUP_RETRY_DELAY_MS = 100;
+const inFlightAccountLookups = new Map<string, Promise<FirebaseLookupOutcome>>();
+
+async function executeFirebaseAccountLookup(token: string, apiKey: string): Promise<FirebaseLookupOutcome> {
+  const url = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`;
+  for (let attempt = 1; attempt <= ACCOUNT_LOOKUP_MAX_ATTEMPTS; attempt++) {
+    try {
+      const res = await transport(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+        signal: AbortSignal.timeout(ACCOUNT_LOOKUP_TIMEOUT_MS),
+      });
+      if (res.status >= 500 || res.status === 429) {
+        if (attempt < ACCOUNT_LOOKUP_MAX_ATTEMPTS) {
+          await new Promise(resolve => setTimeout(resolve, ACCOUNT_LOOKUP_RETRY_DELAY_MS));
+          continue;
+        }
+        throw new AuthenticationUnavailable('Identity provider verification temporarily unavailable', 'provider_unavailable');
+      }
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          throw new AuthenticationUnavailable('Firebase Identity Toolkit authentication failed', 'provider_auth_rejected');
+        }
+        try {
+          const errJson = (await res.json()) as { error?: { message?: string } };
+          const msg = errJson.error?.message;
+          if (msg && (msg.startsWith('API_KEY_') || msg === 'PROJECT_NOT_FOUND')) {
+            throw new AuthenticationUnavailable('Firebase configuration error', 'configuration_error');
+          }
+          if (msg === 'INVALID_ID_TOKEN' || msg === 'USER_NOT_FOUND' || msg === 'TOKEN_EXPIRED') {
+            return { ok: false, reason: 'TOKEN_REVOKED' };
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof AuthenticationUnavailable) throw parseErr;
+        }
+        return { ok: false, reason: 'TOKEN_REVOKED' };
+      }
+      const data = (await res.json()) as { users?: FirebaseLookupUser[] };
+      const user = data.users?.[0];
+      if (!user || typeof user !== 'object') {
+        return { ok: false, reason: 'TOKEN_REVOKED' };
+      }
+      return { ok: true, user };
+    } catch (err) {
+      if (err instanceof AuthenticationUnavailable) throw err;
+      if (attempt < ACCOUNT_LOOKUP_MAX_ATTEMPTS) {
+        await new Promise(resolve => setTimeout(resolve, ACCOUNT_LOOKUP_RETRY_DELAY_MS));
+        continue;
+      }
+      throw new AuthenticationUnavailable('Account status verification unavailable', safeFailureCategory(err));
+    }
+  }
+  throw new AuthenticationUnavailable('Account status verification unavailable', 'provider_unavailable');
+}
+
+function lookupFirebaseAccountDeduplicated(token: string, apiKey: string): Promise<FirebaseLookupOutcome> {
+  const cacheKey = `${apiKey}:${token}`;
+  const existing = inFlightAccountLookups.get(cacheKey);
+  if (existing) return existing;
+
+  const promise = executeFirebaseAccountLookup(token, apiKey).finally(() => {
+    inFlightAccountLookups.delete(cacheKey);
+  });
+  inFlightAccountLookups.set(cacheKey, promise);
+  return promise;
+}
+
 /**
  * Verifies live account status and token revocation against Google Identity Toolkit.
  * Compares auth_time against validSince to enforce revokeRefreshTokens().
@@ -308,62 +383,30 @@ async function checkFirebaseAccountStatus(
   apiKey: string,
   expectedUid?: string,
 ): Promise<{ valid: boolean; reason?: 'TOKEN_REVOKED' | 'ACCOUNT_DISABLED' }> {
-  try {
-    const res = await transport(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (res.status >= 500 || res.status === 429) {
-      throw new AuthenticationUnavailable('Identity provider verification temporarily unavailable', 'provider_unavailable');
-    }
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) {
-        throw new AuthenticationUnavailable('Firebase Identity Toolkit authentication failed', 'provider_auth_rejected');
-      }
-      try {
-        const errJson = (await res.json()) as { error?: { message?: string } };
-        const msg = errJson.error?.message;
-        if (msg && (msg.startsWith('API_KEY_') || msg === 'PROJECT_NOT_FOUND')) {
-          throw new AuthenticationUnavailable('Firebase configuration error', 'configuration_error');
-        }
-        if (msg === 'INVALID_ID_TOKEN' || msg === 'USER_NOT_FOUND' || msg === 'TOKEN_EXPIRED') {
-          return { valid: false, reason: 'TOKEN_REVOKED' };
-        }
-      } catch (parseErr) {
-        if (parseErr instanceof AuthenticationUnavailable) throw parseErr;
-      }
-      return { valid: false, reason: 'TOKEN_REVOKED' };
-    }
-    const data = (await res.json()) as { users?: Array<{ localId?: string; disabled?: boolean; validSince?: string }> };
-    const user = data.users?.[0];
-    if (!user || typeof user !== 'object') {
-      return { valid: false, reason: 'TOKEN_REVOKED' };
-    }
-    if (expectedUid && (!user.localId || user.localId !== expectedUid)) {
-      return { valid: false, reason: 'TOKEN_REVOKED' };
-    }
-    if (user.disabled === true) {
-      return { valid: false, reason: 'ACCOUNT_DISABLED' };
-    }
-    if (user.validSince !== undefined) {
-      if (typeof user.validSince !== 'string' || !/^\d+$/.test(user.validSince)) {
-        throw new AuthenticationUnavailable('Malformed validSince timestamp from identity provider', 'invalid_provider_response');
-      }
-      const validSinceSec = parseInt(user.validSince, 10);
-      if (!Number.isSafeInteger(validSinceSec) || validSinceSec <= 0) {
-        throw new AuthenticationUnavailable('Invalid validSince timestamp from identity provider', 'invalid_provider_response');
-      }
-      if (authTime < validSinceSec) {
-        return { valid: false, reason: 'TOKEN_REVOKED' };
-      }
-    }
-    return { valid: true };
-  } catch (err) {
-    if (err instanceof AuthenticationUnavailable) throw err;
-    throw new AuthenticationUnavailable('Account status verification unavailable', safeFailureCategory(err));
+  const outcome = await lookupFirebaseAccountDeduplicated(token, apiKey);
+  if (!outcome.ok) {
+    return { valid: false, reason: outcome.reason };
   }
+  const { user } = outcome;
+  if (expectedUid && (!user.localId || user.localId !== expectedUid)) {
+    return { valid: false, reason: 'TOKEN_REVOKED' };
+  }
+  if (user.disabled === true) {
+    return { valid: false, reason: 'ACCOUNT_DISABLED' };
+  }
+  if (user.validSince !== undefined) {
+    if (typeof user.validSince !== 'string' || !/^\d+$/.test(user.validSince)) {
+      throw new AuthenticationUnavailable('Malformed validSince timestamp from identity provider', 'invalid_provider_response');
+    }
+    const validSinceSec = parseInt(user.validSince, 10);
+    if (!Number.isSafeInteger(validSinceSec) || validSinceSec <= 0) {
+      throw new AuthenticationUnavailable('Invalid validSince timestamp from identity provider', 'invalid_provider_response');
+    }
+    if (authTime < validSinceSec) {
+      return { valid: false, reason: 'TOKEN_REVOKED' };
+    }
+  }
+  return { valid: true };
 }
 
 /**

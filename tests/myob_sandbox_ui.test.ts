@@ -20,7 +20,7 @@ test('MYOB settings and customer controls call the workspace-scoped Worker route
     const method = init.method ?? 'GET';
     calls.push({ url, method, body: init.body ? JSON.parse(String(init.body)) : undefined,
       authorization: new Headers(init.headers).get('Authorization') });
-    if (url.endsWith('/customers/CUST-UI/myob/status')) return Response.json({ operation: null, enabled: true });
+    if (url.endsWith('/customers/CUST-UI/myob/status')) return Response.json({ operation: null, enabled: true, mode: 'sandbox', read_access_verified: false });
     if (url.endsWith('/myob/status')) return Response.json({ mode: 'sandbox', configured: true,
       connection_status: 'DISCONNECTED', writes_enabled: true });
     if (url.endsWith('/myob/sync')) return Response.json({ operation: { status: 'CONFIRMED',
@@ -80,7 +80,7 @@ test('EXPIRED status shows auto-renewal copy and hides Reconnect; DISCONNECTED a
   const originalFetch = globalThis.fetch;
   let mode: 'expired' | 'disconnected' | 'error' = 'expired';
   globalThis.fetch = (async () => {
-    if (mode === 'error') return new Response('unavailable', { status: 503 });
+    if (mode === 'error') throw new Error('provider trace secret');
     if (mode === 'disconnected') {
       return Response.json({ mode: 'sandbox', configured: false, connection_status: 'DISCONNECTED', writes_enabled: false });
     }
@@ -108,6 +108,7 @@ test('EXPIRED status shows auto-renewal copy and hides Reconnect; DISCONNECTED a
     mode = 'error';
     await act(async () => { refresh.click(); await new Promise(resolve => setTimeout(resolve, 0)); });
     assert.match(dom.window.document.body.textContent ?? '', /Unable to verify connection/);
+    assert.doesNotMatch(dom.window.document.body.textContent ?? '', /provider trace secret/);
   } finally {
     await act(async () => root.unmount());
     globalThis.fetch = originalFetch;

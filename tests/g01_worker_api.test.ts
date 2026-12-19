@@ -88,6 +88,7 @@ describe('G01 Worker API Endpoints', () => {
     const res = await worker.fetch(req, env);
 
     assert.equal(res.status, 200);
+    assert.equal(res.headers.get('Cache-Control'), 'no-store', 'non-versioned API responses retain the default cache policy');
     const body = await res.json();
     assert.equal(body.user.email, G01_TEST_AUTH.superAdmin.email);
     assert.equal(body.memberships.length, 3);
@@ -102,6 +103,7 @@ describe('G01 Worker API Endpoints', () => {
 
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('ETag'), '"1"');
+    assert.equal(res.headers.get('Cache-Control'), 'private, no-store, no-transform');
 
     const body = await res.json();
     assert.equal(body.trading_name, 'Solarcell');
@@ -222,6 +224,218 @@ describe('G01 Worker API Endpoints', () => {
     assert.equal(prob.code, 'PRECONDITION_FAILED');
   });
 
+  it('explicit workspace technician profile opts in one existing Super Admin without changing role and permits audited default selection', async () => {
+    const target = G01_TEST_AUTH.superAdminSecond.userId;
+    const listUrl = 'http://localhost/api/v1/workspaces/solarcell/user-management';
+    const before = await worker.fetch(new Request(listUrl, { headers: { Authorization: superAdminAuth } }), env);
+    assert.equal(before.status, 200);
+    const beforeMembers = (await before.json() as {members:Array<Record<string,unknown>>}).members;
+    const targetBefore = beforeMembers.find(member => member.user_id === target)!;
+    assert.equal(targetBefore.role, 'super_admin');
+    assert.equal(targetBefore.technician_eligible, 0, 'Super Admin role alone does not confer technician eligibility');
+
+    const unprofiledDefault = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', {
+      method:'PATCH',headers:{Authorization:superAdminAuth,'Content-Type':'application/json','If-Match':'"1"'},
+      body:JSON.stringify({default_technician_user_id:target}),
+    }), env);
+    assert.equal(unprofiledDefault.status,422,'an unprofiled Super Admin is not a technician by role alone');
+    assert.equal((await db.prepare('SELECT default_technician_user_id FROM workspace_settings WHERE workspace_id=?').bind('solarcell').first<{default_technician_user_id:string|null}>())?.default_technician_user_id,null);
+
+    const ownerProfileAttempt = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/user-management/technician-profiles/${target}`, {
+      method:'POST',headers:{Authorization:ownerAdminAuth,'Content-Type':'application/json'},
+      body:JSON.stringify({operation:'CREATE',expected_version:0,display_name:'Not Authorized'}),
+    }), env);
+    assert.equal(ownerProfileAttempt.status,403,'only a Super Admin may grant the explicit profile');
+
+    const profile = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/user-management/technician-profiles/${target}`, {
+      method:'POST',headers:{Authorization:superAdminAuth,'Content-Type':'application/json'},
+      body:JSON.stringify({operation:'CREATE',expected_version:0,display_name:'Mark Thompson'}),
+    }), env);
+    assert.equal(profile.status, 200);
+    assert.deepEqual(await profile.json(), {
+      user_id:target,workspace_id:'solarcell',display_name:'Mark Thompson',active:true,version:1,
+      event_id:(await db.prepare('SELECT event_id FROM workspace_technician_profile_events WHERE user_id=?').bind(target).first<{event_id:string}>())?.event_id,
+    });
+    const stored = await db.prepare(`SELECT u.display_name,wm.role FROM users u JOIN workspace_memberships wm ON wm.user_id=u.id
+      WHERE u.id=? AND wm.workspace_id='solarcell'`).bind(target).first<{display_name:string;role:string}>();
+    assert.equal(stored?.role,'super_admin');
+    assert.equal(stored?.display_name,G01_TEST_AUTH.superAdminSecond.name, 'profile label is local; global name is untouched');
+
+    const patch = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', {
+      method:'PATCH',headers:{Authorization:superAdminAuth,'Content-Type':'application/json','If-Match':'"1"'},
+      body:JSON.stringify({default_technician_user_id:target}),
+    }), env);
+    assert.equal(patch.status,200);
+    assert.equal(patch.headers.get('ETag'),'"2"');
+    assert.equal((await patch.json() as Record<string,unknown>).default_technician_user_id,target);
+    const audit = await getAuditEvents(db,'solarcell','workspace_settings');
+    assert.equal(JSON.parse(audit[0].new_values).default_technician_user_id,target);
+    const after = await worker.fetch(new Request(listUrl,{headers:{Authorization:superAdminAuth}}),env);
+    const afterMembers=(await after.json() as {members:Array<Record<string,unknown>>}).members;
+    assert.equal(afterMembers.find(member=>member.user_id===target)?.technician_eligible,1);
+    const profileRequest = (body: Record<string, unknown>) => worker.fetch(new Request(
+      `http://localhost/api/v1/workspaces/solarcell/user-management/technician-profiles/${target}`, {
+        method:'POST',headers:{Authorization:superAdminAuth,'Content-Type':'application/json'},body:JSON.stringify(body),
+      }), env);
+    const stale = await profileRequest({operation:'UPDATE',expected_version:0,display_name:'Stale'});
+    assert.equal(stale.status,409);
+    assert.equal((await stale.json() as {code:string}).code,'TECHNICIAN_PROFILE_VERSION_CONFLICT');
+    const updated = await profileRequest({operation:'UPDATE',expected_version:1,display_name:'Updated Label'});
+    assert.equal(updated.status,200);
+    assert.equal((await updated.json() as {version:number}).version,2);
+    const protectedRevoke = await profileRequest({operation:'REVOKE',expected_version:2});
+    assert.equal(protectedRevoke.status,409);
+    assert.equal((await protectedRevoke.json() as {code:string}).code,'CLEAR_DEFAULT_BEFORE_REVOKE');
+    const clear = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', {
+      method:'PATCH',headers:{Authorization:superAdminAuth,'Content-Type':'application/json','If-Match':'"2"'},
+      body:JSON.stringify({default_technician_user_id:null}),
+    }), env);
+    assert.equal(clear.status,200);
+    const revoked = await profileRequest({operation:'REVOKE',expected_version:2});
+    assert.equal(revoked.status,200);
+    assert.equal((await revoked.json() as {active:boolean}).active,false);
+    const rejectedDefault = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', {
+      method:'PATCH',headers:{Authorization:superAdminAuth,'Content-Type':'application/json','If-Match':'"3"'},
+      body:JSON.stringify({default_technician_user_id:target}),
+    }), env);
+    assert.equal(rejectedDefault.status,422);
+
+  });
+
+  it('serializes concurrent default selection against profile revocation and keeps audit consistent', async () => {
+    const target = G01_TEST_AUTH.superAdminSecond.userId;
+    const profile = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/user-management/technician-profiles/${target}`, {
+      method:'POST',headers:{Authorization:superAdminAuth,'Content-Type':'application/json'},
+      body:JSON.stringify({operation:'CREATE',expected_version:0,display_name:'Race Target'}),
+    }), env);
+    assert.equal(profile.status,200);
+
+    let staleCheckReached!: () => void;
+    const staleCheck = new Promise<void>(resolve => { staleCheckReached = resolve; });
+    let resumeRevoke!: () => void;
+    const revokeMayContinue = new Promise<void>(resolve => { resumeRevoke = resolve; });
+    let intercepted = false;
+    const wrap = (statement: ReturnType<D1Database['prepare']>): ReturnType<D1Database['prepare']> => ({
+      query:statement.query,
+      get params() { return statement.params; },
+      bind(...values: unknown[]) { return wrap(statement.bind(...values) as ReturnType<D1Database['prepare']>); },
+      async first<T>(colName?: string): Promise<T | null> {
+        const result = await statement.first<T>(colName);
+        if (!intercepted && /SELECT default_technician_user_id FROM workspace_settings/.test(statement.query)) {
+          intercepted = true;
+          staleCheckReached();
+          await revokeMayContinue;
+        }
+        return result;
+      },
+      run<T>() { return statement.run<T>(); },
+      all<T>() { return statement.all<T>(); },
+      raw<T>() { return statement.raw<T>(); },
+    });
+    const originalDb = env.DB;
+    env.DB = {
+      prepare(query: string) { return wrap(originalDb.prepare(query)); },
+      batch(statements) { return originalDb.batch(statements); },
+      dump() { return originalDb.dump(); },
+      exec(query) { return originalDb.exec(query); },
+    };
+    const revokePromise = worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/user-management/technician-profiles/${target}`, {
+      method:'POST',headers:{Authorization:superAdminAuth,'Content-Type':'application/json'},
+      body:JSON.stringify({operation:'REVOKE',expected_version:1}),
+    }), env);
+    try {
+      await staleCheck;
+      const selection = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', {
+        method:'PATCH',headers:{Authorization:superAdminAuth,'Content-Type':'application/json','If-Match':'"1"'},
+        body:JSON.stringify({default_technician_user_id:target}),
+      }), env);
+      assert.equal(selection.status,200,'default selection commits after revoke read its old default state');
+    } finally {
+      resumeRevoke();
+    }
+    const revoked = await revokePromise;
+    env.DB = originalDb;
+    assert.equal(revoked.status,409,'the conditional profile mutation must reject the newly-selected default');
+    const state = await db.prepare(`SELECT s.default_technician_user_id,p.active,p.version,
+        (SELECT count(*) FROM workspace_technician_profile_events e WHERE e.workspace_id=s.workspace_id AND e.user_id=?) AS profile_events
+      FROM workspace_settings s JOIN workspace_technician_profiles p ON p.workspace_id=s.workspace_id
+      WHERE s.workspace_id='solarcell' AND p.user_id=?`).bind(target,target)
+      .first<{default_technician_user_id:string|null;active:number;version:number;profile_events:number}>();
+    assert.equal(state?.default_technician_user_id,target);
+    assert.equal(state?.active,1,'a selected default cannot end in a revoked profile state');
+    assert.equal(state?.version,1);
+    assert.equal(state?.profile_events,1,'the rejected revoke emits no audit event');
+    const settingsAudit = await getAuditEvents(db,'solarcell','workspace_settings');
+    assert.equal(settingsAudit.length,1,'the successful default selection has exactly one settings audit');
+  });
+
+  it('rechecks profile eligibility atomically when revocation wins after the settings precheck', async () => {
+    const target = G01_TEST_AUTH.superAdminSecond.userId;
+    const profile = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/user-management/technician-profiles/${target}`, {
+      method:'POST',headers:{Authorization:superAdminAuth,'Content-Type':'application/json'},
+      body:JSON.stringify({operation:'CREATE',expected_version:0,display_name:'Race Target'}),
+    }), env);
+    assert.equal(profile.status,200);
+
+    let eligibilityRead!: () => void;
+    const eligibilityWasRead = new Promise<void>(resolve => { eligibilityRead = resolve; });
+    let resumeSelection!: () => void;
+    const selectionMayContinue = new Promise<void>(resolve => { resumeSelection = resolve; });
+    let intercepted = false;
+    const wrap = (statement: ReturnType<D1Database['prepare']>): ReturnType<D1Database['prepare']> => ({
+      query:statement.query,
+      get params() { return statement.params; },
+      bind(...values: unknown[]) { return wrap(statement.bind(...values) as ReturnType<D1Database['prepare']>); },
+      async first<T>(colName?: string): Promise<T | null> {
+        const result = await statement.first<T>(colName);
+        if (!intercepted && /SELECT 1 AS eligible/.test(statement.query)) {
+          intercepted = true;
+          eligibilityRead();
+          await selectionMayContinue;
+        }
+        return result;
+      },
+      run<T>() { return statement.run<T>(); },
+      all<T>() { return statement.all<T>(); },
+      raw<T>() { return statement.raw<T>(); },
+    });
+    const originalDb = env.DB;
+    env.DB = {
+      prepare(query: string) { return wrap(originalDb.prepare(query)); },
+      batch(statements) { return originalDb.batch(statements); },
+      dump() { return originalDb.dump(); },
+      exec(query) { return originalDb.exec(query); },
+    };
+    const selectionPromise = worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', {
+      method:'PATCH',headers:{Authorization:superAdminAuth,'Content-Type':'application/json','If-Match':'"1"'},
+      body:JSON.stringify({default_technician_user_id:target}),
+    }), env);
+    try {
+      await eligibilityWasRead;
+      const revoked = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/solarcell/user-management/technician-profiles/${target}`, {
+        method:'POST',headers:{Authorization:superAdminAuth,'Content-Type':'application/json'},
+        body:JSON.stringify({operation:'REVOKE',expected_version:1}),
+      }), env);
+      assert.equal(revoked.status,200,'revocation commits after settings read stale eligibility');
+    } finally {
+      resumeSelection();
+    }
+    const selection = await selectionPromise;
+    env.DB = originalDb;
+    assert.equal(selection.status,412,'the conditional settings UPDATE must reject a profile revoked after precheck');
+    const state = await db.prepare(`SELECT s.default_technician_user_id,p.active,p.version,
+        (SELECT count(*) FROM workspace_technician_profile_events e WHERE e.workspace_id=s.workspace_id AND e.user_id=?) AS profile_events
+      FROM workspace_settings s JOIN workspace_technician_profiles p ON p.workspace_id=s.workspace_id
+      WHERE s.workspace_id='solarcell' AND p.user_id=?`).bind(target,target)
+      .first<{default_technician_user_id:string|null;active:number;version:number;profile_events:number}>();
+    assert.equal(state?.default_technician_user_id,null);
+    assert.equal(state?.active,0);
+    assert.equal(state?.version,2);
+    assert.equal(state?.profile_events,2,'create and successful revoke each have one audit event');
+    assert.equal((await getAuditEvents(db,'solarcell','workspace_settings')).length,0,
+      'the rejected settings mutation does not emit an audit event');
+  });
+
   it('PATCH /api/v1/workspaces/:workspaceId/settings: successful update returns new ETag and persists audit', async () => {
     const req = new Request('http://localhost/api/v1/workspaces/solarcell/settings', {
       method: 'PATCH',
@@ -239,6 +453,7 @@ describe('G01 Worker API Endpoints', () => {
 
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('ETag'), '"2"');
+    assert.equal(res.headers.get('Cache-Control'), 'private, no-store, no-transform');
 
     const body = await res.json();
     assert.equal(body.version, 2);
@@ -288,6 +503,7 @@ describe('G01 Worker API Endpoints', () => {
     }), env);
     assert.equal(saRes.status, 200);
     assert.equal(saRes.headers.get('ETag'), '"1"');
+    assert.equal(saRes.headers.get('Cache-Control'), 'private, no-store, no-transform');
     const saBody = (await saRes.json()) as { workspace_id: string; legal_issuer_name: string; version: number };
     assert.equal(saBody.workspace_id, 'solarcell');
     assert.equal(saBody.version, 1);
@@ -327,6 +543,7 @@ describe('G01 Worker API Endpoints', () => {
 
     assert.equal(saRes.status, 200);
     assert.equal(saRes.headers.get('ETag'), '"2"');
+    assert.equal(saRes.headers.get('Cache-Control'), 'private, no-store, no-transform');
     const saBody = await saRes.json();
     assert.equal(saBody.version, 2);
     assert.equal(saBody.legal_issuer_name, 'Solarcell Technologies Pty Ltd (Authorized)');

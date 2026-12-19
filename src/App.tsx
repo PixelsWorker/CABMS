@@ -30,6 +30,11 @@ import { TemplatesSettingsView } from './views/TemplatesSettingsView.tsx';
 import { SystemWorkspaceSettingsView } from './views/SystemWorkspaceSettingsView.tsx';
 import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
 import { SyntheticDocumentPreviewsView } from './views/SyntheticDocumentPreviewsView.tsx';
+import { ManualWorkflowView } from './views/ManualWorkflowView.tsx';
+import type { ManualWorkflowEntryContext } from './views/ManualWorkflowView.tsx';
+import type { EnquiryManualWorkflowContext } from './views/EnquiriesView.tsx';
+import type { ScheduleWorkflowContext } from './views/ScheduleView.tsx';
+import type { BusinessScope } from './components/BusinessScopeSelector.tsx';
 
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
@@ -52,6 +57,13 @@ export const AppContent: React.FC = () => {
   const session = useG01Session();
   const [calendarJob,setCalendarJob]=React.useState<{id:string;workspace_id:string}>();
   const [documentJob,setDocumentJob]=React.useState<{id:string;workspace_id:string;title:string}>();
+  const [manualWorkflowEntry,setManualWorkflowEntry]=React.useState<ManualWorkflowEntryContext | null>(null);
+  const defaultBusinessScope = React.useCallback(():BusinessScope => {
+    const memberships = session?.profile?.memberships ?? [];
+    return memberships.length === 1 && ['solarcell','smart_home','cctv'].includes(memberships[0]!.workspace_id)
+      ? memberships[0]!.workspace_id as BusinessScope : 'all';
+  }, [session?.profile?.user.id]);
+  const [businessScope,setBusinessScope]=React.useState<BusinessScope>(defaultBusinessScope);
   const prevUserIdRef = React.useRef<string | null>(session?.profile?.user.id ?? null);
   React.useEffect(() => {
     const nextId = session?.profile?.user.id ?? null;
@@ -59,9 +71,63 @@ export const AppContent: React.FC = () => {
       prevUserIdRef.current = nextId;
       setCalendarJob(undefined);
       setDocumentJob(undefined);
+      setManualWorkflowEntry(null);
+      setBusinessScope(defaultBusinessScope());
     }
-  }, [session?.profile?.user.id]);
+  }, [session?.profile?.user.id, defaultBusinessScope]);
   const { activeTab, isSimulatedSignedIn, persona, activeBrandId,setActiveTab,setActiveBrandId } = useCabms();
+  const templateDeepLinkHandled = React.useRef(false);
+  const [templateWorkflowReturn, setTemplateWorkflowReturn] = React.useState(false);
+  React.useEffect(() => {
+    if (templateDeepLinkHandled.current || !session?.profile || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (window.location.pathname !== '/templates' || !params.has('scope') || params.get('return') !== 'manual_workflow') return;
+    templateDeepLinkHandled.current = true;
+    const workspace = params.get('scope');
+    const membership = session.profile.memberships.find(item => item.workspace_id === workspace);
+    if (!['solarcell', 'smart_home', 'cctv'].includes(workspace ?? '') || !membership || !['owner_admin', 'super_admin'].includes(membership.role) || !canAccessDestination(persona, 'templates')) return;
+    setBusinessScope(workspace as BusinessScope);
+    setActiveBrandId(workspace as typeof activeBrandId);
+    void session.selectWorkspace(workspace as typeof activeBrandId);
+    setTemplateWorkflowReturn(true);
+    setActiveTab('templates');
+  }, [session?.profile, session?.selectWorkspace, persona, setActiveBrandId, setActiveTab]);
+  const openManualWorkflow = React.useCallback((entry: ManualWorkflowEntryContext) => {
+    const membership = session?.profile?.memberships.find(item => item.workspace_id === entry.workspaceId);
+    if (!membership || membership.role === 'technician') return;
+    setActiveBrandId(membership.workspace_id as typeof activeBrandId);
+    session?.selectWorkspace(membership.workspace_id as typeof activeBrandId);
+    setManualWorkflowEntry(entry);
+    setActiveTab('manual_workflow');
+  },[session,setActiveBrandId,setActiveTab,activeBrandId]);
+  const handleJobWorkflow = React.useCallback((context:{workspaceId:string}) => {
+    openManualWorkflow({source:'jobs',workspaceId:context.workspaceId});
+  },[openManualWorkflow]);
+  const handleEnquiryWorkflow = React.useCallback((context:EnquiryManualWorkflowContext) => {
+    openManualWorkflow({source:'website_inbox',...context});
+  },[openManualWorkflow]);
+  const handleScheduleWorkflow = React.useCallback((context:ScheduleWorkflowContext) => {
+    openManualWorkflow({source:'schedule',...context});
+  },[openManualWorkflow]);
+  const handleBusinessScopeChange = React.useCallback((scope:BusinessScope) => {
+    setBusinessScope(scope);
+    if (scope !== 'all') {
+      const membership=session?.profile?.memberships.find(item=>item.workspace_id===scope);
+      if (membership) {
+        setActiveBrandId(membership.workspace_id as typeof activeBrandId);
+        session?.selectWorkspace(membership.workspace_id as typeof activeBrandId);
+      }
+    }
+  },[session,setActiveBrandId,activeBrandId]);
+  const returnFromManualWorkflow = React.useCallback((entry:ManualWorkflowEntryContext) => {
+    if (entry.source === 'schedule') {
+      setManualWorkflowEntry({...entry,source:'schedule'});
+      setActiveTab('schedule');
+      return;
+    }
+    setManualWorkflowEntry(null);
+    setActiveTab(entry.source === 'website_inbox' ? 'website_inbox' : 'jobs');
+  },[setActiveTab]);
   const resume = session?.profile
     ? inspectComplianceResume(session.profile.user.id, session.profile.memberships.map(m => m.workspace_id))
     : { status: 'none' as const };
@@ -77,7 +143,7 @@ export const AppContent: React.FC = () => {
   }, [resume.status, resumeWorkspace, session?.profile, setActiveBrandId, setActiveTab]);
   const identityScopeKey = JSON.stringify([session?.profile?.user.id ?? null, session?.workspaceId ?? null]);
   const operational = !!session?.profile;
-  const isLiveOperationalTab = operational && ['dashboard','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'].includes(visibleTab);
+  const isLiveOperationalTab = operational && ['dashboard','manual_workflow','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'].includes(visibleTab);
   const destination = CORE_DESTINATIONS.find(item => item.id === visibleTab);
   const permitted = canAccessDestination(persona, visibleTab);
   const publicQuoteToken = getQuoteTokenFromLocation();
@@ -125,20 +191,21 @@ export const AppContent: React.FC = () => {
       <DemoControlsBar operational={operational}/>
 
       {/* 3. Header & Navigation */}
-      <Navigation showSavedDemoEnquiries={!operational}>
+      <Navigation showSavedDemoEnquiries={!operational} businessScope={businessScope} onBusinessScopeChange={handleBusinessScopeChange}>
         {/* 4. Main Application Viewport */}
         <main id="cabms-main-content" tabIndex={-1} className="cabms-main flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
           {!permitted && <AccessDeniedView resourceName={destination?.label || 'Unknown destination'} requiredRoleDescription="An authorized signed-in persona for this application area" />}
-          {session && permitted && (visibleTab==='dashboard'||visibleTab==='jobs'||visibleTab==='compliance') && <AuthenticatedCompliance screen={visibleTab} initialJob={visibleTab==='jobs'&&documentJob?.workspace_id===activeBrandId?documentJob:visibleTab==='jobs'&&calendarJob?.workspace_id===activeBrandId?calendarJob:undefined} onOpenDocuments={job=>{setDocumentJob(job);setActiveBrandId(job.workspace_id as typeof activeBrandId);setActiveTab('synthetic_documents');}}/>}
+          {permitted && visibleTab === 'manual_workflow' && <ManualWorkflowView entry={manualWorkflowEntry} businessScope={businessScope} onBack={returnFromManualWorkflow} onScheduleComplete={visit=>{const entry=manualWorkflowEntry??{source:'schedule' as const,workspaceId:visit.workspace_id};returnFromManualWorkflow({...entry,source:'schedule',workspaceId:visit.workspace_id,savedVisitId:visit.visit_id});}} />}
+          {session && permitted && (visibleTab==='dashboard'||visibleTab==='jobs'||visibleTab==='compliance') && <AuthenticatedCompliance screen={visibleTab} onStartManualWorkflow={handleJobWorkflow} initialJob={visibleTab==='jobs'&&documentJob?.workspace_id===activeBrandId?documentJob:visibleTab==='jobs'&&calendarJob?.workspace_id===activeBrandId?calendarJob:undefined} onOpenDocuments={job=>{setDocumentJob(job);setActiveBrandId(job.workspace_id as typeof activeBrandId);setActiveTab('synthetic_documents');}}/>}
           {!session && permitted && visibleTab === 'dashboard' && <DashboardView />}
           {!session && permitted && visibleTab === 'jobs' && <JobsView />}
-          {permitted && visibleTab === 'schedule' && <ScheduleView onJob={job=>{setCalendarJob(job);setActiveTab('jobs');}} />}
+          {permitted && visibleTab === 'schedule' && <ScheduleView businessScope={businessScope} initialVisitId={manualWorkflowEntry?.source==='schedule'?manualWorkflowEntry.savedVisitId:undefined} initialAppointment={manualWorkflowEntry?.source==='schedule'&&manualWorkflowEntry.date&&manualWorkflowEntry.time?{date:manualWorkflowEntry.date,time:manualWorkflowEntry.time}:undefined} onStartManualWorkflow={handleScheduleWorkflow} onJob={job=>{setCalendarJob(job);setActiveTab('jobs');}} />}
           {!session && permitted && visibleTab === 'compliance' && <ComplianceFormsView />}
           {permitted && visibleTab === 'customers' && <CustomersView key={identityScopeKey} />}
           {permitted && visibleTab === 'quotes' && <QuotesAcceptanceView key={identityScopeKey} />}
           {permitted && visibleTab === 'communications' && <CommunicationsView />}
-          {permitted && visibleTab === 'website_inbox' && (session ? <EnquiriesView key={identityScopeKey} /> : <WebsiteInboxView />)}
-          {permitted && visibleTab === 'templates' && <TemplatesSettingsView />}
+          {permitted && visibleTab === 'website_inbox' && (session ? <EnquiriesView key={identityScopeKey} onStartManualWorkflow={handleEnquiryWorkflow} /> : <WebsiteInboxView />)}
+          {permitted && visibleTab === 'templates' && <TemplatesSettingsView businessScope={businessScope} workflowReturn={templateWorkflowReturn} onWorkflowReturn={() => { setTemplateWorkflowReturn(false); setActiveTab('manual_workflow'); }} />}
           {session && permitted && visibleTab === 'synthetic_documents' && <SyntheticDocumentPreviewsView
             workspaceId={activeBrandId} role={session.profile?.memberships.find(m => m.workspace_id === activeBrandId)?.role}
             token={session.token} onNavigate={setActiveTab} initialJob={documentJob?.workspace_id===activeBrandId?documentJob:undefined} key={`${session.profile?.user.id}-${activeBrandId}`} />}

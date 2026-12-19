@@ -1190,7 +1190,7 @@ async function handleConvertEnquiry(
 
   const jt = await db
     .prepare(
-      `SELECT t.id, p.id AS policy_id,
+      `SELECT t.id, t.brand_id, p.id AS policy_id,
          (SELECT COUNT(*)
           FROM job_type_required_forms l
           LEFT JOIN compliance_legacy_mappings m ON m.legacy_rule_id = l.id AND m.workspace_id = t.workspace_id
@@ -1200,7 +1200,7 @@ async function handleConvertEnquiry(
        WHERE t.workspace_id = ? AND t.id = ? AND t.status = 'ACTIVE' AND p.status = 'PUBLISHED'`
     )
     .bind(workspaceId, requestedJobTypeId)
-    .first<{ id: string; policy_id: string; missing_count: number }>();
+    .first<{ id: string; brand_id: string; policy_id: string; missing_count: number }>();
 
   if (!jt) {
     return validationErrorResponse(
@@ -1300,6 +1300,9 @@ async function handleConvertEnquiry(
   const hasSnapshot = Boolean(
     await db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_job_site_snapshot_create'").first()
   );
+  const hasBrand = Boolean(
+    await db.prepare("SELECT 1 FROM pragma_table_info('compliance_jobs') WHERE name='brand_id'").first()
+  );
 
   batchStatements.push(
     db
@@ -1329,9 +1332,9 @@ async function handleConvertEnquiry(
     db
       .prepare(
         `INSERT INTO compliance_jobs (
-           id, workspace_id, job_type_id, policy_id, title, assignee_id, operation_id${hasSnapshot ? ', customer_name, site_address' : ''}
+           id, workspace_id, job_type_id, policy_id, title, assignee_id, operation_id${hasSnapshot ? ', customer_name, site_address' : ''}${hasBrand ? ', brand_id' : ''}
          )
-         SELECT ?, ?, ?, ?, ?, NULL, ?${hasSnapshot ? ', ?, ?' : ''}
+         SELECT ?, ?, ?, ?, ?, NULL, ?${hasSnapshot ? ', ?, ?' : ''}${hasBrand ? ', ?' : ''}
          WHERE EXISTS (
            SELECT 1 FROM compliance_operations WHERE id = ? AND workspace_id = ?
          )`
@@ -1344,6 +1347,7 @@ async function handleConvertEnquiry(
         jobTitle,
         opId,
         ...(hasSnapshot ? [existing.customer_name, siteAddress] : []),
+        ...(hasBrand ? [jt.brand_id] : []),
         opId,
         workspaceId
       ),

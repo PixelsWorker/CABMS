@@ -64,7 +64,7 @@ test('synthetic preview UI gates non-admin users and completes authenticated pre
     assert.match(container.textContent ?? '', /Access denied/);
     assert.equal(calls.length, 0, 'non-admin UI makes no API call');
     let navigated = '';
-    await act(async () => { root.render(React.createElement(SyntheticDocumentPreviewsView, { workspaceId: 'solarcell', role: 'owner_admin', token: async () => 'fixture', initialJob: { id: 'job-1', workspace_id: 'solarcell', title: 'job-1 Synthetic job' }, onNavigate: destination => { navigated = destination; } })); });
+    await act(async () => { root.render(React.createElement(SyntheticDocumentPreviewsView, { workspaceId: 'solarcell', role: 'owner_admin', token: async () => 'fixture', initialJob: { id: 'job-1', workspace_id: 'solarcell', title: 'job-1 Synthetic job', status: 'COMPLETED' }, onNavigate: destination => { navigated = destination; } })); });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
     assert.ok(container.textContent?.includes('Published compliance template revision'));
     assert.match(container.textContent ?? '', /Opened from completed job: job-1 Synthetic job/);
@@ -83,6 +83,7 @@ test('synthetic preview UI gates non-admin users and completes authenticated pre
     assert.match(container.textContent ?? '', /Verified preview details/);
     assert.match(container.textContent ?? '', /Private synthetic preview verified/);
     assert.match(container.textContent ?? '', /not eligible for customer delivery/i);
+    assert.match(container.textContent ?? '', /not a legal issued customer document/i);
     assert.equal(container.querySelector('[data-testid="private-pdf-preview-surface"]')?.className.includes('isolate'), true,
       'PDF plugin rendering is contained in a positioned CABMS preview surface');
     assert.equal(container.querySelector('iframe')?.getAttribute('src'), 'blob:synthetic-preview');

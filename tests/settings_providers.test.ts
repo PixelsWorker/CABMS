@@ -143,6 +143,25 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     assert.equal(unknown.status, 422);
   });
 
+  it('keeps ETag-versioned provider responses private and untransformed', async () => {
+    const get = await callProviderRoute('solarcell', undefined, 'GET', { Authorization: ownerAdminAuth });
+    assert.equal(get.status, 200);
+    assert.equal(get.headers.get('ETag'), '"1"', 'GET retains a strong validator');
+    assert.equal(get.headers.get('Cache-Control'), 'private, no-store, no-transform');
+
+    const patch = await callProviderRoute('solarcell', undefined, 'PATCH', {
+      Authorization: ownerAdminAuth, 'If-Match': '"1"',
+    }, { sender_name: 'Header Regression Desk' });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.headers.get('ETag'), '"2"', 'PATCH retains a strong validator');
+    assert.equal(patch.headers.get('Cache-Control'), 'private, no-store, no-transform');
+
+    const test = await callProviderRoute('solarcell', 'test', 'POST', { Authorization: ownerAdminAuth }, { provider: 'smtp' });
+    assert.equal(test.status, 200);
+    assert.equal(test.headers.get('ETag'), '"3"', 'versioned provider-test response retains a strong validator');
+    assert.equal(test.headers.get('Cache-Control'), 'private, no-store, no-transform');
+  });
+
   it('saves workspace photo limits only for admins, validates bounds, and records one audited D1 change', async () => {
     const initial = await callProviderRoute('solarcell', undefined, 'GET', { Authorization: ownerAdminAuth });
     assert.equal(initial.status, 200);
@@ -189,6 +208,10 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     }, { photo_max_bytes: 2097152 });
     assert.equal(updated.status, 200);
     assert.equal(updated.headers.get('ETag'), '"3"');
+    const reloaded = await callProviderRoute('solarcell', undefined, 'GET', { Authorization: ownerAdminAuth });
+    assert.equal(reloaded.status, 200);
+    assert.equal(reloaded.headers.get('ETag'), '"3"');
+    assert.equal((await reloaded.json() as { photo_max_bytes: number }).photo_max_bytes, 2097152);
     const auditAfterUpdate = await db.prepare("SELECT count(*) AS count FROM provider_config_audit_events WHERE workspace_id = ? AND event_type = 'PROVIDER_CONFIG_UPDATED'")
       .bind('solarcell').first<{ count: number }>();
     assert.equal(auditAfterUpdate?.count, 2);

@@ -149,6 +149,10 @@ test('LAYER 8: FC-06 blocks case and encoding variants over dev and preview HTTP
   let testFailed = false;
   try {
     await dev.listen();
+    // Vite 8 starts dependency scanning asynchronously after listen(). Do not
+    // race adversarial static-path probes against its optimizer startup work.
+    const scanProcessing = dev.environments.client.depsOptimizer?.scanProcessing;
+    if (scanProcessing) await scanProcessing;
     previewServer = await preview({ logLevel: 'silent', preview: { host: '127.0.0.1', port: 0, strictPort: true } });
     const paths = [
       `/assets/aistudio/${filename}`, `/assets/AISTUDIO/${filename}`, `/assets/AiStUdIo/${filename}`,
@@ -158,7 +162,7 @@ test('LAYER 8: FC-06 blocks case and encoding variants over dev and preview HTTP
       `/@fs/${path.resolve('public/assets/AISTUDIO', filename).replace(/\\/g, '/')}`,
     ];
     const request = (serverName: string, port: number, url: string) => new Promise<{status: number; body: Buffer}>((resolve, reject) => {
-      const req = http.get({ host: '127.0.0.1', port, path: url, headers: { Accept: '*/*' } }, res => {
+      const req = http.get({ host: '127.0.0.1', port, path: url, headers: { Accept: '*/*' }, agent: false }, res => {
         const chunks: Buffer[] = []; res.on('data', chunk => chunks.push(Buffer.from(chunk)));
         res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
         res.on('error', reject);

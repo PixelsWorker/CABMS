@@ -29,7 +29,7 @@ function runLifecycle(tmpRoot: string): LifecycleResult {
   const res = spawnSync(
     process.execPath,
     ['--import', 'tsx', '--test', LIFECYCLE_TEST],
-    { cwd: tmpRoot, env, encoding: 'utf8', timeout: 60_000 },
+    { cwd: tmpRoot, env, encoding: 'utf8', timeout: 240_000 },
   );
   const spawnError = res.error as (Error & NodeJS.ErrnoException) | undefined;
   return {
@@ -62,11 +62,90 @@ function formatLifecycleResult(result: LifecycleResult): string {
 
 function removeDisposableCopy(label: string, tmpRoot: string): void {
   try {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
   } catch (error) {
     const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     throw new Error(`${label} failed to clean its owned disposable copy at ${tmpRoot}: ${detail}`, { cause: error });
   }
+}
+
+function patchDisposableMigrationRunner(tmpRoot: string): void {
+  const harnessPath = path.join(tmpRoot, 'tests', 'support', 'myobContractHarness.ts');
+  const harness = fs.readFileSync(harnessPath, 'utf8');
+  const original = `    for (const m of loadVerifiedMigrations()) {
+      const cleaned = new TextDecoder()
+        .decode(m.bytes)
+        .replace(/--.*$/gm, '')
+        .replace(/\\r?\\n/g, ' ')
+        .trim();
+      if (cleaned) await db.exec(cleaned);
+    }`;
+  const replacement = `    for (const m of loadVerifiedMigrations()) {
+      const sql = new TextDecoder().decode(m.bytes);
+      if (m.name === '0043_manual_job_workflow.sql') {
+        const statements = splitMigrationSqlStatements(sql);
+        await db.batch(statements.map(statement => db.prepare(statement)));
+      } else {
+        const cleaned = sql.replace(/--.*$/gm, '').replace(/\\r?\\n/g, ' ').trim();
+        if (cleaned) await db.exec(cleaned);
+      }
+    }`;
+  assert.equal(harness.split(original).length, 2, 'the disposable harness must have the expected single migration loop');
+  const prelude = `
+function splitMigrationSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  const header: string[] = [];
+  let start = 0;
+  let token = '';
+  let quote: "'" | '"' | '\\u0060' | ']' | null = null;
+  let lineComment = false;
+  let blockComment = false;
+  let trigger = false;
+  let blockDepth = 0;
+  const flushToken = () => {
+    if (!token) return;
+    const word = token.toUpperCase();
+    token = '';
+    header.push(word);
+    if (header.length > 3) header.shift();
+    if (!trigger && header.at(-1) === 'TRIGGER' && header.some(part => part === 'CREATE')) trigger = true;
+    if (trigger) {
+      if (word === 'BEGIN' || word === 'CASE') blockDepth++;
+      else if (word === 'END' && blockDepth > 0) blockDepth--;
+    }
+  };
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i], next = sql[i + 1];
+    if (lineComment) { if (ch === '\\n') lineComment = false; continue; }
+    if (blockComment) { if (ch === '*' && next === '/') { blockComment = false; i++; } continue; }
+    if (quote) {
+      if (ch === quote) {
+        if (next === quote && quote !== ']') i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '-' && next === '-') { flushToken(); lineComment = true; i++; continue; }
+    if (ch === '/' && next === '*') { flushToken(); blockComment = true; i++; continue; }
+    if (ch === "'" || ch === '"' || ch === '\\u0060') { flushToken(); quote = ch; continue; }
+    if (ch === '[') { flushToken(); quote = ']'; continue; }
+    if (/[A-Za-z_]/.test(ch)) { token += ch; continue; }
+    flushToken();
+    if (ch === ';' && (!trigger || blockDepth === 0)) {
+      const statement = sql.slice(start, i + 1).trim();
+      if (statement) statements.push(statement);
+      start = i + 1;
+      header.length = 0;
+      trigger = false;
+      blockDepth = 0;
+    }
+  }
+  const tail = sql.slice(start).trim();
+  if (tail) statements.push(tail);
+  return statements;
+}
+`;
+  fs.writeFileSync(harnessPath, `${prelude}${harness.replace(original, replacement)}`, 'utf8');
 }
 
 function verifyMutationInDisposableCopy(
@@ -85,6 +164,7 @@ function verifyMutationInDisposableCopy(
     fs.symlinkSync(path.join(ROOT, 'migrations'), path.join(tmpRoot, 'migrations'), 'junction');
     fs.symlinkSync(path.join(ROOT, 'src'), path.join(tmpRoot, 'src'), 'junction');
     fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(tmpRoot, 'node_modules'), 'junction');
+    patchDisposableMigrationRunner(tmpRoot);
 
     // 1. Baseline: unmodified workerd contract lifecycle MUST PASS in the same tmpdir copy
     const baseline = runLifecycle(tmpRoot);

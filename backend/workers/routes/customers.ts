@@ -438,6 +438,12 @@ export async function handleCustomers(
       if (!currentMembership || currentMembership.role === 'technician') {
         return accessDeniedResponse('Membership or role no longer permits customer writes', requestId);
       }
+      const brandMemberships = await Promise.all(
+        brands.map(brandId => authorizeWorkspaceAccess(env.DB, brandId, auth))
+      );
+      if (brandMemberships.some(brandMembership => !brandMembership || brandMembership.role === 'technician')) {
+        return accessDeniedResponse('Membership or role does not permit one or more requested brand affiliations', requestId);
+      }
 
       const nowIso = new Date().toISOString();
       const newCustomerId = `CUST-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
@@ -460,6 +466,11 @@ export async function handleCustomers(
           )` : `lower(trim(candidate.name))=?`}
         ))`;
       const duplicateBindings = forceDistinct ? [] : [workspaceId, duplicateSnapshotCount!, duplicateSnapshotVersions!, workspaceId, email.toLowerCase(), matchPhone ? normalizedPhone : name.toLowerCase()];
+      const brandWriteGuards = brands.map(() => `EXISTS (SELECT 1 FROM workspace_memberships brand_wm
+        JOIN users brand_u ON brand_u.id=brand_wm.user_id AND brand_u.disabled=0
+        JOIN user_identity_mappings brand_im ON brand_im.user_id=brand_u.id AND brand_im.provider_id='firebase'
+        WHERE brand_wm.workspace_id=? AND brand_wm.user_id=? AND brand_im.provider_subject_id=?
+          AND brand_wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership.replaceAll('wm.', 'brand_wm.').replaceAll('im.', 'brand_im.')})`);
       try {
         const [createdClaim] = await env.DB.batch([
           env.DB.prepare(
@@ -470,8 +481,8 @@ export async function handleCustomers(
             ) SELECT ?, ?, 'PENDING_MYOB_SYNC', ?, ?, ?, ?, ?, 'PENDING', 1, ?, 1, 1, ?, ?, ?
             WHERE EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
               JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
-              WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership}) ${duplicateGuard}`
-          ).bind(newCustomerId, workspaceId, name, contactPerson, email, phone, billingAddress, notes, auth.userId, nowIso, nowIso,workspaceId,auth.userId,auth.providerSubjectId,...duplicateBindings),
+              WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership}) ${duplicateGuard} AND ${brandWriteGuards.join(' AND ')}`
+          ).bind(newCustomerId, workspaceId, name, contactPerson, email, phone, billingAddress, notes, auth.userId, nowIso, nowIso,workspaceId,auth.userId,auth.providerSubjectId,...duplicateBindings,...brands.flatMap(brandId => [brandId,auth.userId,auth.providerSubjectId])),
           ...brands.map(brandId => env.DB.prepare(
             'INSERT INTO customer_brand_affiliations (customer_id, workspace_id, brand_id, created_at) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM customers WHERE id=? AND workspace_id=?)'
           ).bind(newCustomerId, workspaceId, brandId, nowIso,newCustomerId,workspaceId)),
@@ -628,6 +639,31 @@ export async function handleCustomers(
         return accessDeniedResponse('Membership or role no longer permits customer writes', requestId);
       }
 
+      let effectiveBrands = brandsValidation.brands;
+      let brandMembershipsToRecheck: string[] = [];
+      if (b.brand_affiliations !== undefined) {
+        const existingBrands = new Set(existing.brand_affiliations);
+        const requestedBrandAdditions = brandsValidation.brands.filter(brandId => !existingBrands.has(brandId));
+        const [additionMemberships, existingMemberships] = await Promise.all([
+          Promise.all(requestedBrandAdditions.map(brandId => authorizeWorkspaceAccess(env.DB, brandId, auth))),
+          Promise.all(existing.brand_affiliations.map(brandId => authorizeWorkspaceAccess(env.DB, brandId, auth))),
+        ]);
+        if (additionMemberships.some(brandMembership => !brandMembership || brandMembership.role === 'technician')) {
+          return accessDeniedResponse('Membership or role does not permit one or more requested brand affiliations', requestId);
+        }
+        const inaccessibleExistingBrands = existing.brand_affiliations.filter((_, index) =>
+          !existingMemberships[index] || existingMemberships[index]?.role === 'technician'
+        );
+        const authorizedBrandRemovals = existing.brand_affiliations.filter((brandId, index) =>
+          !brandsValidation.brands.includes(brandId) &&
+          !!existingMemberships[index] && existingMemberships[index]?.role !== 'technician'
+        );
+        brandMembershipsToRecheck = [...new Set([...requestedBrandAdditions, ...authorizedBrandRemovals])];
+        // A caller may edit brands they are eligible for, but cannot discard an
+        // existing affiliation owned by another workspace membership scope.
+        effectiveBrands = [...new Set([...brandsValidation.brands, ...inaccessibleExistingBrands])];
+      }
+
       if (b.expected_version === undefined) {
         return createProblemResponse(428, 'PRECONDITION_REQUIRED', 'precondition-required', 'Precondition Required',
           'expected_version from the loaded customer is required.', requestId);
@@ -643,16 +679,22 @@ export async function handleCustomers(
         JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
         WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=?
           AND wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership})`;
+      const brandWriteGuards = brandMembershipsToRecheck.map(() => `EXISTS (SELECT 1 FROM workspace_memberships brand_wm
+        JOIN users brand_u ON brand_u.id=brand_wm.user_id AND brand_u.disabled=0
+        JOIN user_identity_mappings brand_im ON brand_im.user_id=brand_u.id AND brand_im.provider_id='firebase'
+        WHERE brand_wm.workspace_id=? AND brand_wm.user_id=? AND brand_im.provider_subject_id=?
+          AND brand_wm.role IN ('office_staff','owner_admin','super_admin') AND ${approvedMembership.replaceAll('wm.', 'brand_wm.').replaceAll('im.', 'brand_im.')})`);
       // Record the winning version and permission check inside the same batch.
       const updateStatements = [
         env.DB.prepare(`INSERT INTO customer_myob_sync_log
           (id,workspace_id,customer_id,idempotency_key,operation,outcome,myob_card_id,is_sandbox,actor_user_id,request_id,detail,created_at)
           SELECT ?,?,?,?,'UPDATE',?,?,1,?,?,?,?
           WHERE EXISTS (SELECT 1 FROM customers WHERE workspace_id=? AND id=? AND version=? AND sync_status<>'PENDING')
-            AND ${staffGuard}`)
+            AND ${staffGuard}${brandWriteGuards.length ? ` AND ${brandWriteGuards.join(' AND ')}` : ''}`)
           .bind(updateLogId,workspaceId,customerId,`update-${customerId}-${requestId}`,existing.sync_status,
             existing.myob_customer_id,auth.userId,requestId,'Updated customer record and brand affiliations',nowIso,
-            workspaceId,customerId,expectedVersion,workspaceId,auth.userId,auth.providerSubjectId),
+            workspaceId,customerId,expectedVersion,workspaceId,auth.userId,auth.providerSubjectId,
+            ...brandMembershipsToRecheck.flatMap(brandId => [brandId,auth.userId,auth.providerSubjectId])),
         env.DB.prepare(`UPDATE customers
           SET name=?,contact_person=?,email=?,phone=?,billing_address=?,notes=?,version=version+1,updated_at=?
           WHERE workspace_id=? AND id=? AND version=? AND sync_status<>'PENDING'
@@ -664,7 +706,7 @@ export async function handleCustomers(
       if (b.brand_affiliations !== undefined) {
         updateStatements.push(env.DB.prepare(`DELETE FROM customer_brand_affiliations WHERE workspace_id=? AND customer_id=?
           AND EXISTS (SELECT 1 FROM customer_myob_sync_log WHERE id=?)`).bind(workspaceId,customerId,updateLogId));
-        for (const brandId of brandsValidation.brands) {
+        for (const brandId of effectiveBrands) {
           updateStatements.push(env.DB.prepare(`INSERT INTO customer_brand_affiliations (customer_id,workspace_id,brand_id,created_at)
             SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM customer_myob_sync_log WHERE id=?)`)
             .bind(customerId,workspaceId,brandId,nowIso,updateLogId));

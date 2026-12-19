@@ -20,7 +20,7 @@ import {
 } from '../backend/workers/routes/enquiries.ts';
 import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { CabmsProvider } from '../src/context/CabmsContext.tsx';
-import { EnquiriesView } from '../src/views/EnquiriesView.tsx';
+import { EnquiriesView, type EnquiryManualWorkflowContext } from '../src/views/EnquiriesView.tsx';
 import { setApiBase, resetApiBase } from '../src/services/g01Client.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
@@ -915,6 +915,8 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
 
   setApiBase('http://localhost');
   const requestedUrls: string[] = [];
+  const startJobContexts: EnquiryManualWorkflowContext[] = [];
+  let loseNextConvertResponse = false;
   let customerLookupGate: Promise<void> | undefined;
   mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
@@ -922,7 +924,12 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     requestedUrls.push(`${req.method} ${url.pathname}${url.search}`);
     const enqMatch = /^\/api\/v1\/workspaces\/([^/]+)\/website-enquiries(?:\/([^/]+)\/(convert|dismiss))?$/.exec(url.pathname);
     if (enqMatch) {
-      return handleEnquiries(req, env, enqMatch[1], enqMatch[2], enqMatch[3], `req_${crypto.randomUUID().slice(0, 6)}`, authService);
+      const response = await handleEnquiries(req, env, enqMatch[1], enqMatch[2], enqMatch[3], `req_${crypto.randomUUID().slice(0, 6)}`, authService);
+      if (loseNextConvertResponse && enqMatch[3] === 'convert') {
+        loseNextConvertResponse = false;
+        throw new TypeError('Synthetic transport interruption after conversion commit');
+      }
+      return response;
     }
     const cjMatch = /^\/api\/v1\/workspaces\/([^/]+)\/compliance-jobs(?:\/([^/]+))?$/.exec(url.pathname);
     if (cjMatch) {
@@ -984,7 +991,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
       React.createElement(
         SessionContext.Provider,
         { value: officeSession },
-        React.createElement(CabmsProvider, null, React.createElement(EnquiriesView))
+        React.createElement(CabmsProvider, null, React.createElement(EnquiriesView, {
+          onStartManualWorkflow: context => { startJobContexts.push(context); },
+        }))
       )
     );
   });
@@ -1009,14 +1018,47 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
 
   await waitForReact(() => assert.match(container.textContent!, /Jordan Lee/));
   assert.match(container.textContent!, /SANDBOX_SIMULATED/);
+  const enquiryDate = container.querySelector('time');
+  assert.ok(enquiryDate?.dateTime, 'saved enquiry timestamp is exposed as a semantic date');
+  assert.ok(!Number.isNaN(Date.parse(enquiryDate.dateTime)), 'saved enquiry date is parseable');
+  await act(async () => {
+    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Start Job')?.click();
+  });
+  const savedEnquiry = db.getSqliteHandle().prepare("SELECT id FROM website_enquiries WHERE customer_name = 'Jordan Lee'").get() as { id: string };
+  await waitForReact(() => assert.match(container.textContent!, new RegExp(`Convert Enquiry ${savedEnquiry.id}`)));
+  assert.equal(startJobContexts.length, 0, 'an unconverted enquiry is not handed off as a job');
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 0,
+    'opening conversion does not create a job before confirmation');
+  await act(async () => {
+    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Cancel'))?.click();
+  });
+
+  // Save & Start Job saves first and opens the same atomic conversion flow without creating a second job.
+  await act(async () => {
+    setVal(inputs[0], 'Start Flow Customer');
+    setVal(inputs[1], 'start-flow@example.com');
+    setVal(inputs[2], '0412345000');
+    setVal(inputs[3], 'Roof inspection');
+  });
+  await act(async () => {
+    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Save & Start Job'))?.click();
+  });
+  await waitForReact(() => assert.match(container.textContent!, /Convert Enquiry/));
+  const startFlowEnquiry = db.getSqliteHandle().prepare("SELECT id FROM website_enquiries WHERE customer_name = 'Start Flow Customer'").get() as { id: string };
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 0,
+    'Save & Start does not create a job until atomic conversion is confirmed');
+  await act(async () => {
+    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Cancel'))?.click();
+  });
+  assert.equal(startJobContexts.length, 0);
 
   // 1a. When only unmapped published job types exist (no ready job types), modal warns and disables Confirm Conversion
   await db.exec("UPDATE job_types SET status = 'ARCHIVED' WHERE workspace_id = 'solarcell' AND id = 'jt-solar-service'");
   await act(async () => {
-    const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
+    const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
     btn.click();
   });
-  const confirmButton = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Confirm Conversion'))!;
+  const confirmButton = () => Array.from(container.querySelectorAll('button')).find(b => /Confirm Conversion|Convert & Start Job/.test(b.textContent ?? ''))!;
   assert.match(container.textContent!, /Loading active published job types/);
   assert.equal(confirmButton().disabled, true);
   await waitForReact(() => assert.match(container.textContent!, /Published job types exist in this workspace, but none have complete mandatory form mappings yet/i));
@@ -1026,7 +1068,7 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   );
   assert.match(container.textContent!, /Published job types exist in this workspace, but none have complete mandatory form mappings yet/i);
   assert.equal(
-    Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Confirm Conversion'))!.disabled,
+    confirmButton().disabled,
     true
   );
 
@@ -1041,7 +1083,7 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     btn.click();
   });
   await waitForReact(() => assert.match(container.textContent!, /No active published job types are available in this workspace/i));
-  const disabledConfirmBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Confirm Conversion'))!;
+  const disabledConfirmBtn = confirmButton();
   assert.equal(disabledConfirmBtn.disabled, true);
 
   // 2. Close modal, seed a real persisted active published job type, and reopen
@@ -1061,7 +1103,7 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   customerLookupGate = new Promise(resolve => { releaseCustomerLookup = resolve; });
   try {
     await act(async () => {
-      const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
+      const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
       btn.click();
     });
     const addressInput = container.querySelector<HTMLInputElement>('input[aria-label="Conversion site address"]')!;
@@ -1086,8 +1128,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   );
 
   await act(async () => {
-    const confirmBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Confirm Conversion'))!;
+    const confirmBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert & Start Job'))!;
     assert.equal(confirmBtn.disabled, false);
+    loseNextConvertResponse = true;
     confirmBtn.click();
   });
 
@@ -1098,6 +1141,17 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     .first<{ id: string; job_type_id: string; status: string }>();
   assert.ok(uiJob);
   assert.equal(uiJob.status, 'OPEN');
+  const startJobContext = startJobContexts.at(-1);
+  assert.ok(startJobContext);
+  assert.equal(startJobContext?.workspaceId, 'solarcell');
+  assert.ok(typeof startJobContext?.enquiryId === 'string');
+  assert.equal(startJobContext?.jobId, uiJob.id);
+  assert.ok(typeof startJobContext?.customerId === 'string' && startJobContext.customerId.length > 0);
+  assert.equal(startJobContext?.jobTypeId, persistedJtId);
+  assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 1,
+    'the workflow handoff references the single atomically-created job');
+  assert.ok(requestedUrls.filter(url => url === 'GET /api/v1/workspaces/solarcell/website-enquiries').length >= 2,
+    'the uncertain conversion result is reconciled by refetching workspace enquiries');
 });
 
 test('P1 #1 regression: enquiry conversion persists real customer & compliance job records atomically and rejects invalid/missing job_type_id', async t => {
@@ -1204,9 +1258,10 @@ test('P1 #1 regression: enquiry conversion persists real customer & compliance j
   assert.ok(affiliation);
   assert.equal(affiliation.workspace_id, 'solarcell');
 
-  const persistedJob = await db.prepare(`SELECT id, status, title FROM compliance_jobs WHERE workspace_id = 'solarcell' AND id = ?`).bind(convData.job_id).first<{ id: string; status: string; title: string }>();
+  const persistedJob = await db.prepare(`SELECT id, status, title, brand_id FROM compliance_jobs WHERE workspace_id = 'solarcell' AND id = ?`).bind(convData.job_id).first<{ id: string; status: string; title: string; brand_id: string | null }>();
   assert.ok(persistedJob);
   assert.equal(persistedJob.status, 'OPEN');
+  assert.equal(persistedJob.brand_id, 'solarcell', 'conversion pins the validated job type brand onto the typed job');
 
   const reqCount = await db
     .prepare(`SELECT COUNT(*) AS cnt FROM compliance_requirements WHERE workspace_id = 'solarcell' AND job_id = ?`)

@@ -117,3 +117,77 @@ test('recovery confirms a retry whose response was lost and keeps uncertain stat
     } finally { globalThis.fetch = originalFetch; }
   });
 });
+
+test('manual draft attachment resumes from scoped detail after a persisted ambiguous commit', async () => {
+  const { createManualDraftAttempt, saveManualDraftWithForms } = await import('../src/services/complianceJobsClient.ts');
+  const attempt=createManualDraftAttempt({workflow_kind:'MANUAL',brand_id:'brand',customer_id:'customer',customer_name:'Synthetic',title:'Synthetic draft',site_address:'',assignee_id:null},['rev-a','rev-b'],'stable-create');
+  const calls:{kind:string;workspace?:string;jobId?:string;key?:string}[]=[];
+  const attached=new Map<string,string>(); let version=1; let failed=false;
+  const api={
+    createManual:async (workspace:string,_input:unknown,key:string)=>{calls.push({kind:'create',workspace,key});return {job_id:'manual-job',operation_id:'create-op',status:'DRAFT' as const,version:1};},
+    detail:async (workspace:string,id:string)=>{calls.push({kind:'detail',workspace,jobId:id});return {job:{...job,id,workspace_id:workspace,workflow_kind:'MANUAL' as const,status:'DRAFT',version,policy_id:null},requirements:[...attached].map(([occurrence_key,revision_id])=>({ ...requirement,revision_id,occurrence_key,origin:'ADDITIONAL'}))};},
+    updateJob:async (_job:Job,_action:'ASSIGN'|'CANCEL'|'ADD',input:Record<string,unknown>,key:string)=>{calls.push({kind:'add',key});attached.set(String(input.occurrence_key),String(input.revision_id));version++;if(input.revision_id==='rev-b'&&!failed){failed=true;throw new Error('ambiguous');}return {};},
+  };
+  const receipt=await saveManualDraftWithForms(api,'solarcell',attempt);
+  assert.equal(receipt.job_id,'manual-job'); assert.equal(receipt.version,3);
+  assert.equal(calls.filter(c=>c.kind==='create').length,1,'reconciliation does not create another draft');
+  const keys=calls.filter(c=>c.kind==='add').map(c=>c.key!);
+  assert.equal(keys.length,2,'the persisted rev-b is reconciled without a third ADD');
+  assert.ok(keys.every(key=>/^[A-Za-z0-9_-]{1,128}$/.test(key)));
+  assert.notEqual(keys[0],keys[1],'each occurrence has its own operation key');
+  assert.deepEqual([...attached.values()],['rev-a','rev-b'],'both exact revisions were saved once');
+  assert.ok(calls.filter(c=>c.kind==='detail').every(c=>c.workspace==='solarcell'&&c.jobId==='manual-job'),'all reconciliation reads stay on the created job in its workspace');
+});
+
+test('manual draft retry reuses create receipt and attachment key when transport fails before persistence', async () => {
+  const { createManualDraftAttempt, saveManualDraftWithForms } = await import('../src/services/complianceJobsClient.ts');
+  const attempt=createManualDraftAttempt({workflow_kind:'MANUAL',brand_id:'brand',customer_id:'customer',customer_name:'Synthetic',title:'Synthetic draft',site_address:'',assignee_id:null},['rev-a','rev-b'],'stable-create');
+  const calls:{kind:string;workspace?:string;jobId?:string;key?:string}[]=[];
+  const attached=new Map<string,string>(); let version=1; let failed=false;
+  const api={
+    createManual:async (workspace:string,_input:unknown,key:string)=>{calls.push({kind:'create',workspace,key});return {job_id:'manual-job',operation_id:'create-op',status:'DRAFT' as const,version:1};},
+    detail:async (workspace:string,id:string)=>{calls.push({kind:'detail',workspace,jobId:id});return {job:{...job,id,workspace_id:workspace,workflow_kind:'MANUAL' as const,status:'DRAFT',version,policy_id:null},requirements:[...attached].map(([occurrence_key,revision_id])=>({ ...requirement,revision_id,occurrence_key,origin:'ADDITIONAL'}))};},
+    updateJob:async (_job:Job,_action:'ASSIGN'|'CANCEL'|'ADD',input:Record<string,unknown>,key:string)=>{calls.push({kind:'add',key});if(input.revision_id==='rev-b'&&!failed){failed=true;throw new Error('transport lost before persistence');}attached.set(String(input.occurrence_key),String(input.revision_id));version++;return {};},
+  };
+  await assert.rejects(saveManualDraftWithForms(api,'solarcell',attempt),/transport lost before persistence/);
+  const receipt=await saveManualDraftWithForms(api,'solarcell',attempt);
+  assert.equal(receipt.job_id,'manual-job'); assert.equal(receipt.version,3);
+  assert.equal(calls.filter(c=>c.kind==='create').length,1,'outer retry reuses the original create receipt');
+  const keys=calls.filter(c=>c.kind==='add').map(c=>c.key!);
+  assert.equal(keys.length,3,'rev-a succeeds once; rev-b is attempted and retried once');
+  assert.ok(keys.every(key=>/^[A-Za-z0-9_-]{1,128}$/.test(key)));
+  assert.notEqual(keys[0],keys[1],'each occurrence has its own operation key');
+  assert.equal(keys[1],keys[2],'transport-loss retry reuses rev-b operation key');
+  assert.deepEqual([...attached.values()],['rev-a','rev-b'],'each exact revision is persisted once');
+  assert.ok(calls.filter(c=>c.kind==='detail').every(c=>c.workspace==='solarcell'&&c.jobId==='manual-job'),'both attempts remain scoped to the same job and workspace');
+});
+
+test('automatic manual-draft selection skips exact pinned or pending baseline revisions without calling admin baseline API, while explicit repeats remain attachable', async () => {
+  const { createManualDraftAttempt, saveManualDraftWithForms } = await import('../src/services/complianceJobsClient.ts');
+  const input={workflow_kind:'MANUAL' as const,brand_id:'brand',customer_id:'customer',customer_name:'Synthetic',title:'Synthetic draft',site_address:'',assignee_id:null};
+  const baseJob: Job = {...job,id:'manual-job',workspace_id:'solarcell',workflow_kind:'MANUAL' as const,status:'DRAFT',version:1,policy_id:null,brand_id:'brand',manual_context:'GENERAL',manual_baseline_id:'baseline-7',manual_baseline_version:7};
+  const additions:string[]=[]; const attached=new Map<string,string>();
+  let currentJob: Job = baseJob;
+  const api={
+    createManual:async()=>({job_id:'manual-job',operation_id:'create-op',status:'DRAFT' as const,version:1}),
+    detail:async()=>({job:currentJob,manual_baseline_revision_ids:['rev-required'],requirements:[...attached].map(([occurrence_key,revision_id])=>({...requirement,occurrence_key,revision_id,origin:'ADDITIONAL'}))}),
+    manualBaseline:async()=>{throw new Error('Admin-only manualBaseline endpoint must not be called by draft flow');},
+    updateJob:async (_job:Job,_action:'ASSIGN'|'CANCEL'|'ADD',value:Record<string,unknown>)=>{additions.push(String(value.revision_id));attached.set(String(value.occurrence_key),String(value.revision_id));return {};},
+  };
+  const automatic=createManualDraftAttempt(input,['rev-required','rev-extra'],'auto-create');
+  const saved=await saveManualDraftWithForms(api,'solarcell',automatic);
+  assert.deepEqual(additions,['rev-extra'],'the create-selection does not duplicate a revision in its exact pinned sealed baseline');
+  assert.deepEqual(saved.skipped_baseline_revision_ids,['rev-required'],'the save receipt reports what was intentionally omitted');
+
+  additions.length=0; attached.clear();
+  currentJob={...baseJob,manual_baseline_id:null,manual_baseline_version:null};
+  const preBaselineAuto=createManualDraftAttempt(input,['rev-required','rev-extra'],'pre-baseline-auto');
+  const preBaselineSaved=await saveManualDraftWithForms(api,'solarcell',preBaselineAuto);
+  assert.deepEqual(additions,['rev-extra'],'a draft predating baseline pinning also skips revisions in the pending sealed baseline');
+  assert.deepEqual(preBaselineSaved.skipped_baseline_revision_ids,['rev-required']);
+
+  additions.length=0;
+  const explicit=createManualDraftAttempt(input,['rev-required'],'explicit-create',['rev-required']);
+  await saveManualDraftWithForms(api,'solarcell',explicit);
+  assert.deepEqual(additions,['rev-required'],'an explicitly marked repeat remains a separate ADDITIONAL occurrence');
+});

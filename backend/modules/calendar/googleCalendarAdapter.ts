@@ -101,6 +101,7 @@ export async function googleCalendarRequest(
   resource: string,
   init: RequestInit = {},
   transport: typeof fetch = fetch,
+  query?: URLSearchParams,
 ): Promise<Response> {
   requireEnabled(env);
   if (!/^[A-Za-z0-9_/-]+$/.test(resource) || resource.startsWith('/') || resource.includes('..')) {
@@ -112,7 +113,7 @@ export async function googleCalendarRequest(
   }
   const calendarId = resolveWorkspaceCalendarId(env, workspaceId);
   const token = await accessToken(env, transport);
-  const url = `${API_ROOT}/calendars/${encodeURIComponent(calendarId)}/${resource}`;
+  const url = `${API_ROOT}/calendars/${encodeURIComponent(calendarId)}/${resource}${query && [...query].length ? `?${query}` : ''}`;
   const headers = new Headers(init.headers);
   headers.set('Authorization', `Bearer ${token}`);
   let response: Response;
@@ -134,4 +135,48 @@ export async function googleCalendarRequest(
     throw new CalendarProviderError('PROVIDER_FAILED', response.status, 'provider_response');
   }
   return response;
+}
+
+/** Read-only, bounded Google event listing. Query parameters are constructed here, never accepted as a URL. */
+export async function googleCalendarListEvents(
+  env: Env,
+  workspaceId: string,
+  from: string,
+  to: string,
+  transport: typeof fetch = fetch,
+): Promise<unknown[]> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    throw new CalendarProviderError('INVALID_RESOURCE');
+  }
+  const canonicalStart = Date.parse(`${from}T00:00:00.000Z`);
+  const canonicalEnd = Date.parse(`${to}T00:00:00.000Z`);
+  if (Number.isFinite(canonicalStart) && new Date(canonicalStart).toISOString().slice(0, 10) !== from ||
+      Number.isFinite(canonicalEnd) && new Date(canonicalEnd).toISOString().slice(0, 10) !== to) {
+    throw new CalendarProviderError('INVALID_RESOURCE');
+  }
+  // Schedule dates are local Queensland business dates (AEST, no daylight-saving).
+  const start = Date.parse(`${from}T00:00:00+10:00`);
+  const end = Date.parse(`${to}T00:00:00+10:00`);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 31 * 86_400_000) {
+    throw new CalendarProviderError('INVALID_RESOURCE');
+  }
+  const events: unknown[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 3 && events.length < 500; page++) {
+    const query = new URLSearchParams({
+      timeMin: new Date(start).toISOString(), timeMax: new Date(end).toISOString(),
+      singleEvents: 'true', orderBy: 'startTime', maxResults: '250',
+      fields: 'items(id,summary,status,start,end),nextPageToken',
+    });
+    if (pageToken) query.set('pageToken', pageToken);
+    const response = await googleCalendarRequest(env, workspaceId, 'events', { method: 'GET' }, transport, query);
+    let payload: { items?: unknown; nextPageToken?: unknown };
+    try { payload = await response.json() as typeof payload; }
+    catch { throw new CalendarProviderError('PROVIDER_FAILED', response.status, 'invalid_response'); }
+    if (!Array.isArray(payload.items)) throw new CalendarProviderError('PROVIDER_FAILED', response.status, 'invalid_response');
+    events.push(...payload.items.slice(0, 500 - events.length));
+    pageToken = typeof payload.nextPageToken === 'string' && payload.nextPageToken.length <= 2048 ? payload.nextPageToken : undefined;
+    if (!pageToken) break;
+  }
+  return events;
 }

@@ -148,18 +148,20 @@ test('LAYER 3: CP-01 — mounted session boundary hides navigation after sign-ou
 
 
 test('LAYER 3: Gate S — hidden destinations remain denied by the actual App boundary for all personas', async () => {
-  const destinations = ['dashboard', 'jobs', 'schedule', 'compliance', 'customers', 'quotes', 'communications', 'website_inbox', 'templates', 'synthetic_documents', 'super_admin_setup'];
+  const destinations = ['dashboard', 'manual_workflow', 'jobs', 'schedule', 'compliance', 'customers', 'quotes', 'communications', 'website_inbox', 'templates', 'synthetic_documents', 'super_admin_setup'];
   const expected = {
     super_admin: destinations,
     owner_admin: destinations,
-    office_staff: destinations.slice(0, 8),
-    technician: destinations.slice(0, 4),
+    office_staff: ['dashboard', 'manual_workflow', 'jobs', 'schedule', 'compliance', 'customers', 'quotes', 'communications', 'website_inbox'],
+    technician: ['dashboard', 'jobs', 'schedule', 'compliance'],
   };
   await mountView(React.createElement(AppContent), async (ctx, container) => {
     for (const persona of ['super_admin', 'owner_admin', 'office_staff', 'technician'] as const) {
       await act(async () => { ctx.simulateSignIn(persona); });
       const nav = container.querySelector('nav[aria-label="Main navigation"]')!;
-      assert.equal(nav.querySelectorAll('button').length, expected[persona].length);
+      const navLinks = Array.from(nav.querySelectorAll<HTMLButtonElement>('.cabms-nav-link'));
+      const navLabels = navLinks.map(button => button.getAttribute('aria-label') ?? button.textContent ?? '');
+      assert.equal(navLinks.length, expected[persona].length, `${persona}: visible navigation destinations: ${navLabels.join(', ')}`);
       assert.equal(nav.textContent?.includes('Denied'), false);
       for (const destination of destinations) {
         await act(async () => { ctx.setActiveTab(destination); });

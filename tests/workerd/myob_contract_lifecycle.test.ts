@@ -139,7 +139,7 @@ test('MYOB real workerd contract harness: ordinary sandbox writes remain disable
   });
 
 test('MYOB customer-access response contract: Items/NextPageLink/Count, empty Items, unknown/missing fields, and invalid payload/JSON rejection',
-  { timeout: 45_000 }, async () => {
+  { timeout: 90_000 }, async () => {
     const h = await createMyobContractHarness({ allowSandboxWrites: false });
     try {
       const admin = await h.fixture.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email);

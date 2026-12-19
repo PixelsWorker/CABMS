@@ -380,6 +380,7 @@ export async function handleSettingsProviders(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store, no-transform',
         'ETag': generateStrongETag(config.version),
         'X-Request-Id': requestId,
       },
@@ -624,7 +625,7 @@ async function handlePatchProviderSettings(
   if (changedFields.length === 0) {
     return new Response(JSON.stringify(current), {
       status: 200,
-      headers: { 'Content-Type': 'application/json', 'ETag': generateStrongETag(current.version), 'X-Request-Id': requestId },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store, no-transform', 'ETag': generateStrongETag(current.version), 'X-Request-Id': requestId },
     });
   }
 
@@ -735,6 +736,7 @@ async function handlePatchProviderSettings(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store, no-transform',
         'ETag': generateStrongETag(updated.version),
         'X-Request-Id': requestId,
       },
@@ -906,6 +908,7 @@ async function handleTestProviderConnection(
     status: 200,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'private, no-store, no-transform',
       'ETag': generateStrongETag(updated.version),
       'X-Request-Id': requestId,
     },

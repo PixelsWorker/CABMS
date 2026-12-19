@@ -983,8 +983,10 @@ export async function handleQuotations(
       if (currentRow.acceptance_status !== 'ACCEPTED' || currentRow.accepted_at == null || currentRow.job_id != null) {
         return createProblemResponse(409, 'QUOTE_NOT_CONVERTIBLE', 'conflict', 'Conflict', 'Only an accepted quote-first quotation can be converted to a job.', requestId);
       }
-      const intent = await env.DB.prepare(`SELECT * FROM quotation_job_intents WHERE workspace_id=? AND quote_id=?`)
-        .bind(workspaceId, quoteId).first<{job_type_id:string;policy_id:string;customer_id:string;customer_name:string;job_title:string;site_address:string;converted_job_id:string|null}>();
+      const intent = await env.DB.prepare(`SELECT i.*,t.brand_id FROM quotation_job_intents i
+        JOIN job_types t ON t.workspace_id=i.workspace_id AND t.id=i.job_type_id
+        WHERE i.workspace_id=? AND i.quote_id=?`)
+        .bind(workspaceId, quoteId).first<{job_type_id:string;policy_id:string;customer_id:string;customer_name:string;job_title:string;site_address:string;converted_job_id:string|null;brand_id:string}>();
       if (!intent) return createProblemResponse(409, 'QUOTE_INTENT_MISSING', 'conflict', 'Conflict', 'Quotation has no quote-first job intent.', requestId);
       if (intent.converted_job_id) return replyJson({ job_id: intent.converted_job_id, quote_id: quoteId, already_converted: true }, requestId);
 
@@ -992,14 +994,16 @@ export async function handleQuotations(
       const operationId = `quote-convert-${crypto.randomUUID()}`;
       const fingerprint = await sha256Hex(JSON.stringify([quoteId, workspaceId, intent.job_type_id, intent.policy_id,
         intent.customer_id, intent.customer_name, intent.job_title, intent.site_address]));
+      const hasBrand = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_jobs') WHERE name='brand_id'").first());
       try {
         const results = await env.DB.batch([
           env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
             SELECT ?,?,?,'CREATE',?,0,? WHERE EXISTS (SELECT 1 FROM quotations WHERE id=? AND workspace_id=? AND job_id IS NULL AND acceptance_status='ACCEPTED')`)
             .bind(operationId,workspaceId,auth.userId,jobId,fingerprint,quoteId,workspaceId),
-          env.DB.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,assignee_id,operation_id,customer_name,site_address)
-            SELECT ?,?,?,?,?,NULL,?,?,? WHERE EXISTS (SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=?)`)
-            .bind(jobId,workspaceId,intent.job_type_id,intent.policy_id,intent.job_title,operationId,intent.customer_name,intent.site_address,operationId,workspaceId),
+          env.DB.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,assignee_id,operation_id,customer_name,site_address${hasBrand?',brand_id':''})
+            SELECT ?,?,?,?,?,NULL,?,?,?${hasBrand?',?':''} WHERE EXISTS (SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=?)`)
+            .bind(jobId,workspaceId,intent.job_type_id,intent.policy_id,intent.job_title,operationId,intent.customer_name,intent.site_address,
+              ...(hasBrand?[intent.brand_id]:[]),operationId,workspaceId),
           env.DB.prepare(`UPDATE quotation_job_intents SET converted_job_id=?,converted_by=?,converted_at=?
             WHERE workspace_id=? AND quote_id=? AND converted_job_id IS NULL
               AND EXISTS (SELECT 1 FROM compliance_jobs WHERE workspace_id=? AND id=?)`)

@@ -70,13 +70,15 @@ function previewFixture() {
 async function installPreviewSchema(f: ReturnType<typeof previewFixture>) {
   await f.sqlite.exec(`PRAGMA foreign_keys=ON;
     CREATE TABLE workspaces(id TEXT PRIMARY KEY);
-    CREATE TABLE users(id TEXT PRIMARY KEY);
+    CREATE TABLE users(id TEXT PRIMARY KEY, display_name TEXT, disabled INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE workspace_settings(workspace_id TEXT PRIMARY KEY, trading_name TEXT NOT NULL);
+    CREATE TABLE workspace_memberships(workspace_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, membership_status TEXT NOT NULL);
     CREATE TABLE template_revisions(id TEXT PRIMARY KEY, status TEXT NOT NULL, template_id TEXT NOT NULL, version TEXT NOT NULL, content TEXT NOT NULL);
     CREATE TABLE document_templates(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, status TEXT NOT NULL, name TEXT NOT NULL);
     CREATE TABLE template_revision_output(revision_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, category TEXT NOT NULL, linked_form_revision_id TEXT, document_type_id TEXT NOT NULL);
     CREATE TABLE document_type_catalog(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, status TEXT NOT NULL, code TEXT NOT NULL, title TEXT NOT NULL, UNIQUE(workspace_id,id));
     CREATE TABLE compliance_jobs(workspace_id TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, title TEXT NOT NULL,
-      updated_at TEXT NOT NULL, customer_name TEXT, site_address TEXT, PRIMARY KEY(workspace_id,id));
+      updated_at TEXT NOT NULL, customer_name TEXT, site_address TEXT, brand_id TEXT, assignee_id TEXT, PRIMARY KEY(workspace_id,id));
     CREATE TABLE form_sections(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,revision_id TEXT NOT NULL,title TEXT NOT NULL,display_order INTEGER NOT NULL);
     CREATE TABLE form_fields(id TEXT PRIMARY KEY,workspace_id TEXT NOT NULL,section_id TEXT NOT NULL,field_key TEXT NOT NULL,label TEXT NOT NULL,field_type TEXT NOT NULL,display_order INTEGER NOT NULL);
     CREATE TABLE compliance_requirements(workspace_id TEXT NOT NULL, job_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, revision_id TEXT NOT NULL, PRIMARY KEY(workspace_id,job_id,occurrence_key));
@@ -85,7 +87,17 @@ async function installPreviewSchema(f: ReturnType<typeof previewFixture>) {
   await f.sqlite.exec(readFileSync(resolve(process.cwd(), 'proposals/0035_synthetic_document_preview_receipts.proposed.sql'), 'utf8'));
   await f.sqlite.exec(readFileSync(resolve(process.cwd(), 'migrations/0041_synthetic_preview_job_record_retention.sql'), 'utf8'));
   await f.sqlite.exec(readFileSync(resolve(process.cwd(), 'migrations/0042_allow_published_smoke_preview_retention.sql'), 'utf8'));
-  await f.sqlite.exec(`INSERT INTO workspaces VALUES('solarcell'); INSERT INTO workspaces VALUES('cctv'); INSERT INTO users VALUES('owner');
+  await f.sqlite.exec(`INSERT INTO workspaces VALUES('solarcell'); INSERT INTO workspaces VALUES('cctv');
+    INSERT INTO users VALUES('owner','Test Owner',0);
+    INSERT INTO users VALUES('tech-solarcell','Solarcell Technician',0);
+    INSERT INTO users VALUES('tech-smart_home','Smart Home Technician',0);
+    INSERT INTO users VALUES('tech-cctv','CCTV Technician',0);
+    INSERT INTO workspace_settings VALUES('solarcell','Solarcell Workspace Trading');
+    INSERT INTO workspace_settings VALUES('smart_home','Smart Home Workspace Trading');
+    INSERT INTO workspace_settings VALUES('cctv','CCTV Workspace Trading');
+    INSERT INTO workspace_memberships VALUES('solarcell','tech-solarcell','technician','ACTIVE');
+    INSERT INTO workspace_memberships VALUES('smart_home','tech-smart_home','technician','ACTIVE');
+    INSERT INTO workspace_memberships VALUES('cctv','tech-cctv','technician','ACTIVE');
     INSERT INTO document_templates VALUES('template-cotc','solarcell','ACTIVE','Synthetic CoTC template');
     INSERT INTO template_revisions VALUES('revision-cotc-v1','PUBLISHED','template-cotc','v1','CERTIFICATE OF TEST AND COMPLIANCE\n[[CUSTOMER]]\n[[SITE]]');
     INSERT INTO template_revisions VALUES('revision-cotc-v2','PUBLISHED','template-cotc','v2','CERTIFICATE OF TEST AND COMPLIANCE\n[[CUSTOMER]]\n[[SITE]]\nSYNTHETIC REVISION TWO');
@@ -96,8 +108,8 @@ async function installPreviewSchema(f: ReturnType<typeof previewFixture>) {
     INSERT INTO template_revision_output VALUES('revision-cotc-v2','solarcell','Compliance','form-revision-v1','doc-cotc');
     INSERT INTO template_revision_output VALUES('revision-cotc-v3','solarcell','Compliance','form-revision-v2','doc-cotc');
     INSERT INTO template_revision_output VALUES('revision-cotc-v4','solarcell','Compliance',NULL,'doc-cotc');
-    INSERT INTO compliance_jobs VALUES('solarcell','job-completed-1','COMPLETED','Synthetic completed job','2026-12-13T00:00:00Z','Solarcell synthetic customer','1 Solar Street [SYNTHETIC]');
-    INSERT INTO compliance_jobs VALUES('cctv','job-completed-1','COMPLETED','Other workspace job','2026-12-13T00:00:00Z','CCTV other customer','9 Camera Road [SYNTHETIC]');
+    INSERT INTO compliance_jobs VALUES('solarcell','job-completed-1','COMPLETED','Synthetic completed job','2026-12-13T00:00:00Z','Solarcell synthetic customer','1 Solar Street [SYNTHETIC]','solarcell',NULL);
+    INSERT INTO compliance_jobs VALUES('cctv','job-completed-1','COMPLETED','Other workspace job','2026-12-13T00:00:00Z','CCTV other customer','9 Camera Road [SYNTHETIC]','cctv',NULL);
     INSERT INTO compliance_requirements VALUES('solarcell','job-completed-1','form-cotc','form-revision-v1');
     INSERT INTO compliance_requirements VALUES('solarcell','job-completed-1','form-other','form-revision-v1');
     INSERT INTO compliance_requirements VALUES('solarcell','job-completed-1','form-withdrawn','form-revision-v1');
@@ -207,9 +219,6 @@ test('preview route binds all five published certificate types across workspaces
   // The stored and published CABMS document type code is SMOKE. Keep this
   // fixture aligned with the actual document_type_catalog values.
   const codes = ['TCA1', 'TCA2', 'COTC', 'JSA', 'SMOKE'] as const;
-  const brandLabels: Record<typeof workspaces[number], string> = {
-    solarcell: 'Solarcell', smart_home: 'Gold Coast Smart Home Solutions', cctv: 'Gold Coast CCTV',
-  };
   const generated: Array<{ workspace: string; customer: string; site: string; marker: string }> = [];
   const pdfText = (bytes: Uint8Array) => {
     const source = Buffer.from(bytes).toString('latin1');
@@ -237,7 +246,7 @@ test('preview route binds all five published certificate types across workspaces
       f.DB.prepare('INSERT INTO template_revisions VALUES(?,?,?,?,?)').bind(revisionId, 'PUBLISHED', templateId, 'v1', sourceContent),
       f.DB.prepare('INSERT INTO document_type_catalog VALUES(?,?,?,?,?)').bind(typeId, workspace, 'PUBLISHED', code, `Synthetic ${code}`),
       f.DB.prepare('INSERT INTO template_revision_output VALUES(?,?,?,?,?)').bind(revisionId, workspace, 'Compliance', formRevision, typeId),
-      f.DB.prepare('INSERT INTO compliance_jobs VALUES(?,?,?,?,?,?,?)').bind(workspace, jobId, 'COMPLETED', `Synthetic ${code} job`, '2026-12-17T00:00:00Z', customer, site),
+      f.DB.prepare('INSERT INTO compliance_jobs VALUES(?,?,?,?,?,?,?,?,?)').bind(workspace, jobId, 'COMPLETED', `Synthetic ${code} job`, '2026-12-17T00:00:00Z', customer, site, workspace, `tech-${workspace}`),
       f.DB.prepare('INSERT INTO compliance_requirements VALUES(?,?,?,?)').bind(workspace, jobId, occurrence, formRevision),
       f.DB.prepare('INSERT INTO form_sections VALUES(?,?,?,?,?)').bind(`section-${pair}`, workspace, formRevision, 'Signed test section', 0),
       f.DB.prepare('INSERT INTO form_fields VALUES(?,?,?,?,?,?,?)').bind(`field-${pair}`, workspace, `section-${pair}`, 'answer_marker', 'Signed answer marker', 'TEXT', 0),
@@ -257,7 +266,11 @@ test('preview route binds all five published certificate types across workspaces
     assert.equal(created.workspace_id, workspace);
     assert.equal(created.delivery_eligible, false);
     const expectedSource = { workspace_id: workspace, job_id: jobId, occurrence_key: occurrence, answer_version: 1,
-      signoff_digest: digest, template_revision_id: revisionId, template_version: 'v1', template_content: sourceContent,
+      signoff_digest: digest,
+      job_identity: { customer_name: customer, site_address: site, brand_id: workspace,
+        assigned_technician: `${workspace === 'solarcell' ? 'Solarcell' : workspace === 'smart_home' ? 'Smart Home' : 'CCTV'} Technician` },
+      issuer_profile: { trading_name: `${workspace === 'solarcell' ? 'Solarcell' : workspace === 'smart_home' ? 'Smart Home' : 'CCTV'} Workspace Trading` },
+      template_revision_id: revisionId, template_version: 'v1', template_content: sourceContent,
       document_type_id: typeId, idempotency_key: `preview-${pair}-key-001` };
     assert.equal(created.source_sha256, createHash('sha256').update(JSON.stringify(expectedSource)).digest('hex'),
       `${workspace}/${code} source digest uses the raw published revision text, including its em dash`);
@@ -269,7 +282,17 @@ test('preview route binds all five published certificate types across workspaces
     assert.equal(contentResponse.status, 200);
     const text = pdfText(new Uint8Array(await contentResponse.arrayBuffer()));
     const hex = (value: string) => Buffer.from(value, 'ascii').toString('hex').toUpperCase();
-    for (const expected of [workspace, brandLabels[workspace], jobId, customer, site, occurrence, marker, signer, signedAt, digest]) {
+    assert.ok(text.includes(hex('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE')),
+      `${workspace}/${code} remains visibly watermarked as not for issue`);
+    assert.ok(text.includes(hex('PREVIEW-ONLY')),
+      `${workspace}/${code} discloses that signed values are preview-only`);
+    const technicianName = `${workspace === 'solarcell' ? 'Solarcell' : workspace === 'smart_home' ? 'Smart Home' : 'CCTV'} Technician`;
+    const tradingName = `${workspace === 'solarcell' ? 'Solarcell' : workspace === 'smart_home' ? 'Smart Home' : 'CCTV'} Workspace Trading`;
+    const expectedPdfValues = workspace === 'smart_home' && code === 'COTC'
+      ? [workspace, occurrence, marker, signer, signedAt, digest]
+      : [workspace, jobId, customer, site, occurrence, marker, signer, signedAt, digest,
+        technicianName, tradingName, '[NOT RECORDED IN VERIFIED WORKSPACE RECORDS]'];
+    for (const expected of expectedPdfValues) {
       assert.ok(text.includes(hex(expected)), `${workspace}/${code} includes signed, scoped value ${expected}`);
     }
     assert.ok(text.includes(hex('PREVIEW - NOT A LEGAL CERTIFICATE')), `${workspace}/${code} renders U+2014 as a safe ASCII hyphen`);

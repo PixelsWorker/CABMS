@@ -12,7 +12,7 @@ import { useCabms } from '../context/CabmsContext.tsx';
 import { AccessDeniedView } from '../components/AccessDeniedView.tsx';
 import { FormLibrary } from '../components/FormLibrary.tsx';
 import { CatalogPolicyEditor } from '../components/CatalogPolicyEditor.tsx';
-import { JobFormSelector } from '../components/JobFormSelector.tsx';
+import { JobFormSelector, type FormCatalogItem } from '../components/JobFormSelector.tsx';
 import { useG01Session } from '../context/G01Session.tsx';
 import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import {
@@ -21,6 +21,7 @@ import {
   apiFormCatalog,
   apiGetTemplate,
   apiListTemplates,
+  apiListJobTypes,
   apiPatchTemplate,
   apiSubmitTemplateRevisionReview,
 } from '../services/g01Client.ts';
@@ -48,6 +49,18 @@ import {
 import { JobTypeConfig, TemplateSetting, BrandId } from '../types/cabms.ts';
 
 const COMPLIANCE_FORM_TYPES = ['JSA', 'ELECTRICAL', 'SMOKE_ALARM', 'TCA1', 'TCA2'] as const;
+
+type JobTypeMembership = { workspace_id: string; name: string; role: string };
+export function membershipsForJobTypeScope(memberships: readonly JobTypeMembership[], scope: 'all' | BrandId) {
+  const seen = new Set<string>();
+  return memberships.filter(membership => {
+    const knownWorkspace = membership.workspace_id === 'solarcell' || membership.workspace_id === 'smart_home' || membership.workspace_id === 'cctv';
+    if (!knownWorkspace || membership.role === 'technician' || seen.has(membership.workspace_id)) return false;
+    if (scope !== 'all' && membership.workspace_id !== scope) return false;
+    seen.add(membership.workspace_id);
+    return true;
+  });
+}
 
 const TEMPLATE_MAPPING_SOURCES = [
   'business.name',
@@ -219,7 +232,16 @@ export const TemplateModal: React.FC<{
   );
 };
 
-export const TemplatesSettingsView: React.FC = () => {
+export const TemplatesSettingsView: React.FC<{
+  onFormSelected?: (formId: string) => void;
+  onFormSelectionChange?: (formId: string, selected: boolean) => void;
+  onJobTypeSelected?: (jobTypeId: string) => void;
+  businessScope?: 'all' | BrandId;
+  hideJobTypePolicyEditor?: boolean;
+  embeddedManualWorkflow?: boolean;
+  workflowReturn?: boolean;
+  onWorkflowReturn?: () => void;
+}> = ({onFormSelected,onFormSelectionChange,onJobTypeSelected,businessScope = 'all',hideJobTypePolicyEditor = false,embeddedManualWorkflow = false,workflowReturn = false,onWorkflowReturn}) => {
   const session = useG01Session();
   // Hooks called unconditionally at top (G00-008)
   const {
@@ -261,6 +283,42 @@ export const TemplatesSettingsView: React.FC = () => {
   const [confirmDeleteJobTypeId, setConfirmDeleteJobTypeId] = useState<string | null>(null);
   const [jobTypeDeletePending, setJobTypeDeletePending] = useState(false);
   const [jobTypeFilter, setJobTypeFilter] = useState<'ALL' | 'ACTIVE' | 'ARCHIVED'>('ACTIVE');
+  const [authorizedJobTypes, setAuthorizedJobTypes] = useState<Array<{id:string;name:string;workspaceId:string;businessName:string}>>([]);
+  const [authorizedJobTypesError, setAuthorizedJobTypesError] = useState('');
+  const [authorizedJobTypesLoading, setAuthorizedJobTypesLoading] = useState(false);
+
+  useEffect(() => {
+    if (!session?.profile) {
+      setAuthorizedJobTypes([]);
+      setAuthorizedJobTypesError('');
+      setAuthorizedJobTypesLoading(false);
+      return;
+    }
+    let live = true;
+    setAuthorizedJobTypes([]);
+    setAuthorizedJobTypesError('');
+    setAuthorizedJobTypesLoading(true);
+    void (async () => {
+      try {
+        const bearer = await session.token();
+        const workspaces = membershipsForJobTypeScope(session.profile!.memberships, businessScope);
+        const results = await Promise.all(workspaces.map(async membership => {
+          const response = await apiListJobTypes(membership.workspace_id, bearer);
+          if (!response.ok || !Array.isArray(response.data)) throw new Error(`Job types could not be loaded for ${membership.name}.`);
+          return response.data.map((row: any) => ({
+            id: String(row.id), name: String(row.name), workspaceId: membership.workspace_id,
+            businessName: membership.name,
+          }));
+        }));
+        if (live) setAuthorizedJobTypes(results.flat());
+      } catch (error) {
+        if (live) setAuthorizedJobTypesError(error instanceof Error ? error.message : 'Authorized job types could not be loaded.');
+      } finally {
+        if (live) setAuthorizedJobTypesLoading(false);
+      }
+    })();
+    return () => { live = false; };
+  }, [businessScope, session?.profile, session?.token]);
 
   // New Job Type Form
   const [newJtName, setNewJtName] = useState('');
@@ -269,7 +327,7 @@ export const TemplatesSettingsView: React.FC = () => {
   const [newJtDirectToInvoice, setNewJtDirectToInvoice] = useState(false);
   const [newJtForms, setNewJtForms] = useState<('JSA' | 'ELECTRICAL' | 'SMOKE_ALARM' | 'TCA1' | 'TCA2')[]>(['JSA']);
   const [newJtDescription, setNewJtDescription] = useState('');
-  const [jobCatalogForms, setJobCatalogForms] = useState<Array<{id:string;title:string;code:string;brand_id:string;created_at:string;published_revision_id:string}>>([]);
+  const [jobCatalogForms, setJobCatalogForms] = useState<FormCatalogItem[]>([]);
   const [newJtFormRevisions, setNewJtFormRevisions] = useState<string[]>([]);
   const [jobCatalogError, setJobCatalogError] = useState('');
 
@@ -510,7 +568,11 @@ export const TemplatesSettingsView: React.FC = () => {
     void (async () => { try {
       const result = await apiFormCatalog<Array<{id:string;title:string;code:string;brand_id:string;created_at:string;published_revision_id:string}>>(workspace,await session.token(),'?published=1');
       if (!result.ok || !result.data) throw new Error(result.problem?.detail || 'Unable to load approved forms.');
-      if (active) setJobCatalogForms(result.data.filter(form=>form.brand_id===workspace));
+      if (active) setJobCatalogForms(result.data.filter(form=>form.brand_id===workspace).map(form => ({
+        ...form,
+        category: 'compliance',
+        status: 'PUBLISHED',
+      })));
     } catch (error) { if (active) setJobCatalogError(error instanceof Error ? error.message : 'Unable to load approved forms.'); } })();
     return () => { active = false; };
   }, [isAddJobTypeOpen,session?.workspaceId,session?.profile?.user.id]);
@@ -1116,11 +1178,11 @@ export const TemplatesSettingsView: React.FC = () => {
   };
 
   const viewingJobType = jobTypes.find(jt => jt.id === viewingJobTypeId);
+  const JobTypesHeading = hideJobTypePolicyEditor ? 'h3' : 'h2';
 
   return (
     <div className="space-y-6">
-      {/* Top Header */}
-      <div className="cabms-card p-5 shadow-sm">
+      {!hideJobTypePolicyEditor && <div className="cabms-card p-5 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center space-x-2">
@@ -1140,12 +1202,31 @@ export const TemplatesSettingsView: React.FC = () => {
             </span>
           </div>
         </div>
-      </div>
+      </div>}
 
-      <FormLibrary />
+      {session?.profile && (
+        <section className="cabms-card p-5 space-y-3" aria-labelledby="authorized-job-types-title">
+          <div>
+            <JobTypesHeading id="authorized-job-types-title" className="text-lg font-semibold text-(--cabms-text-primary)">{businessScope === 'all' ? 'Job Types by Business' : 'Job Types for This Business'}</JobTypesHeading>
+            <p className="mt-1 text-sm text-(--cabms-text-secondary)">Each job type belongs to one business. Select a business before editing its configuration or creating a work order.</p>
+          </div>
+          {authorizedJobTypesError ? <p role="alert">{authorizedJobTypesError}</p> : authorizedJobTypesLoading
+            ? <p role="status">Loading job types for your authorized businesses...</p>
+            : authorizedJobTypes.length === 0 ? <p role="status">No job types are available for this business scope.</p>
+            : <ul className="divide-y divide-(--cabms-border-base)" aria-label="Authorized job types by business">
+              {authorizedJobTypes.map(item => <li key={`${item.workspaceId}:${item.id}`} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <span className="font-medium text-(--cabms-text-primary)">{item.name}</span>
+                <span className="cabms-badge-info px-2 py-1 text-xs">{item.businessName}</span>
+              </li>)}
+            </ul>}
+        </section>
+      )}
+
+      {workflowReturn && <div className="cabms-card p-4 flex flex-wrap items-center justify-between gap-3" role="status"><p>Form Definitions opened for the selected business. Return to the original manual workflow when you are ready.</p><button type="button" className="px-3 py-2 cabms-button-primary rounded" onClick={onWorkflowReturn}>Return to Manual Workflow</button></div>}
+      <FormLibrary onFormSelected={onFormSelected} onFormSelectionChange={onFormSelectionChange} headingLevel={hideJobTypePolicyEditor ? 'h3' : 'h2'} />
 
       {/* SECTION 1: REQUIRED FORMS BY JOB TYPE MATRIX */}
-      <div className="cabms-card p-6 space-y-4">
+      {!hideJobTypePolicyEditor && <div className="cabms-card p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <span className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
@@ -1155,7 +1236,7 @@ export const TemplatesSettingsView: React.FC = () => {
               Required Compliance Documents by Job Type
             </h2>
             <p className="text-xs text-(--cabms-text-secondary)">
-              Rules governing operational completion requirements. Connected directly to work order creation and form validation.
+              Choose which approved, published compliance documents are required for each job type. These rules apply to work order creation and completion validation; save a policy draft, then submit it for review and authorized publication.
             </p>
           </div>
 
@@ -1305,7 +1386,7 @@ export const TemplatesSettingsView: React.FC = () => {
                         {/* View Button */}
                         <button
                           type="button"
-                          onClick={() => setViewingJobTypeId(jt.id)}
+                          onClick={() => { onJobTypeSelected?.(jt.id); setViewingJobTypeId(jt.id); }}
                           className="px-2 py-1 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) rounded text-[11px] font-semibold hover:border-amber-500 transition cursor-pointer"
                           title="View job type policy details and version history"
                         >
@@ -1316,7 +1397,7 @@ export const TemplatesSettingsView: React.FC = () => {
                         {/* Configure Child Forms */}
                         <button
                           type="button"
-                          onClick={() => setConfiguringJobTypeId(jt.id)}
+                          onClick={() => { onJobTypeSelected?.(jt.id); setConfiguringJobTypeId(jt.id); }}
                           className="px-2 py-1 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) rounded text-[11px] font-semibold hover:border-amber-500 transition cursor-pointer"
                           title="Configure required child forms & completion rule"
                         >
@@ -1414,10 +1495,10 @@ export const TemplatesSettingsView: React.FC = () => {
             </tbody>
           </table>
         </div>
-      </div>
+      </div>}
 
       {/* SECTION 2: TEMPLATE LIBRARY & VERSIONING WORKFLOW */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      {!embeddedManualWorkflow && <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left: Template Catalog (5 cols) */}
         <div className="lg:col-span-5 cabms-card p-5 space-y-3">
           <div className="flex items-center justify-between">
@@ -1932,7 +2013,7 @@ export const TemplatesSettingsView: React.FC = () => {
             </div>
           )}
         </div> : <div className="lg:col-span-7 cabms-card p-6 text-xs text-(--cabms-text-secondary)">No template is available to display.</div>}
-      </div>
+      </div>}
 
       {/* Modal 1: Synthetic Generated-Document Preview Modal */}
       {previewModalDoc && (() => {

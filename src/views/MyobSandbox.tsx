@@ -18,8 +18,8 @@ type Operation = {
 
 const failureMessages: Record<string, string> = {
   AUTHENTICATION_REQUIRED: 'Sign in to CABMS first.',
-  AUTHORIZATION_REQUIRED: 'An authorised workspace administrator must reconnect MYOB.',
-  COMPANY_NOT_AUTHORIZED: 'The selected company is not authorized for the Development Sandbox.',
+  AUTHORIZATION_REQUIRED: 'Your account does not have permission to manage this MYOB connection.',
+  COMPANY_NOT_AUTHORIZED: 'The selected company is not authorized for this MYOB environment.',
   COMPANY_IDENTITY_MISMATCH: 'The selected company does not match the verified production company.',
   COMPANY_NAME_MISMATCH: 'The selected company does not match the verified production company.',
   INVALID_OAUTH_STATE: 'This authorization session is invalid or expired. Start a fresh authorization.',
@@ -29,13 +29,17 @@ const failureMessages: Record<string, string> = {
   ACCESS_DENIED: 'Your current role does not permit this MYOB authorization.',
   FORBIDDEN_PRODUCTION_SCOPE: 'Production MYOB access is read-only and does not request sales permissions.',
   MISSING_PRODUCTION_SCOPE: 'MYOB did not grant the required read-only company and customer permissions.',
-  DISCONNECTED: 'Connect Shared Sandbox 04 in Workspace Settings.',
+  DISCONNECTED: 'MYOB is not connected. Check the saved connection status before reconnecting.',
   REFRESH_IN_PROGRESS: 'MYOB is refreshing its connection. Try again shortly.',
   RATE_LIMITED: 'MYOB is rate limiting requests. Wait before trying again.',
-  INVALID_REQUEST: 'Check the saved customer details and use a clearly marked synthetic sandbox customer.',
-  WRITE_DISABLED: 'Sandbox writes are awaiting owner approval.',
+  INVALID_REQUEST: 'Check the saved customer details and try again.',
+  WRITE_DISABLED: 'Writing to MYOB is disabled for this connection.',
   CONFLICT: 'The saved record changed, another operation is unresolved, or the customer is already linked. Refresh and check the operation.',
-  PROVIDER_UNAVAILABLE: 'MYOB could not confirm availability.',
+  PROVIDER_UNAVAILABLE: 'MYOB availability could not be confirmed.',
+  CUSTOMER_LINK_NOT_FOUND: 'No verified MYOB customer link is available for this CABMS customer.',
+  PROVIDER_READ_FAILED: 'MYOB read access could not be verified.',
+  PRODUCTION_MYOB_NOT_CONFIGURED: 'Production MYOB connection settings are unavailable.',
+  REAUTH_REQUIRED: 'The MYOB connection requires administrator authorization.',
   RECONCILIATION_REQUIRED: 'Check the prior result with MYOB. There will be no automatic resend.',
 };
 
@@ -91,7 +95,7 @@ export function MyobSandboxSettings({ workspace, token, canReconnect, canAuthori
       if (seq === requestSeqRef.current) setStatus(next);
     } catch (reason) {
       if (seq === requestSeqRef.current) {
-        setError(reason instanceof Error ? reason.message : 'Unable to verify connection');
+        setError(safeMyobError(reason, 'Unable to verify connection.'));
       }
     } finally {
       if (seq === requestSeqRef.current) setStatusLoading(false);
@@ -123,7 +127,7 @@ export function MyobSandboxSettings({ workspace, token, canReconnect, canAuthori
       sessionStorage.setItem(workspaceKey, workspace);
       window.location.assign(target);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'MYOB connection could not start.');
+      setError(safeMyobError(reason, 'MYOB connection could not start.'));
       setBusy(false);
     }
   }
@@ -148,7 +152,7 @@ export function MyobSandboxSettings({ workspace, token, canReconnect, canAuthori
                   ? 'Unable to verify connection'
                   : 'Checking connection…';
   const companyIdentity = status?.company_name || (status?.configured
-    ? (isProduction ? 'Production Company' : isSandbox ? 'Shared Sandbox 04' : 'Unknown company')
+    ? (isProduction ? 'Company identity unavailable' : isSandbox ? 'Shared Sandbox 04' : 'Unknown company')
     : isProduction && status?.company_discovery_available ? 'Needs identity verification'
       : error ? 'Unable to verify' : status?.mode ? 'Not configured for this workspace' : 'Unknown until connection status is verified');
   const reconnectRequired = status?.connection_status === 'REAUTH_REQUIRED' || status?.connection_status === 'DISCONNECTED';
@@ -344,6 +348,10 @@ function existingConnectionText(status?: MyobConnectionSnapshot) {
   return 'Present; status requires review';
 }
 
+function safeMyobError(error: unknown, fallback: string) {
+  return error instanceof MyobRequestError ? error.message : fallback;
+}
+
 export function MyobOAuthCallback() {
   const session = useG01Session();
   const { setActiveBrandId, setActiveTab } = useCabms();
@@ -509,7 +517,7 @@ export function MyobOAuthCallback() {
       const status = await request<MyobConnectionSnapshot>(path(view.workspace) + '/myob/status', session.token);
       setView(current => ({ ...current, status }));
     } catch (error) {
-      setConfirmationError(error instanceof Error ? error.message : 'Company identity could not be recorded.');
+      setConfirmationError(safeMyobError(error, 'Company identity could not be recorded.'));
     } finally {
       setConfirmationBusy(false);
     }
@@ -557,6 +565,8 @@ export function MyobCustomerSync({ workspace, customer, token, onStatus }: {
 }) {
   const [operation, setOperation] = useState<Operation | null>(null);
   const [enabled, setEnabled] = useState(false);
+  const [mode, setMode] = useState<'sandbox' | 'production'>();
+  const [readAccessVerified, setReadAccessVerified] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [kind, setKind] = useState<'company' | 'individual'>('company');
@@ -565,8 +575,11 @@ export function MyobCustomerSync({ workspace, customer, token, onStatus }: {
   const base = path(workspace) + `/customers/${encodeURIComponent(customer.id)}/myob`;
   useEffect(() => {
     let active = true;
-    request<{ operation: Operation | null; enabled: boolean }>(base + '/status', token)
-      .then(result => { if (active) { setOperation(result.operation); setEnabled(result.enabled); } },
+    request<{ operation?: Operation | null; enabled?: boolean; mode?: 'sandbox' | 'production'; read_access_verified?: boolean }>(base + '/status', token)
+      .then(result => { if (active) {
+        setOperation(result.operation ?? null); setEnabled(result.enabled === true); setMode(result.mode);
+        setReadAccessVerified(result.read_access_verified === true);
+      } },
         () => { if (active) setError('Shared Sandbox 04 status is unavailable.'); });
     return () => { active = false; };
   }, [base, token]);
@@ -580,15 +593,19 @@ export function MyobCustomerSync({ workspace, customer, token, onStatus }: {
       setOperation(response.operation);
       onStatus();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'MYOB operation could not be completed.');
+      setError(safeMyobError(reason, 'MYOB operation could not be completed.'));
     } finally { setBusy(false); }
   }
-  if (!enabled && !operation) return null;
+  if (!enabled && !operation && mode !== 'production') return null;
   const pending = operation?.status === 'UNCERTAIN' || operation?.status === 'CLAIMED';
   const savedVersionAttempted = operation?.customer_version === customer.version;
   return <section className="cabms-card-subtle p-3 space-y-2 text-xs" aria-label="MYOB customer sync">
-    <h4 className="font-semibold">Shared Sandbox 04 customer sync</h4>
-    <p>Save local changes first. Use a CABMS QA customer name and a synthetic .test email address.</p>
+    <h4 className="font-semibold">{mode === 'sandbox' ? 'Shared Sandbox 04 customer sync' : mode === 'production' ? 'Production MYOB customer access' : 'MYOB customer sync'}</h4>
+    {mode === 'production'
+      ? <p>{readAccessVerified ? 'Production customer read access is verified. Writes are disabled.' : 'Production customer access is read-only; writes are disabled.'}</p>
+      : mode === 'sandbox'
+        ? <p>Save local changes first. Use a CABMS QA customer name and a synthetic .test email address.</p>
+        : <p>Customer sync environment is not verified here. Check MYOB connection status before taking action.</p>}
     {operation && <p role="status">{operation.status}{operation.provider_uid && ` · ${operation.provider_uid}`}</p>}
     {operation?.error_code && <p>{failureMessages[operation.error_code] ?? 'MYOB rejected the recorded operation.'}</p>}
     {pending && <button type="button" className="underline" disabled={busy} onClick={() => void submit(true)}>Check prior operation</button>}

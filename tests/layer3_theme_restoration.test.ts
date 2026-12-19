@@ -46,7 +46,7 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
 
   it('App.tsx separates auth and demo presentation while keeping simulated tabs labeled', () => {
     const app = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'\]\.includes\(visibleTab\);/);
+    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','manual_workflow','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'\]\.includes\(visibleTab\);/);
     assert.match(app, /<DemoBanner operational=\{isLiveOperationalTab\} authenticated=\{operational\} syntheticPreview=\{visibleTab === 'synthetic_documents'\}\/>/);
     assert.match(app, /\{!session && <DemoBanner \/>\}/);
     assert.match(app, /\{!session && <DemoControlsBar \/>\}/);

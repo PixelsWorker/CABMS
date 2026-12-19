@@ -75,7 +75,11 @@ function mapApiCustomer(row: ApiCustomerRecord): CustomerRecord {
 
 const ALL_BRANDS: BrandId[] = ['solarcell', 'smart_home', 'cctv'];
 
-export const CustomersView: React.FC = () => {
+export const CustomersView: React.FC<{
+  onCustomerSelected?: (customer: { id: string; name: string; workspaceId: string; billingAddress?: string } | null) => void;
+  selectedCustomerId?: string | null;
+  manualWorkflow?: boolean;
+}> = ({onCustomerSelected,selectedCustomerId,manualWorkflow = false}) => {
   // Hooks called unconditionally at top (G00-008)
   const {
     persona,
@@ -92,6 +96,10 @@ export const CustomersView: React.FC = () => {
 
   const session = useG01Session();
   const workspaceId = session?.workspaceId ?? '';
+  const supportedAffiliations = session?.profile?.memberships
+    .map(m => m.workspace_id)
+    .filter((id): id is BrandId => ALL_BRANDS.includes(id as BrandId)) ?? [activeBrandId];
+  const defaultAffiliations = supportedAffiliations.length ? supportedAffiliations : [activeBrandId];
   const sessionRole = session?.profile?.memberships.find(m => m.workspace_id === workspaceId)?.role;
   const isPersistentMode = Boolean(session && workspaceId && session.profile && sessionRole && sessionRole !== 'technician');
 
@@ -255,7 +263,8 @@ export const CustomersView: React.FC = () => {
     if (!newCustName || !newCustEmail) return;
 
     const rawPhone = newCustPhone.trim();
-    const effectiveBrands = newCustBrands.length > 0 ? newCustBrands : [activeBrandId];
+    const effectiveBrands = newCustBrands.filter(id => defaultAffiliations.includes(id));
+    const safeBrands = effectiveBrands.length ? effectiveBrands : [activeBrandId];
 
     if (isPersistentMode && session) {
       void (async () => {
@@ -268,7 +277,7 @@ export const CustomersView: React.FC = () => {
             email: newCustEmail.trim(),
             phone: rawPhone,
             billing_address: newCustAddress.trim(),
-            brand_affiliations: effectiveBrands,
+            brand_affiliations: safeBrands,
             notes: newCustNotes.trim() || undefined,
             simulated_outcome: simOutcome,
             force_distinct: forceDistinct,
@@ -332,6 +341,7 @@ export const CustomersView: React.FC = () => {
 
           const created = (await res.json()) as { customer: ApiCustomerRecord; myob_result?: { message?: string } };
           window.sessionStorage.removeItem(storageKey);
+          onCustomerSelected?.({id:created.customer.id,name:created.customer.name,workspaceId:created.customer.workspace_id});
           showDemoNotification(
             created.myob_result?.message || `[SANDBOX] Saved customer ${created.customer.name} (${created.customer.myob_customer_id}).`,
             created.customer.sync_status === 'SYNCED' ? 'success' : created.customer.sync_status === 'FAILED' ? 'error' : 'warning'
@@ -371,7 +381,7 @@ export const CustomersView: React.FC = () => {
       email: newCustEmail,
       phone: rawPhone || '0400 000 000',
       billingAddress: newCustAddress || '[Fictional] Gold Coast QLD',
-      brandAffiliations: effectiveBrands,
+      brandAffiliations: safeBrands,
       notes: newCustNotes,
     };
 
@@ -393,7 +403,8 @@ export const CustomersView: React.FC = () => {
   const handleEditSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCustomer || !editName.trim() || !editEmail.trim()) return;
-    const effectiveBrands = editBrands.length > 0 ? editBrands : [activeBrandId];
+    const effectiveBrands = editBrands.filter(id => defaultAffiliations.includes(id));
+    const safeBrands = effectiveBrands.length ? effectiveBrands : [activeBrandId];
 
     if (isPersistentMode && session) {
       void (async () => {
@@ -416,7 +427,7 @@ export const CustomersView: React.FC = () => {
                 email: editEmail.trim(),
                 phone: editPhone.trim(),
                 billing_address: editAddress.trim(),
-                brand_affiliations: effectiveBrands,
+                brand_affiliations: safeBrands,
                 notes: editNotes.trim() || null,
               }),
             }
@@ -559,15 +570,15 @@ export const CustomersView: React.FC = () => {
           <div>
             <div className="flex items-center space-x-2">
               <FontAwesomeIcon icon={faUsers} className="w-5 h-5 text-sky-400" />
-              <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">
-                Customers
-              </h1>
-              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-800">
+              {manualWorkflow ? <h3 className="text-base font-bold text-(--cabms-text-primary)">Customers</h3> : <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">Customers</h1>}
+              {!manualWorkflow && <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-950 text-amber-300 border border-amber-800">
                 MYOB SANDBOX
-              </span>
+              </span>}
             </div>
             <p className="text-xs text-(--cabms-text-secondary) mt-1">
-              {isPersistentMode
+              {manualWorkflow
+                ? 'Select authorized business affiliations. Customer records remain within the active workspace.'
+                : isPersistentMode
                 ? 'D1-persisted workspace client records with multi-brand affiliations and MYOB Sandbox write-through.'
                 : 'Shared cross-brand client records with multi-brand affiliations and local preview synchronization.'}
             </p>
@@ -576,7 +587,7 @@ export const CustomersView: React.FC = () => {
           <div className="flex items-center space-x-2">
             <button
               onClick={() => {
-                setNewCustBrands([activeBrandId]);
+                setNewCustBrands(defaultAffiliations);
                 setPendingForceDistinct(false);
                 if (isPersistentMode && session?.profile) {
                   const saved=window.sessionStorage.getItem(`cabms:customer-create:${workspaceId}:${session.profile.user.id}`);
@@ -584,7 +595,7 @@ export const CustomersView: React.FC = () => {
                     try {
                       const p=(JSON.parse(saved) as {payload:{name:string;contact_person:string;email:string;phone:string;billing_address:string;brand_affiliations:BrandId[];notes?:string;simulated_outcome:'SUCCESS'|'FAILURE'|'UNCERTAIN';force_distinct:boolean}}).payload;
                       setNewCustName(p.name); setNewCustContact(p.contact_person); setNewCustEmail(p.email); setNewCustPhone(p.phone);
-                      setNewCustAddress(p.billing_address); setNewCustBrands(p.brand_affiliations); setNewCustNotes(p.notes || ''); setSimOutcome(p.simulated_outcome); setPendingForceDistinct(p.force_distinct);
+                      setNewCustAddress(p.billing_address); setNewCustBrands(p.brand_affiliations.filter(id => defaultAffiliations.includes(id))); setNewCustNotes(p.notes || ''); setSimOutcome(p.simulated_outcome); setPendingForceDistinct(p.force_distinct);
                       setApiError('A previous customer creation is pending. Check the restored details and submit to retrieve its outcome.');
                     } catch { setApiError('A previous customer operation requires investigation before another can be started.'); }
                   }
@@ -594,13 +605,13 @@ export const CustomersView: React.FC = () => {
               className="flex items-center space-x-1.5 px-3.5 py-2 bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold rounded-lg transition shadow-md cursor-pointer"
             >
               <FontAwesomeIcon icon={faPlus} className="w-4 h-4" />
-              <span>New Customer (MYOB Write-Through)</span>
+              <span>{manualWorkflow ? 'Add customer' : 'New Customer (MYOB Write-Through)'}</span>
             </button>
           </div>
         </div>
 
         {/* MYOB Shared Connection Info Bar (G00-035) */}
-        <div className="mt-4 pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+        {!manualWorkflow && <div className="mt-4 pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-center space-x-2">
             <FontAwesomeIcon icon={faDatabase} className="w-4 h-4 text-emerald-400" />
             <span className="text-(--cabms-text-secondary)">Connection:</span>
@@ -620,7 +631,7 @@ export const CustomersView: React.FC = () => {
               {isPersistentMode ? 'Synthetic gateway active' : myobConnection.status}
             </span>
           </div>
-        </div>
+        </div>}
       </div>
 
       {apiError && (
@@ -669,23 +680,21 @@ export const CustomersView: React.FC = () => {
             <thead className="cabms-surface-subtle text-(--cabms-text-secondary) text-[11px] uppercase border-b cabms-border">
               <tr>
                 <th className="p-3">Customer / Company</th>
-                <th className="p-3">MYOB Card ID (Sandbox)</th>
-                <th className="p-3">Contact</th>
-                <th className="p-3">Brand Affiliations</th>
-                <th className="p-3">Sync Status</th>
+                {!manualWorkflow && <><th className="p-3">MYOB Card ID (Sandbox)</th><th className="p-3">Contact</th><th className="p-3">Brand Affiliations</th><th className="p-3">Sync Status</th></>}
+                {manualWorkflow && <th className="p-3">Email / Phone</th>}
                 <th className="p-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-(--cabms-border-base) bg-transparent">
               {apiLoading ? (
                 <tr>
-                  <td colSpan={6} className="p-8 text-center text-slate-500">
+                  <td colSpan={manualWorkflow ? 3 : 6} className="p-8 text-center text-slate-500">
                     Loading workspace customers...
                   </td>
                 </tr>
               ) : filteredCustomers.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="p-8 text-center text-slate-500">
+                  <td colSpan={manualWorkflow ? 3 : 6} className="p-8 text-center text-slate-500">
                     No customers found matching the search criteria.
                   </td>
                 </tr>
@@ -699,11 +708,11 @@ export const CustomersView: React.FC = () => {
                         <span>{customer.billingAddress || 'No address recorded'}</span>
                       </div>
                     </td>
-                    <td className="p-3">
+                    {!manualWorkflow && <td className="p-3">
                       <span className="font-mono text-sky-400 bg-sky-950/80 border border-sky-900 px-2 py-0.5 rounded font-bold">
                         {customer.myobCustomerId}
                       </span>
-                    </td>
+                    </td>}
                     <td className="p-3 space-y-0.5">
                       <div className="flex items-center space-x-1 text-(--cabms-text-secondary)">
                         <FontAwesomeIcon icon={faEnvelope} className="w-3 h-3 text-slate-500" />
@@ -714,7 +723,7 @@ export const CustomersView: React.FC = () => {
                         <span>{customer.phone}</span>
                       </div>
                     </td>
-                    <td className="p-3">
+                    {!manualWorkflow && <td className="p-3">
                       <div className="flex flex-wrap gap-1">
                         {customer.brandAffiliations.map(b => (
                           <span
@@ -725,8 +734,8 @@ export const CustomersView: React.FC = () => {
                           </span>
                         ))}
                       </div>
-                    </td>
-                    <td className="p-3">
+                    </td>}
+                    {!manualWorkflow && <td className="p-3">
                       <span
                         className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded text-[10px] font-bold ${
                           customer.syncStatus === 'SYNCED'
@@ -741,7 +750,7 @@ export const CustomersView: React.FC = () => {
                         {customer.syncStatus === 'UNCERTAIN' && <FontAwesomeIcon icon={faTriangleExclamation} className="w-3 h-3" />}
                         <span>{customer.syncStatus === 'PENDING_WRITE' ? 'PENDING — outcome unknown' : customer.syncStatus}</span>
                       </span>
-                    </td>
+                    </td>}
                     <td className="p-3 text-right space-x-1.5">
                       <button
                         type="button"
@@ -749,11 +758,16 @@ export const CustomersView: React.FC = () => {
                         disabled={customer.syncStatus === 'PENDING_WRITE'}
                         className="px-2 py-1 cabms-surface-subtle hover:bg-slate-700 border cabms-border text-(--cabms-text-secondary) rounded text-[11px] font-semibold cursor-pointer"
                       >
-                        <FontAwesomeIcon icon={faPenToSquare} className="w-3 h-3 mr-1" />
-                        Edit
+                        <FontAwesomeIcon icon={faPenToSquare} className="w-3 h-3 mr-1" />Edit
                       </button>
-                      {'genuineSandbox' in customer && customer.genuineSandbox === true && <span className="text-xs">Shared Sandbox 04</span>}
-                      {customer.syncStatus === 'FAILED' && !('genuineSandbox' in customer && customer.genuineSandbox) && (
+                      {onCustomerSelected && <button
+                        type="button"
+                        aria-pressed={selectedCustomerId === customer.id}
+                        onClick={() => onCustomerSelected({id:customer.id,name:customer.name,workspaceId,billingAddress:customer.billingAddress})}
+                        className="px-2 py-1 cabms-button-primary rounded text-[11px] font-semibold"
+                      >Select</button>}
+                      {!manualWorkflow && 'genuineSandbox' in customer && customer.genuineSandbox === true && <span className="text-xs">Shared Sandbox 04</span>}
+                      {!manualWorkflow && customer.syncStatus === 'FAILED' && !('genuineSandbox' in customer && customer.genuineSandbox) && (
                         <button
                           type="button"
                           disabled={apiBusy}
@@ -763,7 +777,7 @@ export const CustomersView: React.FC = () => {
                           Retry MYOB Sync
                         </button>
                       )}
-                      {customer.syncStatus === 'UNCERTAIN' && !('genuineSandbox' in customer && customer.genuineSandbox) && (
+                      {!manualWorkflow && customer.syncStatus === 'UNCERTAIN' && !('genuineSandbox' in customer && customer.genuineSandbox) && (
                         <button
                           type="button"
                           disabled={apiBusy}
@@ -773,7 +787,7 @@ export const CustomersView: React.FC = () => {
                           {isPersistentMode ? 'Simulate Reconciliation' : 'Reconcile Draft'}
                         </button>
                       )}
-                      {isPersistentMode && customer.syncStatus === 'PENDING_WRITE' && (sessionRole === 'owner_admin' || sessionRole === 'super_admin') && (
+                      {!manualWorkflow && isPersistentMode && customer.syncStatus === 'PENDING_WRITE' && (sessionRole === 'owner_admin' || sessionRole === 'super_admin') && (
                         <button type="button" disabled={apiBusy} onClick={()=>void inspectCustomerOperation(customer)} className="px-2.5 py-1 bg-amber-900/60 text-amber-200 rounded text-[11px] font-semibold disabled:opacity-50">Investigate Pending Sync</button>
                       )}
                     </td>
@@ -809,7 +823,7 @@ export const CustomersView: React.FC = () => {
             </h3>
 
             <p className="text-xs text-(--cabms-text-secondary)">
-              New customer records are written to the synthetic MYOB Sandbox company file. Test deterministic outcomes below.
+              Customer data is saved in this CABMS workspace first. Any MYOB sync uses the configured connection; the outcome options below simulate test results and do not guarantee provider acceptance.
             </p>
 
             <form onSubmit={e => handleFormSubmit(e, pendingForceDistinct)} className="space-y-3 text-xs">
@@ -863,7 +877,12 @@ export const CustomersView: React.FC = () => {
               <div>
                 <label className="text-(--cabms-text-secondary) block font-semibold mb-1">Brand Affiliations</label>
                 <div className="flex flex-wrap gap-2">
-                  {ALL_BRANDS.map(b => (
+                  <label className="inline-flex items-center space-x-1.5 cabms-card-subtle px-2.5 py-1 rounded cursor-pointer">
+                    <input type="checkbox" aria-label="All Businesses" checked={defaultAffiliations.every(b => newCustBrands.includes(b))}
+                      onChange={() => setNewCustBrands(defaultAffiliations.every(b => newCustBrands.includes(b)) ? [activeBrandId] : defaultAffiliations)} />
+                    <span>All Businesses</span>
+                  </label>
+                  {defaultAffiliations.map(b => (
                     <label key={b} className="inline-flex items-center space-x-1.5 cabms-card-subtle px-2.5 py-1 rounded cursor-pointer">
                       <input
                         type="checkbox"
@@ -1006,7 +1025,12 @@ export const CustomersView: React.FC = () => {
               <div>
                 <label className="text-(--cabms-text-secondary) block font-semibold mb-1">Brand Affiliations</label>
                 <div className="flex flex-wrap gap-2">
-                  {ALL_BRANDS.map(b => (
+                  <label className="inline-flex items-center space-x-1.5 cabms-card-subtle px-2.5 py-1 rounded cursor-pointer">
+                    <input type="checkbox" aria-label="All Businesses" checked={defaultAffiliations.every(b => editBrands.includes(b))}
+                      onChange={() => setEditBrands(defaultAffiliations.every(b => editBrands.includes(b)) ? [activeBrandId] : defaultAffiliations)} />
+                    <span>All Businesses</span>
+                  </label>
+                  {defaultAffiliations.map(b => (
                     <label key={b} className="inline-flex items-center space-x-1.5 cabms-card-subtle px-2.5 py-1 rounded cursor-pointer">
                       <input
                         type="checkbox"

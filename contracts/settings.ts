@@ -16,6 +16,8 @@ export interface WorkspaceSettingsRow {
   operational_address: string | null;
   operating_hours: string | null;
   contract_threshold_cents?: number;
+  /** Workspace-scoped default user reference; NULL means leave jobs unassigned. */
+  default_technician_user_id?: string | null;
   holiday_region: string;
   review_url: string | null;
   calendar_mapping_name: string | null;
@@ -65,6 +67,7 @@ export type EditableWorkspaceSettings = Pick<
   | 'contact_phone'
   | 'operational_address'
   | 'contract_threshold_cents'
+  | 'default_technician_user_id'
   | 'operating_hours'
 >;
 
@@ -86,6 +89,7 @@ export const ALLOWED_SETTINGS_KEYS: (keyof EditableWorkspaceSettings)[] = [
   'contact_phone',
   'operational_address',
   'contract_threshold_cents',
+  'default_technician_user_id',
   'operating_hours',
 ];
 
@@ -99,6 +103,7 @@ export const ALLOWED_LEGAL_KEYS: (keyof EditableLegalDetails)[] = [
 
 export type MutationOutcome =
   | { status: 'DENIED' }
+  | { status: 'INVALID_DEFAULT_TECHNICIAN' }
   | { status: 'SUCCESS'; newVersion: number; updated: WorkspaceSettingsRow | LegalIssuerRow; auditEventId: string; reqNonce: string }
   | { status: 'NO_OP'; current: WorkspaceSettingsRow | LegalIssuerRow; version: number }
   | { status: 'PRECONDITION_FAILED'; currentVersion?: number }

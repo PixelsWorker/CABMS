@@ -488,8 +488,8 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
             </div>
           )}
 
-          <div className="flex items-center justify-between p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
-            <span className="text-xs font-medium text-(--cabms-text-secondary)">SMTP configuration (simulated test only):</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
+            <span className="min-w-0 text-xs font-medium text-(--cabms-text-secondary)">SMTP configuration (simulated test only):</span>
             <span
               className={`text-xs px-2 py-0.5 rounded font-mono font-semibold flex items-center gap-1.5 ${
                 providerConfig?.smtp_last_test_status === 'PASSED_SANDBOX' || providerConfig?.smtp_last_test_status === 'PASSED_LIVE'
@@ -512,8 +512,8 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
             </span>
           </div>
 
-          <div className="flex items-center justify-between p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
-            <span className="text-xs font-medium text-(--cabms-text-secondary)">Calendar mapping (no live sync):</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
+            <span className="min-w-0 text-xs font-medium text-(--cabms-text-secondary)">Calendar mapping (no live sync):</span>
             <span
               className="text-xs px-2 py-0.5 rounded font-mono font-semibold flex items-center gap-1.5 cabms-badge-warning"
             >

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CalendarProviderError, googleCalendarRequest, resolveWorkspaceCalendarId } from '../backend/modules/calendar/googleCalendarAdapter.ts';
+import { CalendarProviderError, googleCalendarListEvents, googleCalendarRequest, resolveWorkspaceCalendarId } from '../backend/modules/calendar/googleCalendarAdapter.ts';
 
 const configured = {
   CALENDAR_SYNC_ENABLED: 'true',
@@ -57,6 +57,35 @@ test('Google Calendar adapter rejects a refresh token response without the confi
   };
   await assert.rejects(() => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', 'events', {}, transport), (error: unknown) => error instanceof CalendarProviderError && error.code === 'OAUTH_FAILED');
   assert.deepEqual(calls, ['https://oauth2.googleapis.com/token'], 'scope mismatch is rejected before Calendar API access');
+});
+
+test('Google Calendar list is bounded, read-only, and caps pagination before returning provider payloads', async () => {
+  const calls: Array<{url:string;method:string}> = [];
+  const transport: typeof fetch = async (input, init) => {
+    const url=String(input),method=init?.method??'GET';calls.push({url,method});
+    if(url==='https://oauth2.googleapis.com/token')return Response.json({access_token:'synthetic-access-token',scope:configured.GOOGLE_CALENDAR_OAUTH_SCOPE});
+    const query=new URL(url).searchParams;
+    assert.equal(method,'GET');
+    assert.equal(query.get('maxResults'),'250');
+    assert.equal(query.get('singleEvents'),'true');
+    assert.equal(query.get('timeMin'),'2026-11-30T14:00:00.000Z','Queensland date starts at Brisbane midnight');
+    return Response.json({items:[{id:`e${calls.length}`}],...(query.has('pageToken')?{}:{nextPageToken:'next-page'})});
+  };
+  const events=await googleCalendarListEvents({DB:{} as never,...configured},'solarcell','2026-12-01','2026-12-10',transport);
+  assert.equal(events.length,2);
+  const providerCalls=calls.filter(call=>call.url.startsWith('https://www.googleapis.com/'));
+  assert.equal(providerCalls.length,2);
+  assert.ok(providerCalls[1].url.includes('pageToken=next-page'));
+  assert.ok(providerCalls.every(call=>call.method==='GET'));
+  assert.ok(calls.every(call=>call.method==='GET'||call.url==='https://oauth2.googleapis.com/token'));
+  const before=calls.length;
+  await assert.rejects(()=>googleCalendarListEvents({DB:{} as never,...configured},'solarcell','2026-12-01','2027-01-02',transport),
+    (error:unknown)=>error instanceof CalendarProviderError&&error.code==='INVALID_RESOURCE');
+  await assert.rejects(()=>googleCalendarListEvents({DB:{} as never,...configured},'unauthorized','2026-12-01','2026-12-02',transport),
+    (error:unknown)=>error instanceof CalendarProviderError&&error.code==='WORKSPACE_CALENDAR_MISSING');
+  await assert.rejects(()=>googleCalendarListEvents({DB:{} as never,...configured},'solarcell','2026-02-30','2026-03-01',transport),
+    (error:unknown)=>error instanceof CalendarProviderError&&error.code==='INVALID_RESOURCE');
+  assert.equal(calls.length,before,'invalid range and unmapped business fail before OAuth/provider I/O');
 });
 
 test('Google Calendar adapter classifies OAuth HTTP, invalid JSON, transport, permission, and 302 redirect failures', async () => {

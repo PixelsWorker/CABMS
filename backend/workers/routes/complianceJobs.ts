@@ -28,16 +28,24 @@ interface Job {
   assignee_id: string | null;
   customer_name?: string | null;
   site_address?: string | null;
+  workflow_kind?: 'TYPED' | 'MANUAL';
+  brand_id?: string | null;
+  manual_context?: string | null;
+  manual_baseline_id?: string | null;
+  manual_baseline_version?: number | null;
 }
 
 const keyPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const isKey = (value: unknown): value is string => typeof value === 'string' && keyPattern.test(value);
+const hasColumn = async (db: Env['DB'], table: string, column: string) => Boolean(await db.prepare(
+  `SELECT 1 FROM pragma_table_info(?) WHERE name=?`).bind(table,column).first());
 async function eligibleJobAssignee(db: Env['DB'], workspace: string, candidateId: string, actorId: string, actorRole: string): Promise<boolean> {
+  const hasProfiles = Boolean(await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
   return Boolean(await db.prepare(`SELECT 1 FROM workspace_memberships m
     JOIN users u ON u.id=m.user_id AND u.disabled=0
     WHERE m.workspace_id=? AND m.user_id=? AND m.membership_status='ACTIVE'
-      AND (m.role='technician' OR (m.role IN ('owner_admin','super_admin') AND m.user_id=? AND m.role=?))`)
-    .bind(workspace,candidateId,actorId,actorRole).first());
+      AND (m.role='technician' ${hasProfiles ? "OR EXISTS(SELECT 1 FROM workspace_technician_profiles p WHERE p.workspace_id=m.workspace_id AND p.user_id=m.user_id AND p.active=1)" : "OR (m.role IN ('owner_admin','super_admin') AND m.user_id=? AND m.role=?)"})`)
+    .bind(...(hasProfiles ? [workspace,candidateId] : [workspace,candidateId,actorId,actorRole])).first());
 }
 
 export async function fingerprint(value: unknown) {
@@ -112,6 +120,23 @@ export async function handleComplianceJobs(
   const who = [workspace,auth.userId,auth.providerSubjectId,member.role];
   const view=new URL(request.url).searchParams.get('view');
 
+  if (!id && request.method==='GET' && view==='manual-baseline') {
+    if (!['owner_admin','super_admin'].includes(member.role)) return complianceProblem('ACTION_DENIED',requestId);
+    if (!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_manual_requirement_baselines'").first())
+      return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+    const url=new URL(request.url),brand=url.searchParams.get('brand_id'),context=url.searchParams.get('context_key')??'GENERAL';
+    const baselineId=url.searchParams.get('baseline_id'),version=url.searchParams.get('version');
+    if(!isKey(brand)||!isKey(context)||(baselineId!==null&&!isKey(baselineId))||(version!==null&&!/^(0|[1-9][0-9]*)$/.test(version)))return complianceProblem('INVALID_FIELD',requestId);
+    const row=await env.DB.prepare(`SELECT id,brand_id,context_key,version,configured,approval_reference,reason,approved_by,approved_at
+      FROM compliance_manual_requirement_baselines WHERE workspace_id=? AND brand_id=? AND context_key=? AND configured=1 AND sealed=1
+        AND (? IS NULL OR (id=? AND version=?))
+      ORDER BY version DESC LIMIT 1`).bind(workspace,brand,context,baselineId,baselineId,version===null?null:Number(version)).first<Record<string,unknown>>();
+    if(!row)return respond({configured:false,brand_id:brand,context_key:context,version:0,revision_ids:[]});
+    const forms=await env.DB.prepare(`SELECT revision_id FROM compliance_manual_baseline_forms WHERE workspace_id=? AND baseline_id=? ORDER BY occurrence_key`)
+      .bind(workspace,row.id).all<{revision_id:string}>();
+    return respond({...row,revision_ids:forms.results.map(x=>x.revision_id)});
+  }
+
   if (!id && request.method==='GET' && view==='creation-options') {
     if (member.role==='technician') return complianceProblem('ACTION_DENIED',requestId);
     const billingCustomerRequired=Boolean(await billingStorageReady(env.DB));
@@ -142,20 +167,24 @@ export async function handleComplianceJobs(
 
   if (!id && request.method==='GET' && view==='technicians') {
     if (member.role==='technician') return complianceProblem('ACTION_DENIED',requestId);
-    const rows=await env.DB.prepare(`SELECT u.id,u.display_name FROM workspace_memberships m
-      JOIN users u ON m.user_id=u.id WHERE m.workspace_id=? AND m.membership_status='ACTIVE'
-      AND u.disabled=0 AND (m.role='technician' OR (m.role IN ('owner_admin','super_admin') AND m.user_id=? AND m.role=?))
-      AND ${currentMembership} ORDER BY u.display_name,u.id`).bind(workspace,auth.userId,member.role,...who).all();
+    const hasProfiles = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
+    const rows=await env.DB.prepare(`SELECT u.id,${hasProfiles?"coalesce(p.display_name,u.display_name)":"u.display_name"} AS display_name FROM workspace_memberships m
+      JOIN users u ON m.user_id=u.id ${hasProfiles?"LEFT JOIN workspace_technician_profiles p ON p.workspace_id=m.workspace_id AND p.user_id=m.user_id AND p.active=1":""}
+      WHERE m.workspace_id=? AND m.membership_status='ACTIVE'
+      AND u.disabled=0 AND (m.role='technician' ${hasProfiles?"OR p.user_id IS NOT NULL":"OR (m.role IN ('owner_admin','super_admin') AND m.user_id=? AND m.role=?)"})
+      AND ${currentMembership} ORDER BY display_name,u.id`).bind(...(hasProfiles?[workspace,...who]:[workspace,auth.userId,member.role,...who])).all();
     return respond(rows.results);
   }
 
   if (id && request.method==='GET' && view==='form-options') {
     if (member.role==='technician') return complianceProblem('ACTION_DENIED',requestId);
+    const explicitBrand=await hasColumn(env.DB,'compliance_jobs','brand_id');
+    const brandExpr=explicitBrand?'coalesce(j.brand_id,t.brand_id)':'t.brand_id';
     const rows=await env.DB.prepare(`SELECT r.id,d.title,r.version,r.status,r.form_definition_id,r.approved_at,r.created_at FROM compliance_jobs j
-      JOIN job_types t ON t.id=j.job_type_id AND t.workspace_id=j.workspace_id
-      JOIN form_definitions d ON d.workspace_id=j.workspace_id AND d.brand_id=t.brand_id AND d.status='ACTIVE'
+      LEFT JOIN job_types t ON t.id=j.job_type_id AND t.workspace_id=j.workspace_id
+      JOIN form_definitions d ON d.workspace_id=j.workspace_id AND d.brand_id=${brandExpr} AND d.status='ACTIVE'
       JOIN form_revisions r ON r.workspace_id=d.workspace_id AND r.form_definition_id=d.id AND r.status='PUBLISHED'
-      WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN' AND ${currentMembership} ORDER BY d.title,d.id,COALESCE(r.approved_at,''),r.created_at,r.id`).bind(workspace,id,...who).all<Record<string, unknown>>();
+      WHERE j.workspace_id=? AND j.id=? AND j.status IN ('DRAFT','OPEN') AND ${currentMembership} ORDER BY d.title,d.id,COALESCE(r.approved_at,''),r.created_at,r.id`).bind(workspace,id,...who).all<Record<string, unknown>>();
     const revisionsByForm = new Map<unknown, Record<string, unknown>[]>();
     for (const row of rows.results) {
       const revisions = revisionsByForm.get(row.form_definition_id) ?? [];
@@ -167,12 +196,67 @@ export async function handleComplianceJobs(
   }
 
   const action=new URL(request.url).searchParams.get('operation');
+  if(!id && action==='SET_BASELINE') {
+    if(member.role!=='super_admin')return complianceProblem('ACTION_DENIED',requestId);
+    if(request.method!=='POST')return new Response(null,{status:405});
+    if(!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_manual_requirement_baselines'").first())
+      return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+    const key=request.headers.get('Idempotency-Key'),match=/^"(0|[1-9][0-9]*)"$/.exec(request.headers.get('If-Match')??'');
+    const body=await request.json().catch(()=>null) as Record<string,unknown>|null;
+    if(!isKey(key)||!match||!body||Object.keys(body).some(k=>!['brand_id','context_key','revision_ids','approval_reference','reason'].includes(k))||
+      !isKey(body.brand_id)||!isKey(body.context_key)||!Array.isArray(body.revision_ids)||body.revision_ids.length>100||
+      !body.revision_ids.every(isKey)||new Set(body.revision_ids).size!==body.revision_ids.length||
+      typeof body.approval_reference!=='string'||!body.approval_reference.trim()||body.approval_reference.trim().length>200||
+      typeof body.reason!=='string'||!body.reason.trim()||body.reason.trim().length>500)return complianceProblem('INVALID_FIELD',requestId);
+    const expected=Number(match[1]);if(!Number.isSafeInteger(expected))return complianceProblem('VERSION_REQUIRED',requestId);
+    const brand=body.brand_id,context=body.context_key,revisionIds=body.revision_ids as string[],reason=body.reason.trim(),approval=body.approval_reference.trim();
+    const operationId=await fingerprint([workspace,auth.userId,'SET_BASELINE',brand,context,key]);
+    const digest=await fingerprint([expected,brand,context,revisionIds,approval,reason]);
+    const reconcile=async()=>{
+      const event=await env.DB.prepare(`SELECT id,version,fingerprint FROM compliance_manual_baseline_events
+        WHERE workspace_id=? AND actor_id=? AND operation_key=? AND brand_id=? AND context_key=? AND ${currentMembership}`)
+        .bind(workspace,auth.userId,key,brand,context,...who).first<{id:string;version:number;fingerprint:string}>();
+      if(!event)return null;
+      return event.fingerprint===digest?respond({baseline_id:event.id,version:event.version,configured:true,revision_ids:revisionIds}):complianceProblem('IDEMPOTENCY_KEY_REUSED',requestId);
+    };
+    try {
+      const prior=await reconcile();if(prior)return prior;
+      const current=await env.DB.prepare(`SELECT max(version) AS version FROM compliance_manual_requirement_baselines WHERE workspace_id=? AND brand_id=? AND context_key=?`)
+        .bind(workspace,brand,context).first<number>('version')??0;
+      if(current!==expected)return complianceProblem('VERSION_CONFLICT',requestId);
+      if(revisionIds.length){
+        const revisions=await env.DB.prepare(`SELECT count(*) AS count FROM form_revisions r JOIN form_definitions d
+          ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id
+          WHERE r.workspace_id=? AND r.status='PUBLISHED' AND d.brand_id=? AND d.status='ACTIVE' AND r.id IN (${revisionIds.map(()=>'?').join(',')})`)
+          .bind(workspace,brand,...revisionIds).first<number>('count');
+        if(revisions!==revisionIds.length)return complianceProblem('INVALID_FIELD',requestId);
+      }
+      const id=crypto.randomUUID(),version=expected+1,now=new Date().toISOString();
+      const writes:any[]=[env.DB.prepare(`INSERT INTO compliance_manual_requirement_baselines
+        (id,workspace_id,brand_id,context_key,version,configured,sealed,approval_reference,reason,approved_by,approved_at,created_by,created_at)
+        SELECT ?,?,?,?,?,1,0,?,?,?,?,?,? WHERE ${currentMembership}`)
+        .bind(id,workspace,brand,context,version,approval,reason,auth.userId,now,auth.userId,now,...who),
+        env.DB.prepare(`INSERT INTO compliance_manual_baseline_events(id,workspace_id,brand_id,context_key,version,actor_id,operation_key,fingerprint,reason,approval_reference,occurred_at)
+          SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE ${currentMembership}`)
+          .bind(id,workspace,brand,context,version,auth.userId,key,digest,reason,approval,now,...who)];
+      for(const [index,revision] of revisionIds.entries())writes.push(env.DB.prepare(`INSERT INTO compliance_manual_baseline_forms(workspace_id,baseline_id,occurrence_key,revision_id)
+        VALUES(?,?,?,?)`).bind(workspace,id,`mandatory:${index+1}`,revision));
+      // The D1 batch is atomic: create an unsealed version, its approval event
+      // and all revision rows, then seal as the final statement. Empty sets are
+      // valid because the approval event exists and the sealed bit is explicit.
+      writes.push(env.DB.prepare(`UPDATE compliance_manual_requirement_baselines SET sealed=1 WHERE workspace_id=? AND id=? AND sealed=0`)
+        .bind(workspace,id));
+      await env.DB.batch(writes);
+      return await reconcile()??complianceProblem('OPERATION_UNCONFIRMED',requestId);
+    } catch(error) {try{return await reconcile()??complianceProblem(complianceStorageProblem(error),requestId);}catch{return complianceProblem('OPERATION_UNCONFIRMED',requestId);}}
+  }
   if (id && action) {
     if (member.role==='technician') return complianceProblem('ACTION_DENIED',requestId);
-    if (!['ASSIGN','CANCEL','ADD'].includes(action)) return complianceProblem('INVALID_FIELD',requestId);
+    if (!['ASSIGN','CANCEL','ADD','OPEN'].includes(action)) return complianceProblem('INVALID_FIELD',requestId);
     const key=request.headers.get('Idempotency-Key');
     if (!isKey(key)) return complianceProblem('INVALID_FIELD',requestId);
     const op=await fingerprint([workspace,auth.userId,id,action,key]);
+    const ledgerAction=action==='OPEN'?'ASSIGN':action;
     const receipt=()=>env.DB.prepare(`SELECT o.fingerprint FROM compliance_operations o
       JOIN compliance_receipts r ON r.operation_id=o.id WHERE o.id=? AND ${currentMembership}`).bind(op,...who).first<{fingerprint:string}>();
     if (request.method==='GET') return await receipt()?respond({operation_id:op}):complianceProblem('RESOURCE_NOT_FOUND',requestId);
@@ -189,6 +273,10 @@ export async function handleComplianceJobs(
       return complianceProblem('ASSIGNEE_INELIGIBLE',requestId);
     if (action==='ADD'&&(!isKey(input.revision_id)||typeof input.occurrence_key!=='string'||!input.occurrence_key.trim()||input.occurrence_key.length>200||
       typeof input.reason!=='string'||!input.reason.trim()||input.reason.length>1000||typeof input.required!=='boolean')) return complianceProblem('INVALID_FIELD',requestId);
+    if (action==='ADD' && await hasColumn(env.DB,'compliance_jobs','workflow_kind')) {
+      const target=await env.DB.prepare('SELECT workflow_kind FROM compliance_jobs WHERE workspace_id=? AND id=?').bind(workspace,id).first<{workflow_kind:string}>();
+      if(target?.workflow_kind==='MANUAL' && input.required!==true)return complianceProblem('INVALID_FIELD',requestId);
+    }
     const digest=await fingerprint([version,...fields.map(k=>input[k])]);
     const reconcile=async()=>{
       const saved=await receipt();
@@ -197,10 +285,46 @@ export async function handleComplianceJobs(
     try {
       const prior=await reconcile();
       if (prior) return prior;
-      const job=await env.DB.prepare(`SELECT status,version FROM compliance_jobs WHERE workspace_id=? AND id=? AND ${currentMembership}`).bind(workspace,id,...who).first<Job>();
+      const hasManualJobSchema=await hasColumn(env.DB,'compliance_jobs','workflow_kind');
+      const manualColumns=hasManualJobSchema?',workflow_kind,brand_id,manual_context,manual_baseline_id,manual_baseline_version':'';
+      const job=await env.DB.prepare(`SELECT status,version${manualColumns} FROM compliance_jobs WHERE workspace_id=? AND id=? AND ${currentMembership}`).bind(workspace,id,...who).first<Job>();
       if (!job) return complianceProblem('RESOURCE_NOT_FOUND',requestId);
-      if (job.status!=='OPEN') return complianceProblem('JOB_STATE_CONFLICT',requestId);
+      if (action==='OPEN') {
+        if(job.status!=='DRAFT')return complianceProblem('JOB_STATE_CONFLICT',requestId);
+      } else if (action==='ADD' && job.workflow_kind==='MANUAL') {
+        if(!['DRAFT','OPEN'].includes(job.status))return complianceProblem('JOB_STATE_CONFLICT',requestId);
+      } else if(job.status!=='OPEN') return complianceProblem('JOB_STATE_CONFLICT',requestId);
       if (job.version!==version) return complianceProblem('VERSION_CONFLICT',requestId);
+      if(action==='ADD'&&job.workflow_kind==='MANUAL'&&
+        typeof input.occurrence_key==='string'&&input.occurrence_key.startsWith('manual-extra:')) {
+        const duplicate=job.manual_baseline_id
+          ?await env.DB.prepare(`SELECT 1 FROM compliance_manual_baseline_forms f
+              JOIN compliance_manual_requirement_baselines b ON b.workspace_id=f.workspace_id AND b.id=f.baseline_id
+              WHERE f.workspace_id=? AND f.baseline_id=? AND f.revision_id=? AND b.version=? AND b.brand_id=? AND b.context_key=?
+                AND b.configured=1 AND b.sealed=1 LIMIT 1`)
+            .bind(workspace,job.manual_baseline_id,input.revision_id,job.manual_baseline_version,job.brand_id,job.manual_context).first()
+          :await env.DB.prepare(`SELECT 1 FROM compliance_manual_baseline_forms f
+              JOIN compliance_manual_requirement_baselines b ON b.workspace_id=f.workspace_id AND b.id=f.baseline_id
+              WHERE b.workspace_id=? AND b.brand_id=? AND b.context_key=? AND b.configured=1 AND b.sealed=1
+                AND b.version=(SELECT max(latest.version) FROM compliance_manual_requirement_baselines latest
+                  WHERE latest.workspace_id=b.workspace_id AND latest.brand_id=b.brand_id AND latest.context_key=b.context_key
+                    AND latest.configured=1 AND latest.sealed=1)
+                AND f.revision_id=? LIMIT 1`)
+            .bind(workspace,job.brand_id,job.manual_context,input.revision_id).first();
+        if(duplicate)return complianceProblem('INVALID_FIELD',requestId);
+      }
+      let openBaseline:{id:string;version:number}|null=null;
+      if(action==='OPEN'&&job.workflow_kind==='MANUAL'){
+        const query=job.manual_baseline_id
+          ?env.DB.prepare(`SELECT id,version FROM compliance_manual_requirement_baselines WHERE workspace_id=? AND id=? AND version=?
+            AND brand_id=? AND context_key=? AND configured=1 AND sealed=1`)
+            .bind(workspace,job.manual_baseline_id,job.manual_baseline_version,job.brand_id,job.manual_context)
+          :env.DB.prepare(`SELECT id,version FROM compliance_manual_requirement_baselines WHERE workspace_id=? AND brand_id=? AND context_key=?
+            AND configured=1 AND sealed=1 ORDER BY version DESC LIMIT 1`)
+            .bind(workspace,job.brand_id,job.manual_context);
+        openBaseline=await query.first<{id:string;version:number}>()??null;
+        if(!openBaseline)return complianceProblem('JOB_STATE_CONFLICT',requestId);
+      }
       const hasVisitEvents=action==='ASSIGN' && await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_visit_events'").first();
       const assignmentGuard=hasVisitEvents?`AND NOT EXISTS (
         SELECT 1 FROM compliance_visit_events v WHERE v.workspace_id=? AND v.job_id=?
@@ -209,12 +333,39 @@ export async function handleComplianceJobs(
       )`:'';
       const write=action==='ADD'?env.DB.prepare(`INSERT INTO compliance_requirements(workspace_id,job_id,occurrence_key,revision_id,origin,required,reason,operation_id)
         VALUES(?,?,?,?,'ADDITIONAL',?,?,?)`).bind(workspace,id,input.occurrence_key,input.revision_id,Number(input.required),input.reason,op):
+        action==='OPEN'&&job.workflow_kind==='MANUAL'?env.DB.prepare(`UPDATE compliance_jobs SET operation_id=?,version=version+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+        status='OPEN',manual_baseline_id=?,manual_baseline_version=? WHERE workspace_id=? AND id=? AND status='DRAFT'
+          AND EXISTS(SELECT 1 FROM compliance_operations WHERE compliance_operations.id=?)`)
+          .bind(op,openBaseline!.id,openBaseline!.version,workspace,id,op):
         env.DB.prepare(`UPDATE compliance_jobs SET operation_id=?,version=version+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-        status=CASE WHEN ?='CANCEL' THEN 'CANCELLED' ELSE status END,assignee_id=CASE WHEN ?='ASSIGN' THEN ? ELSE assignee_id END
-        WHERE workspace_id=? AND id=? AND EXISTS(SELECT 1 FROM compliance_operations WHERE compliance_operations.id=?)`).bind(op,action,action,input.assignee_id??null,workspace,id,op);
+        status=CASE WHEN ?='CANCEL' THEN 'CANCELLED' WHEN ?='OPEN' THEN 'OPEN' ELSE status END,assignee_id=CASE WHEN ?='ASSIGN' THEN ? ELSE assignee_id END
+        WHERE workspace_id=? AND id=? AND (?<>'OPEN' OR status='DRAFT') AND EXISTS(SELECT 1 FROM compliance_operations WHERE compliance_operations.id=?)`).bind(op,action,action,action,input.assignee_id??null,workspace,id,action,op);
       const batchWrites=[env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
         SELECT ?,?,?,?,?,?,? WHERE ${currentMembership} ${assignmentGuard}`)
-        .bind(op,workspace,auth.userId,action,id,version,digest,...who,...(hasVisitEvents?[workspace,id,input.assignee_id]:[])),write];
+        .bind(op,workspace,auth.userId,ledgerAction,id,version,digest,...who,...(hasVisitEvents?[workspace,id,input.assignee_id]:[]))];
+      if(action==='OPEN' && job.workflow_kind==='MANUAL') {
+        const hasManualBaseline=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_manual_baseline_forms'").first();
+        if(!hasManualBaseline)return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+        // Materialize the selected immutable snapshot before the job update
+        // consumes the pending ASSIGN operation receipt. The job update then
+        // pins that exact baseline; D1 batch makes the sequence atomic.
+        batchWrites.push(env.DB.prepare(`INSERT INTO compliance_requirements
+          (workspace_id,job_id,occurrence_key,revision_id,origin,required,reason,operation_id)
+          SELECT ?,j.id,'manual-baseline:'||f.occurrence_key,f.revision_id,'CATALOG',1,
+            'Pinned manual baseline v'||?,?
+          FROM compliance_jobs j JOIN compliance_manual_baseline_forms f
+            ON f.workspace_id=j.workspace_id AND f.baseline_id=?
+          WHERE j.workspace_id=? AND j.id=? AND j.workflow_kind='MANUAL' AND j.status='DRAFT'
+            AND (j.manual_baseline_id IS NULL OR j.manual_baseline_id=?)`)
+          .bind(workspace,openBaseline!.version,op,openBaseline!.id,workspace,id,openBaseline!.id));
+        batchWrites.push(write);
+        batchWrites.push(env.DB.prepare(`INSERT INTO compliance_manual_job_events
+          (workspace_id,job_id,operation_id,actor_id,event_type,previous_status,new_status,version,occurred_at)
+          SELECT ?,j.id,?, ?, 'OPEN','DRAFT','OPEN',j.version,?
+          FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND j.workflow_kind='MANUAL'
+            AND j.status='OPEN' AND j.operation_id=?`)
+          .bind(workspace,op,auth.userId,new Date().toISOString(),workspace,id,op));
+      } else batchWrites.push(write);
       if(action==='CANCEL'){
         if (await communicationStorageReady(env.DB)) {
           batchWrites.push(...cancelQueuedReminders(env.DB, workspace, id, communicationClock(),
@@ -232,13 +383,20 @@ export async function handleComplianceJobs(
             .bind(auth.userId,op,workspace,id,op));
         }
       }
-      const [operation]=await env.DB.batch(batchWrites);
+      const batchResults=await env.DB.batch(batchWrites);
+      const operation=batchResults[0];
       if(hasVisitEvents && !operation.meta.changes) {
         const stillAuthorized=await env.DB.prepare(`SELECT 1 WHERE ${currentMembership}`).bind(...who).first();
         return complianceProblem(stillAuthorized?'SCHEDULED_VISIT_ASSIGNMENT_CONFLICT':'ACTION_DENIED',requestId);
       }
+      if(action==='OPEN') {
+        const saved=await reconcile();
+        if(saved) return respond({job_id:id,operation_id:op,status:'OPEN',version:version+1});
+        return complianceProblem('OPERATION_UNCONFIRMED',requestId);
+      }
       return await reconcile()??complianceProblem('OPERATION_UNCONFIRMED',requestId);
     } catch(error) {
+      console.error('JOB_ACTION_DEBUG',error);
       try{return await reconcile()??complianceProblem(complianceStorageProblem(error),requestId);}
       catch{return complianceProblem('OPERATION_UNCONFIRMED',requestId);}
     }
@@ -412,11 +570,19 @@ export async function handleComplianceJobs(
     const hasVisits=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_visit_events_no_update'").first();
     const scheduled=hasVisits?`EXISTS(SELECT 1 FROM compliance_visit_events v WHERE v.workspace_id=compliance_jobs.workspace_id AND v.job_id=compliance_jobs.id
       AND v.status='SCHEDULED' AND NOT EXISTS(SELECT 1 FROM compliance_visit_events later WHERE later.workspace_id=v.workspace_id AND later.visit_id=v.visit_id AND later.version>v.version))`:'NULL';
-    const jobs = await env.DB.prepare(`SELECT id,workspace_id,job_type_id,policy_id,title,status,version,assignee_id,
+    const hasManualSchema=await hasColumn(env.DB,'compliance_jobs','workflow_kind');
+    const manualColumns=hasManualSchema?",workflow_kind,brand_id,manual_context,manual_baseline_id,manual_baseline_version":"";
+    const hasTechnicianProfiles=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
+    const technicianLabel=hasTechnicianProfiles
+      ?`coalesce((SELECT p.display_name FROM workspace_technician_profiles p WHERE p.workspace_id=compliance_jobs.workspace_id
+        AND p.user_id=compliance_jobs.assignee_id AND p.active=1),
+        (SELECT display_name FROM users WHERE users.id=compliance_jobs.assignee_id))`
+      :`(SELECT display_name FROM users WHERE users.id=compliance_jobs.assignee_id)`;
+    const jobs = await env.DB.prepare(`SELECT id,workspace_id,job_type_id,policy_id${manualColumns},title,status,version,assignee_id,
       ${hasSnapshot?'customer_name,site_address':'NULL AS customer_name,NULL AS site_address'},
       EXISTS(SELECT 1 FROM compliance_answers a WHERE a.workspace_id=compliance_jobs.workspace_id AND a.job_id=compliance_jobs.id) AS started,
       ${scheduled} AS scheduled,
-      (SELECT display_name FROM users WHERE users.id=compliance_jobs.assignee_id) AS technician,
+      ${technicianLabel} AS technician,
       (SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id=compliance_jobs.workspace_id) AS photo_cap,
       (SELECT count(DISTINCT storage_key) FROM compliance_evidence WHERE workspace_id=compliance_jobs.workspace_id AND job_id=compliance_jobs.id) AS photo_count
       FROM compliance_jobs WHERE workspace_id=? AND (? IS NULL OR id=?)
@@ -448,7 +614,9 @@ export async function handleComplianceJobs(
       LEFT JOIN compliance_signoffs s ON s.workspace_id=q.workspace_id AND s.job_id=q.job_id AND s.occurrence_key=q.occurrence_key AND s.answer_version=a.version
       WHERE q.workspace_id=? AND q.job_id=? AND (?<>'technician' OR j.assignee_id=?) AND ${currentMembership}
       ORDER BY q.occurrence_key`).bind(auth.userId,workspace,id,member.role,auth.userId,...who).all<{fields_json:string;answers_json:string|null;photos_json:string;findings_json:string}>();
-    const history=await env.DB.prepare(`SELECT o.id AS operation_id,o.action,u.display_name AS actor,r.occurred_at
+    const historyAction=hasManualSchema?"CASE WHEN EXISTS(SELECT 1 FROM compliance_manual_job_events me WHERE me.operation_id=o.id AND me.event_type='OPEN') THEN 'OPEN' ELSE o.action END":"o.action";
+    const history=await env.DB.prepare(`SELECT o.id AS operation_id,${historyAction} AS action,
+      u.display_name AS actor,r.occurred_at
       FROM compliance_operations o JOIN compliance_receipts r ON r.operation_id=o.id
       JOIN compliance_jobs j ON j.workspace_id=o.workspace_id AND j.id=o.target_id JOIN users u ON u.id=o.actor_id
       WHERE j.workspace_id=? AND j.id=? AND (?<>'technician' OR j.assignee_id=?) AND ${currentMembership}
@@ -461,8 +629,25 @@ export async function handleComplianceJobs(
       ORDER BY v.occurred_at,v.visit_id,v.version`).bind(workspace,id,member.role,auth.userId,auth.userId,...who).all():null;
     const billing = member.role!=='technician' && await billingStorageReady(env.DB)
       ? await billingCustomerState(env.DB,workspace,id) : null;
+    let manualBaselineRevisionIds:string[]|undefined;
+    if (hasManualSchema && jobs.results[0].workflow_kind==='MANUAL') {
+      const targetBaselineId=jobs.results[0].manual_baseline_id ?? (jobs.results[0].status==='DRAFT'
+        ?(await env.DB.prepare(`SELECT id FROM compliance_manual_requirement_baselines
+            WHERE workspace_id=? AND brand_id=? AND context_key=? AND configured=1 AND sealed=1
+            ORDER BY version DESC LIMIT 1`)
+          .bind(workspace,jobs.results[0].brand_id,jobs.results[0].manual_context??'GENERAL').first<{id:string}>())?.id ?? null
+        :null);
+      if (targetBaselineId) {
+        const baselineForms=await env.DB.prepare('SELECT revision_id FROM compliance_manual_baseline_forms WHERE workspace_id=? AND baseline_id=? ORDER BY occurrence_key')
+          .bind(workspace,targetBaselineId).all<{revision_id:string}>();
+        manualBaselineRevisionIds=baselineForms.results.map(x=>x.revision_id);
+      } else {
+        manualBaselineRevisionIds=[];
+      }
+    }
     return respond({job: jobs.results[0],history:history.results,visit_history:visitHistory?.results??[],
       ...(billing?{billing_customer:billing}:{}),
+      ...(manualBaselineRevisionIds!==undefined?{manual_baseline_revision_ids:manualBaselineRevisionIds}:{}),
       requirements:requirements.results.map(({fields_json,answers_json,photos_json,findings_json,...row})=>{
         const fields=JSON.parse(fields_json);
         const saved=JSON.parse(answers_json??'{}');
@@ -478,7 +663,81 @@ export async function handleComplianceJobs(
   let value: unknown;
   try { value = await request.json(); } catch { return complianceProblem('INVALID_FIELD',requestId); }
   if (!isKey(key) || !value || typeof value !== 'object' || Array.isArray(value)) return complianceProblem('INVALID_FIELD',requestId);
-  const { job_type_id, expected_policy_id, title, assignee_id = null, customer_name, site_address, billing_customer_id } = value as Record<string,unknown>;
+  const input=value as Record<string,unknown>;
+  if(input.workflow_kind==='MANUAL') {
+    const {brand_id,customer_id,title,site_address,assignee_id=null}=input;
+    const validText=(v:unknown,max:number):v is string=>typeof v==='string'&&v.trim().length>0&&v.trim().length<=max;
+    const ready=await hasColumn(env.DB,'compliance_jobs','workflow_kind')&&
+      await hasColumn(env.DB,'compliance_jobs','brand_id')&&
+      Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_manual_requirement_baselines'").first());
+    if(!ready)return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+    if(Object.keys(input).some(k=>!['workflow_kind','brand_id','customer_id','customer_name','title','site_address','assignee_id'].includes(k))||
+      !isKey(brand_id)||!isKey(customer_id)||!validText(title,500)||!validText(site_address,500)||
+      (input.customer_name!==undefined&&!validText(input.customer_name,200))||(assignee_id!==null&&!isKey(assignee_id))) return complianceProblem('INVALID_FIELD',requestId);
+    if(isKey(assignee_id)&&!await eligibleJobAssignee(env.DB,workspace,assignee_id,auth.userId,member.role))return complianceProblem('ASSIGNEE_INELIGIBLE',requestId);
+    const customer=await env.DB.prepare(`SELECT c.name FROM customers c JOIN customer_brand_affiliations a
+      ON a.workspace_id=c.workspace_id AND a.customer_id=c.id
+      WHERE c.workspace_id=? AND c.id=? AND a.brand_id=? AND ${currentMembership}`)
+      .bind(workspace,customer_id,brand_id,...who).first<{name:string}>();
+    if(!customer)return complianceProblem('INVALID_FIELD',requestId);
+    // Use an explicitly configured default only after rechecking workspace-scoped eligibility.
+    let effectiveAssignee=isKey(assignee_id)?assignee_id:null;
+    if(!effectiveAssignee&&await hasColumn(env.DB,'workspace_settings','default_technician_user_id')) {
+      const pref=await env.DB.prepare('SELECT default_technician_user_id FROM workspace_settings WHERE workspace_id=?').bind(workspace).first<{default_technician_user_id:string|null}>();
+      if(pref?.default_technician_user_id) {
+        if(!await eligibleJobAssignee(env.DB,workspace,pref.default_technician_user_id,auth.userId,member.role))return complianceProblem('ASSIGNEE_INELIGIBLE',requestId);
+        effectiveAssignee=pref.default_technician_user_id;
+      }
+    }
+    const context='GENERAL';
+    const baseline=await env.DB.prepare(`SELECT id,version FROM compliance_manual_requirement_baselines
+      WHERE workspace_id=? AND brand_id=? AND context_key=? AND configured=1 AND sealed=1
+      ORDER BY version DESC LIMIT 1`).bind(workspace,brand_id,context).first<{id:string;version:number}>();
+    const operationId=await fingerprint([workspace,auth.userId,'CREATE',key]);
+    const digest=await fingerprint(['MANUAL',brand_id,customer_id,customer.name,title.trim(),site_address.trim(),effectiveAssignee,context]);
+    const jobId=crypto.randomUUID();
+    const reconcile=async()=>{
+      const prior=await env.DB.prepare(`SELECT o.fingerprint,r.operation_id,o.target_id,
+        EXISTS(SELECT 1 FROM accounting_job_billing_events b WHERE b.workspace_id=o.workspace_id AND b.job_id=o.target_id AND b.customer_id=?) AS billing_written
+        FROM compliance_operations o LEFT JOIN compliance_receipts r ON r.operation_id=o.id
+        WHERE o.id=? AND o.workspace_id=? AND o.actor_id=? AND ${currentMembership}`)
+        .bind(customer_id,operationId,workspace,auth.userId,...who).first<{fingerprint:string;operation_id:string|null;target_id:string;billing_written:number}>();
+      if(!prior)return null;
+      if(prior.fingerprint!==digest)return complianceProblem('IDEMPOTENCY_KEY_REUSED',requestId);
+      if(!prior.operation_id)return complianceProblem('OPERATION_UNCONFIRMED',requestId);
+      if(!prior.billing_written)return complianceProblem('OPERATION_UNCONFIRMED',requestId);
+      return respond({job_id:prior.target_id,operation_id:prior.operation_id,status:'DRAFT',version:1},201);
+    };
+    try {
+      const prior=await reconcile();if(prior)return prior;
+      const hasBilling=await billingStorageReady(env.DB);
+      // A manual job requires an explicit accounting customer link. Storage
+      // absence must not turn that required reference into a lossy success.
+      if(!hasBilling)return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+      const writes: any[]=[
+        env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
+          SELECT ?,?,?,'CREATE',?,0,? WHERE ${currentMembership}
+          AND EXISTS(SELECT 1 FROM customers c JOIN customer_brand_affiliations a ON a.workspace_id=c.workspace_id AND a.customer_id=c.id
+            WHERE c.workspace_id=? AND c.id=? AND a.brand_id=?)`)
+          .bind(operationId,workspace,auth.userId,jobId,digest,...who,workspace,customer_id,brand_id),
+        env.DB.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,status,version,assignee_id,operation_id,
+            customer_name,site_address,workflow_kind,brand_id,manual_context,manual_baseline_id,manual_baseline_version)
+          VALUES(?,?,NULL,NULL,?,'DRAFT',1,?,?,?,?,?,?,?,?,?)`)
+          .bind(jobId,workspace,title.trim(),effectiveAssignee,operationId,customer.name,site_address.trim(),'MANUAL',brand_id,context,baseline?.id??null,baseline?.version??null),
+      ];
+      writes.push(env.DB.prepare(`INSERT INTO accounting_job_billing_events(workspace_id,job_id,version,customer_id,actor_id,reason,occurred_at)
+        SELECT ?,?,1,?,?, 'Manual job customer link',? WHERE EXISTS(SELECT 1 FROM customers c
+          JOIN customer_brand_affiliations a ON a.workspace_id=c.workspace_id AND a.customer_id=c.id
+          WHERE c.workspace_id=? AND c.id=? AND a.brand_id=?)`)
+        .bind(workspace,jobId,customer_id,auth.userId,new Date().toISOString(),workspace,customer_id,brand_id));
+      await env.DB.batch(writes);
+      return await reconcile()??complianceProblem('OPERATION_UNCONFIRMED',requestId);
+    } catch(error) {
+      try{return await reconcile()??complianceProblem(complianceStorageProblem(error),requestId);}
+      catch{return complianceProblem('OPERATION_UNCONFIRMED',requestId);}
+    }
+  }
+  const { job_type_id, expected_policy_id, title, assignee_id = null, customer_name, site_address, billing_customer_id } = input;
   const hasSnapshot=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_job_site_snapshot_create'").first();
   const validText=(input:unknown,max:number):input is string=>typeof input==='string'&&input.trim().length>0&&input.trim().length<=max;
   if (!isKey(job_type_id) || !isKey(expected_policy_id) || (assignee_id !== null && !isKey(assignee_id))
@@ -531,12 +790,16 @@ export async function handleComplianceJobs(
           WHERE c.workspace_id=? AND c.id=? AND a.brand_id=t.brand_id)`
       : '';
     const createBillingGuardBindings = createBillingGuard ? [job_type_id,workspace,billing_customer_id] : [];
+    const hasManualJobSchema=await hasColumn(env.DB,'compliance_jobs','workflow_kind');
+    const typedBrand=hasManualJobSchema?await env.DB.prepare('SELECT brand_id FROM job_types WHERE workspace_id=? AND id=? AND status=\'ACTIVE\'')
+      .bind(workspace,job_type_id).first<{brand_id:string}>():null;
+    if(hasManualJobSchema&&!typedBrand)return complianceProblem('POLICY_UNAVAILABLE',requestId);
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
         SELECT ?,?,?,'CREATE',?,0,? WHERE ${currentMembership} ${createBillingGuard}`)
         .bind(operationId,workspace,auth.userId,jobId,digest,...who,...createBillingGuardBindings),
-      env.DB.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,assignee_id,operation_id${hasSnapshot?',customer_name,site_address':''})
-        VALUES(?,?,?,?,?,?,?${hasSnapshot?',?,?':''})`).bind(jobId,workspace,job_type_id,expected_policy_id,title.trim(),assignee_id,operationId,...snapshot),
+      env.DB.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,assignee_id,operation_id${hasSnapshot?',customer_name,site_address':''}${hasManualJobSchema?',brand_id':''})
+        VALUES(?,?,?,?,?,?,?${hasSnapshot?',?,?':''}${hasManualJobSchema?',?':''})`).bind(jobId,workspace,job_type_id,expected_policy_id,title.trim(),assignee_id,operationId,...snapshot,...(typedBrand?[typedBrand.brand_id]:[])),
       ...(isKey(billing_customer_id) ? [env.DB.prepare(`INSERT INTO accounting_job_billing_events
         (workspace_id,job_id,version,customer_id,actor_id,reason,occurred_at)
         SELECT ?,?,1,?,?,'Manual job creation',? FROM compliance_jobs j

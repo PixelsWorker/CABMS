@@ -11,7 +11,11 @@ import {
   buildMonthGrid,
   monthLength,
   parseVisitDateTimeIso,
+  googleEventOverlapsBusinessDay,
+  googleEventTimeLabel,
 } from '../src/views/ScheduleView.tsx';
+import { normalizeGoogleCalendarEvent } from '../backend/workers/routes/visits.ts';
+import { readGoogleCalendar } from '../src/services/googleCalendarReadClient.ts';
 import { ComplianceWork } from '../src/views/ComplianceWork.tsx';
 import { JobsView } from '../src/views/JobsView.tsx';
 import { CabmsProvider, useCabms } from '../src/context/CabmsContext.tsx';
@@ -110,6 +114,86 @@ test('ScheduleView date helpers reject invalid, empty, and 5+ digit year dates w
   assert.equal(parseVisitDateTimeIso('', '09:00'), null);
   assert.equal(parseVisitDateTimeIso('2026-02-30', '09:00'), null);
   assert.equal(parseVisitDateTimeIso('2026-11-02', '25:00'), null);
+});
+
+test('Google all-day and timed multi-day events retain Brisbane-day boundaries and reject malformed dates',()=>{
+ const allDay=normalizeGoogleCalendarEvent({id:'all-day',summary:'Maintenance',start:{date:'2026-12-20'},end:{date:'2026-12-22'}},0,new Set());
+ assert.deepEqual(allDay,{id:'google-0',title:'Maintenance',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'});
+ assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-20'),true);
+ assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-21'),true);
+ assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-22'),false,'all-day end date is exclusive');
+ assert.equal(googleEventTimeLabel(allDay!,'2026-12-21'),'All day','all-day entries never display a fabricated 10:00 time');
+
+ const timed=normalizeGoogleCalendarEvent({id:'timed',summary:'Overnight call',start:{dateTime:'2026-12-20T23:30:00+10:00'},end:{dateTime:'2026-12-21T01:30:00+10:00'}},1,new Set());
+ assert.deepEqual(timed,{id:'google-1',title:'Overnight call',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'});
+ assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-20'),true);
+ assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-21'),true,'timed events remain visible on every Brisbane day they overlap');
+ assert.equal(googleEventTimeLabel(timed!,'2026-12-21'),'Continues – 01:30');
+ assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-22'),false,'event end is excluded from the next day');
+
+ assert.equal(normalizeGoogleCalendarEvent({id:'bad',start:{date:'2026-02-30'},end:{date:'2026-03-01'}},2,new Set()),null);
+ assert.equal(normalizeGoogleCalendarEvent({id:'bad-time',start:{dateTime:'2026-12-20T25:30:00Z'},end:{dateTime:'2026-12-20T26:30:00Z'}},3,new Set()),null);
+ assert.equal(normalizeGoogleCalendarEvent({id:'dedup',start:{date:'2026-12-20'},end:{date:'2026-12-21'}},4,new Set(['dedup'])),null);
+});
+
+test('Google read client preserves date-only ranges, rejects malformed date payloads, and stays GET-only',async t=>{
+ const originalFetch=globalThis.fetch;let method='';setApiBase('http://localhost');
+ globalThis.fetch=(async(_input:RequestInfo|URL,init?:RequestInit)=>{
+  method=init?.method??'GET';
+  return Response.json({status:'available',events:[
+   {id:'day',title:'All-day',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'},
+   {id:'timed',title:'Overnight',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'},
+   {id:'bad-day',title:'Malformed',all_day:true,start_date:'2026-02-30',end_date:'2026-03-01'},
+   {id:'bad-range',title:'Empty',all_day:true,start_date:'2026-12-22',end_date:'2026-12-22'},
+  ]});
+ }) as typeof fetch;
+ t.after(()=>{globalThis.fetch=originalFetch;resetApiBase();});
+ const result=await readGoogleCalendar('solarcell','2026-12-20','2026-12-21',async()=> 'fixture-token');
+ assert.equal(method,'GET');
+ assert.deepEqual(result.events,[
+  {id:'day',title:'All-day',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'},
+  {id:'timed',title:'Overnight',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'},
+ ]);
+});
+
+test('Persistent Schedule displays read-only Google events for each authorized business without sending writes', async t => {
+  const {dom,cleanup}=setupDom();
+  const originalFetch=globalThis.fetch;
+  const calls:Array<{url:string;method:string}> = [];
+  setApiBase('http://localhost');
+  const businesses=[
+    ['solarcell','Solarcell Electrical & Solar'],
+    ['smart_home','Gold Coast Smart Home Solutions'],
+    ['cctv','Gold Coast CCTV'],
+  ] as const;
+  globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
+    const req=new Request(input,init),url=new URL(req.url);calls.push({url:url.pathname+url.search,method:req.method});
+    if(url.pathname.endsWith('/visits')&&url.searchParams.get('source')==='google'){
+      const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Australia/Brisbane',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+      const date=`${parts.find(p=>p.type==='year')!.value}-${parts.find(p=>p.type==='month')!.value}-${parts.find(p=>p.type==='day')!.value}`;
+      const workspace=url.pathname.split('/').at(-2);
+      return Response.json({status:'available',events:[{id:'safe-id',title:`External ${workspace}`,starts_at:`${date}T01:00:00.000Z`,ends_at:`${date}T02:00:00.000Z`}]});
+    }
+    if(url.pathname.endsWith('/visits'))return Response.json([]);
+    if(url.pathname.endsWith('/compliance-jobs')&&url.searchParams.get('view')==='technicians')return Response.json([]);
+    if(url.pathname.endsWith('/compliance-jobs'))return Response.json({jobs:[],after:null});
+    return Response.json({});
+  }) as typeof fetch;
+  t.after(()=>{globalThis.fetch=originalFetch;resetApiBase();cleanup();});
+  const container=dom.window.document.getElementById('root')!,root=createRoot(container);
+  const tokenCalls:string[]=[];
+  for(const [workspace,label] of businesses){
+    const session:Session={profile:{user:{id:'office',email:'office@example.invalid',display_name:'Office'},memberships:[{workspace_id:workspace,name:label,role:'office_staff'}]},workspaceId:workspace,selectWorkspace:()=>{},token:async()=>{tokenCalls.push(workspace);return 'fixture-token';},login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+    await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView)))));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,25));});
+    assert.match(container.textContent??'',new RegExp(`External ${workspace}`));
+    assert.match(container.textContent??'',/Google Calendar/);
+    await act(async()=>root.render(React.createElement('div')));
+  }
+  for(const [workspace] of businesses)assert.ok(tokenCalls.includes(workspace),'each authorized business obtains a session token for its read-only request');
+  assert.equal(calls.filter(call=>call.method!=='GET').length,0,'the provider display path sends no write requests');
+  for(const [workspace] of businesses)assert.ok(calls.some(call=>call.url.includes(`/workspaces/${workspace}/visits?source=google`)));
+  await act(async()=>root.unmount());
 });
 
 test('PersistentCalendar defaults to Month, navigates months, retains Day/Week and shows stored job reference', async t => {

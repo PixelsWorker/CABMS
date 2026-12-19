@@ -97,13 +97,13 @@ export function createWorker(
       if (pathname === '/api/v1/access-requests' && method === 'POST') {
         return addCors(await requestWorkspaceAccess(request, env, authentication, requestId), env);
       }
-      const userManagementMatch = /^\/api\/v1\/workspaces\/([\w-]+)\/user-management(?:\/(pending|audit|requests\/([\w-]+)|members\/([\w-]+)))?$/.exec(pathname);
+      const userManagementMatch = /^\/api\/v1\/workspaces\/([\w-]+)\/user-management(?:\/(pending|audit|requests\/([\w-]+)|members\/([\w-]+)|technician-profiles\/([\w-]+)))?$/.exec(pathname);
       if (userManagementMatch) {
-        const [, workspaceId, section, requestIdOrMember, memberId] = userManagementMatch;
-        const action = !section ? 'list' : section === 'pending' ? 'pending' : section === 'audit' ? 'audit' : section.startsWith('requests/') ? 'review' : 'membership-event';
+        const [, workspaceId, section, requestIdOrMember, memberId, technicianProfileUserId] = userManagementMatch;
+        const action = !section ? 'list' : section === 'pending' ? 'pending' : section === 'audit' ? 'audit' : section.startsWith('requests/') ? 'review' : section.startsWith('technician-profiles/') ? 'technician-profile' : 'membership-event';
         return addCors(await handleWorkspaceUserManagement(
           request, env, authentication, workspaceId, action, requestId,
-          section === 'requests/' + requestIdOrMember ? requestIdOrMember : memberId,
+          section === 'requests/' + requestIdOrMember ? requestIdOrMember : section?.startsWith('technician-profiles/') ? technicianProfileUserId : memberId,
         ), env);
       }
       // 1. GET /api/v1/auth/me (returns current user & memberships)
@@ -412,7 +412,9 @@ function applyCors(resp: Response, env: Env | undefined, origin: string | null):
 
   }
 
-  headers.set('Cache-Control', 'no-store');
+  const preserveVersionedPrivateResponse = resp.status === 200 && headers.has('ETag') &&
+    headers.get('Cache-Control')?.trim().toLowerCase() === 'private, no-store, no-transform';
+  if (!preserveVersionedPrivateResponse) headers.set('Cache-Control', 'no-store');
   return new Response(resp.body, {
     status: resp.status,
     statusText: resp.statusText,

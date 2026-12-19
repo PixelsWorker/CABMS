@@ -52,20 +52,25 @@ export function JobSearch({searchQuery,setSearchQuery}:{searchQuery:string;setSe
             </div>
 );}
 
-export function WorkOrdersHeader({onCreate,operational=false}:{onCreate?:()=>void;operational?:boolean}){return (
+export function WorkOrdersHeader({onCreate,onStartManualWorkflow,operational=false,embedded=false}:{onCreate?:()=>void;onStartManualWorkflow?:()=>void;operational?:boolean;embedded?:boolean}){return (
       <div className="cabms-card p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex items-center space-x-2">
             <FontAwesomeIcon icon={faBriefcase} className="w-5 h-5 cabms-brand-icon" />
-            <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">
-              Operational Work Orders & Compliance Journey
-            </h1>
+            {embedded ? <h3 className="text-base font-bold text-(--cabms-text-primary)">Work Order</h3> : <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">Operational Work Orders &amp; Compliance Journey</h1>}
           </div>
           <p className="text-xs text-(--cabms-text-secondary) mt-1">
-            {operational?'Dispatch, technician execution, form validation and authorized job completion.':'Dispatch, technician execution, structured form validation, and direct-to-invoice completion.'}
+            {embedded?'Create a work order for the selected customer and business.':operational?'Dispatch, technician execution, form validation and authorized job completion.':'Dispatch, technician execution, structured form validation, and direct-to-invoice completion.'}
           </p>
         </div>
 
+        {(onCreate || onStartManualWorkflow) && <div className="flex flex-wrap gap-2">
+        {onStartManualWorkflow && (
+          <button type="button" onClick={onStartManualWorkflow} className="flex items-center space-x-1.5 px-4 py-2 cabms-btn-primary text-xs font-bold rounded-lg transition shadow-sm cursor-pointer self-start sm:self-auto">
+            <FontAwesomeIcon icon={faPlus} className="w-4 h-4" />
+            <span>Complete Workflow</span>
+          </button>
+        )}
         {onCreate && (
           <button
             onClick={onCreate}
@@ -75,11 +80,12 @@ export function WorkOrdersHeader({onCreate,operational=false}:{onCreate?:()=>voi
             <span>Create New Job</span>
           </button>
         )}
+        </div>}
       </div>
 
   );}
 
-const SimulatedJobsView: React.FC = () => {
+const SimulatedJobsView: React.FC<{ onStartManualWorkflow?: (context: { workspaceId: string }) => void }> = ({ onStartManualWorkflow }) => {
   // Hooks called unconditionally at top (G00-008)
   const {
     jobs,
@@ -167,8 +173,11 @@ const SimulatedJobsView: React.FC = () => {
     if (selectedJobType) {
       setNewIsDirectToInvoice(selectedJobType.isDirectToInvoice);
       setNewForms(selectedJobType.isDirectToInvoice ? [] : selectedJobType.formsRequired);
+      if (!newTitle) {
+        setNewTitle(selectedJobType.name);
+      }
     }
-  }, [activeBrandId]);
+  }, [activeBrandId, selectedJobType]);
   const [newSiteAddress, setNewSiteAddress] = useState('[Fictional] 50 Cavill Avenue, Surfers Paradise QLD 4217');
   const [newSiteContact, setNewSiteContact] = useState('John Citizen');
   const [newSitePhone, setNewSitePhone] = useState('0400 000 001');
@@ -319,7 +328,8 @@ const SimulatedJobsView: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Top Header */}
-      <WorkOrdersHeader onCreate={persona !== 'technician' ? ()=>setIsNewJobModalOpen(true) : undefined}/>
+      <WorkOrdersHeader onCreate={persona !== 'technician' ? ()=>setIsNewJobModalOpen(true) : undefined}
+        onStartManualWorkflow={persona !== 'technician' && onStartManualWorkflow ? () => onStartManualWorkflow({ workspaceId: activeBrandId }) : undefined}/>
       {/* Main Two-Pane Layout: Job List & Job Detail */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Pane: Job Directory / List (5 cols) */}
@@ -1028,12 +1038,12 @@ const SimulatedJobsView: React.FC = () => {
   );
 };
 
-export const JobsView: React.FC = () => {
+export const JobsView: React.FC<{ onStartManualWorkflow?: (context: { workspaceId: string }) => void }> = ({ onStartManualWorkflow }) => {
  const session = useG01Session();
  return (
    <div className="space-y-6">
      {session && <PersistentJobs key={JSON.stringify([session.workspaceId, session.profile?.user.id])} />}
-     <SimulatedJobsView />
+     <SimulatedJobsView onStartManualWorkflow={onStartManualWorkflow} />
    </div>
  );
 };

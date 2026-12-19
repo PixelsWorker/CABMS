@@ -23,7 +23,7 @@ function fixtureDetail():Detail{
   return {job,requirements:[requirement],history:[],visit_history:[]};
 }
 
-async function mounted(run:(input:{root:ReturnType<typeof createRoot>;container:HTMLDivElement;window:JSDOM['window'];detail:Detail})=>Promise<void>,options:{api?:any;onLogin?:()=>Promise<void>;onResumeResolved?:()=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;storedDraft?:Record<string,unknown>;workspaceId?:string;initialJob?:{workspace_id:string;id:string}|null;initialOccurrenceKey?:string|null;resumeNotice?:string;memberships?:any[];screen?:'dashboard'|'jobs'|'compliance'}={}){
+async function mounted(run:(input:{root:ReturnType<typeof createRoot>;container:HTMLDivElement;window:JSDOM['window'];detail:Detail})=>Promise<void>,options:{api?:any;onLogin?:()=>Promise<void>;onResumeResolved?:()=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;onCustomerSelectionConsumed?:()=>void;onCustomerSelectionRejected?:()=>void;initialCustomer?:{id:string;name:string;workspaceId:string};storedDraft?:Record<string,unknown>;workspaceId?:string;initialJob?:{workspace_id:string;id:string}|null;initialOccurrenceKey?:string|null;resumeNotice?:string;memberships?:any[];screen?:'dashboard'|'jobs'|'compliance'}={}){
   const dom=new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>',{url:'http://localhost'});
   const names=['window','document','navigator','sessionStorage','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];
   const prior=new Map(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
@@ -42,9 +42,18 @@ async function mounted(run:(input:{root:ReturnType<typeof createRoot>;container:
   const initialOccurrenceKey=options.initialOccurrenceKey??undefined;
   const resumeResolved=options.onResumeResolved??(()=>{});
   try{
-    await act(async()=>root.render(React.createElement(ComplianceWork,{actorId,initialJob,
-      initialOccurrenceKey,api,memberships:options.memberships??[{workspace_id:activeWorkspace,name:'Solarcell',role:'owner_admin'}],
-      screen:options.screen??'compliance',activeWorkspace,resumeNotice:options.resumeNotice,onJobs:()=>{},onLogin:options.onLogin??(async()=>{}),onResumeResolved:resumeResolved,onOpenDocuments:options.onOpenDocuments})));
+    const ControlledCompliance:React.FC=()=>{
+      const [customer,setCustomer]=React.useState(options.initialCustomer??null);
+      return React.createElement(ComplianceWork,{actorId,initialJob,initialCustomer:customer??undefined,
+        onCustomerSelectionConsumed:()=>{options.onCustomerSelectionConsumed?.();setCustomer(null);},
+        onCustomerSelectionRejected:()=>{options.onCustomerSelectionRejected?.();setCustomer(null);},
+        initialOccurrenceKey,api,memberships:options.memberships??[{workspace_id:activeWorkspace,name:'Solarcell',role:'owner_admin'}],
+        screen:options.screen??'compliance',activeWorkspace,resumeNotice:options.resumeNotice,onJobs:()=>{},onLogin:options.onLogin??(async()=>{}),onResumeResolved:resumeResolved,onOpenDocuments:options.onOpenDocuments});
+    };
+    await act(async()=>root.render(options.initialCustomer
+      ? React.createElement(ControlledCompliance)
+      : React.createElement(ComplianceWork,{actorId,initialJob,initialOccurrenceKey,api,memberships:options.memberships??[{workspace_id:activeWorkspace,name:'Solarcell',role:'owner_admin'}],
+        screen:options.screen??'compliance',activeWorkspace,resumeNotice:options.resumeNotice,onJobs:()=>{},onLogin:options.onLogin??(async()=>{}),onResumeResolved:resumeResolved,onOpenDocuments:options.onOpenDocuments})));
     await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
     if(initialJob&&initialOccurrenceKey===undefined){
       const open=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('TCA1 inspection'));
@@ -73,6 +82,117 @@ test('completed job offers authorized document handoff while preserving admin-on
     assert.equal(container.querySelector('[data-testid="open-completed-job-documents"]'),null,
       'office staff cannot navigate into the administrator-only document preview page');
   },{api,initialJob:{workspace_id:workspaceId,id:jobId},memberships:[{workspace_id:workspaceId,name:'Solarcell',role:'office_staff'}],onOpenDocuments:()=>{}});
+});
+
+test('work-order list and detail show a safe fallback when an assigned technician has no display name', async()=>{
+  const detail=fixtureDetail();
+  detail.job.technician=null;
+  detail.job.assignee_id='synthetic-user-id-not-for-display';
+  const api={list:async()=>[detail.job],detail:async()=>detail};
+  await mounted(async({container})=>{
+    const text=container.textContent??'';
+    assert.ok(text.includes('Technician (name not set)'));
+    assert.equal(text.includes('synthetic-user-id-not-for-display'),false);
+    assert.match(text,/Assigned technician/);
+  },{api,screen:'jobs',initialJob:null});
+});
+
+function enableDialogInJSDOM(window:JSDOM['window']){
+  Object.defineProperty(window.HTMLDialogElement.prototype,'showModal',{configurable:true,value:function(this:HTMLDialogElement){this.open=true;}});
+  Object.defineProperty(window.HTMLDialogElement.prototype,'close',{configurable:true,value:function(this:HTMLDialogElement){this.open=false;}});
+}
+
+test('Manual Workflow customer prefill waits for brand validation, preserves the draft on rejection, and submits the verified billing id',async()=>{
+  const initialCustomer={id:'manual-customer',name:'Manual Workflow Customer',workspaceId};
+  let releaseInvalid:(value:{customers:Array<{id:string;name:string}>})=>void;
+  const invalidCustomers=new Promise<{customers:Array<{id:string;name:string}>}>(resolve=>{releaseInvalid=resolve;});
+  let invalidConsumed=0;
+  let invalidRejected=0;
+  let invalidCreateCalls=0;
+  const invalidApi={
+    list:async()=>[],
+    detail:async()=>fixtureDetail(),
+    publishedTypes:async()=>[{id:'solar-type',name:'Solar Service',brand_id:workspaceId,billing_customer_required:true,current_policy_version_id:'solar-policy',missing_mandatory_forms:[],required_forms:[],optional_forms:[]}],
+    technicians:async()=>[],
+    billingCustomers:async()=>invalidCustomers,
+    create:async()=>{invalidCreateCalls++;return{job_id:'unexpected'};},
+  };
+  await mounted(async({container,window})=>{
+    enableDialogInJSDOM(window);
+    const open=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Create New Job'));
+    assert.ok(open,'authorized operations can open the existing work-order form');
+    await act(async()=>{open.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const dialog=container.querySelector<HTMLDialogElement>('dialog');
+    assert.ok(dialog,'the existing create dialog is mounted');
+    const title=Array.from(dialog.querySelectorAll('label')).find(label=>label.textContent?.includes('Job title'))?.querySelector('input');
+    const address=Array.from(dialog.querySelectorAll('label')).find(label=>label.textContent?.includes('Service site address'))?.querySelector('input');
+    const submit=dialog.querySelector<HTMLButtonElement>('button[type="submit"]');
+    assert.ok(title&&address&&submit,'job title, site address and create control are present');
+    await act(async()=>{setInputValue(window,title,'Manual workflow work order');setInputValue(window,address,'1 Synthetic Site');});
+    assert.equal(submit.disabled,true,'the unverified prefill cannot enable a work-order submission');
+    releaseInvalid({customers:[]});
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(invalidRejected,1,'an unavailable customer prefill is rejected by the parent workflow');
+    assert.equal(invalidConsumed,0,'a rejected prefill is not reported as successfully consumed');
+    assert.equal(container.querySelector('dialog'),dialog,'clearing the prefill does not remount and discard the create dialog');
+    assert.equal(title.value,'Manual workflow work order','the draft title survives delayed prefill rejection');
+    assert.equal(address.value,'1 Synthetic Site','the draft site address survives delayed prefill rejection');
+    assert.equal(submit.disabled,true,'invalid customer choices remain fail-closed');
+    assert.equal(invalidCreateCalls,0,'no create request is sent with an unverified customer id');
+  },{api:invalidApi,screen:'jobs',initialJob:null,initialCustomer,onCustomerSelectionConsumed:()=>{invalidConsumed++;},onCustomerSelectionRejected:()=>{invalidRejected++;}});
+
+  let requestCustomerId:string|undefined;
+  let releaseValid:(value:{customers:Array<{id:string;name:string}>})=>void;
+  const validCustomers=new Promise<{customers:Array<{id:string;name:string}>}>(resolve=>{releaseValid=resolve;});
+  const validApi={
+    list:async()=>[],
+    detail:async()=>fixtureDetail(),
+    publishedTypes:async()=>[{id:'solar-type',name:'Solar Service',brand_id:workspaceId,billing_customer_required:true,current_policy_version_id:'solar-policy',missing_mandatory_forms:[],required_forms:[],optional_forms:[]}],
+    technicians:async()=>[],
+    billingCustomers:async()=>validCustomers,
+    create:async(_workspace:string,_title:string,_type:string,_policy:string,_key:string,_assignee:string|null,_name:string,_address:string,billingCustomerId?:string)=>{requestCustomerId=billingCustomerId;return{job_id:'created-job'};},
+  };
+  let validConsumed=0;
+  let validRejected=0;
+  await mounted(async({container,window})=>{
+    enableDialogInJSDOM(window);
+    const open=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Create New Job'));
+    assert.ok(open);
+    await act(async()=>{open.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const dialog=container.querySelector<HTMLDialogElement>('dialog');
+    assert.ok(dialog);
+    const title=Array.from(dialog.querySelectorAll('label')).find(label=>label.textContent?.includes('Job title'))?.querySelector('input');
+    const address=Array.from(dialog.querySelectorAll('label')).find(label=>label.textContent?.includes('Service site address'))?.querySelector('input');
+    assert.ok(title&&address);
+    await act(async()=>{setInputValue(window,title,'Verified handoff job');setInputValue(window,address,'2 Synthetic Site');});
+    const submit=dialog.querySelector<HTMLButtonElement>('button[type="submit"]');
+    assert.ok(submit);
+    assert.equal(submit.disabled,true,'the create form waits while the authorized billing list is unresolved');
+    releaseValid({customers:[{id:initialCustomer.id,name:initialCustomer.name}]});
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(submit.disabled,false,'the exact customer is enabled after matching the workspace/brand billing list');
+    await act(async()=>{submit.click();await new Promise(resolve=>setTimeout(resolve,0));});
+  },{api:validApi,screen:'jobs',initialJob:null,initialCustomer,onCustomerSelectionConsumed:()=>{validConsumed++;},onCustomerSelectionRejected:()=>{validRejected++;}});
+  assert.equal(requestCustomerId,initialCustomer.id,'the existing create API receives the verified billing_customer_id');
+  assert.equal(validConsumed,1,'successful work-order creation emits the prefill-consumed event');
+  assert.equal(validRejected,0,'the verified customer is not rejected');
+});
+
+test('signing announces progress and confirms success in a live status region',async()=>{
+  const pending=deferred<unknown>();
+  const api={list:async()=>[fixtureDetail().job],detail:async()=>fixtureDetail(),sign:()=>pending.promise};
+  await mounted(async({container,window})=>{
+    const confirmation=container.querySelector<HTMLInputElement>('input[type="checkbox"]');assert.ok(confirmation);
+    await act(async()=>confirmation!.click());
+    const sign=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign current version');
+    assert.ok(sign&&!sign.disabled);
+    await act(async()=>sign!.click());
+    const status=container.querySelector('[role="status"]');
+    assert.match(status?.textContent??'',/Signing the current form version/);
+    assert.equal(sign!.disabled,true,'the sign action cannot be submitted again while signing is pending');
+    await act(async()=>{pending.resolve({});await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.querySelector('[role="status"]')?.textContent??'',/Form signed/);
+  },{api});
 });
 
 async function causeRecentSignIn(container:HTMLDivElement,window:JSDOM['window']){

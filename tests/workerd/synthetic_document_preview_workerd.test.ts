@@ -43,18 +43,18 @@ test('registered synthetic preview route works with disposable Workerd D1 and lo
       "UPDATE document_type_catalog SET status='PUBLISHED',approved_by=?,approved_at='2026' WHERE id='doc-cotc-workerd'",
       "INSERT INTO document_templates(id,workspace_id,code,name,template_type,status,created_at,updated_at,created_by) VALUES('template-cotc-workerd','solarcell','COTC-WORKERD','Synthetic CoTC','COMPLIANCE_DISCLAIMER','ACTIVE','2026','2026',?)",
       "INSERT INTO template_revisions(id,template_id,version,status,content,created_at,updated_at,created_by) VALUES('revision-cotc-workerd','template-cotc-workerd','v1','DRAFT','SYNTHETIC WORKERD PREVIEW','2026','2026',?)",
-      "INSERT INTO template_revision_output(revision_id,workspace_id,brand_id,category,document_type_id) VALUES('revision-cotc-workerd','solarcell','solarcell','Compliance','doc-cotc-workerd')",
-      "UPDATE template_revisions SET status='REVIEW' WHERE id='revision-cotc-workerd'",
-      "UPDATE template_revisions SET status='PUBLISHED',approved_by=?,approved_at='2026' WHERE id='revision-cotc-workerd'",
-      "UPDATE document_templates SET current_revision_id='revision-cotc-workerd' WHERE id='template-cotc-workerd'",
       "INSERT INTO form_definitions(id,workspace_id,brand_id,code,title,created_at,updated_at,created_by) VALUES('form-preview-workerd','solarcell','solarcell','PREVIEW-WORKERD','Synthetic preview form','2026','2026',?)",
       "INSERT INTO form_revisions(id,workspace_id,form_definition_id,version,status,created_at,updated_at,created_by) VALUES('form-revision-preview-workerd','solarcell','form-preview-workerd','v1','DRAFT','2026','2026',?)",
       "UPDATE form_revisions SET status='REVIEW' WHERE id='form-revision-preview-workerd'",
       "UPDATE form_revisions SET status='PUBLISHED',approved_by=?,approved_at='2026' WHERE id='form-revision-preview-workerd'",
       "UPDATE form_definitions SET status='ACTIVE',published_revision_id='form-revision-preview-workerd' WHERE id='form-preview-workerd'",
+      "INSERT INTO template_revision_output(revision_id,workspace_id,brand_id,category,document_type_id,linked_form_revision_id) VALUES('revision-cotc-workerd','solarcell','solarcell','Compliance','doc-cotc-workerd','form-revision-preview-workerd')",
+      "UPDATE template_revisions SET status='REVIEW' WHERE id='revision-cotc-workerd'",
+      "UPDATE template_revisions SET status='PUBLISHED',approved_by=?,approved_at='2026' WHERE id='revision-cotc-workerd'",
+      "UPDATE document_templates SET current_revision_id='revision-cotc-workerd' WHERE id='template-cotc-workerd'",
     ];
     for (const [index, sql] of seed.entries()) {
-      const params = [0, 2, 3, 4, 7, 9, 10, 12].includes(index) ? [G01_TEST_AUTH.ownerAdmin.userId] : [];
+      const params = [0, 2, 3, 4, 5, 6, 8, 12].includes(index) ? [G01_TEST_AUTH.ownerAdmin.userId] : [];
       try { await db.prepare(sql).bind(...params).run(); }
       catch (error) { throw new Error(`document fixture statement ${index + 1} failed`, { cause: error }); }
     }
@@ -76,7 +76,7 @@ test('registered synthetic preview route works with disposable Workerd D1 and lo
     const jobId = 'job-synthetic-preview-workerd';
     const complianceSeed = [
       db.prepare("INSERT INTO compliance_operations VALUES('op-create-preview-workerd','solarcell',?,'CREATE',?,0,?)").bind(G01_TEST_AUTH.ownerAdmin.userId, jobId, 'a'.repeat(64)),
-      db.prepare("INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,status,operation_id) VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1','Synthetic preview fixture','COMPLETED','op-create-preview-workerd')").bind(jobId),
+      db.prepare("INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,status,operation_id,brand_id) VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1','Synthetic preview fixture','COMPLETED','op-create-preview-workerd','solarcell')").bind(jobId),
       db.prepare("INSERT INTO compliance_operations VALUES('op-add-preview-workerd','solarcell',?,'ADD',?,1,?)").bind(G01_TEST_AUTH.ownerAdmin.userId, jobId, 'b'.repeat(64)),
       db.prepare("INSERT INTO compliance_requirements VALUES('solarcell',?,'preview-occurrence','form-revision-preview-workerd','ADDITIONAL',0,'Preview fixture','op-add-preview-workerd')").bind(jobId),
       db.prepare("INSERT INTO compliance_operations VALUES('op-save-preview-workerd','solarcell',?,'SAVE',?,1,?)").bind(G01_TEST_AUTH.ownerAdmin.userId, jobId, 'c'.repeat(64)),

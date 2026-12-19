@@ -3,6 +3,12 @@ name: PR Deterministic Gate
 on:
   pull_request:
     branches: [dev, main]
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: "Optional base commit SHA for AQA diff comparison"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,7 +32,7 @@ jobs:
       - name: Checkout trusted bundle from base commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
           path: .trusted-ref
           sparse-checkout: .ci/trusted-qa
           persist-credentials: false
@@ -90,7 +96,7 @@ jobs:
           unset CABMS_PROPOSALS_DIR || true
           mkdir -p "${CABMS_COMPLIANCE_BROWSER_OUTPUT}"
           python /tmp/aqa-runner/universal-adversarial-qa/qa/aqa.py ci \
-            --base "${{ github.event.pull_request.base.sha }}" \
+            --base "${{ github.event.pull_request.base.sha || inputs.base_sha || '8d95f57e0e6bf8e59ba70c8d4a846bc2d171b9d6' }}" \
             --policy /tmp/cabms-trusted-qa/policy.linux-ci.json \
             --policy-source worktree \
             --out "${{ runner.temp }}/aqa-report"

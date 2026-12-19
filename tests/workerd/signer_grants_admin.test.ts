@@ -1,0 +1,56 @@
+import {describe,it,before,after} from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn,execFileSync,type ChildProcess} from 'node:child_process';
+import {resolve,dirname,join,relative,isAbsolute,sep} from 'node:path';
+import {mkdtempSync,mkdirSync,writeFileSync,realpathSync,rmSync} from 'node:fs';
+import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {fileURLToPath} from 'node:url';
+import {createFirebaseFixture} from '../support/firebaseTokens.ts';
+import {G01_TEST_AUTH} from '../support/g01SyntheticFixtures.ts';
+import {loadVerifiedMigrations} from '../../backend/db/migrate.ts';
+
+const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..'),port=8796,base=`http://127.0.0.1:${port}`;
+describe('signer grant administration — isolated local workerd and disposable D1',()=>{
+ let proc:ChildProcess|null=null,fixture:Awaited<ReturnType<typeof createFirebaseFixture>>,owner='',staff='',tech='',setupSecret='';
+ let isolation='',persist='',config='',migrationCopy='',cleanupAllowed=true;
+ const require=createRequire(import.meta.url);
+ const cli=(()=>{try{return join(dirname(require.resolve('wrangler/package.json')),'bin/wrangler.js');}catch{return require.resolve('wrangler/bin/wrangler.js');}})();
+ const run=(args:string[])=>{cleanupAllowed=false;try{return execFileSync(process.execPath,[cli,...args,'--config',config],{cwd:root,encoding:'utf8',timeout:120000});}finally{cleanupAllowed=true;}};
+ const call=(path:string,token:string,method='GET',body?:unknown,workspace='solarcell')=>fetch(`${base}/api/v1/workspaces/${workspace}/${path}`,{method,headers:{Authorization:`Bearer ${token}`,...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})});
+ before(async()=>{
+  const temp=realpathSync(root);isolation=mkdtempSync(join(temp,'.tmp-signer-grants-workerd-'));const actual=realpathSync(isolation);const rel=relative(temp,actual);
+  if(!rel||isAbsolute(rel)||rel==='..'||rel.startsWith('..'+sep)||!rel.startsWith('.tmp-signer-grants-workerd-'))throw new Error('Unsafe disposable workerd directory');
+  persist=join(actual,'state');config=join(actual,'wrangler.json');migrationCopy=join(actual,'migrations');mkdirSync(migrationCopy);
+  const verified=loadVerifiedMigrations();const migrations=verified.slice(0,17).concat(verified.filter(m=>m.name==='0037_protected_user_management.sql'));
+  if(migrations[16]?.name!=='0017_operational_job_details.sql'||!migrations.some(m=>m.name==='0037_protected_user_management.sql'))throw new Error('Expected verified signer-grant fixture migrations');
+  for(const migration of migrations)writeFileSync(join(migrationCopy,migration.name),migration.bytes);
+  fixture=await createFirebaseFixture();owner=await fixture.token(G01_TEST_AUTH.ownerAdmin.uid,G01_TEST_AUTH.ownerAdmin.email);staff=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);tech=await fixture.token(G01_TEST_AUTH.technician.uid,G01_TEST_AUTH.technician.email);
+  setupSecret=randomUUID();writeFileSync(config,JSON.stringify({name:'cabms-signer-grants-test',main:resolve(root,'tests/support/worker.ts'),compatibility_date:'2026-10-28',compatibility_flags:['nodejs_compat'],d1_databases:[{binding:'DB',database_name:'cabms-d1',database_id:'local-test-only',migrations_dir:migrationCopy}],vars:{ENVIRONMENT:'test',FIREBASE_PROJECT_ID:'cabms-test',TEST_PUBLIC_JWKS:JSON.stringify(fixture.jwks()),TEST_RUN_ID:randomUUID(),TEST_SETUP_SECRET:setupSecret}}));
+  run(['d1','migrations','apply','cabms-d1','--local','--persist-to',persist]);
+  proc=spawn(process.execPath,[cli,'dev','--config',config,'--port',String(port),'--ip','127.0.0.1','--persist-to',persist,'--show-interactive-dev-session','false'],{cwd:root,stdio:['ignore','pipe','pipe']});
+  let output='';proc.stdout?.on('data',x=>output+=String(x));proc.stderr?.on('data',x=>output+=String(x));
+  let ready=false;for(let i=0;i<120;i++){if(proc.exitCode!==null)throw new Error(`Disposable Wrangler exited: ${output.slice(-3000)}`);try{const r=await fetch(base);if(r.status<500){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,250));}if(!ready)throw new Error(`Disposable Wrangler failed readiness: ${output.slice(-3000)}`);
+  const fixtureResponse=await fetch(`${base}/__g01_test/install-auth-fixtures`,{method:'POST',headers:{'X-G01-Test-Setup-Secret':setupSecret}});assert.equal(fixtureResponse.status,200);
+ });
+ after(async()=>{if(proc){if(process.platform==='win32'&&proc.pid&&proc.exitCode===null){try{execFileSync('taskkill',['/PID',String(proc.pid),'/T','/F'],{stdio:'ignore',timeout:10000});}catch{proc.kill();}}else if(proc.exitCode===null)proc.kill();await new Promise<void>(resolveDone=>{if(proc!.exitCode!==null)resolveDone();else{const timer=setTimeout(resolveDone,10000);proc!.once('exit',()=>{clearTimeout(timer);resolveDone();});}});}if(cleanupAllowed&&isolation){const temp=realpathSync(root),actual=realpathSync(isolation),rel=relative(temp,actual);if(rel.startsWith('.tmp-signer-grants-workerd-')&&!isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+sep))try{rmSync(actual,{recursive:true,force:true,maxRetries:5,retryDelay:200});}catch{}}});
+ it('enforces admin role, exact published revision and CRUD semantics over HTTP',async()=>{
+  const schema={sections:[{title:'Inspection',fields:[{key:'result',label:'Result',type:'PASS_FAIL',required:true}]}]};
+  const created=await call('form-definitions',staff,'POST',{title:'Workerd Signer Test',code:'WORKERD-SIGNER',description:'Synthetic only',category:'Custom',brand_id:'solarcell',schema});assert.equal(created.status,201);const form=await created.json() as {id:string;revision_id:string};
+  const detail=await (await call(`form-definitions/${form.id}`,staff)).json() as any;const rev=detail.revisions.find((r:any)=>r.id===form.revision_id);assert.ok(rev);
+  assert.equal((await call(`form-definitions/${form.id}/revisions/${form.revision_id}/review`,staff,'POST',{expected_updated_at:rev.updated_at})).status,200);
+  assert.equal((await call(`form-definitions/${form.id}/revisions/${form.revision_id}/approve`,owner,'POST')).status,200);
+  const grants=`form-definitions/${form.id}/revisions/${form.revision_id}/signer-grants`;
+  assert.equal((await call(grants,staff)).status,403);assert.equal((await call(grants,tech)).status,403);
+  assert.equal((await call(grants,owner,'POST',{user_id:G01_TEST_AUTH.officeStaff.userId})).status,201);
+  assert.equal((await call(grants,owner,'POST',{user_id:G01_TEST_AUTH.officeStaff.userId})).status,201);
+  const eligible=await (await call(`${grants}?view=eligible`,owner)).json() as any[];assert.ok(eligible.some(row=>row.user_id===G01_TEST_AUTH.officeStaff.userId));
+  let rows=await (await call(grants,owner)).json() as any[];assert.equal(rows.length,1);assert.equal(rows[0].user_id,G01_TEST_AUTH.officeStaff.userId);
+  assert.equal((await call(`${grants}/a%2Fb`,owner,'DELETE')).status,422);
+  const stale=`form-definitions/${form.id}/revisions/not-the-published-revision/signer-grants`;
+  assert.equal((await call(stale,owner)).status,404);assert.equal((await call(stale,owner,'POST',{user_id:G01_TEST_AUTH.officeStaff.userId})).status,404);
+  rows=await (await call(grants,owner)).json() as any[];assert.equal(rows.length,1,'stale and malformed requests do not mutate current grants');
+  assert.equal((await call(`${grants}/${encodeURIComponent(G01_TEST_AUTH.officeStaff.userId)}`,owner,'DELETE')).status,200);
+  assert.deepEqual(await (await call(grants,owner)).json(),[]);
+ });
+});

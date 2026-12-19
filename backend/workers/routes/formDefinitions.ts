@@ -12,7 +12,7 @@ const approver = allowed("'super_admin','owner_admin'");
 type Field = { key:string; label:string; type:string; required?:boolean; instructions?:string; choices?:string[]; validation?:object; visible_when?:object; autofill_source?:string };
 type Section = { title:string; description?:string; repeatable?:boolean; fields:Field[] };
 
-export async function handleFormDefinitions(request: Request, env: Env, workspace: string, id: string | undefined, revision: string | undefined, action: string | undefined, requestId: string, authentication: AuthenticationService): Promise<Response> {
+export async function handleFormDefinitions(request: Request, env: Env, workspace: string, id: string | undefined, revision: string | undefined, action: string | undefined, requestId: string, authentication: AuthenticationService, signerUserId?: string): Promise<Response> {
  const auth = await authentication.authenticateRequest(env.DB,request,env);
  if (!auth) return authenticationRequiredResponse('Valid staff authentication token is required',requestId);
  const member = await authorizeWorkspaceAccess(env.DB,workspace,auth);
@@ -80,17 +80,39 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
   const result = await env.DB.prepare(`UPDATE form_definitions SET status='ARCHIVED',updated_at=? WHERE id=? AND workspace_id=? AND status<>'ARCHIVED' AND NOT EXISTS (SELECT 1 FROM form_revisions r WHERE r.workspace_id=form_definitions.workspace_id AND r.form_definition_id=form_definitions.id AND (EXISTS (SELECT 1 FROM policy_catalog_form_rules cr JOIN job_types t ON t.workspace_id=cr.workspace_id AND t.id=(SELECT p.job_type_id FROM job_type_compliance_policies p WHERE p.id=cr.policy_version_id) WHERE t.status<>'ARCHIVED' AND cr.workspace_id=r.workspace_id AND cr.form_revision_id=r.id) OR EXISTS (SELECT 1 FROM template_revision_output o JOIN template_revisions v ON v.id=o.revision_id JOIN document_templates t ON t.id=v.template_id WHERE t.status<>'ARCHIVED' AND o.workspace_id=r.workspace_id AND t.workspace_id=r.workspace_id AND o.linked_form_revision_id=r.id))) AND ${staff}`).bind(new Date().toISOString(),id,workspace,...who).run();
   return result.meta.changes === 1 ? reply({success:true}) : fail();
  }
- if (request.method === 'POST' && id && revision && action === 'signer-grants') {
-  if (member.role !== 'owner_admin' && member.role !== 'super_admin') return accessDeniedResponse('Admin required to grant signing access',requestId);
+ if ((request.method === 'GET' || request.method === 'POST' || request.method === 'DELETE') && id && revision && action === 'signer-grants') {
+  if (member.role !== 'owner_admin' && member.role !== 'super_admin') return accessDeniedResponse('Admin required to manage signing access',requestId);
+  // Grant administration is only available for the exact currently-published revision.
+  const published = await env.DB.prepare(`SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.id=f.published_revision_id AND r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver}`)
+   .bind(workspace,id,revision,...who).first();
+  if (!published) return resourceNotFoundResponse('Published form revision not found',requestId);
+  if (request.method === 'GET') {
+   if (new URL(request.url).searchParams.get('view') === 'eligible') {
+    const eligible = await env.DB.prepare(`SELECT u.id AS user_id,u.email,u.display_name,wm.role FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0 AND wm.membership_status='ACTIVE' JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase' WHERE wm.workspace_id=? AND ${approvedMembership} ORDER BY COALESCE(u.display_name,u.email,u.id),u.id`)
+     .bind(workspace).all<Record<string,unknown>>();
+    return reply(eligible.results);
+   }
+   const rows = await env.DB.prepare(`SELECT g.user_id,u.email,u.display_name,wm.role FROM compliance_signer_grants g LEFT JOIN users u ON u.id=g.user_id LEFT JOIN workspace_memberships wm ON wm.workspace_id=g.workspace_id AND wm.user_id=g.user_id WHERE g.workspace_id=? AND g.revision_id=? ORDER BY COALESCE(u.display_name,u.email,g.user_id),g.user_id`)
+    .bind(workspace,revision).all<Record<string,unknown>>();
+   return reply(rows.results);
+  }
+  if (request.method === 'DELETE') {
+   let targetUserId: string; try { targetUserId = decodeURIComponent(signerUserId || ''); } catch { return validationErrorResponse('Invalid signer user id',[],requestId); }
+   if (!targetUserId || targetUserId.length > 200 || /[\/\\]/.test(targetUserId)) return validationErrorResponse('Invalid signer user id',[],requestId);
+   const result = await env.DB.prepare(`DELETE FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=? AND EXISTS (SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.id=f.published_revision_id AND r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver})`)
+    .bind(workspace,revision,targetUserId,workspace,id,revision,...who).run();
+   return result.meta.changes === 1 ? reply({revoked:true,workspace_id:workspace,revision_id:revision,user_id:targetUserId}) : resourceNotFoundResponse('Signer grant not found',requestId);
+  }
   let input: unknown; try { input = await request.json(); } catch { return validationErrorResponse('Invalid JSON',[],requestId); }
   const userId = input && typeof input === 'object' && typeof (input as {user_id?:unknown}).user_id === 'string' ? (input as {user_id:string}).user_id.trim() : '';
   if (!userId) return validationErrorResponse('user_id is required',[],requestId);
   const eligibleSigner = `EXISTS (
    SELECT 1 FROM form_revisions r
+   JOIN form_definitions f ON f.id=r.form_definition_id AND f.workspace_id=r.workspace_id AND f.status='ACTIVE' AND f.published_revision_id=r.id
    JOIN workspace_memberships wm ON wm.workspace_id=r.workspace_id AND wm.user_id=?
    JOIN users u ON u.id=wm.user_id AND u.disabled=0
    JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
-   WHERE r.id=? AND r.workspace_id=? AND r.form_definition_id=? AND ${approvedMembership}
+   WHERE r.id=? AND r.workspace_id=? AND r.form_definition_id=? AND r.status='PUBLISHED' AND ${approvedMembership}
   )`;
   const target = [userId, revision, workspace, id];
   const result = await env.DB.prepare(`

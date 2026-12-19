@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createFirebaseFixture } from '../support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, setG01TestMembershipRole } from '../support/g01SyntheticFixtures.ts';
 import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import type { D1Database } from '../../backend/db/d1.ts';
 import type { Env } from '../../backend/types.ts';
@@ -308,9 +308,9 @@ test('integrated client journey: website enquiry -> customer -> job -> quote -> 
     const racing=await Promise.all([call(adminToken,reconcilePath,'POST',cancelUnstarted),call(adminToken,reconcilePath,'POST',cancelUnstarted)]);
     assert.deepEqual(racing.map(item=>item.status).sort(),[200,409]);
     assert.equal((await db.prepare('SELECT acceptance_status FROM quotations WHERE id=?').bind(quoteId).first<{acceptance_status:string}>())?.acceptance_status,'ACCEPTED');
-    await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+    await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.ownerAdmin.userId,workspaceId:'solarcell',nextRole:'office_staff'});
     assert.equal((await call(adminToken,recoveryPath)).status,403);
-    await db.prepare("UPDATE workspace_memberships SET role='owner_admin' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+    await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.ownerAdmin.userId,workspaceId:'solarcell',nextRole:'owner_admin'});
     assert.equal((await call(adminToken,recoveryPath)).status,200);
 
     // Assign technician & grant signer permission
@@ -493,7 +493,7 @@ test('integrated client journey: website enquiry -> customer -> job -> quote -> 
       blockedJobs.push(...await Promise.all(Array.from({ length: 15 }, async () => {
         const blocked = await call(officeToken, '/api/v1/workspaces/solarcell/compliance-jobs', 'POST', {
           job_type_id: jtId, expected_policy_id: jobDetail.json.job.policy_id, title: 'Blocked review fixture',
-          customer_name: 'Synthetic fixture', site_address: 'Synthetic site',
+          customer_name: 'Synthetic fixture', site_address: 'Synthetic site', billing_customer_id: customerId,
         }, { 'Idempotency-Key': randomUUID() });
         assert.equal(blocked.status, 201, JSON.stringify(blocked.json));
         return blocked.json.job_id as string;

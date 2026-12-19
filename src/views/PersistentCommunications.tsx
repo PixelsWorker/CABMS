@@ -14,15 +14,16 @@ type Snapshot = { configured: boolean; can_configure?: boolean; policies?: Polic
 
 type Props = {
   session: Session; workspace: string; history: Array<{ id: string; subject: string; status: string }>;
-  historyError: string | null; historyLoading: boolean;
+  historyError: string | null; historyLoading: boolean; onRefreshHistory?: () => void;
 };
 
 export function PersistentCommunications(props: Props) {
   return <CommunicationsPanel key={JSON.stringify([props.workspace, props.session.profile?.user.id])} {...props} />;
 }
 
-function CommunicationsPanel({ session, workspace, history, historyError, historyLoading }: Props) {
+function CommunicationsPanel({ session, workspace, history, historyError, historyLoading, onRefreshHistory }: Props) {
   const [data, setData] = useState<Snapshot | null>(null);
+  const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<Kind | 'DELIVERY'>('REVIEW');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -50,11 +51,17 @@ function CommunicationsPanel({ session, workspace, history, historyError, histor
     activeRead.current?.abort();
     const read = new AbortController();
     activeRead.current = read;
+    setLoading(true);
     try {
       const result: Snapshot = await api('operations', { signal: read.signal });
-      if (!read.signal.aborted) setData(result);
+      if (!read.signal.aborted) {
+        setData(result);
+        setError('');
+      }
     } catch (err) {
       if (!read.signal.aborted) setError(err instanceof Error ? err.message : 'Unable to load communications.');
+    } finally {
+      if (!read.signal.aborted) setLoading(false);
     }
   }, [api]);
 
@@ -116,36 +123,57 @@ function CommunicationsPanel({ session, workspace, history, historyError, histor
         </button>)}
       </nav>
     </header>
-    {error && <p role="alert" className="cabms-card p-3">{error}</p>}
+    {error && <div role="alert" className="cabms-card flex flex-wrap items-center justify-between gap-3 p-3">
+      <span>{error}</span>
+      {!loading && <button type="button" className="cabms-card-subtle rounded px-3 py-2" onClick={() => void refresh()}>Try again</button>}
+    </div>}
     {notice && <p role="status" className="cabms-card p-3">{notice}</p>}
-    {tab === 'DELIVERY' ? <section className="cabms-card p-4">
-      <h2 className="font-semibold">Email delivery history</h2>
-      {historyError ? <p role="alert">{historyError}</p> : historyLoading ? <p>Loading email delivery history…</p>
-        : history.length ? <ul>{history.map(item => <li key={item.id}>{item.subject} · {item.status}</li>)}</ul>
-          : <p>No email deliveries recorded.</p>}
-    </section> : !data ? <p className="cabms-card p-4">Loading communications…</p> : !data.configured ? (
+    {tab === 'DELIVERY' ? <section className="cabms-card min-w-0 p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold">Email delivery history</h2>
+        {onRefreshHistory && <button type="button" className="cabms-card-subtle rounded px-3 py-2 text-sm"
+          disabled={historyLoading} onClick={onRefreshHistory}>{historyLoading ? 'Refreshing…' : 'Refresh history'}</button>}
+      </div>
+      {historyError ? <div role="alert" className="cabms-card-subtle flex flex-wrap items-center justify-between gap-3 p-3">
+        <span>{historyError}</span>
+        {onRefreshHistory && <button type="button" className="underline" disabled={historyLoading} onClick={onRefreshHistory}>Try again</button>}
+      </div> : historyLoading ? <p role="status" aria-live="polite">Loading email delivery history…</p>
+        : history.length ? <div className="max-w-full overflow-x-auto" role="region" aria-label="Email delivery history" tabIndex={0}>
+          <ul className="min-w-105 divide-y cabms-border">{history.map(item => <li key={item.id} className="grid grid-cols-1 gap-1 py-3 sm:grid-cols-[minmax(0,1fr)_auto]">
+            <span className="wrap-break-word">{item.subject}</span><span className="text-sm text-(--cabms-text-secondary)">{item.status}</span>
+          </li>)}</ul>
+        </div> : <p className="cabms-card-subtle p-4 text-center" role="status">No email deliveries recorded for this workspace.</p>}
+    </section> : loading && !data ? <p role="status" aria-live="polite" className="cabms-card p-4">Loading communications…</p>
+      : !data ? <p className="cabms-card p-4">Communications could not be loaded. Try again to reload workspace operations.</p> : !data.configured ? (
       <p className="cabms-card p-4">Persistent communications storage is unavailable for this workspace.</p>
     ) : <section className="cabms-card p-4 space-y-4">
-      <h2 className="font-semibold">{label[tab]}</h2>
-      <p className="text-sm">{tab === 'REVIEW' ? 'Due one hour after eligible completion.' : tab === 'REMINDER'
-        ? '24 hours before a visit. Late bookings stay on hold.' : 'A staff member must explicitly request an approved signed artifact.'}</p>
-      <p className="text-xs" role="note">This preview stages communications operations; it does not automatically dispatch them.</p>
-      {data.can_configure && <form className="flex flex-wrap gap-3 items-center" onSubmit={event => {
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold">{label[tab]}</h2>
+        <span className="cabms-card-subtle rounded px-2 py-0.5 text-xs">{enabled ? 'Enabled' : 'Paused'}</span>
+      </div>
+      <details className="text-sm text-(--cabms-text-secondary)">
+        <summary className="cursor-pointer font-medium">Policy details</summary>
+        <p className="mt-1">{tab === 'REVIEW' ? 'Target due time: one hour after eligible completion.' : tab === 'REMINDER'
+          ? 'Target due time: 24 hours before a visit. Late bookings stay on hold.' : 'A staff member must explicitly request an approved signed artifact.'}</p>
+        <p className="mt-1 text-xs" role="note">These target times and operations are staged for review. Background dispatch is not active; saving a policy does not send email.</p>
+      </details>
+      {loading && data && <p role="status" aria-live="polite" className="text-xs">Refreshing operations…</p>}
+      {data.can_configure ? <form className="grid grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto]" onSubmit={event => {
         event.preventDefault();
         if (draftIsStale) return;
         void save('policy', { kind: tab, enabled, template_revision_id: template, expected_version: version },
           { kind: tab, enabled: Number(enabled), template_revision_id: template, version: version + (policy && policy.enabled === Number(enabled) && policy.template_revision_id === template ? 0 : 1),
             timezone: policy?.timezone ?? 'Australia/Brisbane' });
       }}>
-        <label className="text-sm">Published template <select className="cabms-input ml-1" value={template} disabled={busy} onChange={e => edit(tab, { template: e.target.value })}>
+        <label className="min-w-0 text-sm">Published template <select className="cabms-input mt-1 block w-full min-w-0 max-w-full" value={template} disabled={busy} onChange={e => edit(tab, { template: e.target.value })}>
           <option value="">Choose a revision</option>
           {data.templates?.map(item => <option key={item.id} value={item.id}>{item.name} · {item.version}</option>)}
         </select></label>
         <label className="text-sm"><input type="checkbox" checked={enabled} disabled={busy} onChange={e => edit(tab, { enabled: e.target.checked })} /> {tab === 'CERTIFICATE' ? 'Allow manual requests' : 'Stage communications only'}</label>
-        <button className="cabms-card-subtle px-2 py-1 rounded" disabled={!template || busy || draftIsStale}>Save policy</button>
-        {draftIsStale && <p role="status">The policy changed while you were editing. <button type="button" className="underline"
+        <button className="cabms-card-subtle w-full rounded px-3 py-2 sm:w-auto" disabled={!template || busy || draftIsStale}>{busy ? 'Saving…' : 'Save policy'}</button>
+        {draftIsStale && <p role="status" className="sm:col-span-3">The policy changed while you were editing. <button type="button" className="underline"
           onClick={() => setDrafts(current => ({ ...current, [tab]: undefined }))}>Discard draft</button> to load the current policy.</p>}
-      </form>}
+      </form> : <p className="cabms-card-subtle p-3 text-sm" role="note">Policy controls are read-only for this account. Ask a workspace administrator to change the template or staging setting.</p>}
       {tab === 'CERTIFICATE' && <div className="flex flex-wrap gap-2">
         <label className="text-sm">Approved signed artifact <select className="cabms-input ml-1" value={artifact} onChange={e => setArtifact(e.target.value)}>
           <option value="">Choose signed artifact</option>
@@ -157,16 +185,17 @@ function CommunicationsPanel({ session, workspace, history, historyError, histor
       </div>}
       <button type="button" className="text-sm underline" disabled={busy} onClick={() => {
         setError(''); void refresh();
-      }}>Refresh operations</button>
-      <div className="overflow-auto">
-        <table className="w-full text-left text-sm"><thead><tr><th>Job</th><th>Due (Brisbane)</th><th>Status</th><th>Template revision</th><th>Attempts</th></tr></thead>
+      }}>{loading ? 'Refreshing…' : 'Refresh operation history'}</button>
+      <div className="max-w-full overflow-x-auto" role="region" aria-label={`${label[tab]} operation history`} tabIndex={0}>
+        <table className="w-full min-w-180 text-left text-sm"><caption className="sr-only">{label[tab]} staged operation history</caption><thead><tr>
+          <th scope="col">Job</th><th scope="col">Due (Brisbane)</th><th scope="col">Status</th><th scope="col">Template revision</th><th scope="col">Attempts</th></tr></thead>
           <tbody>{data.operations?.filter(op => op.kind === tab).map(op => <tr key={op.operation_id} className="border-t cabms-border">
-            <td>{op.job_id}</td><td>{new Intl.DateTimeFormat('en-AU', { timeZone: 'Australia/Brisbane', dateStyle: 'medium', timeStyle: 'short' }).format(op.due_at_ms)}</td>
-            <td>{op.display_state.replaceAll('_', ' ')}</td><td>{op.template_revision_id}</td>
+            <td className="break-all">{op.job_id}</td><td>{new Intl.DateTimeFormat('en-AU', { timeZone: 'Australia/Brisbane', dateStyle: 'medium', timeStyle: 'short' }).format(op.due_at_ms)}</td>
+            <td><span className="inline-block rounded border cabms-border px-2 py-1">{op.display_state.replaceAll('_', ' ')}</span></td><td className="break-all">{op.template_revision_id}</td>
             <td>{op.attempts.map(a => `#${a.attempt} ${a.disposition?.replaceAll('_', ' ') ?? 'Pending'}`).join(', ') || 'None'}</td>
           </tr>)}</tbody>
         </table>
-        {!data.operations?.some(op => op.kind === tab) && <p>No operations recorded.</p>}
+        {!data.operations?.some(op => op.kind === tab) && <p className="cabms-card-subtle mt-3 p-4 text-center" role="status">No {label[tab].toLowerCase()} have been staged for this workspace yet.</p>}
       </div>
     </section>}
   </div>;

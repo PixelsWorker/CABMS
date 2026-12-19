@@ -116,6 +116,7 @@ class LocalD1PreparedStatement implements D1PreparedStatement {
 }
 
 export class LocalD1Database implements D1Database {
+  private managedTransactionDepth = 0;
   constructor(private readonly sqlite: DatabaseSync) {}
 
   prepare(query: string): D1PreparedStatement {
@@ -132,7 +133,8 @@ export class LocalD1Database implements D1Database {
    * If any statement throws, the entire transaction is rolled back and re-thrown.
    */
   async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
-    this.sqlite.exec('BEGIN TRANSACTION;');
+    const ownsTransaction=this.managedTransactionDepth===0;
+    if(ownsTransaction)this.sqlite.exec('BEGIN TRANSACTION;');
     try {
       const results: D1Result<T>[] = [];
       for (const stmt of statements) {
@@ -172,15 +174,34 @@ export class LocalD1Database implements D1Database {
           });
         }
       }
-      this.sqlite.exec('COMMIT;');
+      if(ownsTransaction)this.sqlite.exec('COMMIT;');
       return results;
     } catch (err) {
-      try {
-        this.sqlite.exec('ROLLBACK;');
-      } catch {
-        // Rollback can fail if transaction was already terminated
+      if(ownsTransaction){
+        try {
+          this.sqlite.exec('ROLLBACK;');
+        } catch {
+          // Rollback can fail if transaction was already terminated
+        }
       }
       throw err;
+    }
+  }
+
+  /** Runs nested D1 batches under one caller-held writer reservation. */
+  async withImmediateTransaction<T>(operation:()=>Promise<T>):Promise<T>{
+    if(this.managedTransactionDepth!==0)throw new Error('Local D1 transaction is already active');
+    this.sqlite.exec('BEGIN IMMEDIATE;');
+    this.managedTransactionDepth=1;
+    try{
+      const result=await operation();
+      this.sqlite.exec('COMMIT;');
+      return result;
+    }catch(error){
+      try{this.sqlite.exec('ROLLBACK;');}catch{/* A rollback may already have occurred. */}
+      throw error;
+    }finally{
+      this.managedTransactionDepth=0;
     }
   }
 

@@ -31,19 +31,35 @@ import { handleFormDefinitions } from './workers/routes/formDefinitions.ts';
 import {handleVisits} from './workers/routes/visits.ts';
 import { assignStaffRole } from './workers/routes/staffRoles.ts';
 import { handleSignComplete } from './workers/routes/signComplete.ts';
+import { handleComplianceSigningSessions } from './workers/routes/complianceSigningSessions.ts';
 import { handleFormOperation } from './workers/routes/formOperation.ts';
 import { handleEvidence } from './workers/routes/evidence.ts';
-import { handleComplianceJobs } from './workers/routes/complianceJobs.ts';
+import { handleComplianceJobs, handleJobBillingCustomer } from './workers/routes/complianceJobs.ts';
 import { handleDocumentTypes } from './workers/routes/documentTypes.ts';
+import { handleSyntheticDocumentPreviews } from './workers/routes/syntheticDocumentPreviews.ts';
+import { handleCustomerDocumentDelivery } from './workers/routes/customerDocumentDelivery.ts';
 import { handleSettingsProviders } from './workers/routes/settingsProviders.ts';
+import { dispatchCalendarOutbox } from './modules/calendar/sync.ts';
 import { handleCommunications } from './workers/routes/communications.ts';
 import { handleCustomers } from './workers/routes/customers.ts';
+import {
+  createWorkspaceMyobConnection,
+} from './modules/accounting/myob/routes.ts';
 import { handleQuotations, handlePublicQuotationToken } from './workers/routes/quotations.ts';
 import { handleEnquiries, handlePublicEnquiryIntake } from './workers/routes/enquiries.ts';
 import { sendEmail, type EmailEnv } from './services/emailService.ts';
 import { cleanStagedEvidence } from './modules/compliance/stagedEvidenceCleanup.ts';
+import { routeAccounting } from './modules/accounting/routeAccounting.ts';
+import { handleWorkspaceUserManagement, requestWorkspaceAccess } from './workers/routes/userManagement.ts';
+import { dispatchDueQuotationFollowUps } from './modules/accounting/quotationFollowUpScheduler.ts';
 
-export function createWorker(authentication: AuthenticationService = productionAuthenticationService, communicationClock = Date.now) {
+export function createWorker(
+  authentication: AuthenticationService = productionAuthenticationService,
+  communicationClock = Date.now,
+  myobConnectionFactory: typeof createWorkspaceMyobConnection = createWorkspaceMyobConnection,
+  accountingRouter: typeof routeAccounting = routeAccounting,
+  quotationFollowUpDispatcher: typeof dispatchDueQuotationFollowUps = dispatchDueQuotationFollowUps,
+) {
   return {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -53,28 +69,46 @@ export function createWorker(authentication: AuthenticationService = productionA
     // Generate or retain correlation request ID
     // Correlation is server-owned; caller strings cannot inject values into logs/audit.
     const requestId = `req_${crypto.randomUUID()}`;
+    authentication.setRequestDiagnostics?.(request, requestId);
     const logger = new StructuredLogger(requestId);
+    const addCors = (response: Response, scope: Env = env) =>
+      applyCors(response, scope, request.headers.get('Origin'));
 
     // Handle CORS preflight in development / test
     if (method === 'OPTIONS') {
       if (env.ENVIRONMENT === 'production') {
         return new Response(null, { status: 405 });
       }
-      return new Response(null, {
+      const preflight = applyCors(new Response(null, {
         status: 204,
         headers: {
-          'Access-Control-Allow-Origin': env.ENVIRONMENT === 'development' ? 'http://localhost:3000' : '*',
           'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Authorization, If-Match, X-Request-Id',
-          'Access-Control-Expose-Headers': 'ETag, X-Request-Id',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-Match, Idempotency-Key, X-Answer-Version, X-Request-Id, X-CABMS-Signing-Session',
+          'Access-Control-Expose-Headers': 'ETag, X-Request-Id, X-Preview-Status',
         },
-      });
+      }), env, request.headers.get('Origin'));
+      if (env.ENVIRONMENT === 'development' && !preflight.headers.has('Access-Control-Allow-Origin')) {
+        return new Response(null, { status: 403, headers: preflight.headers });
+      }
+      return preflight;
     }
 
     try {
+      if (pathname === '/api/v1/access-requests' && method === 'POST') {
+        return addCors(await requestWorkspaceAccess(request, env, authentication, requestId), env);
+      }
+      const userManagementMatch = /^\/api\/v1\/workspaces\/([\w-]+)\/user-management(?:\/(pending|audit|requests\/([\w-]+)|members\/([\w-]+)|technician-profiles\/([\w-]+)))?$/.exec(pathname);
+      if (userManagementMatch) {
+        const [, workspaceId, section, requestIdOrMember, memberId, technicianProfileUserId] = userManagementMatch;
+        const action = !section ? 'list' : section === 'pending' ? 'pending' : section === 'audit' ? 'audit' : section.startsWith('requests/') ? 'review' : section.startsWith('technician-profiles/') ? 'technician-profile' : 'membership-event';
+        return addCors(await handleWorkspaceUserManagement(
+          request, env, authentication, workspaceId, action, requestId,
+          section === 'requests/' + requestIdOrMember ? requestIdOrMember : section?.startsWith('technician-profiles/') ? technicianProfileUserId : memberId,
+        ), env);
+      }
       // 1. GET /api/v1/auth/me (returns current user & memberships)
       if (pathname === '/api/v1/auth/me' && method === 'GET') {
-        const auth = await authentication.authenticateRequest(env.DB, request, env);
+        const auth = await authentication.authenticateRequest(env.DB, request, env, { requestId, route: 'auth/me' });
         if (!auth) {
           return addCors(authenticationRequiredResponse('Valid staff authentication token is required', requestId), env);
         }
@@ -172,6 +206,14 @@ export function createWorker(authentication: AuthenticationService = productionA
         return addCors(resp, env);
       }
 
+      const accounting = accountingRouter(request, pathname, env, requestId, authentication, myobConnectionFactory);
+      if (accounting) return addCors(await accounting, env);
+      const billingCustomer = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/billing-customer$/.exec(pathname);
+      if (billingCustomer) return addCors(await handleJobBillingCustomer(request, env, billingCustomer[1], billingCustomer[2], requestId, authentication), env);
+
+      const signingSession = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/signing-sessions(?:\/(revoke))?$/.exec(pathname);
+      if (signingSession) return addCors(await handleComplianceSigningSessions(request, env, signingSession[1], signingSession[2], requestId, authentication, communicationClock), env);
+
       const formOperation = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/forms\/([^/]+)\/(answer-receipt|withdrawal-request|withdrawal-decision|finding|finding-resolution)$/.exec(pathname);
       if (formOperation) return addCors(await handleFormOperation(request,env,authentication,requestId,formOperation),env);
       const signComplete = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/(?:(?:forms\/([^/]+)\/sign)|complete)$/.exec(pathname);
@@ -206,6 +248,20 @@ export function createWorker(authentication: AuthenticationService = productionA
       const documentTypesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/document-types(?:\/([^/]+)(?:\/(review|publish))?)?$/.exec(pathname);
       if (documentTypesMatch) return addCors(await handleDocumentTypes(request,env,documentTypesMatch[1],documentTypesMatch[2],documentTypesMatch[3],requestId,authentication),env);
 
+      const syntheticPreviewsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/documents\/previews(?:\/([^/]+)(?:\/([^/]+))?)?$/.exec(pathname);
+      if (syntheticPreviewsMatch) {
+        const isOptionsAction = syntheticPreviewsMatch[2] === 'options' && !syntheticPreviewsMatch[3];
+        return addCors(await handleSyntheticDocumentPreviews(
+          request,
+          env,
+          syntheticPreviewsMatch[1],
+          isOptionsAction ? undefined : syntheticPreviewsMatch[2],
+          isOptionsAction ? 'options' : syntheticPreviewsMatch[3],
+          requestId,
+          authentication,
+        ), env);
+      }
+
       // Job Types & Compliance Policies
       const jobTypesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/job-types(?:\/([^/]+)(?:\/(policies)(?:\/([^/]+)(?:\/(review|approve))?)?)?)?$/.exec(pathname);
       if (jobTypesMatch) {
@@ -222,6 +278,12 @@ export function createWorker(authentication: AuthenticationService = productionA
       const providerSettingsMatch = /^\/api\/v1\/workspaces\/([^/]+)\/provider-settings(?:\/(test|audit))?$/.exec(pathname);
       if (providerSettingsMatch) {
         return addCors(await handleSettingsProviders(request, env, providerSettingsMatch[1], providerSettingsMatch[2], requestId, authentication), env);
+      }
+
+      // Customer document delivery is currently a development-only, mock-transport workflow.
+      const customerDocumentDeliveryMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customer-document-delivery$/.exec(pathname);
+      if (customerDocumentDeliveryMatch) {
+        return addCors(await handleCustomerDocumentDelivery(request, env, customerDocumentDeliveryMatch[1], requestId, authentication), env);
       }
 
       // Communications & Shared Email Service
@@ -244,7 +306,7 @@ export function createWorker(authentication: AuthenticationService = productionA
         const pubAction = publicQuoteMatch[2] === 'accept' || publicQuoteMatch[2] === 'refuse' ? publicQuoteMatch[2] : undefined;
         return addCors(await handlePublicQuotationToken(request, env, publicQuoteMatch[1], pubAction, requestId), env);
       }
-      const quotesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/quotations(?:\/([^/]+)(?:\/(send|resend|recover-link|dispatch-recovery|reconcile-dispatch|accept|refuse|revoke|revise|follow-ups\/(?:dispatch|reconcile)))?)?$/.exec(pathname);
+      const quotesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/quotations(?:\/([^/]+)(?:\/(send|resend|recover-link|dispatch-recovery|reconcile-dispatch|accept|refuse|revoke|revise|create-job|follow-ups\/(?:dispatch|reconcile)))?)?$/.exec(pathname);
       if (quotesMatch) {
         return addCors(await handleQuotations(request, env, quotesMatch[1], quotesMatch[2], quotesMatch[3], requestId, authentication, {
           fencedDispatcher: true,
@@ -311,22 +373,38 @@ export function createWorker(authentication: AuthenticationService = productionA
   },
   async scheduled(_controller:{scheduledTime:number;cron:string},env:Env,context:{waitUntil(promise:Promise<unknown>):void}):Promise<void> {
     const store=env.PRIVATE_EVIDENCE;
-    if(!store?.list)return;
-    context.waitUntil(cleanStagedEvidence(env.DB,store as NonNullable<typeof store> & {list:NonNullable<typeof store.list>}).catch(error=>{
+    if(store?.list) context.waitUntil(cleanStagedEvidence(env.DB,store as NonNullable<typeof store> & {list:NonNullable<typeof store.list>}).catch(error=>{
       // Keep the scheduled invocation retryable. Do not log object keys or user data.
       console.error('STAGED_EVIDENCE_CLEANUP_FAILED',error instanceof Error?error.message:'unknown');
     }));
+    if(env.CALENDAR_SYNC_ENABLED==='true' && env.GOOGLE_CALENDAR_LIVE_ENABLED==='true' && env.GOOGLE_CALENDAR_WRITES_ENABLED==='true') {
+      context.waitUntil(dispatchCalendarOutbox(env).catch(error=>{
+        console.error('CALENDAR_SYNC_DISPATCH_FAILED',error instanceof Error?error.message:'unknown');
+      }));
+    }
+    if(env.QUOTE_FOLLOWUP_AUTOMATION_ENABLED==='true' && env.EMAIL_SANDBOX_ONLY==='true') {
+      context.waitUntil(quotationFollowUpDispatcher(env).catch(error=>{
+        console.error('QUOTE_FOLLOWUP_DISPATCH_FAILED',error instanceof Error?error.message:'unknown');
+      }));
+    }
   },
   };
 }
 
 export default createWorker();
 
-function addCors(resp: Response, env?: Env): Response {
+function applyCors(resp: Response, env: Env | undefined, origin: string | null): Response {
   const headers = new Headers(resp.headers);
   if (env?.ENVIRONMENT === 'development') {
-    headers.set('Access-Control-Allow-Origin', 'http://localhost:3000');
-    headers.set('Access-Control-Expose-Headers', 'ETag, X-Request-Id');
+    headers.append('Vary', 'Origin');
+    const configuredOrigins = new Set((env.CORS_ALLOWED_ORIGINS ?? '').split(',').map(value => value.trim()).filter(Boolean));
+    const allowedOrigin = origin === 'http://localhost:3000' ||
+      (origin === 'https://cabms-dev.web.app' && configuredOrigins.has(origin))
+      ? origin
+      : null;
+    if (allowedOrigin) headers.set('Access-Control-Allow-Origin', allowedOrigin);
+    else headers.delete('Access-Control-Allow-Origin');
+    headers.set('Access-Control-Expose-Headers', 'ETag, X-Request-Id, X-Preview-Status');
 
   } else if (env?.ENVIRONMENT === 'test') {
     headers.set('Access-Control-Allow-Origin', '*');
@@ -334,7 +412,9 @@ function addCors(resp: Response, env?: Env): Response {
 
   }
 
-  headers.set('Cache-Control', 'no-store');
+  const preserveVersionedPrivateResponse = resp.status === 200 && headers.has('ETag') &&
+    headers.get('Cache-Control')?.trim().toLowerCase() === 'private, no-store, no-transform';
+  if (!preserveVersionedPrivateResponse) headers.set('Cache-Control', 'no-store');
   return new Response(resp.body, {
     status: resp.status,
     statusText: resp.statusText,

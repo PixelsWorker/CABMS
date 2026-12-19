@@ -6,6 +6,7 @@ import {photoDigest} from '../../modules/compliance/photoEvidence.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
 import {currentMembership} from './complianceJobs.ts';
 import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
+import { lookupSigningSession } from './complianceSigningSessions.ts';
 
 const intent='I confirm the saved answers and linked evidence for this form occurrence.';
 const revision='cabms-form-attestation-v1';
@@ -72,9 +73,14 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
   const access=`FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND (?<>'technician' OR j.assignee_id=?) AND ${currentMembership}`;
   const args=[...scope,member.role,auth.userId,...who];
   const epoch="(SELECT count(*) FROM compliance_audit a WHERE a.workspace_id=j.workspace_id AND a.target_id=j.id)";
-  const read=()=>env.DB.prepare(`SELECT j.version,j.status,j.policy_id,${epoch} AS epoch,
+  const hasManualSchema=Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_jobs') WHERE name='workflow_kind'").first());
+  const manualCols=hasManualSchema
+    ?'j.workflow_kind,j.brand_id,j.manual_context,j.manual_baseline_id,j.manual_baseline_version'
+    :"'TYPED' AS workflow_kind,NULL AS brand_id,NULL AS manual_context,NULL AS manual_baseline_id,NULL AS manual_baseline_version";
+  const read=()=>env.DB.prepare(`SELECT j.version,j.status,j.policy_id,${manualCols},${epoch} AS epoch,
     (SELECT is_direct_to_invoice FROM job_type_compliance_policies WHERE id=j.policy_id AND job_type_id=j.job_type_id) AS invoice
-    ${access}`).bind(...args).first<{version:number;status:string;policy_id:string;epoch:number;invoice:number|null}>();
+    ${access}`).bind(...args).first<{version:number;status:string;policy_id:string|null;workflow_kind:string;brand_id:string|null;manual_context:string|null;
+      manual_baseline_id:string|null;manual_baseline_version:number|null;epoch:number;invoice:number|null}>();
   const state=await read();
   if(!state)return fail('RESOURCE_NOT_FOUND');
   const key=request.headers.get('Idempotency-Key');
@@ -115,7 +121,13 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     if(!await env.DB.prepare('SELECT 1 WHERE '+grant).bind(workspace,form,auth.userId).first())return fail('ACTION_DENIED');
     const token=request.headers.get('Authorization')!.slice(7);
     const identity=await authService.decodeAndValidateToken(token,env);
-    if(!identity || Date.now()/1000-identity.authTime>300)return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
+    const rawSession=request.headers.get('X-CABMS-Signing-Session');
+    const signingSession=rawSession?await lookupSigningSession(env,rawSession,workspace,job,auth.userId,clock()):null;
+    // When migration 0040 is absent, lookup returns null and the established five-minute
+    // gate remains in force. An explicitly supplied invalid session never falls back.
+    if(rawSession&&(!signingSession||!identity||signingSession.firebase_auth_time!==identity.authTime))
+      return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
+    if(!identity||(!signingSession&&clock()/1000-identity.authTime>300))return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
     if(row.version===null)return blocked([{code:'ANSWERS_REQUIRED',occurrence_key:slot}]);
     if(row.version!==body.answer_version)return fail('VERSION_CONFLICT');
     if(row.digest)return blocked([{code:'ALREADY_SIGNED',occurrence_key:slot}]);
@@ -196,10 +208,42 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
       job_version:state.version,answer_version:row.version,answers:effectiveAnswers,evidence,evidence_by_field:links,signer:auth.userId,provider_subject:auth.providerSubjectId,
       auth_time:identity.authTime,intent_version:revision,intent,signed_at:signedAt};
     writes.push(env.DB.prepare('INSERT INTO compliance_signoffs VALUES(?,?,?,?,?,?,?)').bind(...scope,slot,row.version,canonical(snapshot),await hash(snapshot),op));
+    if(signingSession){
+      writes.push(env.DB.prepare(`INSERT INTO compliance_signing_session_uses
+        (operation_id,session_id_hash,workspace_id,job_id,actor_id,occurrence_key,answer_version,used_at_ms)
+        VALUES(?,?,?,?,?,?,?,?)`).bind(op,signingSession.session_id_hash,workspace,job,auth.userId,slot,row.version,clock()));
+    }
   }else{
     blockers.push(...gate.results);
-    if(state.invoice===null)blockers.push({code:'POLICY_UNAVAILABLE'});
-    if(!state.invoice && !rows.results.some(r=>r.required))blockers.push({code:'EMPTY_POLICY'});
+    if(state.workflow_kind==='MANUAL'){
+      const baseline=state.manual_baseline_id&&state.manual_baseline_version!==null&&state.brand_id&&state.manual_context
+        ?await env.DB.prepare(`SELECT b.id,count(f.occurrence_key) AS form_count,
+            sum(CASE WHEN r.occurrence_key IS NULL THEN 1 ELSE 0 END) AS missing_count
+          FROM compliance_manual_requirement_baselines b
+          LEFT JOIN compliance_manual_baseline_forms f ON f.workspace_id=b.workspace_id AND f.baseline_id=b.id
+          LEFT JOIN compliance_requirements r ON r.workspace_id=b.workspace_id AND r.job_id=?
+            AND r.occurrence_key='manual-baseline:'||f.occurrence_key AND r.revision_id=f.revision_id
+            AND r.origin='CATALOG' AND r.required=1
+          WHERE b.workspace_id=? AND b.id=? AND b.version=? AND b.brand_id=? AND b.context_key=?
+            AND b.configured=1 AND b.sealed=1
+            AND EXISTS(SELECT 1 FROM compliance_manual_baseline_events e WHERE e.workspace_id=b.workspace_id
+              AND e.id=b.id AND e.brand_id=b.brand_id AND e.context_key=b.context_key AND e.version=b.version
+              AND e.approval_reference=b.approval_reference AND e.reason=b.reason AND e.actor_id=b.approved_by)
+            AND NOT EXISTS(SELECT 1 FROM compliance_requirements extra WHERE extra.workspace_id=b.workspace_id AND extra.job_id=?
+              AND extra.origin='CATALOG' AND extra.occurrence_key LIKE 'manual-baseline:%'
+              AND NOT EXISTS(SELECT 1 FROM compliance_manual_baseline_forms exact_form WHERE exact_form.workspace_id=b.workspace_id
+                AND exact_form.baseline_id=b.id AND extra.occurrence_key='manual-baseline:'||exact_form.occurrence_key
+                AND extra.revision_id=exact_form.revision_id AND extra.required=1))
+          GROUP BY b.id`)
+          .bind(job,workspace,state.manual_baseline_id,state.manual_baseline_version,state.brand_id,state.manual_context,job)
+          .first<{id:string;form_count:number;missing_count:number}>():null;
+      if(!baseline)blockers.push({code:'POLICY_UNAVAILABLE'});
+      else if(!baseline.form_count)blockers.push({code:'EMPTY_POLICY'});
+      else if(baseline.missing_count)blockers.push({code:'MANUAL_BASELINE_ITEM_REQUIRED'});
+    }else{
+      if(state.invoice===null)blockers.push({code:'POLICY_UNAVAILABLE'});
+      if(!state.invoice && !rows.results.some(r=>r.required))blockers.push({code:'EMPTY_POLICY'});
+    }
     for(const row of rows.results.filter(r=>r.required && !r.digest)){
       if(row.version===null){blockers.push({code:'ANSWERS_REQUIRED',occurrence_key:row.occurrence_key});continue;}
       const fields=await fieldsFor(env,workspace,row.revision_id);

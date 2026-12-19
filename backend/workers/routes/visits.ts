@@ -3,9 +3,42 @@ import {authorizeWorkspaceAccess,type AuthenticationService} from '../auth.ts';
 import {currentMembership} from './complianceJobs.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
 import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
+import { CalendarProviderError, googleCalendarListEvents, resolveWorkspaceCalendarId } from '../../modules/calendar/googleCalendarAdapter.ts';
+import { calendarEventId } from '../../modules/calendar/sync.ts';
 
 type Visit={visit_id:string;job_id:string;technician_id:string;starts_at:string;duration_minutes:number;status:'SCHEDULED'|'CANCELLED';reason:string;version:number};
 const current=`v.version=(SELECT max(h.version) FROM compliance_visit_events h WHERE h.workspace_id=v.workspace_id AND h.visit_id=v.visit_id)`;
+
+export type NormalizedGoogleEvent=
+ |{id:string;title:string;all_day:true;start_date:string;end_date:string}
+ |{id:string;title:string;starts_at:string;ends_at:string};
+
+function validGoogleDate(value:unknown):value is string{
+ if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;
+ const time=Date.parse(`${value}T00:00:00.000Z`);
+ return Number.isFinite(time)&&new Date(time).toISOString().slice(0,10)===value;
+}
+
+function validGoogleDateTime(value:unknown):value is string{
+ return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)&&
+  validGoogleDate(value.slice(0,10))&&Number.isFinite(Date.parse(value));
+}
+
+/** Drop malformed provider values and retain Google all-day exclusive-end dates without inventing a clock time. */
+export function normalizeGoogleCalendarEvent(raw:unknown,index:number,cabmsIds:ReadonlySet<string>):NormalizedGoogleEvent|null{
+ if(!raw||typeof raw!=='object')return null;
+ const event=raw as {id?:unknown;summary?:unknown;status?:unknown;start?:{dateTime?:unknown;date?:unknown};end?:{dateTime?:unknown;date?:unknown}};
+ if(typeof event.id!=='string'||cabmsIds.has(event.id)||event.status==='cancelled')return null;
+ const title=typeof event.summary==='string'?event.summary.slice(0,200)||'Untitled event':'Untitled event';
+ if(validGoogleDate(event.start?.date)&&validGoogleDate(event.end?.date)&&event.start?.dateTime===undefined&&event.end?.dateTime===undefined){
+  if(event.end.date<=event.start.date)return null;
+  return {id:`google-${index}`,title,all_day:true,start_date:event.start.date,end_date:event.end.date};
+ }
+ if(event.start?.date!==undefined||event.end?.date!==undefined||!validGoogleDateTime(event.start?.dateTime)||!validGoogleDateTime(event.end?.dateTime))return null;
+ const start=Date.parse(event.start.dateTime),end=Date.parse(event.end.dateTime);
+ if(end<=start)return null;
+ return {id:`google-${index}`,title,starts_at:new Date(start).toISOString(),ends_at:new Date(end).toISOString()};
+}
 
 export async function handleVisits(request:Request,env:Env,workspace:string,requestId:string,authentication:AuthenticationService,clock=Date.now){
  const problem=(code:Parameters<typeof complianceProblem>[0])=>complianceProblem(code,requestId);
@@ -16,6 +49,30 @@ export async function handleVisits(request:Request,env:Env,workspace:string,requ
  if(!member)return problem('ACTION_DENIED');
  const who=[workspace,auth.userId,auth.providerSubjectId,member.role];
  if(!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_visit_events_no_update'").first())return problem('OPERATIONAL_STORAGE_NOT_READY');
+ if(request.method==='GET'&&new URL(request.url).searchParams.get('source')==='google'){
+  // This view is deliberately limited to the three configured businesses; labels never choose a target.
+  if(!['solarcell','smart_home','cctv'].includes(workspace)||member.role==='technician')return problem('ACTION_DENIED');
+  const url=new URL(request.url),from=url.searchParams.get('from')??'',to=url.searchParams.get('to')??'';
+  const day=(value:string)=>{if(!/^\d{4}-\d{2}-\d{2}$/.test(value))return false;const time=Date.parse(`${value}T00:00:00.000Z`);return Number.isFinite(time)&&new Date(time).toISOString().slice(0,10)===value;};
+  if(!day(from)||!day(to)||Date.parse(`${to}T00:00:00.000Z`)-Date.parse(`${from}T00:00:00.000Z`)>31*86_400_000||to<=from)return problem('INVALID_FIELD');
+  const rangeStart=new Date(`${from}T00:00:00+10:00`).toISOString(),rangeEnd=new Date(`${to}T00:00:00+10:00`).toISOString();
+  try{
+   // Resolve before any provider I/O so missing/ambiguous maps fail closed.
+   resolveWorkspaceCalendarId(env,workspace);
+   const [providerEvents,knownVisits]=await Promise.all([
+    googleCalendarListEvents(env,workspace,from,to),
+    env.DB.prepare(`SELECT DISTINCT v.visit_id FROM compliance_visit_events v WHERE v.workspace_id=? AND v.starts_at>=? AND v.starts_at<?
+      AND v.version=(SELECT max(h.version) FROM compliance_visit_events h WHERE h.workspace_id=v.workspace_id AND h.visit_id=v.visit_id)`)
+      .bind(workspace,rangeStart,rangeEnd).all<{visit_id:string}>(),
+   ]);
+   const cabmsIds=new Set(await Promise.all(knownVisits.results.map(row=>calendarEventId(workspace,row.visit_id))));
+   const events=providerEvents.map((raw,index)=>normalizeGoogleCalendarEvent(raw,index,cabmsIds)).filter((event):event is NormalizedGoogleEvent=>event!==null);
+   return reply({status:'available',events});
+  }catch(error){
+   if(error instanceof CalendarProviderError&&['DISABLED','NOT_CONFIGURED','WORKSPACE_CALENDAR_MISSING'].includes(error.code))return reply({status:'disabled',events:[]});
+   return reply({status:'error',events:[]});
+  }
+ }
  const key=request.headers.get('Idempotency-Key');
  const receipt=()=>env.DB.prepare(`SELECT visit_id,job_id,technician_id,starts_at,duration_minutes,status,reason,version FROM compliance_visit_events WHERE workspace_id=? AND actor_id=? AND operation_key=? AND ${currentMembership}`).bind(workspace,auth.userId,key,...who).first<Visit>();
  if(request.method==='GET'){
@@ -43,11 +100,12 @@ export async function handleVisits(request:Request,env:Env,workspace:string,requ
   const write=env.DB.prepare(`INSERT INTO compliance_visit_events(workspace_id,visit_id,version,job_id,technician_id,starts_at,duration_minutes,status,reason,actor_id,operation_key)
    SELECT ?,?,?,?,?,?,?,?,?,?,? FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND (?='CANCELLED' OR j.status='OPEN') AND ${currentMembership}
    AND (?='CANCELLED' OR EXISTS(SELECT 1 FROM workspace_memberships m JOIN users u ON u.id=m.user_id
-      WHERE m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id AND m.user_id=? AND m.role='technician' AND u.disabled=0))
+      WHERE m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id AND m.user_id=? AND m.membership_status='ACTIVE' AND u.disabled=0
+        AND (m.role='technician' OR (m.user_id=? AND m.role IN ('owner_admin','super_admin') AND m.role=?))))
    AND ?=1+coalesce((SELECT max(version) FROM compliance_visit_events WHERE workspace_id=j.workspace_id AND visit_id=?),0)
    AND (?=1 OR EXISTS(SELECT 1 FROM compliance_visit_events v WHERE v.workspace_id=j.workspace_id AND v.job_id=j.id AND v.visit_id=? AND v.version=? AND v.status='SCHEDULED'
       AND (?<>'CANCELLED' OR (v.starts_at=? AND v.technician_id=? AND v.duration_minutes=?))))`).bind(workspace,body.visit_id,body.version,body.job_id,body.technician_id,body.starts_at,body.duration_minutes,body.status,body.reason,auth.userId,key,
-     workspace,body.job_id,body.status,...who,body.status,body.technician_id,body.version,body.visit_id,body.version,body.visit_id,body.version-1,body.status,body.starts_at,body.technician_id,body.duration_minutes);
+     workspace,body.job_id,body.status,...who,body.status,body.technician_id,auth.userId,member.role,body.version,body.visit_id,body.version,body.visit_id,body.version-1,body.status,body.starts_at,body.technician_id,body.duration_minutes);
   const writes = [write];
   if (await communicationStorageReady(env.DB)) {
     const now = clock();

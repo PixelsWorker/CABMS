@@ -7,8 +7,10 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { useG01Session } from '../context/G01Session.tsx';
+import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import { buildApiUrl } from '../services/g01Client.ts';
 import { useSettingsResource } from '../services/useSettingsResource.ts';
+import { MyobSandboxSettings } from './MyobSandbox.tsx';
 import { SettingsFeedback } from '../components/SettingsFeedback.tsx';
 import type { WorkspaceSettingsRow } from '../../contracts/settings.ts';
 import type {
@@ -30,7 +32,6 @@ import {
   faLock,
   faCheck,
   faCircleCheck,
-  faTriangleExclamation,
 } from '@fortawesome/free-solid-svg-icons';
 
 interface WorkspaceDraft {
@@ -41,6 +42,17 @@ interface WorkspaceDraft {
   operatingHours: string;
   preferredPreset: VisualPreset;
 }
+
+interface ProviderLocalDraftState {
+  providerDraft: Record<string, unknown>;
+  myobSecretInput: string;
+  clearMyobSecret: boolean;
+  saveUncertain: boolean;
+}
+
+const EMPTY_PROVIDER_LOCAL_DRAFT: ProviderLocalDraftState = {
+  providerDraft: {}, myobSecretInput: '', clearMyobSecret: false, saveUncertain: false,
+};
 
 const getBrandDefaults = (brand: BrandConfig, fallbackPreset: VisualPreset): WorkspaceDraft => ({
   tagline: brand.tagline || '',
@@ -58,7 +70,6 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
     setActiveBrandId,
     brands,
     updateBrandConfig,
-    myobConnection,
     visualPreset,
     setVisualPreset,
   } = useCabms();
@@ -69,6 +80,9 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const currentBrand = brands[activeBrandId];
   const canEdit = persona === 'super_admin' || persona === 'owner_admin';
   const providerScope = JSON.stringify([session?.workspaceId ?? null, session?.profile?.user.id ?? null]);
+  const providerDraftScopeRef = React.useRef(providerScope);
+  const providerDraftOwnerRef = React.useRef(session?.profile?.user.id ?? null);
+  const providerDraftsByScopeRef = React.useRef(new Map<string, ProviderLocalDraftState>());
   const providerScopeRef = React.useRef({ scope: providerScope, generation: 0, mounted: true });
   if (providerScopeRef.current.scope !== providerScope) {
     providerScopeRef.current = { ...providerScopeRef.current, scope: providerScope, generation: providerScopeRef.current.generation + 1 };
@@ -83,26 +97,50 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const [providerConfig, setProviderConfig] = useState<WorkspaceProviderConfigPublic | null>(null);
   const [providerEtag, setProviderEtag] = useState<string | null>(null);
   const [providerDraft, setProviderDraft] = useState<Record<string, unknown>>({});
-  const [smtpSecretInput, setSmtpSecretInput] = useState('');
   const [myobSecretInput, setMyobSecretInput] = useState('');
-  const [clearSmtpSecret, setClearSmtpSecret] = useState(false);
   const [clearMyobSecret, setClearMyobSecret] = useState(false);
   const [providerLoading, setProviderLoading] = useState(false);
   const [providerSaving, setProviderSaving] = useState(false);
+  const [providerSaveUncertain, setProviderSaveUncertain] = useState(false);
   const [providerTesting, setProviderTesting] = useState<'smtp' | 'myob' | 'calendar' | null>(null);
   const [providerMessage, setProviderMessage] = useState<{ text: string; error: boolean } | null>(null);
   const [providerTestOutput, setProviderTestOutput] = useState<ProviderTestResponse | null>(null);
   const [providerAudit, setProviderAudit] = useState<ProviderAuditEventRow[]>([]);
+  const [discardRequest, setDiscardRequest] = useState<{ kind: 'workspace' | 'provider'; scope: string } | null>(null);
+  const [workspaceDraftMessage, setWorkspaceDraftMessage] = useState('');
 
   useEffect(() => {
-    setProviderDraft({});
-    setSmtpSecretInput('');
-    setMyobSecretInput('');
-    setClearSmtpSecret(false);
-    setClearMyobSecret(false);
-  }, [providerScope]);
+    if (providerDraftScopeRef.current !== providerScope) {
+      const previousScope = providerDraftScopeRef.current;
+      const ownerId = session?.profile?.user.id ?? null;
+      if (providerDraftOwnerRef.current !== ownerId) {
+        providerDraftsByScopeRef.current.clear();
+      } else {
+        providerDraftsByScopeRef.current.set(previousScope, {
+          providerDraft, myobSecretInput, clearMyobSecret,
+          // A request fenced by a workspace switch can no longer report its result.
+          saveUncertain: providerSaveUncertain || providerSaving,
+        });
+      }
+      providerDraftScopeRef.current = providerScope;
+      providerDraftOwnerRef.current = ownerId;
+      const restored = providerDraftsByScopeRef.current.get(providerScope) ?? EMPTY_PROVIDER_LOCAL_DRAFT;
+      setProviderDraft(restored.providerDraft);
+      setMyobSecretInput(restored.myobSecretInput);
+      setClearMyobSecret(restored.clearMyobSecret);
+      setProviderSaveUncertain(restored.saveUncertain);
+      setProviderLoading(false);
+      setProviderSaving(false);
+      return;
+    }
+    providerDraftsByScopeRef.current.set(providerScope, {
+      providerDraft, myobSecretInput,
+      clearMyobSecret, saveUncertain: providerSaveUncertain || providerSaving,
+    });
+  }, [providerScope, session?.profile?.user.id, providerDraft, myobSecretInput,
+    clearMyobSecret, providerSaveUncertain, providerSaving]);
 
-  const loadProviderConfig = useCallback(async () => {
+  const loadProviderConfig = useCallback(async (review = false) => {
     if (!isActive || !session?.workspaceId || !canEdit) {
       if (!session?.workspaceId || !canEdit) {
         setProviderConfig(null);
@@ -127,6 +165,10 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
         if (!providerRequestIsCurrent(generation)) return;
         setProviderConfig(data);
         setProviderEtag(res.headers.get('ETag') || `"${data.version}"`);
+        if (review) {
+          setProviderSaveUncertain(false);
+          setProviderMessage({ text: 'Latest server configuration loaded. Your local edits remain unsaved; compare them before discarding or retrying.', error: false });
+        }
         const auditRes = await fetch(buildApiUrl(`/api/v1/workspaces/${ws}/provider-settings/audit`), {
           method: 'GET',
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
@@ -162,10 +204,8 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
 
   const handleSaveProviders = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!session?.workspaceId || !providerConfig || !providerEtag || providerSaving) return;
+    if (!session?.workspaceId || !providerConfig || !providerEtag || providerSaving || providerSaveUncertain) return;
     const payload: Record<string, unknown> = { ...providerDraft };
-    if (clearSmtpSecret) payload.smtp_secret = null;
-    else if (smtpSecretInput) payload.smtp_secret = smtpSecretInput;
     if (clearMyobSecret) payload.myob_client_secret = null;
     else if (myobSecretInput) payload.myob_client_secret = myobSecretInput;
 
@@ -197,21 +237,26 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
         if (!providerRequestIsCurrent(generation)) return;
         setProviderConfig(updated);
         setProviderEtag(res.headers.get('ETag') || `"${updated.version}"`);
+        setProviderSaveUncertain(false);
         setProviderDraft(previous => Object.fromEntries(Object.entries(previous).filter(([key, value]) =>
           !Object.prototype.hasOwnProperty.call(payload, key) || !Object.is(payload[key], value))));
-        setSmtpSecretInput(previous => previous === smtpSecretInput ? '' : previous);
         setMyobSecretInput(previous => previous === myobSecretInput ? '' : previous);
-        setClearSmtpSecret(previous => previous === clearSmtpSecret ? false : previous);
         setClearMyobSecret(previous => previous === clearMyobSecret ? false : previous);
-        setProviderMessage({ text: 'Provider settings saved to D1 (secrets stored server-side only).', error: false });
+        setProviderMessage({ text: 'Provider settings saved. SMTP credentials are managed by the Worker environment.', error: false });
         void loadProviderConfig();
       } else {
         const prob = (await res.json().catch(() => null)) as { detail?: string } | null;
         if (!providerRequestIsCurrent(generation)) return;
-        setProviderMessage({ text: prob?.detail || `Failed to save provider settings (HTTP ${res.status}).`, error: true });
+        if (res.status >= 500) setProviderSaveUncertain(true);
+        setProviderMessage({ text: res.status >= 500
+          ? 'Save outcome is uncertain. Reload server settings before retrying or discarding these local edits.'
+          : prob?.detail || `Failed to save provider settings (HTTP ${res.status}).`, error: true });
       }
     } catch {
-      if (providerRequestIsCurrent(generation)) setProviderMessage({ text: 'Network error while saving provider settings.', error: true });
+      if (providerRequestIsCurrent(generation)) {
+        setProviderSaveUncertain(true);
+        setProviderMessage({ text: 'Save outcome is uncertain. Reload server settings before retrying or discarding these local edits.', error: true });
+      }
     } finally {
       if (providerRequestIsCurrent(generation)) setProviderSaving(false);
     }
@@ -270,6 +315,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   } : drafts[activeBrandId] ?? (currentBrand ? getBrandDefaults(currentBrand, visualPreset) : ({} as WorkspaceDraft));
 
   const updateDraftField = <K extends keyof WorkspaceDraft>(key: K, value: WorkspaceDraft[K]) => {
+    setWorkspaceDraftMessage('');
     if (resource.active) {
       const fields = { tagline: 'tagline', contactPhone: 'contact_phone', contactEmail: 'contact_email', operationalAddress: 'operational_address', operatingHours: 'operating_hours', preferredPreset: 'preferred_preset' };
       resource.setField(fields[key], value);
@@ -286,6 +332,45 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   };
 
   const [savedFeedback, setSavedFeedback] = useState(false);
+
+  const workspaceDraftScope = resource.active ? resource.scopeKey : `brand:${activeBrandId}`;
+  const hasLocalWorkspaceDraft = !!drafts[activeBrandId] && Object.keys(drafts[activeBrandId]).length > 0;
+  const canDiscardWorkspaceDraft = resource.active ? resource.canDiscard : hasLocalWorkspaceDraft;
+  const providerDraftDirty = Object.keys(providerDraft).length > 0 || myobSecretInput !== '' || clearMyobSecret;
+  const canDiscardProviderDraft = providerDraftDirty && !providerSaving && !providerLoading && !providerSaveUncertain;
+
+  useEffect(() => { setDiscardRequest(null); }, [workspaceDraftScope, providerScope]);
+
+  const openDiscardConfirmation = (kind: 'workspace' | 'provider', scope: string) => {
+    setDiscardRequest({ kind, scope });
+  };
+
+  const closeDiscardConfirmation = () => {
+    setDiscardRequest(null);
+  };
+
+  const confirmDiscard = () => {
+    if (!discardRequest) return;
+    if (discardRequest.kind === 'workspace' && discardRequest.scope === workspaceDraftScope && canDiscardWorkspaceDraft) {
+      if (resource.active) {
+        resource.discardDraft();
+      } else {
+        setDrafts(previous => {
+          const next = { ...previous };
+          delete next[activeBrandId];
+          return next;
+        });
+        setWorkspaceDraftMessage('Local unsaved workspace changes discarded. This action only cleared the local draft.');
+      }
+      setSavedFeedback(false);
+    } else if (discardRequest.kind === 'provider' && discardRequest.scope === providerScope && canDiscardProviderDraft) {
+      setProviderDraft({});
+      setMyobSecretInput('');
+      setClearMyobSecret(false);
+      setProviderMessage({ text: 'Local unsaved provider changes discarded. Saved server configuration was not changed.', error: false });
+    }
+    closeDiscardConfirmation();
+  };
 
   useEffect(() => {
     setSavedFeedback(false);
@@ -345,11 +430,11 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
             Manage contact channels, operating hours, and appearance preferences for each operating trade business.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-col gap-2 lg:flex-row lg:items-center">
           <span className="text-xs font-semibold uppercase tracking-wider text-(--cabms-text-secondary)">
             Active Workspace:
           </span>
-          <div className="flex bg-(--cabms-surface-subtle) rounded-lg p-1 border border-(--cabms-border-base)">
+          <div className="flex w-full flex-col bg-(--cabms-surface-subtle) rounded-lg p-1 border border-(--cabms-border-base) lg:w-auto lg:flex-row">
             {operationalBrandList.map(b => {
               const hasDraft = Boolean(drafts[b.id]);
               return (
@@ -357,7 +442,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                   key={b.id}
                   type="button"
                   onClick={() => setActiveBrandId(b.id as BrandId)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-all flex items-center gap-1.5 ${
+                  className={`w-full justify-center px-3 py-1.5 text-xs font-medium rounded-md transition-all flex items-center gap-1.5 lg:w-auto ${
                     activeBrandId === b.id
                       ? 'bg-(--cabms-surface) text-(--cabms-text-primary) shadow-sm border border-(--cabms-border-focus)'
                       : 'text-(--cabms-text-secondary) hover:text-(--cabms-text-primary)'
@@ -381,9 +466,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
       {/* Integration Health Strip */}
       {resource.active && (
         <p className="text-xs text-(--cabms-text-secondary)">
-          {providerConfig
-            ? 'Live D1 provider status below. All connection tests run in clearly labeled Sandbox Simulation mode.'
-            : 'Integration indicators below are synthetic demonstrations; no provider is connected.'}
+          MYOB status is the server-recorded workspace authorization state, not a live provider health check. SMTP and calendar entries describe saved configuration or simulation only; no live delivery or calendar sync is tested here.
         </p>
       )}
       <div className="cabms-card p-4 bg-(--cabms-surface-subtle) border border-(--cabms-border-base) rounded-lg">
@@ -391,43 +474,22 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
           Integration Health Status (Read-Only)
         </h3>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="flex items-center justify-between p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
-            <span className="text-xs font-medium text-(--cabms-text-secondary)">MYOB Business (Sandbox):</span>
-            {providerConfig ? (
-              <span
-                className={`text-xs px-2 py-0.5 rounded font-mono font-semibold flex items-center gap-1.5 ${
-                  providerConfig.myob_connection_status === 'CONNECTED_SANDBOX'
-                    ? 'cabms-badge-completed'
-                    : providerConfig.myob_connection_status === 'FAILED'
-                    ? 'cabms-badge-danger'
-                    : 'cabms-badge-warning'
-                }`}
-              >
-                <FontAwesomeIcon
-                  icon={providerConfig.myob_connection_status === 'CONNECTED_SANDBOX' ? faCircleCheck : faTriangleExclamation}
-                  className="w-3 h-3"
-                />
-                {providerConfig.myob_connection_status}
-              </span>
-            ) : (
-              <span
-                className={`text-xs px-2 py-0.5 rounded font-mono font-semibold flex items-center gap-1.5 ${
-                  myobConnection.status === 'CONNECTED'
-                    ? 'cabms-badge-completed'
-                    : 'cabms-badge-danger'
-                }`}
-              >
-                <FontAwesomeIcon
-                  icon={myobConnection.status === 'CONNECTED' ? faCircleCheck : faTriangleExclamation}
-                  className="w-3 h-3"
-                />
-                {myobConnection.status}
-              </span>
-            )}
-          </div>
+          {session?.profile && session.workspaceId && persona !== 'technician' ? (
+            <MyobSandboxSettings
+              key={`${session.workspaceId}:${session.profile.user.id}`}
+              workspace={session.workspaceId}
+              token={session.token}
+              canReconnect={canEdit}
+            />
+          ) : (
+            <div className="cabms-card-subtle p-3 space-y-2 text-xs">
+              <h4 className="font-semibold">MYOB Shared Sandbox 04</h4>
+              <p>{session?.profile ? 'MYOB status is restricted to workspace administrators and office staff.' : 'Sign in to CABMS to view the server-recorded workspace connection status.'}</p>
+            </div>
+          )}
 
-          <div className="flex items-center justify-between p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
-            <span className="text-xs font-medium text-(--cabms-text-secondary)">SMTP Email Relay:</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
+            <span className="min-w-0 text-xs font-medium text-(--cabms-text-secondary)">SMTP configuration (simulated test only):</span>
             <span
               className={`text-xs px-2 py-0.5 rounded font-mono font-semibold flex items-center gap-1.5 ${
                 providerConfig?.smtp_last_test_status === 'PASSED_SANDBOX' || providerConfig?.smtp_last_test_status === 'PASSED_LIVE'
@@ -438,23 +500,25 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
               }`}
             >
               <FontAwesomeIcon icon={faClock} className="w-3 h-3" />
-              {providerConfig ? `${providerConfig.smtp_last_test_status} (${providerConfig.smtp_transport_mode})` : 'Local Configuration Mode'}
+              {providerConfig
+                ? providerConfig.smtp_last_test_status === 'PASSED_SANDBOX'
+                  ? 'SIMULATED TEST PASSED'
+                  : providerConfig.smtp_last_test_status === 'UNTESTED'
+                    ? 'CONFIGURATION ONLY'
+                    : providerConfig.smtp_last_test_status === 'FAILED'
+                      ? 'CONFIGURATION CHECK FAILED'
+                      : 'NO VERIFIED DELIVERY'
+                : 'NOT CONFIGURED'}
             </span>
           </div>
 
-          <div className="flex items-center justify-between p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
-            <span className="text-xs font-medium text-(--cabms-text-secondary)">Calendar Mapping:</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded bg-(--cabms-surface) border border-(--cabms-border-base)">
+            <span className="min-w-0 text-xs font-medium text-(--cabms-text-secondary)">Calendar mapping (no live sync):</span>
             <span
-              className={`text-xs px-2 py-0.5 rounded font-mono font-semibold flex items-center gap-1.5 ${
-                providerConfig
-                  ? providerConfig.calendar_sync_status === 'SYNCED_SANDBOX'
-                    ? 'cabms-badge-completed'
-                    : 'cabms-badge-warning'
-                  : 'cabms-badge-completed'
-              }`}
+              className="text-xs px-2 py-0.5 rounded font-mono font-semibold flex items-center gap-1.5 cabms-badge-warning"
             >
-              <FontAwesomeIcon icon={faCircleCheck} className="w-3 h-3" />
-              {providerConfig ? providerConfig.calendar_sync_status : 'SYNCED'}
+              <FontAwesomeIcon icon={faClock} className="w-3 h-3" />
+              {providerConfig?.primary_hub_calendar && providerConfig.fleet_calendar_name ? 'MAPPING CONFIGURED' : 'NOT CONFIGURED'}
             </span>
           </div>
         </div>
@@ -600,6 +664,16 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                 <FontAwesomeIcon icon={faCheck} />
                 Save Workspace Settings
               </button>
+              <button
+                type="button"
+                data-testid="discard-workspace-draft"
+                disabled={!canDiscardWorkspaceDraft}
+                onClick={() => openDiscardConfirmation('workspace', workspaceDraftScope)}
+                className="px-4 py-2 border border-(--cabms-border-base) rounded text-sm disabled:opacity-50"
+              >
+                Cancel changes
+              </button>
+              {!resource.active && workspaceDraftMessage && <span role="status" className="text-xs">{workspaceDraftMessage}</span>}
               {!resource.active && savedFeedback && (
                 <span className="text-xs text-emerald-400 font-medium flex items-center gap-1.5">
                   <FontAwesomeIcon icon={faCircleCheck} />
@@ -696,6 +770,15 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                   }`}
                 >
                   {providerMessage.text}
+                </div>
+              )}
+
+              {providerSaveUncertain && (
+                <div role="alert" data-testid="provider-save-uncertain" className="text-xs space-y-2">
+                  <p>The provider save may have reached the server. Reload server settings to reconcile the result before discarding or retrying local edits.</p>
+                  <button type="button" data-testid="reload-provider-settings" disabled={providerLoading || providerSaving} onClick={() => void loadProviderConfig(true)} className="px-3 py-2 rounded border border-(--cabms-border-base)">
+                    Reload server settings
+                  </button>
                 </div>
               )}
 
@@ -813,45 +896,22 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                       className="w-full px-3 py-2 rounded bg-(--cabms-surface-subtle) border border-(--cabms-border-base)"
                     />
                   </label>
-                  <div className="block sm:col-span-2">
-                    <div className="flex items-center justify-between mb-1">
-                      <label htmlFor="provider-smtp-secret" className="text-(--cabms-text-secondary)">
-                        SMTP Secret / API Key (Write-Only)
-                      </label>
-                      {providerConfig?.has_smtp_secret && !clearSmtpSecret && (
-                        <span className="text-[10px] font-mono text-emerald-400">
-                          Configured (server-side only)
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex gap-2">
-                      <input
-                        id="provider-smtp-secret"
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder={providerConfig?.has_smtp_secret ? '•••••••• (enter new value to rotate)' : 'Enter SMTP password or relay key'}
-                        value={smtpSecretInput}
-                        onChange={e => { setSmtpSecretInput(e.target.value); setClearSmtpSecret(false); }}
-                        className="w-full px-3 py-2 rounded bg-(--cabms-surface-subtle) border border-(--cabms-border-base)"
-                      />
-                      {providerConfig?.has_smtp_secret && (
-                        <button
-                          type="button"
-                          onClick={() => { setClearSmtpSecret(v => !v); setSmtpSecretInput(''); }}
-                          className="px-2.5 py-1 rounded border border-(--cabms-border-base) text-[11px] shrink-0"
-                        >
-                          {clearSmtpSecret ? 'Undo Clear' : 'Clear'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
+                  <p className="sm:col-span-2 text-xs text-(--cabms-text-secondary)" data-testid="smtp-worker-secret-note">
+                    SMTP_PASS is managed in the Worker environment. It is never submitted through this page or stored in workspace D1.
+                    {providerConfig?.has_smtp_secret ? ' A Worker password is configured.' : ' No Worker password is configured.'}
+                  </p>
                 </div>
               </div>
 
-              {/* 2. MYOB Sandbox Configuration */}
+              <section className="cabms-card-subtle p-3 space-y-2 text-xs" aria-label="MYOB authorization prerequisite">
+                <h4 className="font-semibold">MYOB authorization readiness</h4>
+                <p>Before starting authorization, use the HTTPS callback configured for the current CABMS deployment and ensure it is registered on the existing CABMS Development application. This page does not verify callback reachability or registration.</p>
+                <p>Keep the existing Postman redirect. Callback reachability and registration are not probed here; Connect or Reconnect starts MYOB authorization.</p>
+              </section>
+              {/* Synthetic MYOB configuration */}
               <div className="space-y-3 border-b border-(--cabms-border-base) pb-5">
                 <div className="flex items-center justify-between">
-                  <h4 className="text-sm font-semibold text-(--cabms-text-primary)">MYOB Sandbox Configuration</h4>
+                  <h4 className="text-sm font-semibold text-(--cabms-text-primary)">Synthetic MYOB Configuration</h4>
                   <button
                     type="button"
                     data-testid="test-myob-btn"
@@ -859,7 +919,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                     onClick={() => void handleTestProvider('myob')}
                     className="px-3 py-1.5 text-xs font-semibold rounded border border-(--cabms-border-base) cabms-surface-subtle hover:border-(--cabms-border-focus)"
                   >
-                    {providerTesting === 'myob' ? 'Testing...' : 'Test MYOB (Sandbox)'}
+                    {providerTesting === 'myob' ? 'Testing...' : 'Test Synthetic MYOB'}
                   </button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
@@ -870,7 +930,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                       checked={effectiveProvider.myob_enabled}
                       onChange={e => setProviderField('myob_enabled', e.target.checked)}
                     />
-                    <span>Enable MYOB Sandbox Sync</span>
+                    <span>Enable Synthetic MYOB Sync</span>
                   </label>
                   <label className="block">
                     <span className="text-(--cabms-text-secondary) block mb-1">MYOB Company File Name</span>
@@ -908,7 +968,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                   <div className="block sm:col-span-2">
                     <div className="flex items-center justify-between mb-1">
                       <label htmlFor="provider-myob-secret" className="text-(--cabms-text-secondary)">
-                        MYOB Client Secret (Write-Only)
+                        Synthetic MYOB Client Secret (Write-Only)
                       </label>
                       {providerConfig?.has_myob_secret && !clearMyobSecret && (
                         <span className="text-[10px] font-mono text-emerald-400">
@@ -921,7 +981,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                         id="provider-myob-secret"
                         type="password"
                         autoComplete="new-password"
-                        placeholder={providerConfig?.has_myob_secret ? '•••••••• (enter new value to rotate)' : 'Enter MYOB sandbox client secret'}
+                        placeholder={providerConfig?.has_myob_secret ? '•••••••• (enter new value to rotate)' : 'Enter disposable fixture value'}
                         value={myobSecretInput}
                         onChange={e => { setMyobSecretInput(e.target.value); setClearMyobSecret(false); }}
                         className="w-full px-3 py-2 rounded bg-(--cabms-surface-subtle) border border-(--cabms-border-base)"
@@ -955,6 +1015,20 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                   </button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <label className="block">
+                    <span className="text-(--cabms-text-secondary) block mb-1">Calendar Provider</span>
+                    <select
+                      id="provider-calendar-provider"
+                      data-testid="provider-calendar-provider"
+                      value={effectiveProvider.calendar_provider}
+                      onChange={e => setProviderField('calendar_provider', e.target.value)}
+                      className="w-full px-3 py-2 rounded bg-(--cabms-surface-subtle) border border-(--cabms-border-base)"
+                    >
+                      <option value="sandbox_local">Sandbox local (no external Calendar)</option>
+                      <option value="google_calendar_sandbox">Google Calendar sandbox (workspace opt-in)</option>
+                    </select>
+                    <span className="block mt-1 text-(--cabms-text-secondary)">Worker Calendar gates and a mapped calendar are also required before any sync can run.</span>
+                  </label>
                   <label className="block">
                     <span className="text-(--cabms-text-secondary) block mb-1">Primary Hub Calendar</span>
                     <input
@@ -1012,6 +1086,15 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
                 >
                   {providerSaving ? 'Saving Provider Config...' : 'Save Provider Configuration'}
                 </button>
+                <button
+                  type="button"
+                  data-testid="reset-provider-draft"
+                  disabled={!canDiscardProviderDraft}
+                  onClick={() => openDiscardConfirmation('provider', providerScope)}
+                  className="px-4 py-2 border border-(--cabms-border-base) rounded text-sm disabled:opacity-50"
+                >
+                  Reset local changes
+                </button>
                 <span className="text-[11px] font-mono text-(--cabms-text-secondary)">
                   v{providerConfig?.version ?? 1}
                 </span>
@@ -1040,6 +1123,21 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
             </form>
           )}
       </div>
+      <AccessibleConfirmDialog
+        open={discardRequest !== null}
+        title="Discard local unsaved changes?"
+        confirmLabel="Discard local edits"
+        cancelLabel="Keep editing"
+        initialFocus="cancel"
+        confirmTone="danger"
+        confirmDisabled={!discardRequest || (discardRequest.kind === 'provider' ? !canDiscardProviderDraft : !canDiscardWorkspaceDraft)}
+        onConfirm={confirmDiscard}
+        onCancel={closeDiscardConfirmation}
+        description={<div>
+          <p>This clears only the draft for the workspace and form shown. It does not undo or roll back any changes already saved on the server.</p>
+          {discardRequest?.kind === 'provider' && providerSaveUncertain && <p className="mt-2 text-amber-300">The save result is uncertain. Reload the server settings before discarding.</p>}
+        </div>}
+      />
     </div>
   );
 };

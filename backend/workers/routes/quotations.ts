@@ -20,6 +20,7 @@
  */
 
 import type { D1Database, D1PreparedStatement } from '../../db/d1.ts';
+import { billingStorageReady } from '../../modules/accounting/billingCustomer.ts';
 import type { Env, WorkspaceAuthContext } from '../../types.ts';
 import {
   authorizeWorkspaceAccess,
@@ -123,7 +124,7 @@ export interface QuotationEventRecord {
 export interface QuotationResponse {
   id: string;
   workspace_id: string;
-  job_id: string;
+  job_id: string | null;
   customer_id: string | null;
   brand_id: string;
   external_myob_ref: string | null;
@@ -625,7 +626,7 @@ async function hydrateQuotation(db: D1Database, row: Record<string, unknown>): P
   return {
     id: quoteId,
     workspace_id: workspaceId,
-    job_id: String(row.job_id),
+    job_id: row.job_id == null ? null : String(row.job_id),
     customer_id: (row.customer_id as string | null) ?? null,
     brand_id: String(row.brand_id),
     external_myob_ref: (row.external_myob_ref as string | null) ?? null,
@@ -719,6 +720,11 @@ function replyJson(value: unknown, requestId: string, status = 200): Response {
 }
 
 async function quotationJob(db: D1Database, workspaceId: string, jobId: string) {
+  if (await billingStorageReady(db)) {
+    return db.prepare(`SELECT brand_id,customer_id,customer_id AS matched_customer_id
+      FROM accounting_job_billing_customer WHERE workspace_id=? AND job_id=? AND state IN ('UNLINKED','LINKED')`)
+      .bind(workspaceId,jobId).first<{brand_id:string;customer_id:string|null;matched_customer_id:string|null}>();
+  }
   const { results } = await db.prepare(`
     SELECT t.brand_id, c.id AS customer_id, e.matched_customer_id
     FROM compliance_jobs j
@@ -738,9 +744,25 @@ function invalidQuotationCustomer(requestId: string): Response {
 }
 
 async function quotationHasCurrentJob(db: D1Database, workspaceId: string, quote: Record<string, unknown>) {
+  if (quote.job_id == null) return false;
   const job = await quotationJob(db, workspaceId, String(quote.job_id));
   return job !== null && job.brand_id === quote.brand_id &&
     job.matched_customer_id === job.customer_id && job.customer_id === quote.customer_id;
+}
+
+async function quotationHasValidJobIntent(db: D1Database, workspaceId: string, quote: Record<string, unknown>) {
+  if (quote.job_id != null) return quotationHasCurrentJob(db, workspaceId, quote);
+  if (quote.customer_id == null) return false;
+  const status = String(quote.acceptance_status ?? '');
+  if (!['DRAFT', 'SENT', 'EXPIRED', 'REFUSED'].includes(status)) return false;
+  return Boolean(await db.prepare(`SELECT 1 FROM quotation_job_intents i
+    JOIN quotations q ON q.id=i.quote_id AND q.workspace_id=i.workspace_id AND q.customer_id=i.customer_id AND q.brand_id=?
+    JOIN job_types t ON t.workspace_id=i.workspace_id AND t.id=i.job_type_id AND t.brand_id=q.brand_id AND t.status='ACTIVE'
+    JOIN job_type_compliance_policies p ON p.id=i.policy_id AND p.job_type_id=t.id AND p.status='PUBLISHED' AND t.current_policy_version_id=p.id
+    JOIN customers c ON c.workspace_id=i.workspace_id AND c.id=i.customer_id AND c.name=i.customer_name
+    JOIN customer_brand_affiliations a ON a.workspace_id=c.workspace_id AND a.customer_id=c.id AND a.brand_id=t.brand_id
+    WHERE i.workspace_id=? AND i.quote_id=? AND i.converted_job_id IS NULL AND q.job_id IS NULL AND q.acceptance_status=?`)
+    .bind(quote.brand_id,workspaceId,quote.id,status).first());
 }
 
 export async function handleQuotations(
@@ -819,9 +841,6 @@ export async function handleQuotations(
             ? body.external_myob_ref.trim()
             : `MYOB-Q-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
 
-        if (!jobId) {
-          return validationErrorResponse('job_id is required', [{ pointer: '/job_id', code: 'REQUIRED', message: 'job_id is required' }], requestId);
-        }
         if (!title || title.length > 200) {
           return validationErrorResponse('title is required (1..200 chars)', [{ pointer: '/title', code: 'INVALID', message: 'title is required' }], requestId);
         }
@@ -831,23 +850,49 @@ export async function handleQuotations(
           return validationErrorResponse(calc.error || 'Invalid line items', [{ pointer: '/line_items', code: 'INVALID', message: calc.error || 'Invalid line items' }], requestId);
         }
 
-        const job = await quotationJob(env.DB, workspaceId, jobId);
-        if (!job) {
-          return validationErrorResponse('Choose a job in this workspace', [
-            { pointer: '/job_id', code: 'INVALID', message: 'Job not found in this workspace' },
-          ], requestId);
+        let customerId: string | null;
+        let brandId: string;
+        let jobIntent: { jobTypeId: string; policyId: string; customerName: string; jobTitle: string; siteAddress: string } | null = null;
+        if (jobId) {
+          const job = await quotationJob(env.DB, workspaceId, jobId);
+          if (!job) {
+            return validationErrorResponse('Choose a job in this workspace', [
+              { pointer: '/job_id', code: 'INVALID', message: 'Job not found in this workspace' },
+            ], requestId);
+          }
+          if (requestedBrandId && requestedBrandId !== job.brand_id) {
+            return validationErrorResponse('Brand must match the selected job', [
+              { pointer: '/brand_id', code: 'INVALID', message: 'Brand does not match the job' },
+            ], requestId);
+          }
+          if ((job.matched_customer_id && !job.customer_id) ||
+              (requestedCustomerId && requestedCustomerId !== job.customer_id)) return invalidQuotationCustomer(requestId);
+          customerId = job.customer_id;
+          brandId = job.brand_id;
+        } else {
+          const jobTypeId = typeof body.job_type_id === 'string' ? body.job_type_id.trim() : '';
+          const siteAddress = typeof body.site_address === 'string' ? body.site_address.trim() : '';
+          const customerName = typeof body.customer_name === 'string' ? body.customer_name.trim() : '';
+          const jobTitle = typeof body.job_title === 'string' && body.job_title.trim() ? body.job_title.trim() : title;
+          if (!requestedCustomerId || !requestedBrandId || !jobTypeId || !customerName || customerName.length > 200 || !siteAddress || siteAddress.length > 500 || jobTitle.length > 500) {
+            return validationErrorResponse('Quote-first requires customer_id, brand_id, job_type_id, customer_name, site_address and a valid job_title.', [], requestId);
+          }
+          const type = await env.DB.prepare(`SELECT t.id,t.brand_id,p.id AS policy_id,
+              (SELECT COUNT(*) FROM job_type_required_forms l LEFT JOIN compliance_legacy_mappings m ON m.legacy_rule_id=l.id AND m.workspace_id=t.workspace_id
+               WHERE l.policy_version_id=p.id AND l.required=1 AND m.legacy_rule_id IS NULL) AS missing_count
+            FROM job_types t JOIN job_type_compliance_policies p ON p.id=t.current_policy_version_id AND p.job_type_id=t.id
+            WHERE t.workspace_id=? AND t.id=? AND t.status='ACTIVE' AND p.status='PUBLISHED'`).bind(workspaceId,jobTypeId)
+            .first<{id:string;brand_id:string;policy_id:string;missing_count:number}>();
+          const customer = await env.DB.prepare(`SELECT c.id,c.name FROM customers c JOIN customer_brand_affiliations a
+            ON a.workspace_id=c.workspace_id AND a.customer_id=c.id WHERE c.workspace_id=? AND c.id=? AND a.brand_id=?`)
+            .bind(workspaceId,requestedCustomerId,requestedBrandId).first<{id:string;name:string}>();
+          if (!type || type.brand_id !== requestedBrandId || !customer || customer.name !== customerName || type.missing_count > 0) {
+            return validationErrorResponse('Choose a customer affiliated with the brand and an active published job type with complete form mappings.', [], requestId);
+          }
+          customerId = customer.id;
+          brandId = requestedBrandId;
+          jobIntent = { jobTypeId: type.id, policyId: type.policy_id, customerName, jobTitle, siteAddress };
         }
-        if (requestedBrandId && requestedBrandId !== job.brand_id) {
-          return validationErrorResponse('Brand must match the selected job', [
-            { pointer: '/brand_id', code: 'INVALID', message: 'Brand does not match the job' },
-          ], requestId);
-        }
-        if ((job.matched_customer_id && !job.customer_id) ||
-            (requestedCustomerId && requestedCustomerId !== job.customer_id)) {
-          return invalidQuotationCustomer(requestId);
-        }
-        const customerId = job.customer_id;
-        const brandId = job.brand_id;
 
         // Re-verify membership right before write
         if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) {
@@ -862,10 +907,10 @@ export async function handleQuotations(
               subtotal_cents, gst_cents, total_cents, acceptance_status, version,
               created_by, updated_by, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', 1, ?, ?, ?, ?)`
-          ).bind(
+            ).bind(
             newQuoteId,
             workspaceId,
-            jobId,
+            jobId || null,
             customerId,
             brandId,
             externalMyobRef,
@@ -878,6 +923,10 @@ export async function handleQuotations(
             nowIso,
             nowIso
           ),
+          ...(jobIntent ? [env.DB.prepare(`INSERT INTO quotation_job_intents
+            (quote_id,workspace_id,job_type_id,policy_id,customer_id,customer_name,job_title,site_address,created_by,created_at)
+            SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM quotations WHERE id=? AND workspace_id=? AND job_id IS NULL AND acceptance_status='DRAFT')`)
+            .bind(newQuoteId,workspaceId,jobIntent.jobTypeId,jobIntent.policyId,customerId,jobIntent.customerName,jobIntent.jobTitle,jobIntent.siteAddress,auth.userId,nowIso,newQuoteId,workspaceId)] : []),
           ...calc.items.map((item, idx) =>
             env.DB.prepare(
               `INSERT INTO quotation_line_items (
@@ -904,7 +953,7 @@ export async function handleQuotations(
             auth.userId,
             actorName,
             requestId,
-            JSON.stringify({ job_id: jobId, total_cents: calc.totalCents }),
+            JSON.stringify({ job_id: jobId || null, quote_first: !jobId, total_cents: calc.totalCents }),
             nowIso
           ),
         ];
@@ -923,6 +972,58 @@ export async function handleQuotations(
       return resourceNotFoundResponse('Quotation not found', requestId);
     }
     const currentRow = await expireQuoteIfNeeded(env.DB, existingRow, nowIso, requestId);
+
+    if (action === 'create-job' && request.method === 'POST') {
+      if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) return accessDeniedResponse('Permission changed', requestId);
+      if (currentRow.acceptance_status === 'ACCEPTED' && currentRow.accepted_at != null && currentRow.job_id != null) {
+        const converted = await env.DB.prepare(`SELECT converted_job_id FROM quotation_job_intents WHERE workspace_id=? AND quote_id=?`)
+          .bind(workspaceId,quoteId).first<{converted_job_id:string|null}>();
+        if (converted?.converted_job_id === currentRow.job_id) return replyJson({job_id:currentRow.job_id,quote_id:quoteId,already_converted:true},requestId);
+      }
+      if (currentRow.acceptance_status !== 'ACCEPTED' || currentRow.accepted_at == null || currentRow.job_id != null) {
+        return createProblemResponse(409, 'QUOTE_NOT_CONVERTIBLE', 'conflict', 'Conflict', 'Only an accepted quote-first quotation can be converted to a job.', requestId);
+      }
+      const intent = await env.DB.prepare(`SELECT i.*,t.brand_id FROM quotation_job_intents i
+        JOIN job_types t ON t.workspace_id=i.workspace_id AND t.id=i.job_type_id
+        WHERE i.workspace_id=? AND i.quote_id=?`)
+        .bind(workspaceId, quoteId).first<{job_type_id:string;policy_id:string;customer_id:string;customer_name:string;job_title:string;site_address:string;converted_job_id:string|null;brand_id:string}>();
+      if (!intent) return createProblemResponse(409, 'QUOTE_INTENT_MISSING', 'conflict', 'Conflict', 'Quotation has no quote-first job intent.', requestId);
+      if (intent.converted_job_id) return replyJson({ job_id: intent.converted_job_id, quote_id: quoteId, already_converted: true }, requestId);
+
+      const jobId = `JOB-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+      const operationId = `quote-convert-${crypto.randomUUID()}`;
+      const fingerprint = await sha256Hex(JSON.stringify([quoteId, workspaceId, intent.job_type_id, intent.policy_id,
+        intent.customer_id, intent.customer_name, intent.job_title, intent.site_address]));
+      const hasBrand = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_jobs') WHERE name='brand_id'").first());
+      try {
+        const results = await env.DB.batch([
+          env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
+            SELECT ?,?,?,'CREATE',?,0,? WHERE EXISTS (SELECT 1 FROM quotations WHERE id=? AND workspace_id=? AND job_id IS NULL AND acceptance_status='ACCEPTED')`)
+            .bind(operationId,workspaceId,auth.userId,jobId,fingerprint,quoteId,workspaceId),
+          env.DB.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,assignee_id,operation_id,customer_name,site_address${hasBrand?',brand_id':''})
+            SELECT ?,?,?,?,?,NULL,?,?,?${hasBrand?',?':''} WHERE EXISTS (SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=?)`)
+            .bind(jobId,workspaceId,intent.job_type_id,intent.policy_id,intent.job_title,operationId,intent.customer_name,intent.site_address,
+              ...(hasBrand?[intent.brand_id]:[]),operationId,workspaceId),
+          env.DB.prepare(`UPDATE quotation_job_intents SET converted_job_id=?,converted_by=?,converted_at=?
+            WHERE workspace_id=? AND quote_id=? AND converted_job_id IS NULL
+              AND EXISTS (SELECT 1 FROM compliance_jobs WHERE workspace_id=? AND id=?)`)
+            .bind(jobId,auth.userId,nowIso,workspaceId,quoteId,workspaceId,jobId),
+          env.DB.prepare(`UPDATE quotations SET job_id=?,version=version+1,updated_by=?,updated_at=?
+            WHERE id=? AND workspace_id=? AND job_id IS NULL AND acceptance_status='ACCEPTED'
+              AND EXISTS (SELECT 1 FROM quotation_job_intents WHERE workspace_id=? AND quote_id=? AND converted_job_id=?)`)
+            .bind(jobId,auth.userId,nowIso,quoteId,workspaceId,workspaceId,quoteId,jobId),
+        ]);
+        if (results[1]?.meta.changes !== 1 || results[2]?.meta.changes !== 1 || results[3]?.meta.changes !== 1) {
+          const latest = await env.DB.prepare(`SELECT converted_job_id FROM quotation_job_intents WHERE workspace_id=? AND quote_id=?`).bind(workspaceId,quoteId).first<{converted_job_id:string|null}>();
+          if (latest?.converted_job_id) return replyJson({job_id:latest.converted_job_id,quote_id:quoteId,already_converted:true},requestId);
+          return createProblemResponse(409, 'QUOTE_CONVERSION_CONFLICT', 'conflict', 'Conflict', 'Quotation changed during job conversion; reload and retry.', requestId);
+        }
+        return replyJson({ job_id: jobId, quote_id: quoteId, already_converted: false }, requestId, 201);
+      } catch (error) {
+        logger.error('QUOTE_JOB_CONVERSION_FAILED', 'Accepted quotation could not be converted', { fields: { error: error instanceof Error ? error.message : String(error) } });
+        return internalErrorResponse('Unable to convert accepted quotation to a job.', requestId);
+      }
+    }
 
     if (!action) {
       if (request.method === 'GET') {
@@ -951,12 +1052,18 @@ export async function handleQuotations(
 
         let nextCustomerId = currentRow.customer_id as string | null;
         if (body.customer_id !== undefined) {
-          const job = await quotationJob(env.DB, workspaceId, String(currentRow.job_id));
           const requestedCustomerId = typeof body.customer_id === 'string' ? body.customer_id.trim() || null : body.customer_id;
-          if (!job || job.matched_customer_id !== job.customer_id || requestedCustomerId !== job.customer_id) {
-            return invalidQuotationCustomer(requestId);
+          if (currentRow.job_id == null) {
+            // Quote-first customer identity is part of the immutable job intent;
+            // changing it requires a new quotation rather than a partial relink.
+            if (requestedCustomerId !== currentRow.customer_id) return invalidQuotationCustomer(requestId);
+          } else {
+            const job = await quotationJob(env.DB, workspaceId, String(currentRow.job_id));
+            if (!job || job.matched_customer_id !== job.customer_id || requestedCustomerId !== job.customer_id) {
+              return invalidQuotationCustomer(requestId);
+            }
+            nextCustomerId = job.customer_id;
           }
-          nextCustomerId = job.customer_id;
         }
         const nextMyobRef = body.external_myob_ref !== undefined
           ? (typeof body.external_myob_ref === 'string' && body.external_myob_ref.trim() ? body.external_myob_ref.trim() : null)
@@ -1196,7 +1303,7 @@ export async function handleQuotations(
       }
 
       if (['DRAFT', 'SENT'].includes(String(currentRow.acceptance_status)) &&
-          !(await quotationHasCurrentJob(env.DB, workspaceId, currentRow))) {
+          !(await quotationHasValidJobIntent(env.DB, workspaceId, currentRow))) {
         return invalidQuotationCustomer(requestId);
       }
 
@@ -1662,7 +1769,7 @@ export async function handleQuotations(
         return validationErrorResponse(calc.error || 'Invalid line items', [], requestId);
       }
 
-      if (!(await quotationHasCurrentJob(env.DB, workspaceId, currentRow))) {
+      if (!(await quotationHasValidJobIntent(env.DB, workspaceId, currentRow))) {
         return invalidQuotationCustomer(requestId);
       }
 
@@ -1837,10 +1944,6 @@ export async function handleQuotations(
         return quoteTerminalConflict(String(currentRow.acceptance_status), requestId);
       }
       const stage = body.stage === 'STAGE_2_EXPIRY' ? 'STAGE_2_EXPIRY' : 'STAGE_1_COURTESY';
-      const recipientEmail = typeof body.recipient_email === 'string' ? body.recipient_email.trim() : '';
-      if (!recipientEmail || !isValidEmailAddress(recipientEmail)) {
-        return validationErrorResponse('A valid recipient_email is required to dispatch a follow-up', [{ pointer: '/recipient_email', code: 'INVALID', message: 'Valid email required' }], requestId);
-      }
 
       if (!(await authorizeQuoteRole(env.DB, workspaceId, auth))) {
         return accessDeniedResponse('Permission changed', requestId);
@@ -1854,6 +1957,40 @@ export async function handleQuotations(
       if (!fu) return resourceNotFoundResponse('Follow-up stage not found', requestId);
       if (fu.status !== 'SCHEDULED') {
         return createProblemResponse(409, 'FOLLOW_UP_NOT_SCHEDULED', 'conflict', 'Conflict', `Follow-up ${stage} is already ${fu.status}`, requestId);
+      }
+
+      // Follow-up dates are stored as Brisbane business dates. Use the same
+      // serialized business instant as quote issuance so UTC midnight cannot
+      // make an early dispatch eligible (or delay an eligible one).
+      const businessDate = serializeBusinessInstant(nowFn()).slice(0, 10);
+      if (fu.scheduled_date > businessDate) {
+        return createProblemResponse(409, 'FOLLOW_UP_NOT_DUE', 'conflict', 'Conflict',
+          `Follow-up ${stage} is scheduled for ${fu.scheduled_date}`, requestId);
+      }
+
+      // The caller cannot redirect a scheduled quote communication. Use one
+      // unique successful initial quote-send event as the persisted address
+      // source, and fail closed if history is missing or ambiguous.
+      const successfulSends = await env.DB.prepare(`SELECT e.details_json FROM quotation_events e
+        JOIN quotation_dispatch_operations d ON d.workspace_id=e.workspace_id AND d.quote_id=e.quote_id
+          AND d.request_id=e.request_id AND d.action='SEND' AND d.phase='SENT'
+        WHERE e.workspace_id=? AND e.quote_id=? AND e.event_type='EMAIL_DISPATCHED'
+          AND json_valid(e.details_json) AND json_extract(e.details_json,'$.category')='QUOTE_SENT'
+          AND json_extract(e.details_json,'$.status') IN ('SENT','SANDBOX_LOGGED')
+        ORDER BY e.created_at,e.rowid`)
+        .bind(workspaceId, quoteId).all<{ details_json: string }>();
+      if (successfulSends.results.length !== 1) {
+        return createProblemResponse(409, 'FOLLOW_UP_RECIPIENT_UNAVAILABLE', 'conflict', 'Conflict',
+          'A unique successful initial quote delivery is required', requestId);
+      }
+      let recipientEmail = '';
+      try {
+        const details = JSON.parse(successfulSends.results[0].details_json) as Record<string, unknown>;
+        recipientEmail = typeof details.recipient_email === 'string' ? details.recipient_email.trim().toLowerCase() : '';
+      } catch { /* malformed persisted history fails closed */ }
+      if (!isValidEmailAddress(recipientEmail)) {
+        return createProblemResponse(409, 'FOLLOW_UP_RECIPIENT_UNAVAILABLE', 'conflict', 'Conflict',
+          'The successful initial quote delivery has no valid recipient', requestId);
       }
 
       const claimToken = `CLAIM:${requestId}`;

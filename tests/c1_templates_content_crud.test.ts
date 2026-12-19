@@ -143,7 +143,7 @@ test('C1: Archive and Restore preserves historical Job Types and prohibits activ
 
     // Attempt to delete active job type -> rejected
     await act(async () => {
-      const res = ctx.deleteJobTypeDraft(target.id);
+      const res = await ctx.deleteJobTypeDraft(target.id);
       assert.equal(res.success, false);
       assert.equal(res.error, 'Only drafts can be deleted');
     });
@@ -185,7 +185,7 @@ test('C1: Delete draft Job Type succeeds only for unreferenced drafts', async ()
 
     // Delete unused draft -> succeeds
     await act(async () => {
-      const delRes = ctx.deleteJobTypeDraft(draftId);
+      const delRes = await ctx.deleteJobTypeDraft(draftId);
       assert.equal(delRes.success, true);
     });
 

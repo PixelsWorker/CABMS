@@ -8,8 +8,14 @@ import {
   isValidCalendarDate,
   normalizeCalendarDate,
   buildCalendarDays,
+  buildMonthGrid,
+  monthLength,
   parseVisitDateTimeIso,
+  googleEventOverlapsBusinessDay,
+  googleEventTimeLabel,
 } from '../src/views/ScheduleView.tsx';
+import { normalizeGoogleCalendarEvent } from '../backend/workers/routes/visits.ts';
+import { readGoogleCalendar } from '../src/services/googleCalendarReadClient.ts';
 import { ComplianceWork } from '../src/views/ComplianceWork.tsx';
 import { JobsView } from '../src/views/JobsView.tsx';
 import { CabmsProvider, useCabms } from '../src/context/CabmsContext.tsx';
@@ -98,6 +104,10 @@ test('ScheduleView date helpers reject invalid, empty, and 5+ digit year dates w
     '2026-11-04',
     '2026-11-05',
   ]);
+  assert.equal(monthLength('2024-02-10'),29);
+  assert.equal(monthLength('2026-02-10'),28);
+  assert.equal(buildMonthGrid('2026-12-17').length,42);
+  assert.equal(buildMonthGrid('2026-12-17')[0],'2026-11-30');
 
   assert.equal(parseVisitDateTimeIso('2026-11-02', '09:00'), '2026-11-01T23:00:00.000Z');
   assert.equal(parseVisitDateTimeIso('20260-11-02', '09:00'), null);
@@ -106,7 +116,87 @@ test('ScheduleView date helpers reject invalid, empty, and 5+ digit year dates w
   assert.equal(parseVisitDateTimeIso('2026-11-02', '25:00'), null);
 });
 
-test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs without RangeError and supports 4-day navigation', async t => {
+test('Google all-day and timed multi-day events retain Brisbane-day boundaries and reject malformed dates',()=>{
+ const allDay=normalizeGoogleCalendarEvent({id:'all-day',summary:'Maintenance',start:{date:'2026-12-20'},end:{date:'2026-12-22'}},0,new Set());
+ assert.deepEqual(allDay,{id:'google-0',title:'Maintenance',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'});
+ assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-20'),true);
+ assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-21'),true);
+ assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-22'),false,'all-day end date is exclusive');
+ assert.equal(googleEventTimeLabel(allDay!,'2026-12-21'),'All day','all-day entries never display a fabricated 10:00 time');
+
+ const timed=normalizeGoogleCalendarEvent({id:'timed',summary:'Overnight call',start:{dateTime:'2026-12-20T23:30:00+10:00'},end:{dateTime:'2026-12-21T01:30:00+10:00'}},1,new Set());
+ assert.deepEqual(timed,{id:'google-1',title:'Overnight call',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'});
+ assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-20'),true);
+ assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-21'),true,'timed events remain visible on every Brisbane day they overlap');
+ assert.equal(googleEventTimeLabel(timed!,'2026-12-21'),'Continues – 01:30');
+ assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-22'),false,'event end is excluded from the next day');
+
+ assert.equal(normalizeGoogleCalendarEvent({id:'bad',start:{date:'2026-02-30'},end:{date:'2026-03-01'}},2,new Set()),null);
+ assert.equal(normalizeGoogleCalendarEvent({id:'bad-time',start:{dateTime:'2026-12-20T25:30:00Z'},end:{dateTime:'2026-12-20T26:30:00Z'}},3,new Set()),null);
+ assert.equal(normalizeGoogleCalendarEvent({id:'dedup',start:{date:'2026-12-20'},end:{date:'2026-12-21'}},4,new Set(['dedup'])),null);
+});
+
+test('Google read client preserves date-only ranges, rejects malformed date payloads, and stays GET-only',async t=>{
+ const originalFetch=globalThis.fetch;let method='';setApiBase('http://localhost');
+ globalThis.fetch=(async(_input:RequestInfo|URL,init?:RequestInit)=>{
+  method=init?.method??'GET';
+  return Response.json({status:'available',events:[
+   {id:'day',title:'All-day',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'},
+   {id:'timed',title:'Overnight',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'},
+   {id:'bad-day',title:'Malformed',all_day:true,start_date:'2026-02-30',end_date:'2026-03-01'},
+   {id:'bad-range',title:'Empty',all_day:true,start_date:'2026-12-22',end_date:'2026-12-22'},
+  ]});
+ }) as typeof fetch;
+ t.after(()=>{globalThis.fetch=originalFetch;resetApiBase();});
+ const result=await readGoogleCalendar('solarcell','2026-12-20','2026-12-21',async()=> 'fixture-token');
+ assert.equal(method,'GET');
+ assert.deepEqual(result.events,[
+  {id:'day',title:'All-day',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'},
+  {id:'timed',title:'Overnight',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'},
+ ]);
+});
+
+test('Persistent Schedule displays read-only Google events for each authorized business without sending writes', async t => {
+  const {dom,cleanup}=setupDom();
+  const originalFetch=globalThis.fetch;
+  const calls:Array<{url:string;method:string}> = [];
+  setApiBase('http://localhost');
+  const businesses=[
+    ['solarcell','Solarcell Electrical & Solar'],
+    ['smart_home','Gold Coast Smart Home Solutions'],
+    ['cctv','Gold Coast CCTV'],
+  ] as const;
+  globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
+    const req=new Request(input,init),url=new URL(req.url);calls.push({url:url.pathname+url.search,method:req.method});
+    if(url.pathname.endsWith('/visits')&&url.searchParams.get('source')==='google'){
+      const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Australia/Brisbane',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+      const date=`${parts.find(p=>p.type==='year')!.value}-${parts.find(p=>p.type==='month')!.value}-${parts.find(p=>p.type==='day')!.value}`;
+      const workspace=url.pathname.split('/').at(-2);
+      return Response.json({status:'available',events:[{id:'safe-id',title:`External ${workspace}`,starts_at:`${date}T01:00:00.000Z`,ends_at:`${date}T02:00:00.000Z`}]});
+    }
+    if(url.pathname.endsWith('/visits'))return Response.json([]);
+    if(url.pathname.endsWith('/compliance-jobs')&&url.searchParams.get('view')==='technicians')return Response.json([]);
+    if(url.pathname.endsWith('/compliance-jobs'))return Response.json({jobs:[],after:null});
+    return Response.json({});
+  }) as typeof fetch;
+  t.after(()=>{globalThis.fetch=originalFetch;resetApiBase();cleanup();});
+  const container=dom.window.document.getElementById('root')!,root=createRoot(container);
+  const tokenCalls:string[]=[];
+  for(const [workspace,label] of businesses){
+    const session:Session={profile:{user:{id:'office',email:'office@example.invalid',display_name:'Office'},memberships:[{workspace_id:workspace,name:label,role:'office_staff'}]},workspaceId:workspace,selectWorkspace:()=>{},token:async()=>{tokenCalls.push(workspace);return 'fixture-token';},login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+    await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView)))));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,25));});
+    assert.match(container.textContent??'',new RegExp(`External ${workspace}`));
+    assert.match(container.textContent??'',/Google Calendar/);
+    await act(async()=>root.render(React.createElement('div')));
+  }
+  for(const [workspace] of businesses)assert.ok(tokenCalls.includes(workspace),'each authorized business obtains a session token for its read-only request');
+  assert.equal(calls.filter(call=>call.method!=='GET').length,0,'the provider display path sends no write requests');
+  for(const [workspace] of businesses)assert.ok(calls.some(call=>call.url.includes(`/workspaces/${workspace}/visits?source=google`)));
+  await act(async()=>root.unmount());
+});
+
+test('PersistentCalendar defaults to Month, navigates months, retains Day/Week and shows stored job reference', async t => {
   const { dom, cleanup } = setupDom();
   const origFetch = globalThis.fetch;
   let saveCalls = 0;
@@ -116,7 +206,7 @@ test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs withou
     const url = new URL(req.url);
     const path = url.pathname;
     if (path.endsWith('/visits') && req.method === 'GET') {
-      return Response.json([]);
+      return Response.json([{visit_id:'visit-1',version:1,job_id:'JOB-2026-101',technician_id:'tech-1',starts_at:'2026-11-10T01:00:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:'',title:'Inverter Service',job_status:'OPEN',technician:'Dave'}]);
     }
     if (path.endsWith('/visits') && req.method === 'POST') {
       saveCalls += 1;
@@ -181,6 +271,15 @@ test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs withou
   });
   await flush();
 
+  const monthView=container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-month"]')!;
+  assert.equal(monthView.getAttribute('aria-pressed'),'true','Month is the default');
+  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length,42,'month view renders a compact six-week grid');
+  const nextMonth=Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Next month')!;
+  await act(async()=>nextMonth.click());
+  assert.ok(container.querySelector('[data-testid="calendar-view-month"]'));
+  const prevMonth=Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Previous month')!;
+  await act(async()=>prevMonth.click());
+
   const dateInput = container.querySelector<HTMLInputElement>('input[type="date"]')!;
   assert.ok(dateInput, 'Calendar date input rendered');
 
@@ -195,13 +294,20 @@ test('PersistentCalendar handles empty, invalid, and 5+ digit year inputs withou
     triggerReactChange(dateInput, '2026-11-10');
   });
   assert.doesNotMatch(container.textContent || '', /Enter a valid 4-digit year date/);
-  assert.match(container.textContent || '', /Viewing appointments for:\s*2026-11-10/);
+  assert.match(container.textContent || '', /Agenda for Tuesday 10 November/);
+  assert.match(container.textContent||'',/Job JOB-2026-101/,'calendar visit uses the stored human-readable job ID');
 
-  const nextBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Next 4 days')!;
+  const weekView = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-week"]')!;
+  await act(async()=>weekView.click());
+  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 7);
+  const nextBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Next week')!;
   await act(async () => {
     nextBtn.click();
   });
-  assert.match(container.textContent || '', /Viewing appointments for:\s*2026-11-14/);
+  assert.match(container.textContent || '', /Agenda for Tuesday 17 November/);
+  const dayView = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-day"]')!;
+  await act(async () => dayView.click());
+  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 1);
 
   const scheduleBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Schedule visit')!;
   await act(async () => {
@@ -242,7 +348,7 @@ test('ComplianceWork Business filter scopes displayed jobs and new-job destinati
   const api: any = {
     list: async (ws: string) => jobsByWorkspace[ws] ?? [],
     publishedTypes: async () => [
-      { id: 'jt-1', name: 'Standard Service', current_policy_version_id: 'pol-1', missing_mandatory_forms: [] },
+      { id: 'jt-1', name: 'Standard Service', current_policy_version_id: 'pol-1', missing_mandatory_forms: [], required_forms: [], optional_forms: [] },
     ],
     technicians: async () => [{ id: 't1', display_name: 'Dave' }],
   };
@@ -342,6 +448,38 @@ test('ComplianceWork Business filter scopes displayed jobs and new-job destinati
   await act(async () => {
     root.unmount();
   });
+});
+
+test('authenticated dashboard shows active-work cards only while retaining completed and cancelled history filters', async t => {
+  const { dom, cleanup } = setupDom();
+  t.after(cleanup);
+  const memberships = [
+    { workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' },
+    { workspace_id: 'smart_home', name: 'Smart Home', role: 'owner_admin' },
+    { workspace_id: 'cctv', name: 'CCTV', role: 'owner_admin' },
+  ];
+  const api: any = { list: async () => [] };
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(React.createElement(ComplianceWork as any, {
+      actorId: 'owner-1', api, activeWorkspace: 'solarcell', onWorkspace: () => {}, memberships,
+      screen: 'dashboard', onJobs: () => {}, onForm: () => {}, onLogin: async () => {},
+    }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  const cards = Array.from(container.querySelectorAll('[data-testid^="dashboard-status-card-"]'))
+    .map(card => card.getAttribute('data-testid'));
+  assert.deepEqual(cards, [
+    'dashboard-status-card-open',
+    'dashboard-status-card-scheduled',
+    'dashboard-status-card-in_progress',
+  ]);
+  const status = container.querySelector<HTMLSelectElement>('select[aria-label="Status"]');
+  assert.ok(status, 'status history filter remains available');
+  assert.ok(Array.from(status.options).some(option => option.value === 'COMPLETED'));
+  assert.ok(Array.from(status.options).some(option => option.value === 'CANCELLED'));
+  await act(async () => root.unmount());
 });
 
 test('JobsView (Simulated) separates Active business (theme/destination) from Filter jobs by business (display only)', async t => {

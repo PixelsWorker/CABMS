@@ -145,8 +145,14 @@ test('LAYER 8: FC-06 blocks case and encoding variants over dev and preview HTTP
   assert.equal(fs.existsSync(devOut), false);
   const dev = await createServer({ logLevel: 'silent', build: { outDir: devOut }, server: { host: '127.0.0.1', port: 0, strictPort: true } });
   let previewServer: Awaited<ReturnType<typeof preview>> | undefined;
+  let testFailure: unknown;
+  let testFailed = false;
   try {
     await dev.listen();
+    // Vite 8 starts dependency scanning asynchronously after listen(). Do not
+    // race adversarial static-path probes against its optimizer startup work.
+    const scanProcessing = dev.environments.client.depsOptimizer?.scanProcessing;
+    if (scanProcessing) await scanProcessing;
     previewServer = await preview({ logLevel: 'silent', preview: { host: '127.0.0.1', port: 0, strictPort: true } });
     const paths = [
       `/assets/aistudio/${filename}`, `/assets/AISTUDIO/${filename}`, `/assets/AiStUdIo/${filename}`,
@@ -155,27 +161,54 @@ test('LAYER 8: FC-06 blocks case and encoding variants over dev and preview HTTP
       `/assets%5cAISTUDIO%5c${filename}`, `/public/assets/AISTUDIO/${filename}`,
       `/@fs/${path.resolve('public/assets/AISTUDIO', filename).replace(/\\/g, '/')}`,
     ];
-    const request = (port: number, url: string) => new Promise<{status: number; body: Buffer}>((resolve, reject) => {
-      const req = http.get({ host: '127.0.0.1', port, path: url, headers: { Accept: '*/*' } }, res => {
+    const request = (serverName: string, port: number, url: string) => new Promise<{status: number; body: Buffer}>((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: url, headers: { Accept: '*/*' }, agent: false }, res => {
         const chunks: Buffer[] = []; res.on('data', chunk => chunks.push(Buffer.from(chunk)));
         res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
         res.on('error', reject);
       });
-      req.setTimeout(10000, () => req.destroy(new Error('HTTP probe timed out'))); req.on('error', reject);
+      req.setTimeout(10000, () => req.destroy(new Error(`HTTP probe timed out: server=${serverName} GET ${url} port=${port} timeoutMs=10000`)));
+      req.on('error', error => reject(new Error(`HTTP probe failed: server=${serverName} GET ${url} port=${port}: ${error.message}`, { cause: error })));
     });
-    for (const server of [dev.httpServer!, previewServer.httpServer]) {
+    for (const { name, server } of [
+      { name: 'dev', server: dev.httpServer! },
+      { name: 'preview', server: previewServer.httpServer },
+    ]) {
       const address = server.address(); assert.ok(address && typeof address !== 'string');
       for (const url of paths) {
-        const result = await request(address.port, url);
-        assert.equal(result.status, 404, `${url} must be blocked`);
-        assert.equal(result.body.includes(source.subarray(0, 256)), false, `${url} must not disclose planning content`);
+        const result = await request(name, address.port, url);
+        assert.equal(result.status, 404, `${name} ${url} must be blocked`);
+        assert.equal(result.body.includes(source.subarray(0, 256)), false, `${name} ${url} must not disclose planning content`);
       }
-      assert.equal((await request(address.port, '/assets/%ZZ')).status, 400);
-      assert.equal((await request(address.port, '/assets/branding/solarcell_logo.svg')).status, 200);
+      assert.equal((await request(name, address.port, '/assets/%ZZ')).status, 400, `${name} must reject malformed asset paths`);
+      assert.equal((await request(name, address.port, '/assets/branding/solarcell_logo.svg')).status, 200, `${name} must serve the expected branding asset`);
     }
     assert.deepEqual(fs.readFileSync(sourcePath), source);
-  } finally {
-    if (previewServer) await new Promise<void>((resolve, reject) => previewServer!.httpServer.close(error => error ? reject(error) : resolve()));
-    await dev.close();
+  } catch (error) {
+    testFailure = error;
+    testFailed = true;
+  }
+
+  const shutdownNames = ['preview', 'dev'];
+  const shutdownResults = await Promise.allSettled([
+    Promise.resolve().then(async () => {
+      if (previewServer) {
+        await new Promise<void>((resolve, reject) => previewServer!.httpServer.close(error => error ? reject(error) : resolve()));
+      }
+    }),
+    Promise.resolve().then(() => dev.close()),
+  ]);
+  const shutdownErrors = shutdownResults.flatMap((result, index) => result.status === 'rejected'
+    ? [new Error(`${shutdownNames[index]} server shutdown failed`, { cause: result.reason })]
+    : []);
+
+  if (testFailed) {
+    if (shutdownErrors.length > 0) {
+      throw new AggregateError([testFailure, ...shutdownErrors], 'Layer 8 HTTP probes failed and one or more owned servers also failed to shut down');
+    }
+    throw testFailure;
+  }
+  if (shutdownErrors.length > 0) {
+    throw new AggregateError(shutdownErrors, 'One or more owned Layer 8 servers failed to shut down');
   }
 });

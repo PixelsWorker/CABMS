@@ -1,4 +1,7 @@
 node_modules/
+node_modules.bak-211805/
+.openclaw/
+artifacts/
 build/
 dist/
 coverage/
@@ -9,3 +12,4 @@ coverage/
 .wrangler/
 .preservation/
 graphify-out/
+evidence/

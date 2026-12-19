@@ -1,15 +1,49 @@
 import { buildApiUrl } from './g01Client.ts';
 import { generateUuid } from '../utils/uuid.ts';
 
+// Re-auth can remount the compliance view. Keep bearer session material in this
+// module's memory only; never write it to web storage, IndexedDB, or logs.
+const signingSessionMemory=new Map<string,{actorId:string;secret:string}>();
+const signingSessionKey=(workspace:string,job:string)=>JSON.stringify([workspace,job]);
+
+/** Best-effort server revocation before Firebase sign-out; session secrets are cleared locally either way. */
+export async function revokeSigningSessionsForLogout(actorId:string,getToken:()=>Promise<string>,reason:'OWNER_REQUEST'|'ACCOUNT_CHANGED'='OWNER_REQUEST'):Promise<{attempted:number;revoked:number}> {
+ const sessions=[...signingSessionMemory.entries()].filter(([,session])=>session.actorId===actorId);
+ if(!sessions.length)return {attempted:0,revoked:0};
+ let token:string,tokenTimer:ReturnType<typeof setTimeout>|undefined;
+ try{
+  token=await Promise.race([getToken(),new Promise<string>((_,reject)=>{tokenTimer=setTimeout(()=>reject(new Error('token_timeout')),2000);})]);
+ }catch{for(const [key] of sessions)signingSessionMemory.delete(key);return {attempted:sessions.length,revoked:0};}
+ finally{if(tokenTimer)clearTimeout(tokenTimer);}
+ const results=await Promise.all(sessions.map(async([key,session])=>{
+  try{
+   const [workspace,job]=JSON.parse(key) as [string,string];
+   const response=await fetch(buildApiUrl('/api/v1/workspaces/'+encodeURIComponent(workspace)+'/compliance-jobs/'+encodeURIComponent(job)+'/signing-sessions/revoke'),{
+    method:'POST',cache:'no-store',signal:AbortSignal.timeout(4000),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+    body:JSON.stringify({session_secret:session.secret,reason}),
+   });
+   if(!response.ok)return false;
+   const receipt=await response.json().catch(()=>null) as {revoked?:boolean}|null;
+   return receipt?.revoked===true;
+  }catch{return false;}
+  finally{signingSessionMemory.delete(key);}
+ }));
+ return {attempted:sessions.length,revoked:results.filter(Boolean).length};
+}
+
 export type Membership={workspace_id:string;role:string;name:string};
-export type Job={started?:number;scheduled?:number|null;id:string;workspace_id:string;title:string;status:string;version:number;policy_id:string;assignee_id:string|null;technician:string|null;photo_cap:number|null;photo_count:number;customer_name?:string|null;site_address?:string|null};
+export type Job={started?:number;scheduled?:number|null;id:string;workspace_id:string;title:string;status:string;version:number;workflow_kind?:'TYPED'|'MANUAL';brand_id?:string|null;manual_context?:string|null;manual_baseline_id?:string|null;manual_baseline_version?:number|null;job_type_id?:string|null;policy_id:string|null;assignee_id:string|null;technician:string|null;photo_cap:number|null;photo_count:number;customer_id?:string|null;customer_name?:string|null;site_address?:string|null};
+export type ManualJobCreateInput={workflow_kind:'MANUAL';brand_id:string;customer_id:string;customer_name:string;title:string;site_address:string;assignee_id:string|null};
+export type ManualJobReceipt={job_id:string;operation_id:string;status:'DRAFT'|'OPEN';version:number};
+export type ManualDraftSaveReceipt=ManualJobReceipt & {skipped_baseline_revision_ids:string[]};
 export type VisitWrite={visit_id:string;version:number;job_id:string;technician_id:string;starts_at:string;duration_minutes:number;status:'SCHEDULED'|'CANCELLED';reason:string};
 export type Visit=VisitWrite & {title:string;technician:string;job_status:string};
 export type Field={key:string;label:string;type:string;required?:boolean;choices?:string[];visible_when?:{field:string;equals:unknown};validation?:{columns?:Field[];max_rows?:number}};
 export type Finding={id:string;reason:string;resolution:string|null};
 export type Requirement={occurrence_key:string;revision_id:string;title:string;origin:string;required:number;answer_version:number;signed_digest:string|null;has_signed_history?:number;withdrawal_reason?:string|null;may_sign:number;answers:Record<string,unknown>;needs_answer_review?:boolean;fields:Field[];photos:{id:string;bytes:number}[];findings?:Finding[]};
 type VisitEvent=Pick<Visit,'visit_id'|'version'|'status'|'reason'|'starts_at'|'technician'|'duration_minutes'> & {actor:string;occurred_at:string};
-export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];job:Job;requirements:Requirement[]};
+export type BillingCustomer={brand_id:string;customer_id:string|null;customer_name:string|null;version:number;state:'UNLINKED'|'LINKED'|'CONFLICT';frozen:number};
+export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];billing_customer?:BillingCustomer;job:Job;requirements:Requirement[];manual_baseline_revision_ids?:string[]};
 export type Blocker={code:string;occurrence_key?:string;field?:string;evidence_id?:string};
 type Problem={code?:string;detail?:string;request_id?:string;blockers?:Blocker[]};
 export class JobError extends Error {
@@ -38,36 +72,72 @@ export function jobsClient(token:()=>Promise<string>){
  }
  const path=(w:string,j?:string)=>part(w)+'/compliance-jobs'+(j?'/'+part(j):'');
  const form=(w:string,j:string,s:string)=>path(w,j)+'/forms/'+part(s);
- async function mutation(url:string,method:string,data:unknown,key:string,lookup:string,headers:Record<string,string>={}){
-  const write=()=>request(url,method,data,{'Idempotency-Key':key,...headers});
-  const read=()=>request(lookup,'GET',undefined,{'Idempotency-Key':key});
-  try {await write();}
+ async function mutation<T=unknown>(url:string,method:string,data:unknown,key:string,lookup:string,headers:Record<string,string>={},verifyTarget?:()=>Promise<void>):Promise<T>{
+  const write=()=>request<T>(url,method,data,{'Idempotency-Key':key,...headers});
+  const read=()=>request<T>(lookup,'GET',undefined,{'Idempotency-Key':key});
+  try {return await write();}
   catch(e){
    if(e instanceof JobError && e.status<500)throw e;
-   try{await read();}
+   try{return await read();}
    catch{
     throw new JobError(503,{code:'UNKNOWN_RESULT',detail:'Save outcome unknown. Recover this operation using its original reference.'},async()=>{
      try{await read();}
      catch(receiptError){
       if(!(receiptError instanceof JobError)||receiptError.status!==404)throw receiptError;
-      await write();
+       // A receipt endpoint can also use 404 for an inaccessible or deleted
+       // target. Verify the job/form still exists before considering retry.
+       if(!verifyTarget)throw receiptError;
+       await verifyTarget();
+      // A scoped receipt 404 means this actor still has access to the target,
+      // but the idempotent operation has not been recorded. Retry only the
+      // original payload with the same key; never mint a new operation here.
+      try { await write(); }
+      catch(retryError) {
+       if(retryError instanceof JobError && retryError.status<500)throw retryError;
+       // The retry may have committed even if its response was lost. Confirm
+       // using the same receipt before leaving the UI locked for another try.
+       try { await read(); return; }
+       catch(finalReceiptError) {
+        if(finalReceiptError instanceof JobError && finalReceiptError.status===404)
+         throw new JobError(503,{code:'UNKNOWN_RESULT',detail:'The retry response was unavailable and its receipt is still missing. Recover this operation using its original reference.'});
+        throw finalReceiptError;
+       }
+      }
      }
     });
    }
   }
  }
+ const verifyJobTarget=(job:Job,occurrence?:string)=>async()=>{
+  const current=await request<Detail>(path(job.workspace_id,job.id));
+  if(current.job.id!==job.id||current.job.workspace_id!==job.workspace_id||
+    (occurrence!==undefined&&!current.requirements.some(item=>item.occurrence_key===occurrence)))
+   throw new JobError(404,{code:'RESOURCE_NOT_FOUND',detail:'The job or form is no longer available to this account.'});
+ };
  return {
   visits:(w:string)=>request<Visit[]>(part(w)+'/visits'),
   saveVisit:(w:string,data:VisitWrite,key:string)=>mutation(part(w)+'/visits','POST',data,key,part(w)+'/visits'),
-  publishedTypes:(w:string)=>request<{id:string;name:string;current_policy_version_id:string;missing_mandatory_forms:string[]}[]>(path(w)+'?view=creation-options'),
+  publishedTypes:(w:string)=>request<{id:string;name:string;brand_id?:string;billing_customer_required?:boolean;current_policy_version_id:string;missing_mandatory_forms:string[];required_forms:{code:string;title:string|null;revision_id:string|null;mapped:boolean}[];optional_forms:{code:string;title:string|null;revision_id:string|null;mapped:boolean}[]}[]>(path(w)+'?view=creation-options'),
   updateJob:(job:Job,action:'ASSIGN'|'CANCEL'|'ADD',input:Record<string,unknown>,key:string)=>{
     const url=path(job.workspace_id,job.id)+'?operation='+action;
-    return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'});
+    return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job));
   },
+  openManual:(job:Job,key:string)=>{
+   if(job.workflow_kind!=='MANUAL')return Promise.reject(new TypeError('Only a manual draft can be opened for scheduling.'));
+   const url=path(job.workspace_id,job.id)+'?operation=OPEN';
+   return mutation<ManualJobReceipt>(url,'POST',{},key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job));
+  },
+  manualBaseline:(job:Job)=>request<{configured:boolean;revision_ids:string[]}>(path(job.workspace_id)+'?view=manual-baseline&brand_id='+part(job.brand_id??'')+'&context_key='+part(job.manual_context??'GENERAL')+'&baseline_id='+part(job.manual_baseline_id??'')+'&version='+part(String(job.manual_baseline_version??''))),
   formOptions:(job:Job)=>request<{id:string;title:string;version:string;display_version:string}[]>(path(job.workspace_id,job.id)+'?view=form-options'),
-  technicians:(w:string)=>request<{id:string;display_name:string}[]>(path(w)+'?view=technicians'),
-  create:(w:string,title:string,type:string,policy:string,key:string,assignee:string|null,customer_name:string,site_address:string)=>request<{job_id:string}>(path(w),'POST',
-   {title,job_type_id:type,expected_policy_id:policy,assignee_id:assignee,customer_name,site_address},{'Idempotency-Key':key}),
+  technicians:(w:string)=>request<{id:string;display_name?:string|null}[]>(path(w)+'?view=technicians'),
+  createManual:(w:string,input:ManualJobCreateInput,key:string)=>request<ManualJobReceipt>(path(w),'POST',input,{'Idempotency-Key':key}),
+  create:(w:string,title:string,type:string,policy:string,key:string,assignee:string|null,customer_name:string,site_address:string,billing_customer_id?:string)=>request<{job_id:string}>(path(w),'POST',
+   {title,job_type_id:type,expected_policy_id:policy,assignee_id:assignee,customer_name,site_address,billing_customer_id},{'Idempotency-Key':key}),
+  billingCustomers:(w:string,brand:string)=>request<{customers:{id:string;name:string}[]}>(part(w)+'/customers?brand='+part(brand)),
+  createBillingCustomer:(w:string,brand:string,name:string,email:string,key:string)=>
+    request<{customer:{id:string;name:string}}>(part(w)+'/customers','POST',{name,email,brand_affiliations:[brand]},{'Idempotency-Key':key}),
+  setBillingCustomer:(job:Job,customer_id:string,reason:string,version:number)=>
+    request<BillingCustomer>(path(job.workspace_id,job.id)+'/billing-customer','PUT',{customer_id,reason},{'If-Match':'"'+version+'"'}),
   async list(w:string){let after:string|null=null;const rows:Job[]=[];
    do{const page:{jobs:Job[];after:string|null}=await request(path(w)+(after?'?after='+part(after):''));rows.push(...page.jobs);after=page.after;}while(after);
    return rows;
@@ -75,18 +145,41 @@ export function jobsClient(token:()=>Promise<string>){
   detail:(w:string,j:string)=>request<Detail>(path(w,j)),
   withdraw:(job:Job,r:Requirement,decision:boolean,reason:string,key:string)=>{
    const url=form(job.workspace_id,job.id,r.occurrence_key)+(decision?'/withdrawal-decision':'/withdrawal-request');
-   return mutation(url,'POST',{reason,expected_job_version:job.version},key,url);
+   return mutation(url,'POST',{reason,expected_job_version:job.version},key,url,{},verifyJobTarget(job,r.occurrence_key));
   },
   finding:(job:Job,r:Requirement,reason:string,key:string,findingId?:string)=>{
    const url=form(job.workspace_id,job.id,r.occurrence_key)+(findingId?'/finding-resolution':'/finding');
-   return mutation(url,'POST',{reason,expected_job_version:job.version,...(findingId?{finding_id:findingId}:{})},key,url);
+   return mutation(url,'POST',{reason,expected_job_version:job.version,...(findingId?{finding_id:findingId}:{})},key,url,{},verifyJobTarget(job,r.occurrence_key));
   },
   save:(job:Job,r:Requirement,answers:Record<string,unknown>,key:string)=>mutation(path(job.workspace_id,job.id),'PATCH',
-   {occurrence_key:r.occurrence_key,expected_answer_version:r.answer_version,answers},key,form(job.workspace_id,job.id,r.occurrence_key)+'/answer-receipt',{'If-Match':'"'+job.version+'"'}),
-  sign:(job:Job,r:Requirement,links:Record<string,string[]>,key:string)=>{
-   const url=form(job.workspace_id,job.id,r.occurrence_key)+'/sign';return mutation(url,'POST',{expected_job_version:job.version,answer_version:r.answer_version,intent_version:'cabms-form-attestation-v1',evidence_by_field:links},key,url);
+   {occurrence_key:r.occurrence_key,expected_answer_version:r.answer_version,answers},key,form(job.workspace_id,job.id,r.occurrence_key)+'/answer-receipt',{'If-Match':'"'+job.version+'"'},verifyJobTarget(job,r.occurrence_key)),
+  sign:(actor:string,job:Job,r:Requirement,links:Record<string,string[]>,key:string)=>{
+   const url=form(job.workspace_id,job.id,r.occurrence_key)+'/sign',cached=signingSessionMemory.get(signingSessionKey(job.workspace_id,job.id));
+   const session=cached?.actorId===actor?cached.secret:undefined;
+   return mutation(url,'POST',{expected_job_version:job.version,answer_version:r.answer_version,intent_version:'cabms-form-attestation-v1',evidence_by_field:links},key,url,session?{'X-CABMS-Signing-Session':session}:{},verifyJobTarget(job,r.occurrence_key)).catch(error=>{
+    if(error instanceof JobError&&error.problem.blockers?.some(blocker=>blocker.code==='RECENT_SIGN_IN_REQUIRED'))signingSessionMemory.delete(signingSessionKey(job.workspace_id,job.id));
+    throw error;
+   });
   },
-  complete:(job:Job,key:string)=>{const url=path(job.workspace_id,job.id)+'/complete';return mutation(url,'POST',{expected_job_version:job.version},key,url);},
+  signingSessionsEnabled:(workspace:string,job:string)=>request<{enabled:boolean}>(part(workspace)+'/compliance-jobs/'+part(job)+'/signing-sessions').then(result=>result.enabled),
+  issueSigningSession:async(actor:string,workspace:string,job:string,occurrence:string,key:string)=>{
+   const bytes=crypto.getRandomValues(new Uint8Array(32));
+   const secret=[...bytes].map(value=>value.toString(16).padStart(2,'0')).join('');
+   const result=await request<{enabled:boolean;expires_at_ms:number}>(part(workspace)+'/compliance-jobs/'+part(job)+'/signing-sessions','POST',
+    {session_secret:secret,occurrence_key:occurrence},{'Idempotency-Key':key});
+   if(result.enabled)signingSessionMemory.set(signingSessionKey(workspace,job),{actorId:actor,secret});
+   return result;
+  },
+  revokeSigningSession:async(actor:string,workspace:string,job:string,reason:'OWNER_REQUEST'|'ACCOUNT_CHANGED'|'MEMBERSHIP_CHANGED'|'REPLACED')=>{
+   const key=signingSessionKey(workspace,job),cached=signingSessionMemory.get(key);
+   if(!cached||cached.actorId!==actor&&reason!=='ACCOUNT_CHANGED'){signingSessionMemory.delete(key);return false;}
+   const response=await request<{revoked:boolean}>(part(workspace)+'/compliance-jobs/'+part(job)+'/signing-sessions/revoke','POST',
+    {session_secret:cached.secret,reason});
+   signingSessionMemory.delete(key);
+   return response.revoked;
+  },
+  clearSigningSession:(_actor:string,workspace:string,job:string)=>signingSessionMemory.delete(signingSessionKey(workspace,job)),
+  complete:(job:Job,key:string)=>{const url=path(job.workspace_id,job.id)+'/complete';return mutation(url,'POST',{expected_job_version:job.version},key,url,{},verifyJobTarget(job));},
   async photo(workspace:string,jobId:string,occurrence:string,id:string,signal:AbortSignal){
    const pathToPhoto=form(workspace,jobId,occurrence)+'/evidence/'+part(id)+'/content';
    const response=await fetch(buildApiUrl('/api/v1/workspaces/'+pathToPhoto),{
@@ -142,4 +235,41 @@ export async function resizePhoto(file:File,cap:number):Promise<Blob>{
   }
   throw Error('This photo exceeds the configured upload limit after resizing.');
  }finally{image.close();}
+}
+
+export type ManualDraftAttempt={input:ManualJobCreateInput;revisionIds:readonly string[];explicitRepeatRevisionIds:readonly string[];createKey:string;addKeys:readonly string[];workspace:string;receipt?:ManualJobReceipt};
+export function createManualDraftAttempt(input:ManualJobCreateInput,revisionIds:readonly string[],createKey:string,explicitRepeatRevisionIds:readonly string[]=[]):ManualDraftAttempt {
+ return {input:{...input},revisionIds:[...revisionIds],explicitRepeatRevisionIds:[...explicitRepeatRevisionIds],createKey,addKeys:revisionIds.map(()=>generateUuid()),workspace:''};
+}
+export async function saveManualDraftWithForms(api:Pick<JobsClient,'createManual'|'detail'|'updateJob'>,workspace:string,attempt:ManualDraftAttempt):Promise<ManualDraftSaveReceipt> {
+ const target=attempt.workspace||workspace;
+ if(attempt.workspace&&attempt.workspace!==workspace)throw new TypeError('Manual draft recovery workspace mismatch.');
+ let receipt=attempt.receipt;
+ if(!receipt) { receipt=await api.createManual(target,attempt.input,attempt.createKey); attempt.receipt=receipt; attempt.workspace=target; }
+ if(!attempt.workspace)attempt.workspace=target;
+ let detail=await api.detail(target,receipt.job_id);
+ if(detail.job.id!==receipt.job_id||detail.job.workspace_id!==target||detail.job.workflow_kind!=='MANUAL')throw new TypeError('Manual draft target mismatch.');
+ let current=detail.job;
+ const pinnedBaselineRevisions=current.workflow_kind==='MANUAL'?(detail.manual_baseline_revision_ids??[]):[];
+ const skippedBaselineRevisionIds:string[]=[];
+ for(let i=0;i<attempt.revisionIds.length;i++) {
+  const revisionId=attempt.revisionIds[i];
+  const occurrenceKey=(attempt.explicitRepeatRevisionIds.includes(revisionId)?'manual-repeat:':'manual-extra:')+attempt.createKey+':'+i;
+  const addKey=attempt.addKeys[i];
+  // These attachments are automatic create-selection. Avoid turning a pinned
+  // or pending sealed baseline occurrence into a second ADDITIONAL occurrence.
+  // Explicit repeats remain a separate user action/occurrence, never inferred here.
+  if(pinnedBaselineRevisions.includes(revisionId)&&!attempt.explicitRepeatRevisionIds.includes(revisionId)){
+   skippedBaselineRevisionIds.push(revisionId);continue;
+  }
+  if(!addKey||!/^[A-Za-z0-9_-]{1,128}$/.test(addKey))throw new TypeError('Invalid manual draft attachment operation key.');
+  if(detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))continue;
+  try { await api.updateJob(current,'ADD',{revision_id:revisionId,occurrence_key:occurrenceKey,reason:'Added during manual draft setup',required:true},addKey); }
+  catch(error) { detail=await api.detail(target,receipt.job_id); if(!detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))throw error; }
+  detail=await api.detail(target,receipt.job_id);
+  if(!detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))throw new Error('Manual draft attachment could not be confirmed.');
+  current=detail.job;
+ }
+ detail=await api.detail(target,receipt.job_id);
+ return {...receipt,version:detail.job.version,status:detail.job.status as 'DRAFT'|'OPEN',skipped_baseline_revision_ids:skippedBaselineRevisionIds};
 }

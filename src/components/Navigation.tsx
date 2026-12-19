@@ -12,6 +12,7 @@ import {
   faTableCellsLarge,
   faUsers,
   faBriefcase,
+  faListCheck,
   faCalendar,
   faFileCircleCheck,
   faFileLines,
@@ -19,6 +20,7 @@ import {
   faInbox,
   faGear,
   faSliders,
+  faFilePdf,
   faBars,
   faXmark,
   faRightFromBracket,
@@ -28,6 +30,7 @@ import {
   faCheck,
 } from '@fortawesome/free-solid-svg-icons';
 import { BrandLogo } from './BrandLogo.tsx';
+import { BusinessScopeSelector, type BusinessScope } from './BusinessScopeSelector.tsx';
 
 type Destination = {
   id: string; label: string; icon: IconDefinition;
@@ -37,15 +40,17 @@ const everyone: readonly Persona[] = ['super_admin', 'owner_admin', 'office_staf
 const office: readonly Persona[] = ['super_admin', 'owner_admin', 'office_staff'];
 
 export const CORE_DESTINATIONS: readonly Destination[] = [
+  { id: 'manual_workflow', label: 'Complete Job Workflow', icon: faListCheck, roles: office, section: 'Operations' },
   { id: 'dashboard', label: 'Dashboard', icon: faTableCellsLarge, roles: everyone, section: 'Operations' },
   { id: 'jobs', label: 'Jobs & Operations', icon: faBriefcase, roles: everyone, section: 'Operations' },
-  { id: 'schedule', label: 'Schedule & Calendar', icon: faCalendar, roles: everyone, section: 'Operations' },
+  { id: 'schedule', label: 'Schedule', icon: faCalendar, roles: everyone, section: 'Operations' },
   { id: 'compliance', label: 'Compliance & Forms', icon: faFileCircleCheck, roles: everyone, section: 'Operations' },
-  { id: 'customers', label: 'Customers (MYOB)', icon: faUsers, roles: office, section: 'Operations' },
-  { id: 'quotes', label: 'Quotations & Terms', icon: faFileLines, roles: office, section: 'Operations' },
+  { id: 'customers', label: 'Customers', icon: faUsers, roles: office, section: 'Operations' },
+  { id: 'quotes', label: 'Quotes', icon: faFileLines, roles: office, section: 'Operations' },
   { id: 'communications', label: 'Communications & Reviews', icon: faComment, roles: office, section: 'Operations' },
   { id: 'website_inbox', label: 'Website Enquiries', icon: faInbox, roles: office, section: 'Operations' },
   { id: 'templates', label: 'Templates & Content', icon: faSliders, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
+  { id: 'synthetic_documents', label: 'Compliance Documents & Invoices', icon: faFilePdf, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
   { id: 'super_admin_setup', label: 'System & Workspace Settings', icon: faGear, roles: ['super_admin', 'owner_admin'], section: 'Administration' },
 ];
 
@@ -77,9 +82,9 @@ export const getBrandBadgeConfig = (brandId: string) => {
   return { text: brandId.slice(0, 2).toUpperCase(), bg: '#334155', fg: '#ffffff' };
 };
 
-export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnquiries?: boolean }> = ({ children, showSavedDemoEnquiries = true }) => {
+export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnquiries?: boolean; businessScope?: BusinessScope; onBusinessScopeChange?: (scope: BusinessScope) => void }> = ({ children, showSavedDemoEnquiries = true, businessScope, onBusinessScopeChange }) => {
   const { activeTab, setActiveTab, activeBrand, activeBrandId, setActiveBrandId, brands, persona, websiteEnquiries,
-    demoNotification, clearDemoNotification, simulateSignOut } = useCabms();
+    demoNotification, clearDemoNotification, showDemoNotification, simulateSignOut } = useCabms();
   const session = useG01Session();
   const workspace = session?.workspaceId ?? null;
   const userId = session?.profile?.user.id ?? null;
@@ -367,7 +372,10 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
               aria-label="Switch business"
             >
               <div className="cabms-brand-dropdown-header">Switch Business</div>
-              <div className="cabms-brand-dropdown-list">
+              {session?.profile && businessScope !== undefined && onBusinessScopeChange ? (
+                <BusinessScopeSelector memberships={session.profile.memberships.map(({ workspace_id, name }) => ({ workspace_id, name }))}
+                  value={businessScope} onChange={scope => { onBusinessScopeChange(scope); closeBrandDropdown(true); }} />
+              ) : <div className="cabms-brand-dropdown-list">
                 {Object.values(brands).map(b => (
                   <button
                     key={b.id}
@@ -402,7 +410,7 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
                     {activeBrandId === b.id && <FontAwesomeIcon icon={faCheck} className="cabms-brand-option-check" aria-hidden="true" />}
                   </button>
                 ))}
-              </div>
+              </div>}
             </div>
           )}
         </div>
@@ -429,20 +437,32 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
             </div>
           </div>
         </div>
-        <span className="cabms-persona">{session && persona === 'technician' ? 'Technician' : personaLabels[persona]}</span>
-        {session?.profile && session.switchAccount && (
-          <button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1 rounded text-xs font-semibold text-(--cabms-text-primary) hover:border-(--cabms-border-focus) cursor-pointer"
-            onClick={() => { void session.switchAccount?.().catch((err: unknown) => {
-              const msg = err instanceof Error ? err.message : 'Unable to switch Google account.';
-              if (typeof window !== 'undefined') window.alert(msg);
-            }); }}>
-            Switch account
+        {canAccessDestination(persona, 'website_inbox') && (
+          <button type="button" className="cabms-surface-subtle border cabms-border px-3 py-2 rounded-lg text-sm font-semibold text-(--cabms-text-primary) hover:border-(--cabms-border-focus) cursor-pointer min-h-11"
+            aria-label="Open Website Enquiries" onClick={() => setActiveTab('website_inbox')}>
+            <FontAwesomeIcon icon={faInbox} aria-hidden="true" /> <span>Website Enquiries</span>
           </button>
         )}
-        <button type="button" className="cabms-icon-button" aria-label="Sign out"
-          title={session?.profile ? 'Sign out' : 'Sign out of preview session'} onClick={simulateSignOut}>
-          <FontAwesomeIcon icon={faRightFromBracket} aria-hidden="true" /><span className="cabms-sr-only">Sign out</span>
-        </button>
+        <div className="cabms-topbar-account-actions" role="group" aria-label="Account actions">
+          <div className="cabms-surface-subtle border cabms-border rounded-lg px-3 py-2 flex items-center gap-3 min-h-11">
+            <span className="text-sm font-semibold text-(--cabms-text-primary)">{session && persona === 'technician' ? 'Technician' : personaLabels[persona]}</span>
+          {session?.profile && session.switchAccount && (
+            <button type="button" className="text-sm font-medium text-(--cabms-text-secondary) hover:text-(--cabms-text-primary) cursor-pointer underline underline-offset-2"
+              onClick={() => { void session.switchAccount?.().catch((err: unknown) => {
+                const msg = err instanceof Error ? err.message : 'Unable to switch Google account.';
+                showDemoNotification(msg, 'error');
+              }); }}>
+              Switch account
+            </button>
+          )}
+          </div>
+        </div>
+        <div className="cabms-topbar-account-actions" role="group" aria-label="Session actions">
+          <button type="button" className="cabms-icon-button" aria-label="Sign out"
+            title={session?.profile ? 'Sign out' : 'Sign out of preview session'} onClick={simulateSignOut}>
+            <FontAwesomeIcon icon={faRightFromBracket} aria-hidden="true" /><span className="cabms-sr-only">Sign out</span>
+          </button>
+        </div>
       </header>
       {demoNotification && <div className="cabms-notification" data-tone={demoNotification.type} role="status" aria-live="polite">
         <span>{demoNotification.message}</span>

@@ -22,22 +22,22 @@ import { QuotesAcceptanceView } from '../src/views/QuotesAcceptanceView.tsx';
 import { CabmsProvider } from '../src/context/CabmsContext.tsx';
 import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, setG01TestMembershipRole } from './support/g01SyntheticFixtures.ts';
 import { retryEmailDelivery } from '../backend/services/emailService.ts';
+import { dispatchDueQuotationFollowUps } from '../backend/modules/accounting/quotationFollowUpScheduler.ts';
+import { createWorker } from '../backend/index.ts';
 
 async function setupQuotationDb(t: test.TestContext): Promise<LocalD1Database> {
   const db = createLocalD1Database() as LocalD1Database;
-  t.after(() => db.getSqliteHandle().close());
-
   const dir = mkdtempSync(join(tmpdir(), 'cabms-quotes-mig-'));
-  try {
-    for (const [name] of G01_MIGRATION_MANIFEST) {
-      writeFileSync(join(dir, name), readFileSync(resolve('migrations', name)));
-    }
-    await runLocalMigrations(db, { disposableTest: true, dir });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+  t.after(() => {
+    try { db.getSqliteHandle().close(); }
+    finally { rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }); }
+  });
+  for (const [name] of G01_MIGRATION_MANIFEST) {
+    writeFileSync(join(dir, name), readFileSync(resolve('migrations', name)));
   }
+  await runLocalMigrations(db, { disposableTest: true, dir });
 
   const migration0022 = readFileSync(resolve('migrations', '0022_quotations_terms.sql'), 'utf8');
   await db.exec(migration0022);
@@ -51,7 +51,7 @@ async function setupQuotationDb(t: test.TestContext): Promise<LocalD1Database> {
     await db.batch([
       db.prepare("INSERT INTO compliance_operations VALUES(?,'solarcell',?,'CREATE',?,0,?)")
         .bind(operationId, G01_TEST_AUTH.officeStaff.userId, id, 'a'.repeat(64)),
-      db.prepare("INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address) VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1',?,?,'Test customer','Test address')")
+      db.prepare("INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address,brand_id) VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1',?,?,'Test customer','Test address','solarcell')")
         .bind(id, id, operationId),
     ]);
   }
@@ -168,8 +168,8 @@ test('quotation creation rejects existing foreign-workspace job and customer ide
     VALUES('policy-foreign','jt-foreign','v1','PUBLISHED','2026','2026')`).run();
   await db.prepare("INSERT INTO compliance_operations VALUES('foreign-op','cctv',?,'CREATE','JOB-FOREIGN',0,?)")
     .bind(G01_TEST_AUTH.superAdmin.userId, 'a'.repeat(64)).run();
-  await db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address)
-    VALUES('JOB-FOREIGN','cctv','jt-foreign','policy-foreign','Foreign job','foreign-op','Foreign customer','Fixture address')`).run();
+  await db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,operation_id,customer_name,site_address,brand_id)
+    VALUES('JOB-FOREIGN','cctv','jt-foreign','policy-foreign','Foreign job','foreign-op','Foreign customer','Fixture address','cctv')`).run();
   const items = [{ description: 'Inspection', quantity: 1, unit_price: 100 }];
   for (const body of [
     { job_id: 'JOB-FOREIGN', title: 'Foreign job', line_items: items },
@@ -258,7 +258,7 @@ test('quotations: send freezes immutable Terms snapshot, schedules follow-ups, d
   const fixture = await createFirebaseFixture();
   const authService = createAuthenticationService(fixture.transport);
   const dispatched: QuoteEmailDispatchRequest[] = [];
-  const currentTime = new Date('2026-11-02T09:00:00+10:00');
+  let currentTime = new Date('2026-11-02T09:00:00+10:00');
 
   const { callWorkspace, callPublic } = makeHarness(db, authService, {
     now: () => currentTime,
@@ -347,16 +347,25 @@ test('quotations: send freezes immutable Terms snapshot, schedules follow-ups, d
     /immutable/i
   );
 
-  // Follow-up dispatch hook
+  // Early manual dispatch must fail; advance to the persisted due date before dispatch.
+  const early = await callWorkspace('solarcell', `${created.quotation.id}/follow-ups/dispatch`, 'POST',
+    { stage: 'STAGE_1_COURTESY', recipient_email: 'attacker@example.invalid' }, staffToken);
+  assert.equal(early.status, 409);
+  assert.equal((await early.json() as { code: string }).code, 'FOLLOW_UP_NOT_DUE');
+  assert.equal(dispatched.length, 1);
+  currentTime = new Date('2026-11-05T09:00:00+10:00');
+
+  // Follow-up dispatch hook derives its recipient from the persisted successful send.
   const fuRes = await callWorkspace(
     'solarcell',
     `${created.quotation.id}/follow-ups/dispatch`,
     'POST',
-    { stage: 'STAGE_1_COURTESY', recipient_email: 'client@example.invalid' },
+    { stage: 'STAGE_1_COURTESY', recipient_email: 'attacker@example.invalid' },
     staffToken
   );
   assert.equal(fuRes.status, 200);
   assert.equal(dispatched[1].category, 'QUOTE_FOLLOW_UP_STAGE_1');
+  assert.equal(dispatched[1].to, 'client@example.invalid');
 
   // Public token preview & acceptance
   assert.equal((await callPublic('qtok_invalid_token_12345')).status, 404);
@@ -394,6 +403,42 @@ test('quotations: send freezes immutable Terms snapshot, schedules follow-ups, d
   // Second accept -> 409 ALREADY_ACCEPTED
   const secondAccept = await callPublic(sentBody.acceptance_token, 'accept', 'POST', { confirmed: true });
   assert.equal(secondAccept.status, 409);
+});
+
+test('follow-up refuses ambiguous successful quote-send recipients', async t => {
+  const db = await setupQuotationDb(t);
+  const fixture = await createFirebaseFixture();
+  const staff = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  await seedPublishedQuoteTerms(db, 'solarcell', 'v-follow-recipient-ambiguous', 'Terms');
+  let now = new Date('2026-11-02T09:00:00+10:00');
+  let followUpCalls = 0;
+  const h = makeHarness(db, createAuthenticationService(fixture.transport), {
+    now: () => now,
+    emailDispatcher: async req => {
+      if (req.category !== 'QUOTE_SENT') followUpCalls++;
+      return { deliveryId: `delivery-${req.requestId}`, status: 'SENT', transport: 'synthetic-test' };
+    },
+  });
+  const created = await (await h.callWorkspace('solarcell', '', 'POST', {
+    job_id: 'JOB-FU-ATOMIC', title: 'Recipient ambiguity', line_items: [{ description: 'Item', quantity: 1, unit_price: 10 }],
+  }, staff)).json() as { quotation: { id: string } };
+  const id = created.quotation.id;
+  await h.callWorkspace('solarcell', `${id}/send`, 'POST', { recipient_email: 'approved@example.invalid' }, staff);
+  const original = await db.prepare("SELECT actor_user_id FROM quotation_dispatch_operations WHERE quote_id=? AND action='SEND' AND phase='SENT'")
+    .bind(id).first<{ actor_user_id: string }>();
+  await db.prepare(`INSERT INTO quotation_dispatch_operations(workspace_id,quote_id,operation_id,action,payload_hash,actor_user_id,request_id,phase,created_at,updated_at)
+    VALUES('solarcell',?,'second-initial-send','SEND',? ,?,'second-send','SENT','2026-11-02T10:00:00+10:00','2026-11-02T10:00:00+10:00')`)
+    .bind(id, 'a'.repeat(64), original!.actor_user_id).run();
+  await db.prepare(`INSERT INTO quotation_events(id,workspace_id,quote_id,event_type,actor_name,request_id,details_json,created_at)
+    VALUES('second-successful-send','solarcell',?,'EMAIL_DISPATCHED','Fixture','second-send',?,'2026-11-02T10:00:00+10:00')`)
+    .bind(id, JSON.stringify({ category: 'QUOTE_SENT', status: 'SENT', recipient_email: 'other@example.invalid' })).run();
+  now = new Date('2026-11-05T09:00:00+10:00');
+  const response = await h.callWorkspace('solarcell', `${id}/follow-ups/dispatch`, 'POST', {
+    stage: 'STAGE_1_COURTESY', recipient_email: 'caller@example.invalid',
+  }, staff);
+  assert.equal(response.status, 409);
+  assert.equal((await response.json() as { code: string }).code, 'FOLLOW_UP_RECIPIENT_UNAVAILABLE');
+  assert.equal(followUpCalls, 0);
 });
 
 test('quotations: enforces refusal, revocation, expiry, and revise/supersede guards', async t => {
@@ -666,9 +711,10 @@ test('Thread #15: follow-ups/dispatch claims atomically before dispatch and pres
   let followUpDispatchCount = 0;
   let releaseSlowDispatch: () => void = () => {};
   let slowMode = false;
+  let now = new Date('2026-11-02T09:00:00+10:00');
 
   const { callWorkspace } = makeHarness(db, authService, {
-    now: () => new Date('2026-11-02T09:00:00+10:00'),
+    now: () => now,
     emailDispatcher: async (req): Promise<QuoteEmailDispatchResult> => {
       if (req.category === 'QUOTE_SENT') {
         return { deliveryId: 'del_quote_sent', status: 'SENT', transport: 'smtp_tcp' };
@@ -693,6 +739,7 @@ test('Thread #15: follow-ups/dispatch claims atomically before dispatch and pres
     line_items: [{ description: 'Service', quantity: 1, unit_price: 400 }],
   }, staffToken)).json()) as { quotation: { id: string } };
   await callWorkspace('solarcell', `${q.quotation.id}/send`, 'POST', { recipient_email: 'fu@example.invalid' }, staffToken);
+  now = new Date('2026-11-05T09:00:00+10:00');
 
   // 1. FAILED outcome must NOT mark follow-up SENT; stays SCHEDULED & retryable
   nextFollowUpOutcome = 'FAILED';
@@ -738,6 +785,7 @@ test('Thread #15: follow-ups/dispatch claims atomically before dispatch and pres
   assert.ok(stage1AfterSent.sent_at);
 
   // 3. UNCERTAIN outcome on STAGE_2_EXPIRY stays SCHEDULED with deliveryId recorded & blocks duplicate auto-send
+  now = new Date('2026-11-11T09:00:00+10:00');
   slowMode = false;
   nextFollowUpOutcome = 'UNCERTAIN';
   const uncFuRes = await callWorkspace('solarcell', `${q.quotation.id}/follow-ups/dispatch`, 'POST', {
@@ -1056,6 +1104,13 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
     let releaseSlowQuote1: () => void = () => {};
     let delayQuote1Once = false;
     let sendAttempt = 0;
+    let quoteFirstStatus: 'DRAFT' | 'SENT' | 'ACCEPTED' = 'DRAFT';
+    let quoteFirstSecondStatus: 'DRAFT' | 'SENT' = 'DRAFT';
+    let quoteFirstConverted = false;
+    const quoteFirstCreatePayloads: Array<Record<string, unknown>> = [];
+    const quoteFirstEditPayloads: Array<Record<string, unknown>> = [];
+    const quoteFirstSendPayloads: Array<Record<string, unknown>> = [];
+    const quoteFirstCreateJobRequests: string[] = [];
     const actionRequests: string[] = [];
     const sendPayloads: Array<{operation_id:string;recipient_email?:string}> = [];
 
@@ -1067,7 +1122,7 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
       { id: 'JOB-CCTV-9', workspace_id: 'cctv', job_type_id: 'JT-2', policy_id: 'POL-2', title: 'Persisted CCTV Job 9', status: 'OPEN', version: 1, assignee_id: null, customer_name: 'Dan CCTV', site_address: '9 Cam St' },
     ];
 
-    const makeQuote = (id: string, ws: string, jobId: string, title: string, status: 'DRAFT' | 'SENT' = 'DRAFT') => ({
+    const makeQuote = (id: string, ws: string, jobId: string | null, title: string, status: 'DRAFT' | 'SENT' | 'ACCEPTED' = 'DRAFT') => ({
       id,
       workspace_id: ws,
       job_id: jobId,
@@ -1116,6 +1171,30 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
       if (url.includes('/workspaces/cctv/quotations?job_id=JOB-CCTV-9')) {
         return Response.json({ quotations: [makeQuote('Q-CCTV-9', 'cctv', 'JOB-CCTV-9', 'Quote For CCTV 9')] });
       }
+      if (url.endsWith('/workspaces/solarcell/quotations') && method === 'POST') {
+        quoteFirstCreatePayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ quotation: { ...makeQuote('QF-CREATED', 'solarcell', null, 'New quote-first scope'), customer_id: 'C-1' } }, { status: 201 });
+      }
+      if (url.endsWith('/workspaces/solarcell/quotations/QF-1') && method === 'PATCH') {
+        quoteFirstEditPayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ quotation: { ...makeQuote('QF-1', 'solarcell', null, 'Updated quote-first scope'), customer_id: 'C-1', total: 220 } });
+      }
+      if (url.endsWith('/workspaces/solarcell/quotations')) {
+        return Response.json({ quotations: [
+          { ...makeQuote('QF-1', 'solarcell', quoteFirstConverted ? 'JOB-CONVERTED' : null, 'Quote First', quoteFirstStatus), customer_id: 'C-1' },
+          { ...makeQuote('QF-2', 'solarcell', null, 'Second Quote First', quoteFirstSecondStatus), customer_id: 'C-2' },
+        ] });
+      }
+      if (url.includes('/workspaces/solarcell/customers?brand=solarcell')) return Response.json({ customers: [{ id: 'C-1', name: 'Customer One' }, { id: 'C-2', name: 'Customer Two' }] });
+      if (url.endsWith('/workspaces/solarcell/job-types')) return Response.json([{ id: 'JT-QF', name: 'Published Type', brand_id: 'solarcell', current_policy_version_id: 'POL-QF', policy_status: 'PUBLISHED', status: 'ACTIVE' }]);
+      if (url.endsWith('/QF-1/send') && method === 'POST') { quoteFirstSendPayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>); quoteFirstStatus = 'SENT'; return Response.json({ quotation: { ...makeQuote('QF-1', 'solarcell', null, 'Quote First', 'SENT'), customer_id: 'C-1' }, acceptance_token: 'quote_first_token' }); }
+      if (url.endsWith('/QF-2/send') && method === 'POST') { quoteFirstSendPayloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>); quoteFirstSecondStatus = 'SENT'; return Response.json({ quotation: { ...makeQuote('QF-2', 'solarcell', null, 'Second Quote First', 'SENT'), customer_id: 'C-2' }, acceptance_token: 'quote_second_token' }); }
+      if (url.endsWith('/QF-1/accept') && method === 'POST') { quoteFirstStatus = 'ACCEPTED'; return Response.json({ quotation: { ...makeQuote('QF-1', 'solarcell', null, 'Quote First', 'ACCEPTED'), customer_id: 'C-1', accepted_at: '2026-11-02T09:00:00Z' } }); }
+      if (url.endsWith('/QF-1/create-job') && method === 'POST') {
+        quoteFirstCreateJobRequests.push(url);
+        quoteFirstConverted = true;
+        return Response.json({ job_id: 'JOB-CONVERTED', quote_id: 'QF-1', already_converted: true });
+      }
       if ((url.endsWith('/send') || url.endsWith('/resend')) && method === 'POST') {
         sendAttempt += 1;
         actionRequests.push(url);
@@ -1136,6 +1215,8 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
         return Response.json({
           quotation: {
             ...makeQuote('Q-D1-2', 'solarcell', 'JOB-D1-2', 'Quote For Job 2', 'SENT'),
+            follow_ups: [{ id: 'qfu-uncertain', quote_id: 'Q-D1-2', stage: 'STAGE_1_COURTESY', scheduled_date: '2026-11-05', status: 'SCHEDULED',
+              sent_at: null, channel: 'EMAIL_SIMULATED', email_delivery_id: 'UNCERTAIN:follow-up-attempt' }],
             events: [{ id: 'E2', quote_id: 'Q-D1-2', event_type: 'EMAIL_DISPATCHED', actor_name: 'Staff', details: { status: 'SENT', recipient_email: 'bob@example.invalid' }, created_at: '2026-11-02T09:01:00+10:00' }],
           },
           acceptance_token: 'qtok_recovered_portal_5678',
@@ -1186,6 +1267,68 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
     assert.deepEqual(optionValues, ['JOB-D1-1', 'JOB-D1-2']);
     assert.equal(optionValues.includes('JOB-2026-101'), false, 'Demo CabmsContext.jobs must not appear in authenticated mode');
 
+    assert.ok(container.querySelector('[data-testid="quote-first-panel"]'), 'quote-first tools are visible alongside persisted job quotes');
+    assert.ok(container.querySelector('[data-testid="quote-first-discovery"]')?.textContent?.includes('QF-1'), 'unlinked quotation is discovered from the collection API');
+    await act(async () => {
+      setDomInputValue(container.querySelector<HTMLSelectElement>('[aria-label="Quote-first customer"]')!, 'C-1', dom.window);
+      setDomInputValue(container.querySelector<HTMLSelectElement>('[aria-label="Quote-first job type"]')!, 'JT-QF', dom.window);
+      setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first job title"]')!, 'Solar quote job', dom.window);
+      setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first site address"]')!, '1 Test Street', dom.window);
+    });
+    await act(async () => {
+      container.querySelector<HTMLFormElement>('[data-testid="quote-first-panel"] form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await settle();
+    assert.equal(quoteFirstCreatePayloads[0]?.job_id, undefined, 'quote-first create omits a compliance job id');
+    assert.equal(quoteFirstCreatePayloads[0]?.customer_id, 'C-1');
+    assert.equal(quoteFirstCreatePayloads[0]?.job_type_id, 'JT-QF');
+    assert.equal(quoteFirstCreatePayloads[0]?.site_address, '1 Test Street');
+    await act(async () => { const select=container.querySelector<HTMLSelectElement>('[data-testid="quote-first-discovery"]')!; setDomInputValue(select, 'QF-1', dom.window); });
+    assert.equal(container.querySelector<HTMLInputElement>('[aria-label="Quote-first job title"]')!.required, false, 'editing a reopened draft does not require the original job title again');
+    assert.equal(container.querySelector<HTMLInputElement>('[aria-label="Quote-first site address"]')!.required, false, 'editing a reopened draft does not require the original site address again');
+    await act(async () => {
+      setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first scope"]')!, 'Updated quote-first scope', dom.window);
+      setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first total"]')!, '220.00', dom.window);
+    });
+    await act(async () => { container.querySelector<HTMLFormElement>('[data-testid="quote-first-panel"] form')!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); });
+    await settle();
+    assert.equal(quoteFirstEditPayloads[0]?.title, 'Updated quote-first scope');
+    assert.equal((quoteFirstEditPayloads[0]?.line_items as Array<{unit_price:number}>)[0]?.unit_price, 200, 'editing derives the exact GST-exclusive line amount');
+    await act(async () => { setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first customer email"]')!, 'customer@example.invalid', dom.window); });
+    await act(async () => { Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.includes('Send quote to customer'))!.click(); });
+    await settle();
+    assert.equal(quoteFirstSendPayloads[0]?.recipient_email, 'customer@example.invalid');
+    assert.ok(quoteFirstSendPayloads[0]?.operation_id, 'sending uses a stable operation identifier');
+    const firstPortalLink = container.querySelector<HTMLAnchorElement>('[data-testid="quote-first-portal-link"]')!;
+    assert.match(firstPortalLink.href, /quote_first_token/);
+    assert.equal(firstPortalLink.dataset.quoteId, 'QF-1');
+
+    await act(async () => { setDomInputValue(container.querySelector<HTMLSelectElement>('[data-testid="quote-first-discovery"]')!, 'QF-2', dom.window); });
+    assert.equal(container.querySelector<HTMLInputElement>('[aria-label="Quote-first customer email"]')?.value, '', 'changing quotes clears the previous recipient');
+    assert.equal(container.querySelector('[data-testid="quote-first-portal-link"]'), null, 'a quote must not display another quote’s acceptance link');
+    await act(async () => { setDomInputValue(container.querySelector<HTMLInputElement>('[aria-label="Quote-first customer email"]')!, 'customer-two@example.invalid', dom.window); });
+    await act(async () => { Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.includes('Send quote to customer'))!.click(); });
+    await settle();
+    assert.equal(quoteFirstSendPayloads[1]?.recipient_email, 'customer-two@example.invalid', 'the second customer’s quotation is sent only to the second customer');
+    const secondPortalLink = container.querySelector<HTMLAnchorElement>('[data-testid="quote-first-portal-link"]')!;
+    assert.match(secondPortalLink.href, /quote_second_token/);
+    assert.equal(secondPortalLink.dataset.quoteId, 'QF-2');
+
+    await act(async () => { setDomInputValue(container.querySelector<HTMLSelectElement>('[data-testid="quote-first-discovery"]')!, 'QF-1', dom.window); });
+    const restoredFirstPortalLink = container.querySelector<HTMLAnchorElement>('[data-testid="quote-first-portal-link"]')!;
+    assert.match(restoredFirstPortalLink.href, /quote_first_token/);
+    assert.equal(restoredFirstPortalLink.dataset.quoteId, 'QF-1', 'returning to a quote shows only its own saved acceptance link');
+    const acceptQuoteFirst = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Record customer acceptance'))!;
+    assert.ok(acceptQuoteFirst, 'sent unlinked quote exposes customer acceptance control');
+    await act(async () => { acceptQuoteFirst.click(); });
+    await settle();
+    const convertQuoteFirst = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert accepted quote to job'))!;
+    assert.ok(convertQuoteFirst, 'accepted quote-first record exposes conversion control');
+    await act(async () => { convertQuoteFirst.click(); convertQuoteFirst.click(); });
+    await settle();
+    assert.equal(quoteFirstCreateJobRequests.length, 1, 'rapid repeat clicks submit one create-job request');
+    assert.match(container.querySelector('[data-testid="quote-first-message"]')?.textContent || '', /already converted to job JOB-CONVERTED; no duplicate job was created/i);
+
     // While JOB-D1-1 quote fetch is still pending, switch to JOB-D1-2 (fast response)
     await act(async () => {
       setDomInputValue(jobSelect, 'JOB-D1-2', dom.window);
@@ -1231,6 +1374,14 @@ test('Thread #19 & #20 UI: QuotesAcceptanceView uses persisted compliance-jobs, 
     const portalBox = container.querySelector('[data-testid="office-portal-link-box"]');
     assert.ok(portalBox, 'Successful send must surface ?quote_token= portal link box');
     assert.ok(portalBox.textContent?.includes('?quote_token=qtok_recovered_portal_5678'));
+    assert.match(container.querySelector('[data-testid="quote-followup-badge"]')?.textContent ?? '', /Stage 1 courtesy: DELIVERY STATUS PENDING \(2026-11-05\)/,
+      'a persisted delivery claim must not be presented as an ordinary scheduled follow-up');
+    Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: undefined });
+    const copyPortal = Array.from(portalBox.querySelectorAll('button')).find(button => button.textContent?.includes('Copy Customer Link'));
+    assert.ok(copyPortal);
+    await act(async () => { copyPortal.click(); await settle(); });
+    assert.match(portalBox.textContent ?? '', /Clipboard access is unavailable. Select and copy the customer portal URL/);
+    assert.doesNotMatch(portalBox.textContent ?? '', /Customer portal URL copied to clipboard/);
 
     // Switching workspaceId immediately clears d1Quote and loads cctv compliance jobs
     await act(async () => {
@@ -1340,12 +1491,14 @@ test('follow-up completion is recorded if quotation is accepted during dispatch'
   let release!: () => void; let entered!: () => void;
   const started = new Promise<void>(r => { entered = r; });
   const gate = new Promise<void>(r => { release = r; });
-  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => new Date('2026-11-02T00:00:00Z'), emailDispatcher: async req => {
+  let now = new Date('2026-11-02T00:00:00Z');
+  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => now, emailDispatcher: async req => {
     if (req.category !== 'QUOTE_SENT') { entered(); await gate; }
     return { deliveryId: 'synthetic-delivery', status: 'SENT', transport: 'test' };
   } });
   const created = await (await h.callWorkspace('solarcell', '', 'POST', { job_id: 'JOB-FU-ATOMIC', title: 'Follow race', line_items: [{ description: 'Item', quantity: 1, unit_price: 10 }] }, token)).json() as { quotation: { id: string } };
   const sent = await (await h.callWorkspace('solarcell', `${created.quotation.id}/send`, 'POST', { recipient_email: 'x@example.invalid' }, token)).json() as { acceptance_token: string };
+  now = new Date('2026-11-05T00:00:00Z');
   const dispatch = h.callWorkspace('solarcell', `${created.quotation.id}/follow-ups/dispatch`, 'POST', { stage: 'STAGE_1_COURTESY', recipient_email: 'x@example.invalid' }, token);
   await started;
   assert.equal((await h.callPublic(sent.acceptance_token, 'accept', 'POST', { confirmed: true })).status, 200);
@@ -1368,13 +1521,15 @@ test('follow-up reconciliation preserves cancellation after confirmed delivery',
   const token = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
   await seedPublishedQuoteTerms(db, 'solarcell', 'v-follow-reconcile', 'Terms');
   let followRequest = '';
-  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => new Date('2026-11-02T00:00:00Z'), emailDispatcher: async req => {
+  let now = new Date('2026-11-02T00:00:00Z');
+  const h = makeHarness(db, createAuthenticationService(fixture.transport), { now: () => now, emailDispatcher: async req => {
     if (req.category === 'QUOTE_SENT') return { deliveryId: 'sent', status: 'SENT', transport: 'test' };
     followRequest = req.requestId; throw new Error('interrupted');
   } });
   const created = await (await h.callWorkspace('solarcell', '', 'POST', { job_id: 'JOB-FU-ATOMIC', title: 'Follow recovery', line_items: [{ description: 'Item', quantity: 1, unit_price: 10 }] }, token)).json() as { quotation: { id: string } };
   const id = created.quotation.id;
   const sent = await (await h.callWorkspace('solarcell', `${id}/send`, 'POST', { recipient_email: 'x@example.invalid' }, token)).json() as { acceptance_token: string };
+  now = new Date('2026-11-05T00:00:00Z');
   const outcome = await (await h.callWorkspace('solarcell', `${id}/follow-ups/dispatch`, 'POST', { stage: 'STAGE_1_COURTESY', recipient_email: 'x@example.invalid' }, token)).json() as { email_dispatch: {status:string} };
   assert.equal(outcome.email_dispatch.status, 'UNCERTAIN');
   assert.equal((await h.callWorkspace('solarcell', `${id}/follow-ups/reconcile`, 'POST', {stage:'STAGE_1_COURTESY'}, token)).status, 409);
@@ -1444,8 +1599,7 @@ test('demotion immediately before quotation send claim prevents dispatch', async
   const batch = db.batch.bind(db);
   db.batch = async statements => {
     if (statements.some(statement => statement.query.includes("SET acceptance_status = 'SENT'"))) {
-      await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?")
-        .bind(G01_TEST_AUTH.officeStaff.userId).run();
+  await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell',nextRole:'technician'});
     }
     return batch(statements);
   };
@@ -1510,6 +1664,7 @@ for (const terminal of ['refuse', 'revoke', 'expire'] as const) {
     const created = await (await h.callWorkspace('solarcell', '', 'POST', {job_id:'JOB-RACE-1',title:'Terminal race',line_items:[{description:'Item',quantity:1,unit_price:10}]}, staff)).json() as {quotation:{id:string}};
     const id=created.quotation.id;
     const sent=await (await h.callWorkspace('solarcell', `${id}/send`, 'POST', {recipient_email:'x@example.invalid'}, staff)).json() as {acceptance_token:string};
+    time=new Date('2026-11-05T00:00:00Z');
     const dispatch=h.callWorkspace('solarcell', `${id}/follow-ups/dispatch`, 'POST', {stage:'STAGE_1_COURTESY',recipient_email:'x@example.invalid'}, staff);
     await started;
     if (terminal === 'refuse') assert.equal((await h.callPublic(sent.acceptance_token,'refuse','POST',{reason:'Declined'})).status,200);
@@ -1557,7 +1712,7 @@ test('administrator demotion at reconciliation write prevents an attestation', a
   const batch=db.batch.bind(db);
   db.batch=async statements=>{
     if(statements.some(s=>s.query.includes('INSERT INTO quotation_dispatch_reconciliations'))) {
-      await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+      await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.ownerAdmin.userId,workspaceId:'solarcell',nextRole:'office_staff'});
     }
     return batch(statements);
   };
@@ -1639,6 +1794,65 @@ test('only an administrator can inspect unresolved dispatches and their investig
   const data=await result.json() as {operations:Array<{operation_id:string;phase:string}>;investigations:Array<{operation_id:string;outcome:string}>};
   assert.ok(data.operations.some(x=>x.operation_id==='visibility-op' && x.phase==='UNCERTAIN'));
   assert.ok(data.investigations.some(x=>x.operation_id==='visibility-op' && x.outcome==='UNRESOLVED'));
+});
+
+test('automated quote follow-ups are due-gated, retry sandbox failures, and dispatch once from persisted recipients', async t => {
+  const db=await setupQuotationDb(t); const fixture=await createFirebaseFixture();
+  const staff=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  await seedPublishedQuoteTerms(db,'solarcell','v-auto-followup','Terms');
+  let now=new Date('2026-11-05T02:00:00.000Z');
+  const h=makeHarness(db,createAuthenticationService(fixture.transport),{
+    now:()=>now,
+    emailDispatcher:async(req):Promise<QuoteEmailDispatchResult>=>({deliveryId:`synthetic-${req.category}`,status:'SENT',transport:'synthetic_fixture'}),
+  });
+  const created=await (await h.callWorkspace('solarcell','','POST',{job_id:'JOB-RACE-1',title:'Automated follow-up',line_items:[{description:'Item',quantity:1,unit_price:10}]},staff)).json() as {quotation:{id:string}};
+  const quoteId=created.quotation.id;
+  assert.equal((await h.callWorkspace('solarcell',`${quoteId}/send`,'POST',{recipient_email:'quote-customer@example.invalid'},staff)).status,200);
+  await db.prepare("UPDATE quotation_follow_ups SET scheduled_date='2026-11-05' WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  await db.prepare(`INSERT INTO quotations(id,workspace_id,job_id,brand_id,title,subtotal_cents,gst_cents,total_cents,acceptance_status,expires_at,created_at,updated_at)
+    VALUES('isolated-cctv-quote','cctv','foreign-job','cctv','Foreign workspace',100,10,110,'SENT','2026-12-01T00:00:00Z','2026-11-01T00:00:00Z','2026-11-01T00:00:00Z')`).run();
+  await db.prepare(`INSERT INTO quotation_follow_ups(id,workspace_id,quote_id,stage,scheduled_date,status,channel,created_at,updated_at)
+    VALUES('isolated-cctv-followup','cctv','isolated-cctv-quote','STAGE_1_COURTESY','2026-11-05','SCHEDULED','EMAIL_SIMULATED','2026-11-01T00:00:00Z','2026-11-01T00:00:00Z')`).run();
+  const env={DB:db,ENVIRONMENT:'test',QUOTE_FOLLOWUP_AUTOMATION_ENABLED:'true',EMAIL_SANDBOX_ONLY:'true'};
+  const disabled=await dispatchDueQuotationFollowUps({...env,QUOTE_FOLLOWUP_AUTOMATION_ENABLED:undefined},now);
+  assert.deepEqual(disabled,{considered:0,sent:0,failed:0,uncertain:0});
+  const early=await dispatchDueQuotationFollowUps(env,new Date('2026-11-04T12:00:00.000Z'));
+  assert.deepEqual(early,{considered:0,sent:0,failed:0,uncertain:0},'Brisbane business date gates early execution');
+  let attempts=0;
+  const synthetic=async(message:{workspaceId:string;to:string;stage:string;quoteId:string;followUpId:string})=>{
+    attempts++; assert.equal(message.workspaceId,'solarcell'); assert.equal(message.to,'quote-customer@example.invalid');
+    return attempts===1?{status:'FAILED' as const,transport:'synthetic_failure'}:{status:'SANDBOX_LOGGED' as const,deliveryId:'synthetic-followup-receipt',transport:'synthetic_success'};
+  };
+  const failed=await dispatchDueQuotationFollowUps(env,now,synthetic);
+  assert.deepEqual(failed,{considered:2,sent:0,failed:1,uncertain:0},'foreign workspace candidate is counted but skipped without its own successful-send receipt');
+  const stage1=await db.prepare("SELECT status,email_delivery_id FROM quotation_follow_ups WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).first<{status:string;email_delivery_id:string|null}>();
+  assert.equal(stage1?.status,'SCHEDULED'); assert.equal(stage1?.email_delivery_id,null,'definitive failure releases the claim for cron retry');
+  const retried=await dispatchDueQuotationFollowUps(env,now,async message=>{
+    assert.equal(message.to,'quote-customer@example.invalid');
+    assert.equal(message.workspaceId,'solarcell','missing initial receipt in another workspace is never reused');
+    return {status:'SANDBOX_LOGGED',deliveryId:'synthetic-followup-receipt',transport:'synthetic_success'};
+  });
+  assert.equal(retried.sent,1);
+  const duplicate=await dispatchDueQuotationFollowUps(env,now);
+  assert.equal(duplicate.sent,0,'sent follow-ups cannot be claimed again');
+  assert.equal((await db.prepare("SELECT COUNT(*) AS n FROM quotation_events WHERE quote_id=? AND event_type='FOLLOW_UP_SENT'").bind(quoteId).first<{n:number}>())?.n,1);
+  let parallelAttempts=0;
+  await db.prepare("UPDATE quotation_follow_ups SET status='SCHEDULED',sent_at=NULL,email_delivery_id=NULL WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  const concurrentDispatcher=async()=>{parallelAttempts++;await new Promise(resolve=>setTimeout(resolve,10));return {status:'SANDBOX_LOGGED' as const,deliveryId:'parallel-synthetic',transport:'synthetic_success'};};
+  await Promise.all([dispatchDueQuotationFollowUps(env,now,concurrentDispatcher),dispatchDueQuotationFollowUps(env,now,concurrentDispatcher)]);
+  assert.equal(parallelAttempts,1,'atomic claim prevents duplicate concurrent dispatch');
+  await db.prepare("UPDATE quotation_follow_ups SET status='SCHEDULED',sent_at=NULL,email_delivery_id=NULL WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  const productionSandbox=await dispatchDueQuotationFollowUps(env,now);
+  assert.equal(productionSandbox.sent,1,'default scheduler uses the existing forced-sandbox email provider');
+  const delivery=await db.prepare(`SELECT d.status,d.transport_mode FROM email_deliveries d JOIN quotation_follow_ups f
+    ON f.email_delivery_id=d.id WHERE f.quote_id=? AND f.stage='STAGE_1_COURTESY'`).bind(quoteId).first<{status:string;transport_mode:string}>();
+  assert.equal(delivery?.status,'SENT'); assert.equal(delivery?.transport_mode,'SANDBOX_SYNTHETIC');
+  await db.prepare("UPDATE quotation_follow_ups SET status='SCHEDULED',sent_at=NULL,email_delivery_id=NULL WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).run();
+  const uncertain=await dispatchDueQuotationFollowUps(env,now,async()=>({status:'UNCERTAIN',deliveryId:'uncertain-synthetic-receipt',transport:'synthetic_fixture'}));
+  assert.equal(uncertain.uncertain,1);
+  const held=await db.prepare("SELECT status,email_delivery_id FROM quotation_follow_ups WHERE quote_id=? AND stage='STAGE_1_COURTESY'").bind(quoteId).first<{status:string;email_delivery_id:string}>();
+  assert.equal(held?.status,'SCHEDULED'); assert.equal(held?.email_delivery_id,'uncertain-synthetic-receipt');
+  assert.equal((await dispatchDueQuotationFollowUps(env,now)).sent,0,'uncertain delivery remains claimed for receipt reconciliation, never silently retried');
 });
 
 test('quotation creation rejects unrepresentable gross, preserves zero and prevents overlapping POSTs', async () => {
@@ -1821,10 +2035,10 @@ test('staff quotation decisions do not commit after permission is revoked during
  const db=await setupQuotationDb(t),fixture=await createFirebaseFixture(),auth=createAuthenticationService(fixture.transport);const staff=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
  await seedPublishedQuoteTerms(db,'solarcell','v-decision-privilege','Terms');const h=makeHarness(db,auth,{now:()=>new Date('2026-11-02T00:00:00Z')});
  for(const action of ['accept','refuse'] as const){
-  await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run();
+  await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell',nextRole:'office_staff'});
   const created=await h.callWorkspace('solarcell','','POST',{job_id:'JOB-2026-101',title:action,line_items:[{description:'Item',quantity:1,unit_price:10}]},staff);assert.equal(created.status,201);const id=((await created.json()) as {quotation:{id:string}}).quotation.id;
   assert.equal((await h.callWorkspace('solarcell',`${id}/send`,'POST',{operation_id:`priv-${action}`},staff)).status,200);
-  const oldBatch=db.batch.bind(db);let demoted=false;(db as any).batch=async(statements:any[])=>{if(!demoted&&statements.some(s=>/SET acceptance_status = '(ACCEPTED|REFUSED)'/.test(s.query??''))){demoted=true;await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.officeStaff.userId).run()}return oldBatch(statements)};
+  const oldBatch=db.batch.bind(db);let demoted=false;(db as any).batch=async(statements:any[])=>{if(!demoted&&statements.some(s=>/SET acceptance_status = '(ACCEPTED|REFUSED)'/.test(s.query??''))){demoted=true;await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.officeStaff.userId,workspaceId:'solarcell',nextRole:'technician'})}return oldBatch(statements)};
   const result=await h.callWorkspace('solarcell',`${id}/${action}`,'POST',action==='accept'?{accepted_by_name:'Customer'}:{reason:'No thanks'},staff);(db as any).batch=oldBatch;
   assert.equal(demoted,true);assert.equal(result.status,409);assert.equal(await db.prepare('SELECT acceptance_status FROM quotations WHERE id=?').bind(id).first('acceptance_status'),'SENT');
  }
@@ -1858,4 +2072,70 @@ test('malformed quotation action JSON is rejected without mutating the quote',as
  const created=await (await h.callWorkspace('solarcell','','POST',{job_id:'JOB-RACE-1',title:'Malformed',line_items:[{description:'Item',quantity:1,unit_price:10}]},staff)).json() as {quotation:{id:string}};const id=created.quotation.id;
  assert.equal((await h.callWorkspace('solarcell',`${id}/send`,'POST',{operation_id:'manual-stage'},staff)).status,200);
  const response=await handleQuotations(new Request(`http://local/api/v1/workspaces/solarcell/quotations/${id}/revoke`,{method:'POST',headers:{Authorization:`Bearer ${staff}`,'Content-Type':'application/json'},body:'{'}),env,'solarcell',id,'revoke','malformed-request',auth,options);assert.equal(response.status,422);assert.equal(await db.prepare('SELECT acceptance_status FROM quotations WHERE id=?').bind(id).first('acceptance_status'),'SENT');
+});
+
+test('quote-first draft records an immutable job intent and converts once only after customer acceptance', async t => {
+  const db=await setupQuotationDb(t),fixture=await createFirebaseFixture();
+  const staff=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);
+  const tech=await fixture.token(G01_TEST_AUTH.technician.uid,G01_TEST_AUTH.technician.email);
+  const h=makeHarness(db,createAuthenticationService(fixture.transport),{now:()=>new Date('2026-11-02T00:00:00Z')});
+  await seedPublishedQuoteTerms(db,'solarcell','v-quote-first','Quote first terms');
+  await db.prepare(`INSERT INTO customers(id,workspace_id,myob_customer_id,name,contact_person,email,sync_status,created_at,updated_at)
+    VALUES('CUST-QF','solarcell','MYOB-QF','Quote First Customer','Contact','qf@example.invalid','SYNCED','2026','2026')`).run();
+  await db.prepare(`INSERT INTO customer_brand_affiliations(customer_id,workspace_id,brand_id,created_at) VALUES('CUST-QF','solarcell','solarcell','2026')`).run();
+  await db.prepare(`INSERT INTO job_types(id,workspace_id,code,name,brand_id,status,created_at,updated_at)
+    VALUES('jt-quote-first','solarcell','qf','Quote First Job','solarcell','ACTIVE','2026','2026')`).run();
+  await db.prepare(`INSERT INTO job_type_compliance_policies(id,job_type_id,version,status,created_at,updated_at)
+    VALUES('pol-quote-first','jt-quote-first','v1','PUBLISHED','2026','2026')`).run();
+  await db.prepare(`UPDATE job_types SET current_policy_version_id='pol-quote-first' WHERE id='jt-quote-first'`).run();
+  const createdRes=await h.callWorkspace('solarcell','','POST',{customer_id:'CUST-QF',brand_id:'solarcell',job_type_id:'jt-quote-first',customer_name:'Quote First Customer',job_title:'Solar installation',site_address:'17 Test Road',title:'Solar quote',line_items:[{description:'Solar system',quantity:1,unit_price:1200}]},staff);
+  assert.equal(createdRes.status,201);const created=await createdRes.json() as {quotation:{id:string;job_id:string|null;acceptance_status:string}};
+  assert.equal(created.quotation.job_id,null);assert.equal(created.quotation.acceptance_status,'DRAFT');
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM compliance_jobs').first('n'),12,'draft quote must not create a job');
+  const intent=await db.prepare('SELECT customer_id,job_type_id,site_address,converted_job_id FROM quotation_job_intents WHERE quote_id=?').bind(created.quotation.id).first<any>();
+  assert.equal(intent.customer_id,'CUST-QF');assert.equal(intent.job_type_id,'jt-quote-first');assert.equal(intent.site_address,'17 Test Road');assert.equal(intent.converted_job_id,null);
+  const edit=await h.callWorkspace('solarcell',created.quotation.id,'PATCH',{title:'Revised solar quote',line_items:[{description:'Revised solar system',quantity:1,unit_price:200}]},staff);
+  assert.equal(edit.status,200);const edited=await edit.json() as {quotation:{title:string;subtotal:number;gst:number;total:number;job_id:string|null}};
+  assert.equal(edited.quotation.title,'Revised solar quote');assert.equal(edited.quotation.subtotal,200);assert.equal(edited.quotation.gst,20);assert.equal(edited.quotation.total,220);assert.equal(edited.quotation.job_id,null);
+  assert.equal((await h.callWorkspace('solarcell',created.quotation.id,'PATCH',{customer_id:'ANOTHER-CUSTOMER'},staff)).status,422,'quote-first customer binding cannot drift from its immutable job intent');
+  assert.equal((await h.callWorkspace('solarcell',`${created.quotation.id}/create-job`,'POST',{},tech)).status,403);
+  const sent=await (await h.callWorkspace('solarcell',`${created.quotation.id}/send`,'POST',{recipient_email:'qf@example.invalid',operation_id:'qf-send'},staff)).json() as {acceptance_token:string};
+  assert.equal((await h.callWorkspace('solarcell',`${created.quotation.id}/create-job`,'POST',{},staff)).status,409,'unaccepted quotation cannot convert');
+  assert.equal((await h.callPublic(sent.acceptance_token,'accept','POST',{confirmed:true,accepted_by_name:'Quote First Customer'})).status,200);
+  const converted=await h.callWorkspace('solarcell',`${created.quotation.id}/create-job`,'POST',{},staff);assert.equal(converted.status,201);
+  const job=await converted.json() as {job_id:string;already_converted:boolean};assert.equal(job.already_converted,false);
+  assert.equal(await db.prepare('SELECT brand_id FROM compliance_jobs WHERE id=?').bind(job.job_id).first('brand_id'),'solarcell',
+    'accepted quote conversion pins the workspace-validated job type brand onto the typed job');
+  const stored=await db.prepare('SELECT job_id,acceptance_status FROM quotations WHERE id=?').bind(created.quotation.id).first<{job_id:string;acceptance_status:string}>();
+  assert.equal(stored?.job_id,job.job_id);assert.equal(stored?.acceptance_status,'ACCEPTED');
+  const retry=await h.callWorkspace('solarcell',`${created.quotation.id}/create-job`,'POST',{},staff);assert.equal(retry.status,200);const retryBody=await retry.json() as {job_id:string;already_converted:boolean};assert.equal(retryBody.job_id,job.job_id);assert.equal(retryBody.already_converted,true,'idempotent retry returns the existing job without creating another');
+  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM compliance_jobs WHERE id=?').bind(job.job_id).first('n'),1);
+
+  const refusedDraft=await h.callWorkspace('solarcell','','POST',{customer_id:'CUST-QF',brand_id:'solarcell',job_type_id:'jt-quote-first',customer_name:'Quote First Customer',job_title:'Second solar installation',site_address:'19 Test Road',title:'Second solar quote',line_items:[{description:'Solar system',quantity:1,unit_price:500}]},staff);
+  assert.equal(refusedDraft.status,201);const refusedQuote=(await refusedDraft.json() as {quotation:{id:string}}).quotation.id;
+  const refusedLink=await (await h.callWorkspace('solarcell',`${refusedQuote}/send`,'POST',{recipient_email:'qf@example.invalid',operation_id:'qf-send-refusal'},staff)).json() as {acceptance_token:string};
+  const refused=await h.callPublic(refusedLink.acceptance_token,'refuse','POST',{reason:'Customer declined the proposed scope'});
+  assert.equal(refused.status,200);assert.equal((await h.callWorkspace('solarcell',`${refusedQuote}/create-job`,'POST',{},staff)).status,409);
+  assert.equal(await db.prepare('SELECT job_id FROM quotations WHERE id=?').bind(refusedQuote).first('job_id'),null,'refused quote remains unlinked');
+  const reviseRefused = await h.callWorkspace('solarcell', `${refusedQuote}/revise`, 'POST', {}, staff);
+  assert.equal(reviseRefused.status, 201, 'a refused quote with a valid immutable job intent can be revised');
+  const revised = await reviseRefused.json() as { quotation: { id: string; acceptance_status: string } };
+  assert.equal(revised.quotation.acceptance_status, 'DRAFT');
+  assert.equal(await db.prepare('SELECT supersedes_quote_id FROM quotations WHERE id=?').bind(revised.quotation.id).first('supersedes_quote_id'), refusedQuote);
+});
+
+test('scheduled Worker invokes quotation follow-ups only with both automation and sandbox gates enabled', async () => {
+  const calls: unknown[] = [];
+  const worker = createWorker(undefined, undefined, undefined, undefined, async env => {
+    calls.push(env);
+    return { considered: 1, sent: 0, failed: 0, uncertain: 0 };
+  });
+  const tasks: Promise<unknown>[] = [];
+  const context = { waitUntil: (promise: Promise<unknown>) => { tasks.push(promise); } };
+  const base = { DB: {} } as unknown as import('../backend/types.ts').Env;
+  await worker.scheduled({ scheduledTime: 1, cron: '0 * * * *' }, { ...base, QUOTE_FOLLOWUP_AUTOMATION_ENABLED: 'true', EMAIL_SANDBOX_ONLY: 'false' }, context);
+  assert.equal(calls.length, 0, 'live email gate prevents the scheduler from running');
+  await worker.scheduled({ scheduledTime: 2, cron: '0 * * * *' }, { ...base, QUOTE_FOLLOWUP_AUTOMATION_ENABLED: 'true', EMAIL_SANDBOX_ONLY: 'true' }, context);
+  await Promise.all(tasks);
+  assert.equal(calls.length, 1, 'the approved automation and sandbox gates invoke the due follow-up dispatcher');
 });

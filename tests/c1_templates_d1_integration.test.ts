@@ -36,6 +36,21 @@ test('C1 D1 & Worker Integration: Job Types, Policies, Templates, and Immutabili
       env
     );
 
+  const publishRequiredForm = async (code: string) => {
+    const created = await call('solarcell/form-definitions', 'POST', {
+      title: `Synthetic ${code} form`, code, description: 'Disposable approval fixture.', category: 'Safety', brand_id: 'solarcell',
+      schema: { sections: [{ title: 'Checks', fields: [{ key: 'result', label: 'Result', type: 'TEXT', required: true }] }] },
+    });
+    assert.equal(created.status, 201, `${code} form creation: ${await created.clone().text()}`);
+    const form = await created.json() as { id: string; revision_id: string };
+    const detail = await call(`solarcell/form-definitions/${form.id}`);
+    const formDetail = await detail.json() as { revisions: Array<{ id: string; updated_at: string }> };
+    const revision = formDetail.revisions.find(item => item.id === form.revision_id);
+    assert.ok(revision);
+    assert.equal((await call(`solarcell/form-definitions/${form.id}/revisions/${revision.id}/review`, 'POST', { expected_updated_at: revision.updated_at })).status, 200);
+    assert.equal((await call(`solarcell/form-definitions/${form.id}/revisions/${revision.id}/approve`, 'POST', undefined, adminToken)).status, 200);
+  };
+
   // 1. Unauthenticated request rejected (401)
   assert.equal((await call('solarcell/job-types', 'GET', undefined, 'invalid-token')).status, 401);
 
@@ -98,6 +113,8 @@ test('C1 D1 & Worker Integration: Job Types, Policies, Templates, and Immutabili
   // Submit and approve initial policy so it becomes PUBLISHED
   const submitInitial = await call(`solarcell/job-types/${newJtId}/policies/${initialPolicyId}/review`, 'POST');
   assert.equal(submitInitial.status, 200);
+  await publishRequiredForm('JSA');
+  await publishRequiredForm('ELECTRICAL');
   const approveInitial = await call(
     `solarcell/job-types/${newJtId}/policies/${initialPolicyId}/approve`,
     'POST',
@@ -139,6 +156,7 @@ test('C1 D1 & Worker Integration: Job Types, Policies, Templates, and Immutabili
   assert.equal(staffApproveRes.status, 403);
 
   // 10. Owner Admin approves policy (200)
+  await publishRequiredForm('TCA2');
   const adminApproveRes = await call(
     `solarcell/job-types/${newJtId}/policies/${draftPolicyId}/approve`,
     'POST',

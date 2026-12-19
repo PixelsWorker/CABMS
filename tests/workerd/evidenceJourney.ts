@@ -1,10 +1,22 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { crc32 } from 'node:zlib';
 import type { D1Database } from '../../backend/db/d1.ts';
 import type { Env } from '../../backend/types.ts';
 import {reconcileEvidenceInventory,type EvidenceListing} from '../../backend/modules/compliance/evidenceReconciliation.ts';
 
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC','base64');
+
+function pngWithSize(size:number) {
+  const payloadLength=size-png.length-12;
+  if(payloadLength<7)throw new Error('PNG target size is too small for the padding chunk');
+  const payload=Buffer.alloc(payloadLength,0x78);
+  Buffer.from('cabms\0','ascii').copy(payload);
+  const type=Buffer.from('tEXt','ascii');
+  const length=Buffer.alloc(4);length.writeUInt32BE(payload.length);
+  const checksum=Buffer.alloc(4);checksum.writeUInt32BE(crc32(Buffer.concat([type,payload])));
+  return Buffer.concat([png.subarray(0,png.length-12),length,type,payload,checksum,png.subarray(png.length-12)]);
+}
 
 export async function evidenceJourney(url:string,jobPath:string,db:D1Database,bucket:NonNullable<Env['PRIVATE_EVIDENCE']>,
   roles:{technician:string;office:string;owner:string;superAdmin:string}) {
@@ -23,7 +35,20 @@ export async function evidenceJourney(url:string,jobPath:string,db:D1Database,bu
   const stageKey=(id:string)=>db.prepare('SELECT storage_key FROM compliance_upload_stage_generations WHERE upload_id=? ORDER BY created_at DESC LIMIT 1').bind(id).first<string>('storage_key');
   await db.prepare("DELETE FROM compliance_photo_limits WHERE workspace_id='solarcell'").run();
   assert.equal((await stage()).status,422);
-  await db.prepare("INSERT INTO compliance_photo_limits(workspace_id,max_bytes,validated_at,validated_by) VALUES('solarcell',200,'fixture','job-fixture')").run();
+  const photoLimit=2*1024*1024;
+  await db.prepare("INSERT INTO compliance_photo_limits(workspace_id,max_bytes,validated_at,validated_by) VALUES('solarcell',?,'fixture','job-fixture')")
+    .bind(photoLimit).run();
+  assert.equal(await db.prepare("SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id='solarcell'").first<number>('max_bytes'),photoLimit,
+    'the isolated D1 fixture stores the saved cap used by the upload route');
+  for(const size of [photoLimit-1,photoLimit]){
+    const accepted=await stage(roles.technician,pngWithSize(size));
+    assert.equal(accepted.status,201,`actual ${size}-byte image should be accepted: ${await accepted.clone().text()}`);
+    const uploadId=(await accepted.json() as {upload_id:string}).upload_id;
+    assert.equal((await call(base+'/'+uploadId,'DELETE')).status,204,'remove the synthetic staged upload after the boundary check');
+  }
+  const oversized=await stage(roles.technician,pngWithSize(photoLimit+1));
+  assert.equal(oversized.status,413,'one actual byte above the saved cap is rejected by the server');
+  await db.prepare("UPDATE compliance_photo_limits SET max_bytes=200 WHERE workspace_id='solarcell'").run();
   assert.equal((await stage('Bearer invalid')).status,401);
   assert.equal((await stage(roles.technician,Buffer.alloc(201))).status,413);
   assert.equal((await stage(roles.technician,png,'image/jpeg')).status,422);
@@ -49,7 +74,6 @@ export async function evidenceJourney(url:string,jobPath:string,db:D1Database,bu
   // Different valid image bytes with the same dimensions and media type.
   const changed=Buffer.from(png);
   changed.writeUInt32BE(999,41);
-  const {crc32}=await import('node:zlib');
   changed.writeUInt32BE(crc32(changed.subarray(37,50)),50);
   await bucket.put(brokenStage,changed);
   assert.equal((await finalize(broken)).status,422);

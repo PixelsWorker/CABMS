@@ -192,13 +192,29 @@ describe('C1 Templates & Content — Cloudflare Worker & Local D1 Binding Integr
       });
     };
 
+    const publishRequiredForm = async (code: string) => {
+      const createdForm = await req('form-definitions', officeStaffAuth, 'POST', {
+        title: `Synthetic ${code} approval fixture`, code, description: 'Disposable lifecycle test form.',
+        category: code === 'ELECTRICAL' ? 'Electrical' : code === 'TCA1' ? 'Cabling' : 'Safety', brand_id: 'solarcell',
+        schema: { sections: [{ title: 'Checks', fields: [{ key: 'result', label: 'Result', type: 'TEXT', required: true }] }] },
+      });
+      assert.equal(createdForm.status, 201, `${code} form create: ${await createdForm.clone().text()}`);
+      const form = await createdForm.json() as { id: string; revision_id: string };
+      const detailResponse = await req(`form-definitions/${form.id}`, officeStaffAuth);
+      const detail = await detailResponse.json() as { revisions: Array<{ id: string; updated_at: string }> };
+      const revision = detail.revisions.find(item => item.id === form.revision_id);
+      assert.ok(revision);
+      assert.equal((await req(`form-definitions/${form.id}/revisions/${revision.id}/review`, officeStaffAuth, 'POST', { expected_updated_at: revision.updated_at })).status, 200);
+      assert.equal((await req(`form-definitions/${form.id}/revisions/${revision.id}/approve`, ownerAdminAuth, 'POST')).status, 200);
+    };
+
     // 1. Office staff creates new job type
     const createRes = await req('job-types', officeStaffAuth, 'POST', {
       name: 'Commercial Solar Carport System',
       code: 'carport_solar_sys',
       brandId: 'solarcell',
       description: 'Solar canopy mounting structure over commercial parking.',
-      formsRequired: ['JSA', 'ELECTRICAL', 'TCA1'],
+      formsRequired: ['JSA', 'ELECTRICAL'],
       isDirectToInvoice: false,
       status: 'ACTIVE', // Must be ignored; starts in DRAFT
     });
@@ -235,6 +251,8 @@ describe('C1 Templates & Content — Cloudflare Worker & Local D1 Binding Integr
     assert.equal(staffApprove.status, 403);
 
     // 7. Owner admin approves policy (200 OK) -> publishes policy and activates parent job type
+    await publishRequiredForm('JSA');
+    await publishRequiredForm('ELECTRICAL');
     const ownerApprove = await req(`job-types/${created.id}/policies/${created.policyId}/approve`, ownerAdminAuth, 'POST');
     assert.equal(ownerApprove.status, 200);
 
@@ -250,6 +268,273 @@ describe('C1 Templates & Content — Cloudflare Worker & Local D1 Binding Integr
       () => execute(`UPDATE job_type_compliance_policies SET version = 'tampered' WHERE id = '${created.policyId}'`),
       /published compliance policies are immutable/
     );
+  });
+
+  it('checks each workspace job policy through the Worker and blocks unmapped forms before job creation', async () => {
+    const expectedByWorkspace = {
+      solarcell: {
+        'jt-solar-install': ['JSA', 'ELECTRICAL', 'TCA2'],
+        'jt-inverter-rep': ['JSA', 'ELECTRICAL'],
+        'jt-solar-service': [],
+      },
+      smart_home: {
+        'jt-automation-hub': ['JSA', 'ELECTRICAL', 'TCA1'],
+        'jt-smoke-safety': ['JSA', 'SMOKE_ALARM'],
+      },
+      cctv: {
+        'jt-cctv-enterprise': ['JSA', 'TCA1', 'TCA2'],
+        'jt-intercom-access': ['JSA', 'TCA1'],
+      },
+    } as const;
+    for (const workspace of Object.keys(expectedByWorkspace)) {
+      const brandId = workspace;
+      const customerId = `readiness_customer_${workspace}`;
+      execute(`INSERT INTO customers(id,workspace_id,myob_customer_id,name,contact_person,email,sync_status,created_by,created_at,updated_at)
+        VALUES('${customerId}','${workspace}','synthetic-${workspace}','Policy readiness fixture','Fixture Owner','${customerId}@example.invalid','SYNCED','test_g01_usr_super_admin','2026-12-14','2026-12-14');
+        INSERT INTO customer_brand_affiliations(customer_id,workspace_id,brand_id,created_at)
+        VALUES('${customerId}','${workspace}','${brandId}','2026-12-14');`);
+    }
+    type JobType = { id: string; name: string; status: string; policy_status: string; current_policy_version_id: string; is_direct_to_invoice: number; forms_required: string[] };
+    type CreationOption = { id: string; current_policy_version_id: string; missing_mandatory_forms: string[] };
+    type JobDetail = { job: { workspace_id: string; job_type_id: string; policy_id: string }; requirements: Array<{ required: number; title: string; occurrence_key: string }> };
+
+    for (const [workspace, expectedTypes] of Object.entries(expectedByWorkspace)) {
+      const listResponse = await fetch(`${BASE_URL}/api/v1/workspaces/${workspace}/job-types`, { headers: { Authorization: superAdminAuth } });
+      assert.equal(listResponse.status, 200, `${workspace} job type list`);
+      const jobTypes = await listResponse.json() as JobType[];
+      for (const seededId of Object.keys(expectedTypes)) {
+        assert.ok(jobTypes.some(item => item.id === seededId), `${workspace}/${seededId} seeded job type`);
+      }
+      const optionsResponse = await fetch(`${BASE_URL}/api/v1/workspaces/${workspace}/compliance-jobs?view=creation-options`, { headers: { Authorization: superAdminAuth } });
+      assert.equal(optionsResponse.status, 200, `${workspace} creation options`);
+      const creationOptions = await optionsResponse.json() as CreationOption[];
+
+      for (const [jobTypeId, expectedForms] of Object.entries(expectedTypes)) {
+        const config = jobTypes.find(item => item.id === jobTypeId);
+        assert.ok(config, `${workspace}/${jobTypeId} is available from the authenticated API`);
+        assert.equal(config.status, 'ACTIVE');
+        assert.equal(config.policy_status, 'PUBLISHED');
+        assert.deepEqual(config.forms_required, expectedForms, `${workspace}/${jobTypeId} policy form codes`);
+        assert.equal(Boolean(config.is_direct_to_invoice), jobTypeId === 'jt-solar-service');
+        const option = creationOptions.find(item => item.id === jobTypeId);
+        assert.ok(option, `${workspace}/${jobTypeId} is selectable by the supported job creation workflow`);
+        assert.deepEqual(option.missing_mandatory_forms, expectedForms,
+          `${workspace}/${jobTypeId} unresolved legacy requirements are reported before job creation`);
+
+        const createResponse = await fetch(`${BASE_URL}/api/v1/workspaces/${workspace}/compliance-jobs`, {
+          method: 'POST',
+          headers: { Authorization: superAdminAuth, 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() },
+          body: JSON.stringify({ title: `${config.name} policy fixture`, job_type_id: jobTypeId, expected_policy_id: config.current_policy_version_id,
+            billing_customer_id: `readiness_customer_${workspace}`, customer_name: 'Policy readiness fixture', site_address: 'Synthetic fixture site' }),
+        });
+        if (expectedForms.length > 0) {
+          assert.equal(createResponse.status, 409, `${workspace}/${jobTypeId} must fail closed until forms are mapped`);
+          const problem = await createResponse.json() as { code: string };
+          assert.equal(problem.code, 'LEGACY_MAPPING_REQUIRED');
+          continue;
+        }
+        assert.equal(createResponse.status, 201, `${workspace}/${jobTypeId} job creation: ${await createResponse.clone().text()}`);
+        const created = await createResponse.json() as { job_id: string };
+        const detailResponse = await fetch(`${BASE_URL}/api/v1/workspaces/${workspace}/compliance-jobs/${created.job_id}`, { headers: { Authorization: superAdminAuth } });
+        assert.equal(detailResponse.status, 200, `${workspace}/${jobTypeId} job detail`);
+        const detail = await detailResponse.json() as JobDetail;
+        assert.equal(detail.job.workspace_id, workspace);
+        assert.equal(detail.job.job_type_id, jobTypeId);
+        assert.equal(detail.job.policy_id, config.current_policy_version_id);
+        assert.equal(detail.requirements.filter(requirement => requirement.required).length, expectedForms.length,
+          `${workspace}/${jobTypeId} required form occurrences are applied to the job`);
+        assert.ok(detail.requirements.every(requirement => requirement.title && requirement.occurrence_key),
+          `${workspace}/${jobTypeId} requirements resolve to published form revisions`);
+        if (expectedForms.length === 0) assert.deepEqual(detail.requirements, [], `${workspace}/${jobTypeId} direct service creates no statutory form requirement`);
+      }
+    }
+  });
+
+  it('maps exact legacy form codes to published workspace revisions through reviewed job-policy approval', async () => {
+    const expectedByWorkspace = {
+      solarcell: {
+        'jt-solar-install': ['JSA', 'ELECTRICAL', 'TCA2'],
+        'jt-inverter-rep': ['JSA', 'ELECTRICAL'],
+        'jt-solar-service': [],
+      },
+      smart_home: {
+        'jt-automation-hub': ['JSA', 'ELECTRICAL', 'TCA1'],
+        'jt-smoke-safety': ['JSA', 'SMOKE_ALARM'],
+      },
+      cctv: {
+        'jt-cctv-enterprise': ['JSA', 'TCA1', 'TCA2'],
+        'jt-intercom-access': ['JSA', 'TCA1'],
+      },
+    } as const;
+    type JobType = { id: string; name: string; is_direct_to_invoice: number; current_policy_version_id: string; forms_required: string[] };
+    type FormDetail = { revisions: Array<{ id: string; updated_at: string; status: string }> };
+    type JobDetail = { job: { workspace_id: string; job_type_id: string; policy_id: string }; requirements: Array<{ required: number; revision_id: string; occurrence_key: string }> };
+    const api = (workspace: string, path: string, method = 'GET', body?: unknown) => fetch(`${BASE_URL}/api/v1/workspaces/${workspace}/${path}`, {
+      method,
+      headers: { Authorization: superAdminAuth, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(method === 'POST' && path === 'compliance-jobs' ? { 'Idempotency-Key': randomUUID() } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const publishForm = async (workspace: string, code: string) => {
+      const definitionsResponse = await api(workspace, 'form-definitions');
+      assert.equal(definitionsResponse.status, 200);
+      const definitions = await definitionsResponse.json() as Array<{ id: string; code: string; status: string; published_revision_id: string | null }>;
+      const existing = definitions.find(form => form.code === code);
+      if (existing?.status === 'ACTIVE' && existing.published_revision_id) return existing.published_revision_id;
+
+      const category = code === 'ELECTRICAL' ? 'Electrical' : code === 'SMOKE_ALARM' ? 'Smoke Alarm'
+        : code === 'TCA1' || code === 'TCA2' ? 'Cabling' : 'Safety';
+      const createForm = await api(workspace, 'form-definitions', 'POST', {
+        title: `Synthetic ${code} mapping form`, code, description: 'Disposable same-code mapping test form.', brand_id: workspace, category,
+        schema: { sections: [{ title: `${code} checks`, fields: [{ key: 'result', label: 'Synthetic result', type: 'TEXT', required: true }] }] },
+      });
+      assert.equal(createForm.status, 201, `${workspace}/${code} form: ${await createForm.clone().text()}`);
+      const createdForm = await createForm.json() as { id: string; revision_id: string };
+      const detailResponse = await api(workspace, `form-definitions/${createdForm.id}`);
+      assert.equal(detailResponse.status, 200);
+      const formDetail = await detailResponse.json() as FormDetail;
+      const revision = formDetail.revisions.find(item => item.id === createdForm.revision_id);
+      assert.ok(revision && revision.status === 'DRAFT');
+      const review = await api(workspace, `form-definitions/${createdForm.id}/revisions/${revision.id}/review`, 'POST', { expected_updated_at: revision.updated_at });
+      assert.equal(review.status, 200, `${workspace}/${code} form review`);
+      const publish = await api(workspace, `form-definitions/${createdForm.id}/revisions/${revision.id}/approve`, 'POST');
+      assert.equal(publish.status, 200, `${workspace}/${code} owner publication`);
+      return revision.id;
+    };
+    const queryNumber = (sql: string) => {
+      const output = run(['d1', 'execute', 'cabms-d1', '--local', '--persist-to', persistence, '--json', '--command', sql]);
+      const result = JSON.parse(output) as Array<{ results?: Array<Record<string, number>> }>;
+      const value = result[0]?.results?.[0]?.n;
+      assert.equal(typeof value, 'number', `Expected a numeric disposable D1 query result: ${output}`);
+      return value;
+    };
+    const publishedRevisionByWorkspace = new Map<string, Map<string, string>>();
+
+    for (const workspace of Object.keys(expectedByWorkspace)) {
+      const customerId = `same_code_customer_${workspace}`;
+      execute(`INSERT INTO customers(id,workspace_id,myob_customer_id,name,contact_person,email,sync_status,created_by,created_at,updated_at)
+        VALUES('${customerId}','${workspace}','synthetic-${workspace}','Same-code mapping fixture','Fixture Owner','${customerId}@example.invalid','SYNCED','test_g01_usr_super_admin','2026-12-14','2026-12-14');
+        INSERT INTO customer_brand_affiliations(customer_id,workspace_id,brand_id,created_at)
+        VALUES('${customerId}','${workspace}','${workspace}','2026-12-14');`);
+
+      const typesResponse = await api(workspace, 'job-types');
+      assert.equal(typesResponse.status, 200);
+      const types = await typesResponse.json() as JobType[];
+      const expectedTypes = expectedByWorkspace[workspace as keyof typeof expectedByWorkspace];
+      const requiredCodes = [...new Set(Object.values(expectedTypes).flat())];
+      const revisionByCode = new Map<string, string>();
+
+      for (const code of requiredCodes) {
+        revisionByCode.set(code, await publishForm(workspace, code));
+      }
+      publishedRevisionByWorkspace.set(workspace, revisionByCode);
+
+      for (const [jobTypeId, requiredCodesForType] of Object.entries(expectedTypes)) {
+        const jobType = types.find(item => item.id === jobTypeId);
+        assert.ok(jobType, `${workspace}/${jobTypeId} exists`);
+        assert.deepEqual(jobType.forms_required, requiredCodesForType);
+        const draftResponse = await api(workspace, `job-types/${jobTypeId}/policies`, 'POST', {
+          isDirectToInvoice: Boolean(jobType.is_direct_to_invoice), formsRequired: requiredCodesForType,
+        });
+        assert.equal(draftResponse.status, 201, `${workspace}/${jobTypeId} draft policy`);
+        const draft = await draftResponse.json() as { id: string };
+        assert.equal((await api(workspace, `job-types/${jobTypeId}/policies/${draft.id}/review`, 'POST')).status, 200,
+          `${workspace}/${jobTypeId} policy review`);
+        const approval = await api(workspace, `job-types/${jobTypeId}/policies/${draft.id}/approve`, 'POST');
+        assert.equal(approval.status, 200, `${workspace}/${jobTypeId} super-admin approval: ${await approval.clone().text()}`);
+
+        const createdJob = await api(workspace, 'compliance-jobs', 'POST', {
+          title: `${jobType.name} approved mapping fixture`, job_type_id: jobTypeId, expected_policy_id: draft.id,
+          billing_customer_id: `same_code_customer_${workspace}`, customer_name: 'Same-code mapping fixture', site_address: 'Synthetic fixture site',
+        });
+        assert.equal(createdJob.status, 201, `${workspace}/${jobTypeId} job create after mapping approval: ${await createdJob.clone().text()}`);
+        const { job_id: jobId } = await createdJob.json() as { job_id: string };
+        const jobResponse = await api(workspace, `compliance-jobs/${jobId}`);
+        assert.equal(jobResponse.status, 200);
+        const detail = await jobResponse.json() as JobDetail;
+        assert.equal(detail.job.workspace_id, workspace);
+        assert.equal(detail.job.job_type_id, jobTypeId);
+        assert.equal(detail.job.policy_id, draft.id);
+        assert.deepEqual(new Set(detail.requirements.filter(item => item.required).map(item => item.revision_id)),
+          new Set(requiredCodesForType.map((code: string) => revisionByCode.get(code))), `${workspace}/${jobTypeId} pins same-code published revisions`);
+      }
+    }
+
+    // The schema enforces UNIQUE(workspace_id, code) on form_definitions and each definition has one published_revision_id,
+    // so more than one current published same-code candidate cannot be represented within a workspace.
+    const currentInstall = await api('solarcell', 'job-types/jt-solar-install');
+    const currentInstallBody = await currentInstall.json() as { current_policy_version_id: string };
+    const incompleteDraftResponse = await api('solarcell', 'job-types/jt-solar-install/policies', 'POST', {
+      isDirectToInvoice: false, formsRequired: ['JSA', 'TCA1'],
+    });
+    assert.equal(incompleteDraftResponse.status, 201);
+    const incompleteDraft = await incompleteDraftResponse.json() as { id: string };
+    assert.equal((await api('solarcell', `job-types/jt-solar-install/policies/${incompleteDraft.id}/review`, 'POST')).status, 200);
+    const blockedApproval = await api('solarcell', `job-types/jt-solar-install/policies/${incompleteDraft.id}/approve`, 'POST');
+    assert.equal(blockedApproval.status, 409);
+    const blocker = await blockedApproval.json() as { code: string; blockers: Array<{ form_type: string; candidate_count: number }> };
+    assert.equal(blocker.code, 'LEGACY_MAPPING_REQUIRED');
+    assert.ok(blocker.blockers.some(item => item.form_type === 'TCA1' && item.candidate_count === 0));
+    const draftRuleMappings = queryNumber(`SELECT COUNT(*) AS n FROM compliance_legacy_mappings WHERE legacy_rule_id IN
+      (SELECT id FROM job_type_required_forms WHERE policy_version_id='${incompleteDraft.id}')`);
+    assert.equal(draftRuleMappings, 0, 'failed preflight must not leave a partial JSA mapping');
+    const unchangedInstall = await api('solarcell', 'job-types/jt-solar-install');
+    const unchangedBody = await unchangedInstall.json() as { current_policy_version_id: string; policies: Array<{ id: string; status: string }> };
+    assert.equal(unchangedBody.current_policy_version_id, currentInstallBody.current_policy_version_id);
+    assert.equal(unchangedBody.policies.find(item => item.id === incompleteDraft.id)?.status, 'REVIEW');
+
+    const foreignFormRevision = publishedRevisionByWorkspace.get('solarcell')?.get('TCA2');
+    assert.ok(foreignFormRevision);
+    const foreignScopeDraftResponse = await api('smart_home', 'job-types/jt-smoke-safety/policies', 'POST', {
+      isDirectToInvoice: false, formsRequired: ['TCA2'],
+    });
+    assert.equal(foreignScopeDraftResponse.status, 201);
+    const foreignScopeDraft = await foreignScopeDraftResponse.json() as { id: string };
+    assert.equal((await api('smart_home', `job-types/jt-smoke-safety/policies/${foreignScopeDraft.id}/review`, 'POST')).status, 200);
+    const foreignScopeApproval = await api('smart_home', `job-types/jt-smoke-safety/policies/${foreignScopeDraft.id}/approve`, 'POST');
+    assert.equal(foreignScopeApproval.status, 409, `Solarcell revision ${foreignFormRevision} must not map into Smart Home`);
+    const foreignScopeProblem = await foreignScopeApproval.json() as { code: string };
+    assert.equal(foreignScopeProblem.code, 'LEGACY_MAPPING_REQUIRED');
+    const foreignScopeMappings = queryNumber(`SELECT COUNT(*) AS n FROM compliance_legacy_mappings WHERE legacy_rule_id IN
+      (SELECT id FROM job_type_required_forms WHERE policy_version_id='${foreignScopeDraft.id}')`);
+    assert.equal(foreignScopeMappings, 0, 'cross-workspace revision must not create a mapping');
+
+    const correctedRevision = await publishForm('solarcell', 'TCA1');
+    const retryApproval = await api('solarcell', `job-types/jt-solar-install/policies/${incompleteDraft.id}/approve`, 'POST');
+    assert.equal(retryApproval.status, 200,
+      `retry after the exact workspace form revision is published should approve the same reviewed policy: ${await retryApproval.clone().text()}`);
+    const retryMappings = queryNumber(`SELECT COUNT(*) AS n FROM compliance_legacy_mappings WHERE legacy_rule_id IN
+      (SELECT id FROM job_type_required_forms WHERE policy_version_id='${incompleteDraft.id}')`);
+    assert.equal(retryMappings, 2);
+    const duplicateApproval = await api('solarcell', `job-types/jt-solar-install/policies/${incompleteDraft.id}/approve`, 'POST');
+    assert.equal(duplicateApproval.status, 400, 'an already approved policy cannot duplicate immutable mapping rows');
+    assert.equal(queryNumber(`SELECT COUNT(*) AS n FROM compliance_legacy_mappings WHERE legacy_rule_id IN
+      (SELECT id FROM job_type_required_forms WHERE policy_version_id='${incompleteDraft.id}')`), 2);
+    const retryJobResponse = await api('solarcell', 'compliance-jobs', 'POST', {
+      title: 'Solar install approved retry mapping fixture', job_type_id: 'jt-solar-install', expected_policy_id: incompleteDraft.id,
+      billing_customer_id: 'same_code_customer_solarcell', customer_name: 'Same-code mapping fixture', site_address: 'Synthetic fixture site',
+    });
+    assert.equal(retryJobResponse.status, 201);
+    const retryJob = await retryJobResponse.json() as { job_id: string };
+    const retryDetailResponse = await api('solarcell', `compliance-jobs/${retryJob.job_id}`);
+    const retryDetail = await retryDetailResponse.json() as JobDetail;
+    assert.deepEqual(new Set(retryDetail.requirements.map(item => item.revision_id)),
+      new Set([publishedRevisionByWorkspace.get('solarcell')?.get('JSA'), correctedRevision]));
+
+    const invalidBrandForm = await api('smart_home', 'form-definitions', 'POST', {
+      title: 'Invalid cross-brand fixture', code: 'INVALID-BRAND', description: 'Disposable invalid brand check.', brand_id: 'solarcell', category: 'Safety',
+      schema: { sections: [{ title: 'Checks', fields: [{ key: 'result', label: 'Result', type: 'TEXT', required: true }] }] },
+    });
+    assert.equal(invalidBrandForm.status, 422, 'form API must reject a revision declared for another brand');
+
+    const crossScopeMappings = queryNumber(`SELECT COUNT(*) AS n FROM compliance_legacy_mappings m
+      JOIN job_type_required_forms l ON l.id=m.legacy_rule_id
+      JOIN job_type_compliance_policies p ON p.id=l.policy_version_id
+      JOIN job_types jt ON jt.id=p.job_type_id
+      JOIN form_revisions r ON r.id=m.revision_id
+      JOIN form_definitions f ON f.id=r.form_definition_id
+      WHERE m.workspace_id<>jt.workspace_id OR r.workspace_id<>jt.workspace_id OR f.brand_id<>jt.brand_id OR f.code<>l.form_type`);
+    assert.equal(crossScopeMappings, 0, 'persisted mappings must remain same-workspace, same-brand and exact-code');
   });
 
   it('verifies Document Template D1 batch creation starts in DRAFT, enforces REVIEW before approval, and blocks premature activation', async () => {

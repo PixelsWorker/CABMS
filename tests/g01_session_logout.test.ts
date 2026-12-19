@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { G01SessionProvider, useG01Session } from '../src/context/G01Session.tsx';
 import type { User } from 'firebase/auth';
+import { jobsClient, revokeSigningSessionsForLogout } from '../src/services/complianceJobsClient.ts';
 
 const profile = (uid: string, role: 'office_staff' | 'super_admin' = 'super_admin') => ({ user: { id: `user-${uid}`, email: `${uid}@example.test`, display_name: uid }, memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role }] });
 const ok = (uid: string) => ({ ok: true as const, status: 200, data: profile(uid) });
@@ -27,6 +28,55 @@ async function harness(t: { after(fn: () => void): void }, opts: { signOut?: () 
 }
 
 test('provider authorizes initially; successful logout clears session with null callback',async t=>{const h=await harness(t,{initialUser:{uid:'a',getIdToken:async()=> 'a'} as User});await h.fire(h.user('a'));assert.equal(h.session.profile?.user.id,'user-a');await act(async()=>h.session.logout());assert.equal(h.session.profile,null);assert.equal(h.session.workspaceId,null);assert.equal(h.text().includes('signed-out'),true);});
+test('logout revokes page-memory compliance signing sessions before Firebase sign-out',async t=>{
+ const prior=Object.getOwnPropertyDescriptor(globalThis,'fetch');let revokeSeen=false,signOutSawRevoke=false;
+ Object.defineProperty(globalThis,'fetch',{configurable:true,writable:true,value:async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const url=String(input);assert.match(url,/\/api\/v1\/workspaces\/solarcell\/compliance-jobs\/synthetic-job\/signing-sessions/);
+  const body=JSON.parse(String(init?.body)) as {session_secret:string;reason?:string};
+  if(url.endsWith('/revoke')){assert.match(body.session_secret,/^[0-9a-f]{64}$/);assert.equal(body.reason,'OWNER_REQUEST');revokeSeen=true;return Response.json({revoked:true});}
+  assert.equal(init?.method,'POST');assert.match(body.session_secret,/^[0-9a-f]{64}$/);return Response.json({enabled:true,expires_at_ms:Date.now()+30*60_000},{status:201});
+ }});
+ t.after(()=>{if(prior)Object.defineProperty(globalThis,'fetch',prior);else delete (globalThis as any).fetch;});
+ const token=async()=> 'synthetic-firebase-token';
+ const client=jobsClient(token);
+ await client.issueSigningSession('user-a','solarcell','synthetic-job','synthetic-form','synthetic-idempotency');
+ const h=await harness(t,{initialUser:{uid:'a',getIdToken:token} as unknown as User,authorize:async()=>ok('a'),signOut:async()=>{signOutSawRevoke=revokeSeen;}});
+ await h.fire(h.user('a',token));
+ await act(async()=>h.session.logout());
+ assert.equal(revokeSeen,true);assert.equal(signOutSawRevoke,true,'server revocation is attempted before the Firebase identity is dropped');
+});
+test('switching Firebase accounts revokes the prior actor session with an audit reason',async t=>{
+ const prior=Object.getOwnPropertyDescriptor(globalThis,'fetch');let switchedRevoke=false;
+ Object.defineProperty(globalThis,'fetch',{configurable:true,writable:true,value:async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const url=String(input),body=JSON.parse(String(init?.body)) as {session_secret:string;reason?:string};
+  assert.match(url,/\/signing-sessions/);assert.match(body.session_secret,/^[0-9a-f]{64}$/);
+  if(url.endsWith('/revoke')){assert.equal(body.reason,'ACCOUNT_CHANGED');switchedRevoke=true;return Response.json({revoked:true});}
+  return Response.json({enabled:true,expires_at_ms:Date.now()+30*60_000},{status:201});
+ }});
+ t.after(()=>{if(prior)Object.defineProperty(globalThis,'fetch',prior);else delete (globalThis as any).fetch;});
+ const token=(uid:string)=>async()=>`firebase-token-${uid}`;
+ await jobsClient(token('a')).issueSigningSession('user-a','solarcell','synthetic-job','synthetic-form','account-switch-idempotency');
+ const h=await harness(t,{initialUser:{uid:'a',getIdToken:token('a')} as unknown as User,authorize:async(user)=>ok(user.uid)});
+ await h.fire(h.user('a',token('a')));await h.fire(h.user('b',token('b')));
+ assert.equal(switchedRevoke,true);assert.equal(h.session.profile?.user.id,'user-b');
+});
+test('a rejected signing-session revoke clears its page-memory secret and never blocks Firebase sign-out',async t=>{
+ const prior=Object.getOwnPropertyDescriptor(globalThis,'fetch');let revokeAttempts=0,signOutCalled=false;
+ Object.defineProperty(globalThis,'fetch',{configurable:true,writable:true,value:async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const url=String(input),body=JSON.parse(String(init?.body)) as {session_secret:string};
+  assert.match(url,/\/signing-sessions/);assert.match(body.session_secret,/^[0-9a-f]{64}$/);
+  if(url.endsWith('/revoke')){revokeAttempts++;throw new Error('synthetic network timeout');}
+  return Response.json({enabled:true,expires_at_ms:Date.now()+30*60_000},{status:201});
+ }});
+ t.after(()=>{if(prior)Object.defineProperty(globalThis,'fetch',prior);else delete (globalThis as any).fetch;});
+ const token=async()=> 'synthetic-firebase-token';
+ await jobsClient(token).issueSigningSession('user-a','solarcell','synthetic-job','synthetic-form','logout-failure-idempotency');
+ const h=await harness(t,{initialUser:{uid:'a',getIdToken:token} as unknown as User,authorize:async()=>ok('a'),signOut:async()=>{signOutCalled=true;}});
+ await h.fire(h.user('a',token));
+ await act(async()=>h.session.logout());
+ assert.equal(revokeAttempts,1);assert.equal(signOutCalled,true,'sign-out proceeds after the Worker revoke request rejects');
+ assert.deepEqual(await revokeSigningSessionsForLogout('user-a',token),{attempted:0,revoked:0},'the failed request still clears the page-memory bearer secret');
+});
 test('successful logout without immediate Firebase callback stays fail closed',async t=>{const sign=deferred<void>();const h=await harness(t,{initialUser:{uid:'a',getIdToken:async()=> 'a'} as User,signOut:()=>sign.promise});await h.fire(h.user('a'));let done!:Promise<void>;await act(async()=>{done=h.session.logout();await h.flush();});assert.equal(h.session.profile,null);sign.resolve();await act(async()=>done);assert.equal(h.session.profile,null);});
 test('rejected logout reports failure and revalidates before restoring authorization',async t=>{let calls=0;const h=await harness(t,{initialUser:{uid:'a',getIdToken:async()=> 'a'} as User,signOut:async()=>{throw Error('denied')},authorize:async()=>{calls++;return ok('a');}});await h.fire(h.user('a'));await act(async()=>h.session.logout());assert.equal(calls,2);assert.match(h.session.error,/Sign-out failed/);assert.equal(h.session.profile?.user.id,'user-a');});
 test('logout rejects a token that resolves after logout begins',async t=>{const token=deferred<string>();let count=0;const u={uid:'a',getIdToken:async()=>++count===1?'a':token.promise} as User;const h=await harness(t,{initialUser:u});await h.fire(u);assert.ok(h.session.profile);let pending!:Promise<string>;await act(async()=>{pending=h.session.token();});await act(async()=>h.session.logout());token.resolve('late-token');await assert.rejects(pending,/Authentication changed/);});
@@ -106,25 +156,26 @@ test('denial invalidates an older token read even after same user is reauthorize
  await h.fire(u);await h.fire(u);late.resolve('a');await rejected;assert.equal(h.session.profile?.user.id,'user-a');
 });
 
-test('same-user verification unavailable rejects pending token and clears authorization', async t => {
+test('same-user transient verification outage preserves the verified UI and Firebase token', async t => {
  const check=deferred<any>();let calls=0;const h=await harness(t,{authorize:async()=>++calls===1?ok('a'):check.promise});
- const u=h.user('a');await h.fire(u);const retained=h.session.token;const refresh=h.fire(u);await Promise.resolve();
- const read=retained();const denied=assert.rejects(read,/Authentication changed/);check.resolve({ok:false,status:503});await refresh;await denied;
- assert.equal(h.session.profile,null);await assert.rejects(h.session.token(),/Authentication required/);
+ const u=h.user('a');await h.fire(u);const retainedProfile=h.session.profile;const refresh=h.fire(u);await Promise.resolve();
+ const read=h.session.token();check.resolve({ok:false,status:503});await refresh;assert.equal(await read,'a');
+ assert.equal(h.session.profile,retainedProfile);assert.equal(h.session.profile?.user.id,'user-a');
 });
 
 test('temporary same-user failure performs one fresh verification and restores only new memberships', async t => {
  const retry=deferred<any>();let calls=0;const h=await harness(t,{authorize:async()=>++calls===1?ok('a'):calls===2?{ok:false,status:503}:retry.promise});
  const u=h.user('a');await h.fire(u);const retainedSelect=h.session.selectWorkspace;let refresh!:Promise<void>;await act(async()=>{refresh=Promise.resolve(h.start(u));await new Promise(r=>setTimeout(r,0));});
- assert.equal(calls,3);assert.equal(h.session.profile,null);await assert.rejects(h.session.token(),/Authentication required/);
+ const pendingToken=h.session.token();assert.equal(calls,3);assert.equal(h.session.profile?.user.id,'user-a');
  await act(async()=>{retry.resolve({ok:true,status:200,data:{user:profile('a').user,memberships:[{workspace_id:'cctv',name:'CCTV',role:'office_staff'}]}});await refresh;});
+ assert.equal(await pendingToken,'a');
  assert.equal(h.session.workspaceId,'cctv');await act(async()=>retainedSelect('solarcell'));assert.equal(h.session.workspaceId,'cctv');
 });
 for(const status of [401,403]) test(`same-user ${status} denies without recovery retry`,async t=>{
  let calls=0;const h=await harness(t,{authorize:async()=>++calls===1?ok('a'):{ok:false,status}});const u=h.user('a');await h.fire(u);await h.fire(u);assert.equal(calls,2);assert.equal(h.session.profile,null);await assert.rejects(h.session.token(),/Authentication required/);
 });
-test('network failure makes only one recovery attempt and remains unavailable',async t=>{
- let calls=0;const h=await harness(t,{authorize:async()=>{if(++calls===1)return ok('a');throw Error('network');}});const u=h.user('a');await h.fire(u);await h.fire(u);assert.equal(calls,3);assert.equal(h.session.profile,null);assert.match(h.session.error,/temporarily unavailable/);
+test('network failure makes one recovery attempt, keeps the verified UI shell, and reports unavailable',async t=>{
+ let calls=0;const h=await harness(t,{authorize:async()=>{if(++calls===1)return ok('a');throw Error('network');}});const u=h.user('a');await h.fire(u);const verified=h.session.profile;await h.fire(u);assert.equal(calls,3);assert.equal(h.session.profile,verified);assert.equal(h.session.profile?.user.id,'user-a');assert.match(h.session.error,/temporarily unavailable/);
 });
 test('logout while recovery is pending cannot restore access',async t=>{
  const retry=deferred<any>();let calls=0;const h=await harness(t,{authorize:async()=>++calls===1?ok('a'):calls===2?{ok:false,status:503}:retry.promise});const u=h.user('a');await h.fire(u);let refresh!:Promise<void>;await act(async()=>{refresh=Promise.resolve(h.start(u));await new Promise(r=>setTimeout(r,0));});await act(async()=>h.session.logout());await act(async()=>{retry.resolve(ok('a'));await refresh;});assert.equal(h.session.profile,null);

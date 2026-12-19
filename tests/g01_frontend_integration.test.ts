@@ -1,4 +1,5 @@
 import {DashboardView} from '../src/views/DashboardView.tsx';
+import {CustomersView} from '../src/views/CustomersView.tsx';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import React, { act } from 'react';
@@ -14,6 +15,7 @@ import { SettingsFeedback } from '../src/components/SettingsFeedback.tsx';
 import type { SettingsResource } from '../src/services/useSettingsResource.ts';
 import { SystemWorkspaceSettingsView } from '../src/views/SystemWorkspaceSettingsView.tsx';
 import { ComplianceFormsView } from '../src/views/ComplianceFormsView.tsx';
+import { ComplianceWork } from '../src/views/ComplianceWork.tsx';
 import { setApiFetchHandler, resetApiFetchHandler, setApiBase, resetApiBase } from '../src/services/g01Client.ts';
 import { createLocalD1Database } from '../backend/db/d1.ts';
 import { runLocalMigrations } from '../backend/db/migrate.ts';
@@ -23,6 +25,115 @@ import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
 import { INITIAL_JOBS } from '../src/data/seedData.ts';
+
+test('operational dashboard keeps overlapping job filters distinct and marks unavailable metrics without zeroes', () => {
+  const html = renderToString(React.createElement(ComplianceWork, {
+    actorId: 'dashboard-test', api: {} as any, memberships: [], screen: 'dashboard',
+    onJobs: () => {}, onLogin: async () => {},
+  }));
+  const dom = new JSDOM(html);
+  try {
+    const root = dom.window.document;
+    const open = root.querySelector<HTMLButtonElement>('[data-testid="dashboard-status-card-open"]');
+    assert.ok(open);
+    assert.equal(open.getAttribute('aria-pressed'), 'true');
+    assert.equal(root.querySelector('[data-testid="dashboard-status-card-scheduled"]')?.getAttribute('aria-pressed'), 'false');
+    assert.equal(root.querySelector('[data-testid="dashboard-status-card-in_progress"]')?.getAttribute('aria-pressed'), 'false');
+    assert.equal(open.querySelector('details'), null, 'help is a sibling rather than nested in the filter button');
+    assert.match(open.parentElement?.textContent ?? '', /Scheduled and In Progress jobs are included in Open/);
+    assert.match(open.parentElement?.textContent ?? '', /do not add these figures together/);
+    for (const label of ['MYOB', 'Communications', 'Enquiries']) {
+      const card = root.querySelector<HTMLElement>(`[aria-label="${label} metric unavailable"]`);
+      assert.ok(card, `${label} metric is clearly marked unavailable`);
+      assert.match(card.textContent ?? '', /Unavailable/);
+      assert.match(card.textContent ?? '', /—/);
+      assert.doesNotMatch(card.textContent ?? '', />0</);
+    }
+    assert.doesNotMatch(root.body.textContent ?? '', /Live MYOB, communications and enquiry metrics are unavailable/);
+    assert.match(root.querySelector('details[open], details')?.querySelector('summary')?.getAttribute('aria-label') ?? '', /Help:/);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('customer affiliation controls submit only authorized choices from the All Businesses and individual controls', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost:3000' });
+  const globals = ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'sessionStorage', 'IS_REACT_ACT_ENVIRONMENT'];
+  const previous = new Map(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value: key === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[key] });
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input); calls.push({ url, init });
+    if (url.endsWith('/customers') && (!init?.method || init.method === 'GET')) return new Response(JSON.stringify({ customers: [] }), { status: 200 });
+    if (url.endsWith('/customers') && init?.method === 'POST') return new Response(JSON.stringify({ customer: { id: 'created', workspace_id: 'solarcell', name: 'Fixture Customer', myob_customer_id: 'fixture', contact_person: 'Fixture', email: 'fixture@example.invalid', phone: '', billing_address: '', brand_affiliations: ['solarcell'], sync_status: 'SYNCED', is_recoverable_draft: false, notes: null, myob_sandbox_mode: true, sandbox_label: 'MYOB_SHARED_SANDBOX_04', version: 1, created_at: '2026-01-01' } }), { status: 201 });
+    return new Response(JSON.stringify({ customers: [] }), { status: 200 });
+  }) as typeof fetch;
+  const session: Session = { profile: { user: { id: 'customer-test', email: 'customer@example.invalid', display_name: 'Customer Test' }, memberships: [
+    { workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }, { workspace_id: 'cctv', name: 'Gold Coast CCTV', role: 'office_staff' },
+  ] }, workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'customer-token', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' };
+  try {
+    await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(CustomersView)))));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    const addButton = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.includes('New Customer'));
+    assert.ok(addButton, 'new customer button is rendered');
+    await act(async () => addButton.click());
+    const all = dom.window.document.querySelector<HTMLInputElement>('input[aria-label="All Businesses"]')!;
+    const affiliationCheckbox = (text: string) => Array.from(dom.window.document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).find(input => input.closest('label')?.textContent?.includes(text))!;
+    const solar = affiliationCheckbox('Solarcell');
+    const cctv = affiliationCheckbox('Gold Coast CCTV');
+    assert.ok(solar && cctv, 'individual membership controls are rendered');
+    assert.ok(all.checked, 'create defaults to all authorized memberships');
+    await act(async () => { all.click(); });
+    assert.equal(all.checked, false, 'All Businesses toggle can reduce to the active business');
+    assert.ok(solar.checked);
+    assert.equal(cctv.checked, false);
+    const setInput = async (selector: string, value: string) => {
+      const input = dom.window.document.querySelector<HTMLInputElement>(selector);
+      assert.ok(input, `input ${selector} exists`);
+      const key = Object.keys(input).find(name => name.startsWith('__reactProps$'))!;
+      await act(async () => { (input as any)[key].onChange({ target: { value } }); });
+    };
+    await setInput('input[placeholder="e.g. Oceanic Resort Group"]', 'Fixture Customer');
+    await setInput('input[type="email"]', 'fixture@example.invalid');
+    const submit = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.includes('Save Customer'))!;
+    await act(async () => { submit.click(); await new Promise(resolve => setTimeout(resolve, 20)); });
+    const post = calls.find(call => call.init?.method === 'POST');
+    assert.ok(post, 'customer create request was sent');
+    const payload = JSON.parse(String(post.init?.body)) as { brand_affiliations: string[] };
+    assert.deepEqual(payload.brand_affiliations, ['solarcell']);
+    assert.ok(payload.brand_affiliations.every(id => ['solarcell', 'cctv'].includes(id)), 'payload excludes unsupported or non-member IDs');
+  } finally {
+    await act(async () => root.unmount()); dom.window.close(); globalThis.fetch = originalFetch;
+    for (const key of globals) { const descriptor = previous.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete (globalThis as any)[key]; }
+  }
+});
+
+test('App routes the configured MYOB OAuth callback path to its authenticated callback view', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'https://cabms.test/oauth/myob?code=fixture&state=fixture' });
+  const keys = ['window', 'document', 'navigator', 'HTMLElement', 'sessionStorage', 'IS_REACT_ACT_ENVIRONMENT'];
+  const saved = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) Object.defineProperty(globalThis, key, {
+    configurable: true, writable: true,
+    value: key === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[key],
+  });
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async () => root.render(React.createElement(SessionContext.Provider, { value: null },
+      React.createElement(CabmsProvider, null, React.createElement(AppContent)))));
+    assert.match(dom.window.document.body.textContent ?? '', /Authorization session expired or already used/);
+    assert.match(dom.window.document.body.textContent ?? '', /Return to Dashboard/);
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of keys) {
+      const descriptor = saved.get(key);
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete (globalThis as any)[key];
+    }
+    dom.window.close();
+  }
+});
 
 test('AccessDeniedView keeps persona controls only in G00 simulation and dashboard navigation works', async () => {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost:3000' });
@@ -272,10 +383,11 @@ test('G01 mounted dashboard for CCTV-only member renders without crash and filte
     const switcherBtn = container.querySelector<HTMLButtonElement>('.cabms-brand-mark-btn');
     assert.ok(switcherBtn);
     await act(async () => switcherBtn.click());
-    const brandOptions = Array.from(container.querySelectorAll('.cabms-brand-dropdown-option'));
-    assert.equal(brandOptions.length, 1);
-    assert.match(brandOptions[0].textContent!, /Gold Coast CCTV/);
-    assert.doesNotMatch(brandOptions[0].textContent!, /Solarcell/);
+    const brandMenu = container.querySelector<HTMLDivElement>('#cabms-brand-dropdown-menu');
+    assert.ok(brandMenu, 'brand switcher menu is mounted');
+    const businessOptions = Array.from(brandMenu.querySelectorAll<HTMLOptionElement>('#business-scope-select option'));
+    assert.deepEqual(businessOptions.map(option => option.textContent), ['All Businesses', 'Gold Coast CCTV']);
+    assert.equal(brandMenu.querySelector('.cabms-brand-dropdown-list'), null);
 
     // 7. Clicking consolidated job navigates to Jobs tab
     await act(async () => {
@@ -383,10 +495,11 @@ test('G01 mounted dashboard for Smart-Home-only member renders without crash and
     const switcherBtn = container.querySelector<HTMLButtonElement>('.cabms-brand-mark-btn');
     assert.ok(switcherBtn);
     await act(async () => switcherBtn.click());
-    const brandOptions = Array.from(container.querySelectorAll('.cabms-brand-dropdown-option'));
-    assert.equal(brandOptions.length, 1);
-    assert.match(brandOptions[0].textContent!, /Smart Home Solutions/);
-    assert.doesNotMatch(brandOptions[0].textContent!, /Solarcell/);
+    const brandMenu = container.querySelector<HTMLDivElement>('#cabms-brand-dropdown-menu');
+    assert.ok(brandMenu, 'brand switcher menu is mounted');
+    const businessOptions = Array.from(brandMenu.querySelectorAll<HTMLOptionElement>('#business-scope-select option'));
+    assert.deepEqual(businessOptions.map(option => option.textContent), ['All Businesses', 'Smart Home Solutions']);
+    assert.equal(brandMenu.querySelector('.cabms-brand-dropdown-list'), null);
 
     // 7. Clicking consolidated job navigates to Jobs tab
     const shsJob = container.querySelector<HTMLElement>('[data-testid="consolidated-job-JOB-2026-102"]')!;

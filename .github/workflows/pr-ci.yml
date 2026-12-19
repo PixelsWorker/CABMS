@@ -84,6 +84,7 @@ jobs:
           CABMS_QA_TRUSTED_ROOT: /tmp/cabms-trusted-qa/trusted-check-inputs
           CABMS_COMPLIANCE_BROWSER_OUTPUT: ${{ runner.temp }}/cabms-browser-receipts
           CABMS_RUN_COMPLIANCE_BROWSER: "1"
+          CABMS_DISPOSABLE_D1_TEST: "1"
           WRANGLER_SEND_METRICS: "false"
         run: |
           unset CABMS_PROPOSALS_DIR || true
@@ -93,6 +94,78 @@ jobs:
             --policy /tmp/cabms-trusted-qa/policy.linux-ci.json \
             --policy-source worktree \
             --out "${{ runner.temp }}/aqa-report"
+
+      - name: Prepare sanitized failed-check logs
+        if: always()
+        env:
+          AQA_REPORT_DIR: ${{ runner.temp }}/aqa-report
+          AQA_SANITIZED_DIR: ${{ runner.temp }}/aqa-sanitized-logs
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path(os.environ["AQA_REPORT_DIR"]).resolve()
+          out = Path(os.environ["AQA_SANITIZED_DIR"]).resolve()
+          report_path = root / "report.json"
+          if not report_path.is_file():
+              print("AQA report unavailable; no check logs to attach.")
+              raise SystemExit(0)
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          patterns = [
+              re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/-]+=*"),
+              re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+              re.compile(r"(?i)([?&](?:access_token|refresh_token|id_token|token|code|signature|sig)=)[^&\s]+"),
+              re.compile(r"(?i)([A-Z0-9_]*(?:CLIENT_SECRET|REFRESH_TOKEN|ACCESS_TOKEN|ID_TOKEN|SMTP_PASS|PASSWORD|PRIVATE_KEY|API_KEY)[A-Z0-9_]*\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"),
+              re.compile(r"(?i)(AIza)[A-Za-z0-9_-]{30,}"),
+              re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+          ]
+          diagnostic_line = re.compile(
+              r"(?i)(\b(?:FAIL(?:ED)?|ERROR|EXCEPTION|TIMEOUT|TIMED OUT|ETIMEDOUT|EACCES|EPERM|ASSERTION|EXPECTED|ACTUAL|NOT OK|EXIT CODE|COMMAND FAILED|TRAILING WHITESPACE|NEW BLANK LINE AT EOF)\b|✖|×)"
+          )
+          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+          count = 0
+          for round_info in report.get("rounds", []):
+              round_dir = f"round-{int(round_info.get('index', 0)):02d}"
+              for check in round_info.get("checks", []):
+                  if check.get("status") != "failed" or not check.get("log"):
+                      continue
+                  source = (root / round_dir / check["log"]).resolve()
+                  if root not in source.parents or not source.is_file():
+                      continue
+                  text = source.read_text(encoding="utf-8", errors="replace")
+                  for pattern in patterns:
+                      if pattern.groups:
+                          text = pattern.sub(lambda match: (match.group(1) if match.lastindex else "") + "[REDACTED]", text)
+                      else:
+                          text = pattern.sub("[REDACTED PRIVATE KEY]", text)
+                  lines = []
+                  for line in text.splitlines():
+                      line = ansi.sub("", line).strip()
+                      if line and diagnostic_line.search(line):
+                          lines.append(line[:500])
+                      if len(lines) >= 30:
+                          break
+                  if not lines:
+                      lines = ["No allowlisted diagnostic lines found; inspect the AQA summary."]
+                  destination = out / f"{round_dir}-{Path(check['log']).stem}.sanitized.log"
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  check_name = str(check.get("name", "unnamed check")).replace("\n", " ")
+                  for pattern in patterns:
+                      if pattern.groups:
+                          check_name = pattern.sub(lambda match: (match.group(1) if match.lastindex else "") + "[REDACTED]", check_name)
+                      else:
+                          check_name = pattern.sub("[REDACTED PRIVATE KEY]", check_name)
+                  check_name = check_name[:200]
+                  destination.write_text(
+                      f"check: {check_name}\nstatus: failed\n" + "\n".join(lines) + "\n",
+                      encoding="utf-8",
+                  )
+                  count += 1
+          print(f"Prepared {count} sanitized failed-check log(s).")
+          PY
 
       - name: Run supplemental operational suites (F06 concurrency, 0014, Windows enrollment, integrated journey)
         env:
@@ -111,6 +184,7 @@ jobs:
           path: |
             ${{ runner.temp }}/aqa-report/report.md
             ${{ runner.temp }}/aqa-report/report.json
+            ${{ runner.temp }}/aqa-sanitized-logs/*.sanitized.log
           if-no-files-found: warn
 
       - name: Upload verified browser receipts

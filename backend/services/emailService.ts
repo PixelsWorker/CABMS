@@ -15,6 +15,7 @@
 
 import type { D1Database } from '../db/d1.ts';
 import type { Env } from '../types.ts';
+import { dispatchViaGoogleGmail, gmailLiveSendingEnabled, gmailWorkspaceOptedIn } from './googleGmailAdapter.ts';
 
 export type EmailTransportMode = 'SANDBOX_SYNTHETIC' | 'HTTPS_RELAY' | 'SMTP_TCP';
 export type EmailDeliveryStatus = 'QUEUED' | 'SENT' | 'FAILED' | 'UNCERTAIN';
@@ -39,6 +40,12 @@ export interface EmailEnv extends Env {
   SMTP_USE_TLS?: string;
   EMAIL_SANDBOX_ONLY?: string;
   EMAIL_FETCH_OVERRIDE?: typeof fetch;
+  GOOGLE_OAUTH_CLIENT_ID?: string;
+  GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  GOOGLE_GMAIL_LIVE_ENABLED?: string;
+  GOOGLE_GMAIL_WORKSPACES_JSON?: string;
+  GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN?: string;
+  GOOGLE_GMAIL_DELIVERY_SCHEMA_READY?: string;
 }
 
 export interface EmailTransportStatus {
@@ -46,6 +53,7 @@ export interface EmailTransportStatus {
   is_synthetic: boolean;
   configured_providers: EmailTransportMode[];
   reason: string;
+  provider_name?: 'GOOGLE_GMAIL_API';
 }
 
 export interface SenderIdentity {
@@ -65,6 +73,8 @@ export interface SendEmailInput {
   subject: string;
   bodyText: string;
   bodyHtml?: string | null;
+  /** Verified PDF bytes are passed in memory only and are never persisted in D1. */
+  attachments?: EmailAttachment[];
   jobId?: string | null;
   actorUserId?: string | null;
   requestId: string;
@@ -74,6 +84,46 @@ export interface SendEmailInput {
   beforeProviderDispatch?: () => Promise<boolean>;
   /** Honored ONLY in SANDBOX_SYNTHETIC mode for deterministic failure/timeout testing */
   simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
+}
+
+export interface EmailAttachment {
+  filename: string;
+  contentType: 'application/pdf';
+  bytes: Uint8Array;
+  sha256?: string;
+}
+
+const MAX_EMAIL_ATTACHMENT_COUNT = 5;
+const MAX_EMAIL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_EMAIL_ATTACHMENTS_TOTAL_BYTES = 20 * 1024 * 1024;
+
+function validateEmailAttachments(attachments: EmailAttachment[] | undefined): string | null {
+  if (!attachments?.length) return null;
+  if (attachments.length > MAX_EMAIL_ATTACHMENT_COUNT) return 'Too many email attachments.';
+  let total = 0;
+  const names = new Set<string>();
+  for (const attachment of attachments) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\.pdf$/i.test(attachment.filename)
+      || attachment.contentType !== 'application/pdf'
+      || !(attachment.bytes instanceof Uint8Array) || attachment.bytes.byteLength === 0
+      || attachment.bytes.byteLength > MAX_EMAIL_ATTACHMENT_BYTES
+      || new TextDecoder().decode(attachment.bytes.subarray(0, 5)) !== '%PDF-'
+      || names.has(attachment.filename.toLowerCase())) return 'Email attachment is invalid.';
+    names.add(attachment.filename.toLowerCase());
+    total += attachment.bytes.byteLength;
+    if (total > MAX_EMAIL_ATTACHMENTS_TOTAL_BYTES) return 'Email attachments exceed the size limit.';
+  }
+  return null;
+}
+
+async function verifyEmailAttachmentDigests(attachments: EmailAttachment[] | undefined): Promise<boolean> {
+  for (const attachment of attachments ?? []) {
+    if (!attachment.sha256) continue;
+    const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', attachment.bytes.slice().buffer as ArrayBuffer)),
+      value => value.toString(16).padStart(2, '0')).join('');
+    if (digest !== attachment.sha256) return false;
+  }
+  return true;
 }
 
 export interface SendTestEmailInput {
@@ -100,6 +150,7 @@ export interface EmailDeliveryRecord {
   body_text: string;
   body_html: string | null;
   transport_mode: EmailTransportMode;
+  provider_name?: 'LEGACY' | 'GOOGLE_GMAIL_API';
   status: EmailDeliveryStatus;
   provider_message_id: string | null;
   error_code: string | null;
@@ -147,6 +198,7 @@ export interface ReviewRequestRecord {
 export interface EmailDeliveryResult {
   delivery: EmailDeliveryRecord;
   transport_mode: EmailTransportMode;
+  provider_name?: 'GOOGLE_GMAIL_API';
   is_synthetic: boolean;
   audit_event_id: string;
   review_request?: ReviewRequestRecord;
@@ -154,6 +206,8 @@ export interface EmailDeliveryResult {
 
 export interface RetryEmailOptions {
   simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
+  /** Rehydrated from current verified private artifacts; attachment bytes are never stored in D1. */
+  attachments?: EmailAttachment[];
 }
 
 export interface DispatchReviewRequestInput {
@@ -274,6 +328,16 @@ async function hasProviderConfigTables(db: D1Database): Promise<boolean> {
   return Boolean(row);
 }
 
+async function hasEmailProviderNameColumn(db: D1Database): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='email_deliveries' AND instr(sql,'provider_name')>0 LIMIT 1").first<{ ok: number }>();
+  return Boolean(row);
+}
+
+async function hasEmailAuditProviderNameColumn(db: D1Database): Promise<boolean> {
+  const row = await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='email_delivery_audit_events' AND instr(sql,'provider_name')>0 LIMIT 1").first<{ ok: number }>();
+  return Boolean(row);
+}
+
 async function resolveWorkspaceTransport(
   db: D1Database,
   workspaceId: string,
@@ -284,14 +348,14 @@ async function resolveWorkspaceTransport(
     return { status: getTransportStatus(env) };
   }
 
+  const deliverySchemaReady = await hasEmailProviderNameColumn(db);
+
   if (await hasProviderConfigTables(db)) {
     const cfg = await db
       .prepare(
         `SELECT c.smtp_host, c.smtp_port, c.smtp_username, c.smtp_use_tls, c.smtp_transport_mode,
-                s.secret_value AS smtp_secret
+                c.sender_name, c.sender_email
          FROM workspace_provider_configs c
-         LEFT JOIN workspace_provider_secrets s
-           ON s.workspace_id = c.workspace_id AND s.secret_key = 'smtp_secret'
          WHERE c.workspace_id = ?`
       )
       .bind(workspaceId)
@@ -301,10 +365,17 @@ async function resolveWorkspaceTransport(
         smtp_username: string | null;
         smtp_use_tls: number;
         smtp_transport_mode: string;
-        smtp_secret: string | null;
+        sender_name: string;
+        sender_email: string | null;
       }>();
 
     if (cfg) {
+      if (gmailWorkspaceOptedIn(env ?? {}, workspaceId)) {
+        if (deliverySchemaReady && gmailLiveSendingEnabled(env ?? {}, workspaceId) && cfg.sender_email?.trim().toLowerCase() === 'admin@solarcell.au') {
+          return { status: { mode: 'HTTPS_RELAY', provider_name: 'GOOGLE_GMAIL_API', is_synthetic: false, configured_providers: ['HTTPS_RELAY', 'SANDBOX_SYNTHETIC'], reason: 'Owner-enabled Gmail API for this workspace using the approved shared sender.' } };
+        }
+        return { status: { mode: 'SANDBOX_SYNTHETIC', is_synthetic: true, configured_providers: ['SANDBOX_SYNTHETIC'], reason: 'Gmail is selected for this workspace but its consent, delivery schema, or approved sender configuration is incomplete; live delivery remains disabled.' } };
+      }
       if (cfg.smtp_transport_mode === 'sandbox') {
         return {
           status: {
@@ -340,7 +411,7 @@ async function resolveWorkspaceTransport(
         const host = cfg.smtp_host?.trim() ?? '';
         const port = Number(cfg.smtp_port) || 587;
         const user = cfg.smtp_username?.trim() ?? '';
-        const pass = cfg.smtp_secret ?? '';
+        const pass = env?.SMTP_PASS?.trim() ?? '';
         const useTls = cfg.smtp_use_tls === 1;
 
         if (host && user && pass && useTls) {
@@ -361,11 +432,15 @@ async function resolveWorkspaceTransport(
             configured_providers: ['SANDBOX_SYNTHETIC'],
             reason: !useTls
               ? 'SMTP live transport disabled: TLS (smtp_use_tls=1) is required before authenticating.'
-              : 'SMTP live transport disabled: host, username, and server-side smtp_secret are required.',
+              : 'SMTP live transport disabled: host, username, and Worker SMTP_PASS are required.',
           },
         };
       }
     }
+  }
+
+  if (gmailWorkspaceOptedIn(env ?? {}, workspaceId)) {
+    return { status: { mode: 'SANDBOX_SYNTHETIC', is_synthetic: true, configured_providers: ['SANDBOX_SYNTHETIC'], reason: 'Gmail is selected for this workspace but workspace sender configuration is unavailable; live delivery remains disabled.' } };
   }
 
   const envStatus = getTransportStatus(env);
@@ -493,7 +568,7 @@ interface TransportDispatchOutcome {
   errorMessage: string | null;
 }
 
-async function dispatchViaHttpsRelay(
+export async function dispatchViaHttpsRelay(
   env: EmailEnv,
   payload: {
     fromName: string;
@@ -528,7 +603,17 @@ async function dispatchViaHttpsRelay(
         html: payload.bodyHtml || undefined,
       }),
       signal: AbortSignal.timeout(10000),
+      redirect: 'manual',
     });
+
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      return {
+        status: 'UNCERTAIN',
+        providerMessageId: null,
+        errorCode: 'RELAY_REDIRECT',
+        errorMessage: 'HTTPS email relay returned a redirect; delivery outcome is uncertain.',
+      };
+    }
 
     if (response.ok) {
       let msgId = `relay_${crypto.randomUUID()}`;
@@ -591,6 +676,7 @@ export async function dispatchViaSmtpTcp(
     subject: string;
     bodyText: string;
     bodyHtml?: string | null;
+    attachments?: EmailAttachment[];
   },
   smtpOverride?: ResolvedSmtpConfig,
   connectOverride?: SmtpConnectFn
@@ -602,6 +688,8 @@ export async function dispatchViaSmtpTcp(
       /[<>]/.test(payload.fromEmail + payload.toEmail)) {
     return {status:'FAILED',providerMessageId:null,errorCode:'SMTP_INVALID_HEADER',errorMessage:'SMTP header or envelope value is invalid.'};
   }
+  const attachmentError = validateEmailAttachments(payload.attachments);
+  if (attachmentError) return { status: 'FAILED', providerMessageId: null, errorCode: 'SMTP_INVALID_ATTACHMENT', errorMessage: attachmentError };
   const host = (smtpOverride?.host ?? env?.SMTP_HOST ?? '').trim();
   const port = smtpOverride?.port ?? (Number.parseInt(env?.SMTP_PORT || '587', 10) || 587);
   const user = (smtpOverride?.user ?? env?.SMTP_USER ?? '').trim();
@@ -641,13 +729,35 @@ export async function dispatchViaSmtpTcp(
   }
 
   const useImplicitTls = port === 465;
-  const socket = connectFn(
-    { hostname: host, port },
-    { secureTransport: useImplicitTls ? 'on' : 'starttls', allowHalfOpen: false }
-  );
-  let activeSocket: SmtpSocketLike = socket;
-  let writer = activeSocket.writable.getWriter();
-  let reader = activeSocket.readable.getReader();
+  let activeSocket!: SmtpSocketLike;
+  let writer!: WritableStreamDefaultWriter<Uint8Array>;
+  let reader!: ReadableStreamDefaultReader<Uint8Array>;
+  {
+    let initSocket: SmtpSocketLike | null = null;
+    let initWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
+    let initReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    try {
+      initSocket = connectFn(
+        { hostname: host, port },
+        { secureTransport: useImplicitTls ? 'on' : 'starttls', allowHalfOpen: false }
+      );
+      initWriter = initSocket.writable.getWriter();
+      initReader = initSocket.readable.getReader();
+      activeSocket = initSocket;
+      writer = initWriter;
+      reader = initReader;
+    } catch {
+      try { initWriter?.releaseLock(); } catch { /* ignore */ }
+      try { initReader?.releaseLock(); } catch { /* ignore */ }
+      try { await initSocket?.close(); } catch { /* ignore */ }
+      return {
+        status: 'FAILED',
+        providerMessageId: null,
+        errorCode: 'SMTP_CONNECT_FAILED',
+        errorMessage: 'SMTP socket initialization failed before message dispatch.',
+      };
+    }
+  }
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -768,32 +878,39 @@ export async function dispatchViaSmtpTcp(
       `Message-ID: ${messageId}`,
       `MIME-Version: 1.0`,
     ];
-    let bodySection: string[];
+    const encodeBase64 = (bytes: Uint8Array) => {
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
+      }
+      return btoa(binary).replace(/.{1,76}/g, '$&\r\n').trimEnd();
+    };
+    const alternativeBoundary = `cabms_alt_${crypto.randomUUID().replace(/-/g, '')}`;
+    const mixedBoundary = `cabms_mix_${crypto.randomUUID().replace(/-/g, '')}`;
+    let content: string;
     if (payload.bodyHtml && payload.bodyHtml.trim()) {
-      const boundary = `cabms_${crypto.randomUUID().replace(/-/g, '')}`;
-      bodySection = [
-        `Content-Type: multipart/alternative; boundary="${boundary}"`,
-        '',
-        `--${boundary}`,
-        'Content-Type: text/plain; charset=utf-8',
-        '',
-        payload.bodyText.replace(/^\./gm, '..'),
-        `--${boundary}`,
-        'Content-Type: text/html; charset=utf-8',
-        '',
-        payload.bodyHtml.replace(/^\./gm, '..'),
-        `--${boundary}--`,
-        '.',
-      ];
+      content = [
+        `Content-Type: multipart/alternative; boundary="${alternativeBoundary}"`, '',
+        `--${alternativeBoundary}`, 'Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit', '',
+        payload.bodyText,
+        `--${alternativeBoundary}`, 'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: 8bit', '',
+        payload.bodyHtml, `--${alternativeBoundary}--`,
+      ].join('\r\n');
     } else {
-      bodySection = [
-        'Content-Type: text/plain; charset=utf-8',
-        '',
-        payload.bodyText.replace(/^\./gm, '..'),
-        '.',
-      ];
+      content = ['Content-Type: text/plain; charset=utf-8', 'Content-Transfer-Encoding: 8bit', '', payload.bodyText].join('\r\n');
     }
-    const rawMsg = [...headers, ...bodySection].join('\r\n');
+    if (payload.attachments?.length) {
+      const parts = [`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`, '', `--${mixedBoundary}`, content];
+      for (const attachment of payload.attachments) {
+        parts.push(`--${mixedBoundary}`, `Content-Type: ${attachment.contentType}; name="${attachment.filename}"`,
+          'Content-Transfer-Encoding: base64', `Content-Disposition: attachment; filename="${attachment.filename}"`, '',
+          encodeBase64(attachment.bytes));
+      }
+      parts.push(`--${mixedBoundary}--`);
+      content = parts.join('\r\n');
+    }
+    const rawMessage = [...headers, content].join('\r\n');
+    const rawMsg = `${rawMessage.replace(/(^|\r\n)\./g, '$1..')}\r\n.`;
     const dataDone = await sendCmd(rawMsg);
     await sendCmd('QUIT').catch(() => undefined);
 
@@ -855,12 +972,13 @@ async function writeAuditEvent(
 ): Promise<string> {
   const id = `ema_${crypto.randomUUID()}`;
   const safeJson = JSON.stringify(redactEmailAuditDetails(params.details));
+  const providerNameColumnReady = await hasEmailAuditProviderNameColumn(db);
   await db
     .prepare(
       `INSERT INTO email_delivery_audit_events (
-        id, workspace_id, delivery_id, event_type, transport_mode,
+        id, workspace_id, delivery_id, event_type, transport_mode, ${providerNameColumnReady ? 'provider_name, ' : ''}
         actor_user_id, request_id, details_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ${providerNameColumnReady ? '?, ' : ''}?, ?, ?, ?)`
     )
     .bind(
       id,
@@ -868,6 +986,7 @@ async function writeAuditEvent(
       params.deliveryId,
       params.eventType,
       params.transportMode,
+      ...(providerNameColumnReady ? [typeof params.details.provider_name === 'string' ? params.details.provider_name : 'LEGACY'] : []),
       params.actorUserId,
       params.requestId,
       safeJson,
@@ -881,6 +1000,7 @@ async function executeTransportDispatch(
   env: EmailEnv | undefined,
   resolvedTransport: { status: EmailTransportStatus; smtpConfig?: ResolvedSmtpConfig },
   payload: {
+    workspaceId: string;
     fromName: string;
     fromEmail: string;
     replyTo: string | null;
@@ -889,10 +1009,28 @@ async function executeTransportDispatch(
     subject: string;
     bodyText: string;
     bodyHtml: string | null;
+    attachments?: EmailAttachment[];
     requestId: string;
     simulateOutcome?: 'SENT' | 'FAILED' | 'UNCERTAIN';
   }
 ): Promise<TransportDispatchOutcome> {
+  if (payload.attachments?.length && (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API'
+      || resolvedTransport.status.mode === 'HTTPS_RELAY')) {
+    return { status: 'FAILED', providerMessageId: null, errorCode: 'EMAIL_ATTACHMENT_TRANSPORT_UNSUPPORTED',
+      errorMessage: 'This provider transport has no verified attachment contract; the message was not dispatched.' };
+  }
+  if (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' && env) {
+    return dispatchViaGoogleGmail(env, payload.workspaceId, {
+      fromName: payload.fromName,
+      fromEmail: payload.fromEmail,
+      replyTo: payload.replyTo,
+      toEmail: payload.toEmail,
+      toName: payload.toName,
+      subject: payload.subject,
+      bodyText: payload.bodyText,
+      bodyHtml: payload.bodyHtml,
+    }, env.EMAIL_FETCH_OVERRIDE ?? fetch);
+  }
   if (resolvedTransport.status.mode === 'HTTPS_RELAY' && env) {
     return dispatchViaHttpsRelay(env, {
       fromName: payload.fromName,
@@ -917,6 +1055,7 @@ async function executeTransportDispatch(
         subject: payload.subject,
         bodyText: payload.bodyText,
         bodyHtml: payload.bodyHtml,
+        attachments: payload.attachments,
       },
       resolvedTransport.smtpConfig
     );
@@ -944,26 +1083,33 @@ export async function prepareEmailDelivery(
   if (!input.bodyText.trim()) {
     throw new Error('Email body is required');
   }
+  const attachmentError = validateEmailAttachments(input.attachments);
+  if (attachmentError) throw new Error(attachmentError);
+  if (!await verifyEmailAttachmentDigests(input.attachments)) throw new Error('Email attachment integrity check failed.');
 
   const resolvedTransport = await resolveWorkspaceTransport(db, input.workspaceId, env);
   const transport = resolvedTransport.status;
-  const sender = await resolveSenderIdentity(db, input.workspaceId, {
+  const sender = await resolveSenderIdentity(db, input.workspaceId, resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' ? undefined : {
     fromEmail: input.fromEmailOverride,
     fromName: input.fromNameOverride,
   });
+  if (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' && sender.sender_email.toLowerCase() !== 'admin@solarcell.au') {
+    throw new Error('Approved shared Gmail sender is not configured for this workspace.');
+  }
 
   const now = new Date().toISOString();
   const deliveryId = `em_${crypto.randomUUID()}`;
+  const providerNameColumnReady = await hasEmailProviderNameColumn(db);
 
   const insert = db
     .prepare(
       `INSERT INTO email_deliveries (
         id, workspace_id, category, job_id, recipient_email, recipient_name,
         sender_name, sender_email, reply_to_email, subject, body_text, body_html,
-        transport_mode, status, provider_message_id, error_code, error_message,
+        transport_mode, ${providerNameColumnReady ? 'provider_name, ' : ''}status, provider_message_id, error_code, error_message,
         attempt_count, last_attempt_at, sent_at, created_by_user_id, request_id,
         created_at, updated_at
-      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', NULL, NULL, NULL, 1, ?, NULL, ?, ?, ?, ?${afterClaim ? ' WHERE changes() = 1' : ''}`
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${providerNameColumnReady ? '?, ' : ''}'QUEUED', NULL, NULL, NULL, 1, ?, NULL, ?, ?, ?, ?${afterClaim ? ' WHERE changes() = 1' : ''}`
     )
     .bind(
       deliveryId,
@@ -979,6 +1125,7 @@ export async function prepareEmailDelivery(
       input.category === 'QUOTE' ? input.bodyText.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]') : input.bodyText,
       input.category === 'QUOTE' ? (input.bodyHtml?.replace(/qtok_[a-z0-9]+/gi, '[REDACTED]') ?? null) : (input.bodyHtml ?? null),
       transport.mode,
+      ...(providerNameColumnReady ? [transport.provider_name ?? 'LEGACY'] : []),
       now,
       input.actorUserId ?? null,
       input.requestId,
@@ -988,6 +1135,7 @@ export async function prepareEmailDelivery(
 
   async function dispatch(): Promise<EmailDeliveryResult> {
     const transportOutcome = await executeTransportDispatch(env, resolvedTransport, {
+      workspaceId: input.workspaceId,
       fromName: sender.sender_name,
       fromEmail: sender.sender_email,
       replyTo: sender.reply_to_email,
@@ -996,12 +1144,13 @@ export async function prepareEmailDelivery(
       subject: input.subject.trim(),
       bodyText: input.bodyText,
       bodyHtml: input.bodyHtml ?? null,
+      attachments: input.attachments,
       requestId: input.requestId,
       simulateOutcome: input.simulateOutcome,
     });
     // A non-synthetic quotation transport failure does not itself prove that
     // the provider rejected the message before accepting responsibility for it.
-    const outcome = (input.category === 'QUOTE' || input.category === 'ENQUIRY_REPLY') &&
+    const outcome = (input.category === 'QUOTE' || input.category === 'ENQUIRY_REPLY') && transport.provider_name !== 'GOOGLE_GMAIL_API' &&
       !transport.is_synthetic && transportOutcome.status === 'FAILED'
       ? { ...transportOutcome, status: 'UNCERTAIN' as const }
       : transportOutcome;
@@ -1050,10 +1199,15 @@ export async function prepareEmailDelivery(
         category: input.category,
         recipient_email: toEmail,
         sender_email: sender.sender_email,
+        ...(providerNameColumnReady ? { provider_name: transport.provider_name ?? 'LEGACY' } : {}),
         status: outcome.status,
         error_code: outcome.errorCode,
         error_message: outcome.errorMessage,
         is_synthetic: transport.is_synthetic,
+        ...(input.attachments?.length ? { attachment_manifest: input.attachments.map(attachment => ({
+          filename: attachment.filename, content_type: attachment.contentType, byte_length: attachment.bytes.byteLength,
+          sha256: attachment.sha256 ?? null,
+        })) } : {}),
       },
       now: finishedAt,
     });
@@ -1070,6 +1224,7 @@ export async function prepareEmailDelivery(
     return {
       delivery,
       transport_mode: transport.mode,
+      ...(transport.provider_name ? { provider_name: transport.provider_name } : {}),
       is_synthetic: transport.is_synthetic,
       audit_event_id: auditEventId,
     };
@@ -1155,6 +1310,13 @@ export async function retryEmailDelivery(
   }
   if (existing.category === 'ENQUIRY_REPLY') {
     return { ok: false, code: 'INVALID_STATE', message: 'Enquiry acknowledgements must be managed through the enquiry workflow.' };
+  }
+  if (existing.category === 'CERTIFICATE' && !options?.attachments?.length) {
+    return { ok: false, code: 'INVALID_STATE', message: 'Certificate retry requires the same verified private PDF attachment.' };
+  }
+  const attachmentError = validateEmailAttachments(options?.attachments);
+  if (attachmentError || !await verifyEmailAttachmentDigests(options?.attachments)) {
+    return { ok: false, code: 'INVALID_STATE', message: 'Verified email attachments are unavailable or failed integrity checks.' };
   }
   if (existing.status !== 'FAILED') {
     return {
@@ -1264,7 +1426,7 @@ export async function retryEmailDelivery(
       transportMode: resolvedTransport.status.mode,
       actorUserId,
       requestId,
-      details: { previous_attempt_count: existing.attempt_count },
+      details: { previous_attempt_count: existing.attempt_count, provider_name: resolvedTransport.status.provider_name ?? existing.provider_name ?? 'LEGACY' },
       now: new Date().toISOString(),
     });
   } catch (error) {
@@ -1287,6 +1449,7 @@ export async function retryEmailDelivery(
   let outcome: TransportDispatchOutcome;
   try {
     outcome = await executeTransportDispatch(env, resolvedTransport, {
+      workspaceId,
       fromName: existing.sender_name,
       fromEmail: existing.sender_email,
       replyTo: existing.reply_to_email,
@@ -1295,6 +1458,7 @@ export async function retryEmailDelivery(
       subject: existing.subject,
       bodyText: existing.body_text,
       bodyHtml: existing.body_html,
+      attachments: options?.attachments,
       requestId,
       simulateOutcome: options?.simulateOutcome ?? 'SENT',
     });
@@ -1449,6 +1613,7 @@ export async function retryEmailDelivery(
     result: {
       delivery: updated,
       transport_mode: transport.mode,
+      ...(transport.provider_name ? { provider_name: transport.provider_name } : {}),
       is_synthetic: transport.is_synthetic,
       audit_event_id: auditEventId,
       ...(updatedReview ? { review_request: updatedReview } : {}),

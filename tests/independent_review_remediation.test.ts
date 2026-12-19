@@ -5,7 +5,7 @@ import { initializePreOperationalDatabase } from './support/preOperationalMigrat
 import { createWorker } from '../backend/index.ts';
 import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, applyG01TestMembershipEvent, setG01TestMembershipRole } from './support/g01SyntheticFixtures.ts';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -20,7 +20,6 @@ function loadMigration(name: string): string {
 async function setupRemediatedDatabase(): Promise<LocalD1Database> {
   const db = createLocalD1Database() as LocalD1Database;
   await initializePreOperationalDatabase(db);
-  await installG01TestAuthFixtures(db);
   await db.exec(loadMigration('0014_c1_null_safe_guards.sql'));
   await db.exec(loadMigration('0015_persistent_job_compliance.sql'));
   await db.exec(loadMigration('0016_compliance_visit_events.sql'));
@@ -30,6 +29,10 @@ async function setupRemediatedDatabase(): Promise<LocalD1Database> {
   // provide the minimal base table needed for the independent 0031 evidence triggers.
   await db.exec("CREATE TABLE quotations (acceptance_status TEXT NOT NULL DEFAULT 'DRAFT')");
   await db.exec(loadMigration('0031_evidence_capacity_and_quotation_state.sql'));
+  // 0037 depends on the operational/compliance tables above. Seed project-pinned
+  // synthetic identities only after the complete user-management schema exists.
+  await db.exec(loadMigration('0037_protected_user_management.sql'));
+  await installG01TestAuthFixtures(db);
   return db;
 }
 
@@ -758,7 +761,7 @@ test('TASK A: Upload cleanup reassignment, authorization alignment, and safe fin
   // Add second technician, unrelated third technician, and a cctv-only user
   await db.batch([
     db.prepare("INSERT INTO users (id, email, display_name, created_at, updated_at) VALUES ('usr_tech2', 'tech2@example.invalid', 'Tech Two', datetime('now'), datetime('now')), ('usr_tech3', 'tech3@example.invalid', 'Tech Three', datetime('now'), datetime('now')), ('usr_cctv_only', 'cctv@example.invalid', 'CCTV User', datetime('now'), datetime('now'))"),
-    db.prepare("INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at) VALUES ('map_tech2', 'usr_tech2', 'firebase', 'uid_tech2', datetime('now')), ('map_tech3', 'usr_tech3', 'firebase', 'uid_tech3', datetime('now')), ('map_cctv_only', 'usr_cctv_only', 'firebase', 'uid_cctv_only', datetime('now'))"),
+    db.prepare("INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at, firebase_project_id) VALUES ('map_tech2', 'usr_tech2', 'firebase', 'uid_tech2', datetime('now'), 'cabms-test'), ('map_tech3', 'usr_tech3', 'firebase', 'uid_tech3', datetime('now'), 'cabms-test'), ('map_cctv_only', 'usr_cctv_only', 'firebase', 'uid_cctv_only', datetime('now'), 'cabms-test')"),
     db.prepare("INSERT INTO workspace_memberships (id, workspace_id, user_id, role, created_at, updated_at) VALUES ('mem_tech2', 'solarcell', 'usr_tech2', 'technician', datetime('now'), datetime('now')), ('mem_tech3', 'solarcell', 'usr_tech3', 'technician', datetime('now'), datetime('now')), ('mem_cctv_only', 'cctv', 'usr_cctv_only', 'office_staff', datetime('now'), datetime('now'))"),
     db.prepare("INSERT INTO compliance_photo_limits(workspace_id, max_bytes, validated_at, validated_by) VALUES('solarcell', 1000000, '2026', 'test_g01_usr_owner_admin')"),
   ]);
@@ -907,13 +910,15 @@ test('TASK A: Upload cleanup reassignment, authorization alignment, and safe fin
   assert.equal(retrieved.status, 200, await retrieved.clone().text());
   assert.deepEqual(Buffer.from(await retrieved.arrayBuffer()), REMEDIATION_PNG);
 
-  // 5. Revoked membership does NOT bypass via original uploader status
+  // 5. Suspended membership does NOT bypass via original uploader status
   const upRevoked = await stageUpload(tech2, 2);
-  await db.prepare("DELETE FROM workspace_memberships WHERE id='mem_tech2'").run();
+  await applyG01TestMembershipEvent(db,{actorUserId:G01_TEST_AUTH.ownerAdmin.userId,userId:'usr_tech2',workspaceId:'solarcell',
+    operation:'SUSPEND',expectedRole:'technician',nextRole:'technician',expectedStatus:'ACTIVE',nextStatus:'SUSPENDED'});
   assert.equal((await req(`compliance-jobs/${jobId}/forms/slot-a/evidence/${upRevoked}`, tech2, 'DELETE')).status, 403);
 
-  // Re-grant tech2 membership to test a cancellation immediately after a successful staged deletion.
-  await db.prepare("INSERT INTO workspace_memberships (id, workspace_id, user_id, role, created_at, updated_at) VALUES ('mem_tech2', 'solarcell', 'usr_tech2', 'technician', datetime('now'), datetime('now'))").run();
+  // Reactivate the suspended test membership through the same audited event path.
+  await applyG01TestMembershipEvent(db,{actorUserId:G01_TEST_AUTH.ownerAdmin.userId,userId:'usr_tech2',workspaceId:'solarcell',
+    operation:'REACTIVATE',expectedRole:'technician',nextRole:'technician',expectedStatus:'SUSPENDED',nextStatus:'ACTIVE'});
 
   // 6. DELETE commits while the job is open; cancellation from the subsequent R2 delete hook
   // cannot turn that completed deletion into a partial failure.
@@ -977,7 +982,7 @@ test('TASK B: Same-version recovery on answer_version=1, 3 independent limits, a
 
   await db.batch([
     db.prepare("INSERT INTO users (id, email, display_name, created_at, updated_at) VALUES ('usr_b_tech2', 'btech2@example.invalid', 'B Tech2', datetime('now'), datetime('now'))"),
-    db.prepare("INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at) VALUES ('map_b_tech2', 'usr_b_tech2', 'firebase', 'uid_b_tech2', datetime('now'))"),
+    db.prepare("INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at, firebase_project_id) VALUES ('map_b_tech2', 'usr_b_tech2', 'firebase', 'uid_b_tech2', datetime('now'), 'cabms-test')"),
     db.prepare("INSERT INTO workspace_memberships (id, workspace_id, user_id, role, created_at, updated_at) VALUES ('mem_b_tech2', 'solarcell', 'usr_b_tech2', 'technician', datetime('now'), datetime('now'))"),
     db.prepare("INSERT INTO compliance_photo_limits(workspace_id, max_bytes, validated_at, validated_by) VALUES('solarcell', 1000000, '2026', 'test_g01_usr_owner_admin')"),
   ]);
@@ -1589,7 +1594,7 @@ test('signer grant rejects administrator demoted after initial authorization', a
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
   });
   request.json = async () => {
-    await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id='solarcell' AND user_id=?").bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+    await setG01TestMembershipRole(db,{userId:G01_TEST_AUTH.ownerAdmin.userId,workspaceId:'solarcell',nextRole:'office_staff'});
     return { user_id: G01_TEST_AUTH.technician.userId };
   };
   const response = await worker.fetch(request, env);

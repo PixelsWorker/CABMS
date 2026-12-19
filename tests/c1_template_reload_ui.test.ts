@@ -6,6 +6,34 @@ import {JSDOM} from 'jsdom';
 import {CabmsProvider,useCabms} from '../src/context/CabmsContext.tsx';
 import {SessionContext,type Session} from '../src/context/G01Session.tsx';
 import {setApiFetchHandler,resetApiFetchHandler} from '../src/services/g01Client.ts';
+import {TemplatesSettingsView} from '../src/views/TemplatesSettingsView.tsx';
+
+test('open Add Template options refresh after a document type is published without navigation',async()=>{
+ const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost/'});
+ const previous={window:globalThis.window,document:globalThis.document,navigator:globalThis.navigator};
+ for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,navigator:dom.window.navigator}))Object.defineProperty(globalThis,key,{configurable:true,value});
+ (globalThis as any).IS_REACT_ACT_ENVIRONMENT=true;
+ const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:null},memberships:[{workspace_id:'solarcell',role:'owner_admin',name:'Solarcell'}]},loading:false,error:'',login:async()=>{},logout:async()=>{},token:async()=>'test-token',workspaceId:'solarcell',selectWorkspace:()=>{},invalidate:()=>{}};
+ let documentTypeReads=0,published=false;
+ setApiFetchHandler(async req=>{const p=new URL(req.url).pathname;if(p.endsWith('/document-types')){documentTypeReads++;return Response.json(published?[{id:'published-jsa',title:'JSA Risk Assessment',code:'JSA'}]:[]);}if(p.endsWith('/form-definitions'))return Response.json([]);if(p.endsWith('/templates'))return Response.json([]);if(p.endsWith('/job-types'))return Response.json([]);return Response.json({});});
+ let ctx!:ReturnType<typeof useCabms>;function Capture(){ctx=useCabms();return null;}
+ const root=createRoot(dom.window.document.getElementById('root')!);
+ try{
+  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(React.Fragment,null,React.createElement(Capture),React.createElement(TemplatesSettingsView)))));});
+  await act(async()=>{ctx.setActiveTab('templates');});
+  for(let i=0;i<8;i++)await act(async()=>{await new Promise(r=>setTimeout(r,5));});
+  const add=Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent?.includes('Add Template'));
+  assert.ok(add,'templates page exposes Add Template');
+  await act(async()=>{add.click();await new Promise(r=>setTimeout(r,10));});
+  const select=Array.from(dom.window.document.querySelectorAll<HTMLSelectElement>('select')).find(item=>item.closest('label')?.textContent?.includes('Approved Document Type'));assert.ok(select,'template modal exposes document type dropdown');
+  assert.equal(Array.from(select.options).some(option=>option.value==='published-jsa'),false,'newly published type is not present before event');
+  const readsBeforePublish=documentTypeReads;
+  published=true;
+  await act(async()=>{dom.window.dispatchEvent(new dom.window.CustomEvent('cabms:document-types-updated',{detail:{workspaceId:'solarcell'}}));await new Promise(r=>setTimeout(r,10));});
+  assert.equal(documentTypeReads,readsBeforePublish+1,'matching publication event causes exactly one refresh');
+  assert.equal(Array.from(select.options).some(option=>option.value==='published-jsa'),true,'published type appears without leaving/reopening the page');
+ }finally{await act(async()=>root.unmount());resetApiFetchHandler();dom.window.close();for(const [key,value] of Object.entries(previous))Object.defineProperty(globalThis,key,{configurable:true,value});delete (globalThis as any).IS_REACT_ACT_ENVIRONMENT;}
+});
 
 test('authenticated template reload retains server draft and published history',async()=>{
  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost/'});
@@ -48,4 +76,65 @@ test('authenticated template reload retains server draft and published history',
   assert.equal(ctx.templates.length,0,'failed history reload must not show stale or demo templates');
   assert.equal(ctx.demoNotification?.type,'error');
  }finally{await act(async()=>root.unmount());resetApiFetchHandler();dom.window.close();for(const [key,value] of Object.entries(previous))Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});delete (globalThis as any).IS_REACT_ACT_ENVIRONMENT;}
+});
+
+test('authenticated job-type matrix displays the saved pending policy version after reload',async()=>{
+ const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost/'});
+ const previous={window:globalThis.window,document:globalThis.document,navigator:globalThis.navigator};
+ for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,navigator:dom.window.navigator}))Object.defineProperty(globalThis,key,{configurable:true,value});
+ (globalThis as any).IS_REACT_ACT_ENVIRONMENT=true;
+ const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:null},memberships:[{workspace_id:'solarcell',role:'owner_admin',name:'Solarcell'}]},loading:false,error:'',login:async()=>{},logout:async()=>{},token:async()=>'test-token',workspaceId:'solarcell',selectWorkspace:()=>{},invalidate:()=>{}};
+ setApiFetchHandler(async req=>{
+  const p=new URL(req.url).pathname;
+  if(p.endsWith('/job-types/jt-policy-draft'))return Response.json({policies:[
+   {id:'policy-draft',version:'v2.0-draft',status:'DRAFT',formsRequired:[],is_direct_to_invoice:0,updated_at:'2026-02-01',created_by:'owner'},
+   {id:'policy-published',version:'v1.0',status:'PUBLISHED',formsRequired:[],is_direct_to_invoice:0,updated_at:'2026-01-01',created_by:'owner'},
+  ]});
+  if(p.endsWith('/job-types'))return Response.json([{id:'jt-policy-draft',name:'Draft Policy Example',code:'draft_policy_example',brand_id:'solarcell',forms_required:[],is_direct_to_invoice:0,version:'v1.0',status:'ACTIVE',policy_status:'PUBLISHED',current_policy_version_id:'policy-published',updated_at:'2026-01-01T00:00:00.000Z'}]);
+  if(p.endsWith('/templates')||p.endsWith('/form-definitions')||p.endsWith('/document-types'))return Response.json([]);
+  return Response.json({});
+ });
+ let ctx!:ReturnType<typeof useCabms>;function Capture(){ctx=useCabms();return null;}
+ const root=createRoot(dom.window.document.getElementById('root')!);
+ try{
+  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(React.Fragment,null,React.createElement(Capture),React.createElement(TemplatesSettingsView)))));});
+  await act(async()=>{ctx.setActiveTab('templates');});
+  for(let i=0;i<8;i++)await act(async()=>{await new Promise(r=>setTimeout(r,5));});
+  const row=Array.from(dom.window.document.querySelectorAll('tbody tr')).find(el=>el.textContent?.includes('Draft Policy Example'));
+  assert.ok(row,'job type row should be present');
+  assert.ok(row.textContent?.includes('v2.0-draft'),'matrix version should show the saved draft version while keeping published policy as the operational pointer');
+ }finally{await act(async()=>root.unmount());resetApiFetchHandler();dom.window.close();for(const [key,value] of Object.entries(previous))Object.defineProperty(globalThis,key,{configurable:true,value});delete (globalThis as any).IS_REACT_ACT_ENVIRONMENT;}
+});
+
+test('authenticated job-type deletion reports a server rejection and retains the draft',async()=>{
+ const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost/'});
+ const previous={window:globalThis.window,document:globalThis.document,navigator:globalThis.navigator};
+ for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,navigator:dom.window.navigator}))Object.defineProperty(globalThis,key,{configurable:true,value});
+ (globalThis as any).IS_REACT_ACT_ENVIRONMENT=true;
+ const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:null},memberships:[{workspace_id:'solarcell',role:'owner_admin',name:'Solarcell'}]},loading:false,error:'',login:async()=>{},logout:async()=>{},token:async()=>'test-token',workspaceId:'solarcell',selectWorkspace:()=>{},invalidate:()=>{}};
+ setApiFetchHandler(async req=>{
+  const p=new URL(req.url).pathname;
+  if(req.method==='DELETE'&&p.endsWith('/job-types/jt-delete-fails'))return Response.json({detail:'Referenced draft cannot be deleted'},{status:409});
+  if(p.endsWith('/job-types/jt-delete-fails'))return Response.json({policies:[{id:'delete-policy',version:'v1.0-draft',status:'DRAFT',formsRequired:[],is_direct_to_invoice:0,updated_at:'2026-02-01',created_by:'owner'}]});
+  if(p.endsWith('/job-types'))return Response.json([{id:'jt-delete-fails',name:'Delete failure example',code:'delete_failure_example',brand_id:'solarcell',forms_required:[],is_direct_to_invoice:0,version:'v1.0-draft',status:'DRAFT',policy_status:'DRAFT',current_policy_version_id:'delete-policy',updated_at:'2026-02-01T00:00:00.000Z'}]);
+  if(p.endsWith('/templates')||p.endsWith('/form-definitions')||p.endsWith('/document-types'))return Response.json([]);
+  return Response.json({});
+ });
+ let ctx!:ReturnType<typeof useCabms>;function Capture(){ctx=useCabms();return null;}
+ const root=createRoot(dom.window.document.getElementById('root')!);
+ try{
+  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(React.Fragment,null,React.createElement(Capture),React.createElement(TemplatesSettingsView)))));});
+  await act(async()=>{ctx.setActiveTab('templates');});
+  for(let i=0;i<8;i++)await act(async()=>{await new Promise(r=>setTimeout(r,5));});
+  assert.ok(ctx.jobTypes.some(job=>job.id==='jt-delete-fails'),'draft must load from the authenticated server');
+  const deleteButton=dom.window.document.querySelector<HTMLButtonElement>('button[title="Delete draft job type"]');
+  assert.ok(deleteButton,'draft row must expose its delete action');
+  await act(async()=>{deleteButton.click();});
+  const confirm=Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent?.trim()==='Confirm Delete');
+  assert.ok(confirm,'confirmation dialog must open');
+  await act(async()=>{confirm.click();await new Promise(r=>setTimeout(r,20));});
+  assert.ok(Array.from(dom.window.document.querySelectorAll('button')).some(button=>button.textContent?.trim()==='Confirm Delete'),'server rejection must keep the confirmation dialog open');
+  assert.equal(ctx.demoNotification?.type,'error','server rejection must be reported as an error');
+  assert.ok(ctx.jobTypes.some(job=>job.id==='jt-delete-fails'),'failed server deletion must retain the draft in the UI');
+ }finally{await act(async()=>root.unmount());resetApiFetchHandler();dom.window.close();for(const [key,value] of Object.entries(previous))Object.defineProperty(globalThis,key,{configurable:true,value});delete (globalThis as any).IS_REACT_ACT_ENVIRONMENT;}
 });

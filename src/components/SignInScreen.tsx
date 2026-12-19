@@ -21,6 +21,10 @@ import {
 export const SignInScreen: React.FC = () => {
   const session = useG01Session();
   const { simulateSignIn } = useCabms();
+  const [requestWorkspace, setRequestWorkspace] = React.useState('solarcell');
+  const [requestRole, setRequestRole] = React.useState<'office_staff' | 'technician'>('office_staff');
+  const [requestPending, setRequestPending] = React.useState(false);
+  const [requestMessage, setRequestMessage] = React.useState('');
 
   if (session) return <div className="max-w-4xl mx-auto px-4 py-12 space-y-8">
     <div className="cabms-card p-8 text-center space-y-3">
@@ -28,7 +32,37 @@ export const SignInScreen: React.FC = () => {
       <p className="text-sm text-(--cabms-text-secondary)">Sign in with your authorized Google account. Workspace access is verified by CABMS.</p>
       {session.loading && <p role="status">Verifying session and workspace access...</p>}
       {session.error && <p role="alert">{session.error}</p>}
-      <button type="button" disabled={session.loading} onClick={() => void session.login()} className="px-5 py-2.5 rounded-lg font-semibold cursor-pointer border-2 border-(--cabms-border-base) bg-(--cabms-brand-primary,#ffae14) text-(--cabms-brand-text,#020617) hover:opacity-90 shadow-sm transition">Sign in with Google</button>
+      <button type="button" disabled={session.loading} onClick={() => void session.login().catch(() => {})} className="px-5 py-2.5 rounded-lg font-semibold cursor-pointer border-2 border-(--cabms-border-base) bg-(--cabms-brand-primary,#ffae14) text-(--cabms-brand-text,#020617) hover:opacity-90 shadow-sm transition">Sign in with Google</button>
+      {!session.loading && !session.profile && <form className="mx-auto mt-6 max-w-xl space-y-3 text-left" onSubmit={event => {
+        event.preventDefault();
+        setRequestPending(true);
+        setRequestMessage('');
+        if (!session.requestAccess) {
+          setRequestMessage('Workspace access requests are unavailable in this session.');
+          setRequestPending(false);
+          return;
+        }
+        void session.requestAccess(requestWorkspace as 'solarcell' | 'smart_home' | 'cctv', requestRole).then(result => {
+          setRequestMessage(result.ok
+            ? 'Request submitted. A workspace administrator must approve it before you can access CABMS.'
+            : result.problem?.detail || 'The request could not be submitted. Sign in and try again.');
+        }).catch(() => setRequestMessage('Sign in with Google before requesting workspace access.')).finally(() => setRequestPending(false));
+      }}>
+        <h2 className="text-lg font-bold text-(--cabms-text-primary)">Request workspace access</h2>
+        <p className="text-sm text-(--cabms-text-secondary)">Your verified Google account and request are sent to a workspace administrator. Submitting this request does not grant access.</p>
+        <label className="block text-sm font-medium">Workspace
+          <select aria-label="Workspace" value={requestWorkspace} onChange={event => setRequestWorkspace(event.target.value)} className="mt-1 block w-full rounded border p-2 text-slate-900">
+            <option value="solarcell">Solar Cell</option><option value="smart_home">Smart Home</option><option value="cctv">CCTV</option>
+          </select>
+        </label>
+        <label className="block text-sm font-medium">Requested role
+          <select aria-label="Requested role" value={requestRole} onChange={event => setRequestRole(event.target.value as 'office_staff' | 'technician')} className="mt-1 block w-full rounded border p-2 text-slate-900">
+            <option value="office_staff">Office Staff</option><option value="technician">Technician</option>
+          </select>
+        </label>
+        <button type="submit" disabled={requestPending} className="rounded border px-4 py-2 font-semibold disabled:opacity-50">{requestPending ? 'Submitting…' : 'Submit access request'}</button>
+        {requestMessage && <p role="status" aria-live="polite">{requestMessage}</p>}
+      </form>}
     </div>
   </div>;
 

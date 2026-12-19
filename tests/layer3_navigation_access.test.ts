@@ -10,7 +10,7 @@ import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { verifyPersonaAccess } from '../src/utils/cabmsLogic.ts';
 import { AccessDeniedView } from '../src/components/AccessDeniedView.tsx';
 import { SignInScreen } from '../src/components/SignInScreen.tsx';
-import { Navigation } from '../src/components/Navigation.tsx';
+import { Navigation, CORE_DESTINATIONS, canAccessDestination } from '../src/components/Navigation.tsx';
 import { CustomersView } from '../src/views/CustomersView.tsx';
 import { CommunicationsView } from '../src/views/CommunicationsView.tsx';
 import { WebsiteInboxView } from '../src/views/WebsiteInboxView.tsx';
@@ -148,18 +148,20 @@ test('LAYER 3: CP-01 — mounted session boundary hides navigation after sign-ou
 
 
 test('LAYER 3: Gate S — hidden destinations remain denied by the actual App boundary for all personas', async () => {
-  const destinations = ['dashboard', 'jobs', 'schedule', 'compliance', 'customers', 'quotes', 'communications', 'website_inbox', 'templates', 'super_admin_setup'];
+  const destinations = ['dashboard', 'manual_workflow', 'jobs', 'schedule', 'compliance', 'customers', 'quotes', 'communications', 'website_inbox', 'templates', 'synthetic_documents', 'super_admin_setup'];
   const expected = {
     super_admin: destinations,
     owner_admin: destinations,
-    office_staff: destinations.slice(0, 8),
-    technician: destinations.slice(0, 4),
+    office_staff: ['dashboard', 'manual_workflow', 'jobs', 'schedule', 'compliance', 'customers', 'quotes', 'communications', 'website_inbox'],
+    technician: ['dashboard', 'jobs', 'schedule', 'compliance'],
   };
   await mountView(React.createElement(AppContent), async (ctx, container) => {
     for (const persona of ['super_admin', 'owner_admin', 'office_staff', 'technician'] as const) {
       await act(async () => { ctx.simulateSignIn(persona); });
       const nav = container.querySelector('nav[aria-label="Main navigation"]')!;
-      assert.equal(nav.querySelectorAll('button').length, expected[persona].length);
+      const navLinks = Array.from(nav.querySelectorAll<HTMLButtonElement>('.cabms-nav-link'));
+      const navLabels = navLinks.map(button => button.getAttribute('aria-label') ?? button.textContent ?? '');
+      assert.equal(navLinks.length, expected[persona].length, `${persona}: visible navigation destinations: ${navLabels.join(', ')}`);
       assert.equal(nav.textContent?.includes('Denied'), false);
       for (const destination of destinations) {
         await act(async () => { ctx.setActiveTab(destination); });
@@ -182,6 +184,24 @@ test('LAYER 3: Gate S — hidden destinations remain denied by the actual App bo
     await act(async () => { ctx.setActiveTab('unknown-view'); });
     assert.ok(container.querySelector('main')?.textContent?.includes('Unknown destination'));
   });
+});
+
+test('LAYER 3: synthetic document previews remain an administrator-only destination', () => {
+  assert.equal(canAccessDestination('super_admin', 'synthetic_documents'), true);
+  assert.equal(canAccessDestination('owner_admin', 'synthetic_documents'), true);
+  assert.equal(canAccessDestination('office_staff', 'synthetic_documents'), false);
+  assert.equal(canAccessDestination('technician', 'synthetic_documents'), false);
+});
+
+test('LAYER 3: updated module names retain their existing navigation IDs and permissions', () => {
+  const labels = Object.fromEntries(CORE_DESTINATIONS.map(item => [item.id, item.label]));
+  assert.equal(labels.customers, 'Customers');
+  assert.equal(labels.quotes, 'Quotes');
+  assert.equal(labels.schedule, 'Schedule');
+  assert.equal(labels.synthetic_documents, 'Compliance Documents & Invoices');
+  assert.equal(canAccessDestination('owner_admin', 'synthetic_documents'), true);
+  assert.equal(canAccessDestination('office_staff', 'synthetic_documents'), false);
+  assert.equal(canAccessDestination('technician', 'synthetic_documents'), false);
 });
 
 test('LAYER 3: Wave A — Technician dashboard and work-order selection stay inside assignment and business boundaries', async () => {

@@ -7,7 +7,7 @@ import {canonicalizeJson} from '../scripts/p0/approvalManifest.ts';
 import {verifyModeBApproval} from '../scripts/p0/modeBContract.ts';
 import {buildLocalDevBootstrapStatements} from '../scripts/p0/localDevBootstrap.ts';
 
-test('IN-MEMORY ONLY: local bootstrap preserves identity and rolls back a conflicting mapping',async t=>{
+test('IN-MEMORY ONLY: retired single-admin bootstrap fails closed without changes',async t=>{
  const db=createLocalD1Database() as LocalD1Database;t.after(()=>db.getSqliteHandle().close());await runLocalMigrations(db,{disposableTest:true});
  const keys=generateKeyPairSync('ed25519'),now=Date.now(),scope=['solarcell','smart_home','cctv'];
  const m={domain:'CABMS/MODE-B/v1',operation_id:`op_${randomUUID()}`,nonce:randomUUID(),account_id:'LOCAL-DEVELOPMENT-ONLY',target_id:'local-cabms-db',target_user_id:'usr_primary_super_admin',operator_email:'fixture@example.invalid',operator_uid:'fixture-uid',workspace_scope:scope,permitted_action:'bootstrap_super_admin',issued_at:new Date(now-60000).toISOString(),expires_at:new Date(now+300000).toISOString(),signing_key_id:'LOCAL-TEST-KEY',approval_identity:'LOCAL-TEST-ONLY-NOT-CLOUD'};
@@ -17,7 +17,8 @@ test('IN-MEMORY ONLY: local bootstrap preserves identity and rolls back a confli
  await assert.rejects(()=>db.batch(buildLocalDevBootstrapStatements(db,approval)));
  assert.equal((await db.prepare("SELECT count(*) AS n FROM users WHERE id='usr_primary_super_admin'").first<{n:number}>())?.n,0);
  await db.exec("DELETE FROM user_identity_mappings WHERE id='conflict'");
- await db.batch(buildLocalDevBootstrapStatements(db,approval));
- assert.equal((await db.prepare("SELECT count(*) AS n FROM workspace_memberships WHERE user_id='usr_primary_super_admin' AND role='super_admin'").first<{n:number}>())?.n,3);
- assert.equal((await db.prepare('SELECT count(*) AS n FROM g01_bootstrap_completion').first<{n:number}>())?.n,1);
+ await assert.rejects(()=>db.batch(buildLocalDevBootstrapStatements(db,approval)));
+ assert.equal((await db.prepare("SELECT count(*) AS n FROM users WHERE id='usr_primary_super_admin'").first<{n:number}>())?.n,0);
+ assert.equal((await db.prepare("SELECT count(*) AS n FROM workspace_memberships WHERE user_id='usr_primary_super_admin'").first<{n:number}>())?.n,0);
+ assert.equal((await db.prepare('SELECT count(*) AS n FROM g01_bootstrap_completion').first<{n:number}>())?.n,0);
 });

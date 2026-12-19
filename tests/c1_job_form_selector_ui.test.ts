@@ -10,11 +10,13 @@ test('job form selector preserves selections while paging and searching',async()
  const previous={window:globalThis.window,document:globalThis.document,navigator:globalThis.navigator};
  for(const [key,value] of Object.entries({window:dom.window,document:dom.window.document,navigator:dom.window.navigator})) Object.defineProperty(globalThis,key,{configurable:true,value});
  (globalThis as any).IS_REACT_ACT_ENVIRONMENT=true;
- const forms=Array.from({length:12},(_,i)=>({id:`id${i}`,title:`Form ${i}`,code:`CODE-${i}`,created_at:new Date(Date.UTC(2026,0,i+1)).toISOString(),published_revision_id:`rev${i}`}));
+ const forms=Array.from({length:12},(_,i)=>({id:`id${i}`,title:`Form ${i}`,code:`CODE-${i}`,category:'compliance',brand_id:i===11?'cctv':'solarcell',status:'PUBLISHED',created_at:new Date(Date.UTC(2026,0,i+1)).toISOString(),published_revision_id:`rev${i}`}));
  function Harness(){const [selected,setSelected]=useState<string[]>([]);return React.createElement(JobFormSelector,{forms,selected,onChange:setSelected});}
  const container=dom.window.document.getElementById('root')!,root=createRoot(container);
  try{
   await act(async()=>root.render(React.createElement(Harness)));
+  assert.match(container.textContent || '',/Only approved, published forms are available here/);
+  assert.match(container.textContent || '',/Gold Coast CCTV/,'form labels display the saved business affiliation');
   assert.equal(container.querySelectorAll('input[type="checkbox"]').length,10);
   const first=container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;assert.equal(first.value,'rev11');
   await act(async()=>first.click());

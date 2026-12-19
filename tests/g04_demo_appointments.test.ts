@@ -5,7 +5,7 @@ import { runLocalMigrations } from '../backend/db/migrate.ts';
 import { createWorker } from '../backend/index.ts';
 import { createAuthenticationService } from '../backend/workers/auth.ts';
 import { createFirebaseFixture } from './support/firebaseTokens.ts';
-import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
+import { G01_TEST_AUTH, installG01TestAuthFixtures, revokeG01TestMembershipSync } from './support/g01SyntheticFixtures.ts';
 
 test('synthetic appointments enforce workspace access, valid times and optimistic transitions', async t => {
  const db=createLocalD1Database() as LocalD1Database; t.after(()=>db.getSqliteHandle().close());
@@ -50,7 +50,7 @@ test('revocation immediately before the appointment insert denies the write', as
  const call=(path:string,body:unknown)=>worker.fetch(new Request(`http://local/api/v1/workspaces/solarcell/${path}`,{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify(body)}),env);
  const e=await (await call('enquiries',{customer_name:'Synthetic',service:'Demo'})).json() as {id:string};
  const j=await (await call(`enquiries/${e.id}/conversion`,{})).json() as {id:string};let revoked=false;
- const guarded={prepare:(sql:string)=>{if(!revoked && sql.includes('INSERT INTO demo_appointments')){db.getSqliteHandle().prepare('DELETE FROM workspace_memberships WHERE user_id=? AND workspace_id=?').run(actor.userId,'solarcell');revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
+ const guarded={prepare:(sql:string)=>{if(!revoked && sql.includes('INSERT INTO demo_appointments')){revokeG01TestMembershipSync(db,{userId:actor.userId,workspaceId:'solarcell'});revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
  const response=await worker.fetch(new Request('http://local/api/v1/workspaces/solarcell/demo-appointments',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({job_id:j.id,starts_at:'2026-11-05T01:00:00.000Z',ends_at:'2026-11-05T02:00:00.000Z'})}),{...env,DB:guarded as any});
  assert.equal(revoked,true);assert.equal(response.status,403);const denied=await response.json() as Record<string,unknown>;assert.equal(denied.code,'PERMISSION_CHANGED');assert.equal((await db.prepare('SELECT COUNT(*) AS count FROM demo_appointments').first<{count:number}>())?.count,0);
 });
@@ -64,7 +64,7 @@ test('revocation immediately before an appointment update denies the write', asy
  const e=await (await call('enquiries',{customer_name:'Synthetic',service:'Demo'})).json() as {id:string};
  const j=await (await call(`enquiries/${e.id}/conversion`,{})).json() as {id:string};
  const a=await (await call('demo-appointments',{job_id:j.id,starts_at:'2026-11-05T01:00:00.000Z',ends_at:'2026-11-05T02:00:00.000Z'})).json() as {id:string};let revoked=false;
- const guarded={prepare:(sql:string)=>{if(!revoked && sql.includes('UPDATE demo_appointments')){db.getSqliteHandle().prepare('DELETE FROM workspace_memberships WHERE user_id=? AND workspace_id=?').run(actor.userId,'solarcell');revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
+ const guarded={prepare:(sql:string)=>{if(!revoked && sql.includes('UPDATE demo_appointments')){revokeG01TestMembershipSync(db,{userId:actor.userId,workspaceId:'solarcell'});revoked=true;}return db.prepare(sql);},exec:(sql:string)=>db.exec(sql),dump:()=>db.dump(),batch:db.batch.bind(db)};
  const response=await worker.fetch(new Request(`http://local/api/v1/workspaces/solarcell/demo-appointments/${a.id}`,{method:'PATCH',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({version:1,status:'cancelled'})}),{...env,DB:guarded as any});
  assert.equal(revoked,true);assert.equal(response.status,403);
  const updateDenied=await response.json() as Record<string,unknown>;assert.equal(updateDenied.code,'PERMISSION_CHANGED');
@@ -109,7 +109,7 @@ test('revocation immediately after the appointment insert denies disclosure whil
         const result=await bound.first<T>();
         // Revoke membership AFTER the insert statement has committed in D1
         if(!revoked){
-         db.getSqliteHandle().prepare('DELETE FROM workspace_memberships WHERE user_id=? AND workspace_id=?').run(actor.userId,'solarcell');
+         revokeG01TestMembershipSync(db,{userId:actor.userId,workspaceId:'solarcell'});
          revoked=true;
         }
         return result;

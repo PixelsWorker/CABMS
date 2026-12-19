@@ -12,6 +12,55 @@ import { StructuredLogger } from '../backend/workers/logger.ts';
 import { parseIfMatchHeader } from '../backend/workers/http.ts';
 import { firebaseConfig, firebaseProjectMetadata, CABMS_FIREBASE_PROJECT_ID } from '../src/services/firebase.ts';
 
+function parseJsonc(source: string): unknown {
+  let output = '';
+  let inString = false;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i];
+    const next = source[i + 1];
+    if (lineComment) {
+      if (char === '\n' || char === '\r') {
+        lineComment = false;
+        output += char;
+      } else output += ' ';
+      continue;
+    }
+    if (blockComment) {
+      if (char === '*' && next === '/') {
+        output += '  ';
+        i++;
+        blockComment = false;
+      } else output += char === '\n' || char === '\r' ? char : ' ';
+      continue;
+    }
+    if (inString) {
+      output += char;
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      output += char;
+    } else if (char === '/' && next === '/') {
+      output += '  ';
+      i++;
+      lineComment = true;
+    } else if (char === '/' && next === '*') {
+      output += '  ';
+      i++;
+      blockComment = true;
+    } else output += char;
+  }
+
+  return JSON.parse(output);
+}
+
 let fixture: Awaited<ReturnType<typeof createFirebaseFixture>>;
 let authentication: AuthenticationService;
 let worker: ReturnType<typeof createWorker>;
@@ -43,11 +92,13 @@ test('G01: unavailable Google key retrieval returns safe 503 rather than accepti
   assert.equal((await response.json() as { code: string }).code, 'SERVICE_UNAVAILABLE');
 });
 
-test('G01: removed membership denies the next protected request', async () => {
+test('G01: suspended membership denies the next protected request', async () => {
   const db = createLocalD1Database(); await runLocalMigrations(db, { disposableTest: true });
   await installG01TestAuthFixtures(db);
   const token = await fixture.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email);
-  await db.prepare('DELETE FROM workspace_memberships WHERE user_id = ?').bind(G01_TEST_AUTH.ownerAdmin.userId).run();
+  await db.prepare(`INSERT INTO user_admin_membership_events(event_id,workspace_id,user_id,actor_user_id,operation,expected_role,next_role,
+    expected_status,next_status,occurred_at) VALUES('security_suspend_owner','solarcell',? ,?,'SUSPEND','owner_admin','owner_admin','ACTIVE','SUSPENDED',datetime('now'))`)
+    .bind(G01_TEST_AUTH.ownerAdmin.userId,G01_TEST_AUTH.superAdmin.userId).run();
   const response = await worker.fetch(new Request('http://localhost/api/v1/workspaces/solarcell/settings', { headers: { Authorization: `Bearer ${token}` } }), { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' });
   assert.equal(response.status, 403);
 });
@@ -74,16 +125,19 @@ test('G01: ETag lists match a later validator and unsafe integer versions are re
   assert.equal(parseIfMatchHeader('"1",').isMalformed, true);
 });
 
-test('G01: concurrent first-login linking resolves a single authoritative mapping', async () => {
+test('G01: concurrent unmapped UID requests cannot email-link or create workspace access', async () => {
   const db = createLocalD1Database(); await runLocalMigrations(db, { disposableTest: true });
   await installG01TestAuthFixtures(db);
   const token = await fixture.token('new_uid', G01_TEST_AUTH.officeStaff.email);
   const request = () => new Request('http://localhost/api/v1/auth/me', { headers: { Authorization: `Bearer ${token}` } });
   const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
   const results = await Promise.all([worker.fetch(request(), env), worker.fetch(request(), env)]);
-  assert.deepEqual(results.map(r => r.status), [200, 200]);
+  assert.deepEqual(results.map(r => r.status), [401, 401]);
   const row = await db.prepare('SELECT COUNT(*) AS n FROM user_identity_mappings WHERE provider_subject_id = ?').bind('new_uid').first<{ n: number }>();
-  assert.equal(row?.n, 1);
+  assert.equal(row?.n, 0);
+  const memberships = await db.prepare(`SELECT COUNT(*) AS n FROM workspace_memberships wm
+    JOIN users u ON u.id=wm.user_id WHERE lower(u.email)=lower(?)`).bind(G01_TEST_AUTH.officeStaff.email).first<{ n: number }>();
+  assert.equal(memberships?.n, 1);
 });
 
 test('G01: controlled log payloads omit free text, nested secrets and exception contents', () => {
@@ -114,8 +168,19 @@ test('G01: oversized operational and legal fields fail validation without audit 
 
 // Existing bootstrap test uses disposable in-memory state in tests/bootstrap; persistent bootstrap remains approval-gated.
 
+test('G01: JSONC comments preserve URL-valued strings', () => {
+  assert.deepEqual(parseJsonc(`{
+    // Development CORS configuration
+    "origin": "https://cabms-dev.web.app", /* keep this URL intact */
+    "callback": "https://example.invalid/path//segment"
+  }`), {
+    origin: 'https://cabms-dev.web.app',
+    callback: 'https://example.invalid/path//segment',
+  });
+});
+
 test('G01: frontend and worker Firebase project configuration match without drift', () => {
-  const wranglerConfig = JSON.parse(fs.readFileSync(path.resolve('./wrangler.jsonc'), 'utf-8').replace(/\/\/.*$/gm, ''));
+  const wranglerConfig = parseJsonc(fs.readFileSync(path.resolve('./wrangler.jsonc'), 'utf-8')) as { vars: Record<string, string> };
   assert.equal(firebaseConfig.projectId, wranglerConfig.vars.FIREBASE_PROJECT_ID);
   assert.equal(firebaseProjectMetadata.projectId, wranglerConfig.vars.FIREBASE_PROJECT_ID);
   assert.equal(CABMS_FIREBASE_PROJECT_ID, wranglerConfig.vars.FIREBASE_PROJECT_ID);

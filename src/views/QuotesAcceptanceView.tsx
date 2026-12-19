@@ -68,7 +68,7 @@ interface ApiEmailDispatch {
 interface ApiQuotationRecord {
   id: string;
   workspace_id: string;
-  job_id: string;
+  job_id: string | null;
   customer_id: string | null;
   brand_id: string;
   external_myob_ref: string | null;
@@ -90,6 +90,9 @@ interface ApiQuotationRecord {
   follow_ups: ApiQuotationFollowUp[];
   events?: ApiQuotationEvent[];
 }
+
+interface QuoteFirstCustomer { id: string; name: string; }
+interface QuoteFirstJobType { id: string; name: string; brand_id: string; current_policy_version_id: string | null; policy_status?: string; status?: string; }
 
 interface PersistedComplianceJob {
   id: string;
@@ -166,6 +169,59 @@ export const QuotesAcceptanceView: React.FC = () => {
   // New Quote Form State for unquoted jobs (G00-016)
   const [quoteTitle, setQuoteTitle] = useState('Standard Service Quotation');
   const [quoteAmount, setQuoteAmount] = useState('1450');
+  const [quoteFirstRows, setQuoteFirstRows] = useState<ApiQuotationRecord[]>([]);
+  const [quoteFirstCustomers, setQuoteFirstCustomers] = useState<QuoteFirstCustomer[]>([]);
+  const [quoteFirstTypes, setQuoteFirstTypes] = useState<QuoteFirstJobType[]>([]);
+  const [quoteFirstCustomerId, setQuoteFirstCustomerId] = useState('');
+  const [quoteFirstJobTypeId, setQuoteFirstJobTypeId] = useState('');
+  const [quoteFirstScope, setQuoteFirstScope] = useState('Standard Service Quotation');
+  const [quoteFirstAmount, setQuoteFirstAmount] = useState('1450');
+  const [quoteFirstJobTitle, setQuoteFirstJobTitle] = useState('');
+  const [quoteFirstAddress, setQuoteFirstAddress] = useState('');
+  const [quoteFirstBusy, setQuoteFirstBusy] = useState(false);
+  const quoteFirstActionLatch = useRef(false);
+  const [quoteFirstSelectedId, setQuoteFirstSelectedId] = useState('');
+  const [quoteFirstMessage, setQuoteFirstMessage] = useState('');
+  const [quoteFirstRecipientEmail, setQuoteFirstRecipientEmail] = useState('');
+  const [quoteFirstPortalLinks, setQuoteFirstPortalLinks] = useState<Record<string, string>>({});
+  const quoteFirstWorkspaceRef = useRef(activeWorkspaceId);
+
+  useEffect(() => {
+    if (quoteFirstWorkspaceRef.current === activeWorkspaceId) return;
+    quoteFirstWorkspaceRef.current = activeWorkspaceId;
+    setQuoteFirstRows([]);
+    setQuoteFirstCustomers([]);
+    setQuoteFirstTypes([]);
+    setQuoteFirstSelectedId('');
+    setQuoteFirstRecipientEmail('');
+    setQuoteFirstMessage('');
+  }, [activeWorkspaceId]);
+
+  const reloadQuoteFirst = useCallback(async () => {
+    const active = sessionRef.current;
+    const workspace = active?.workspaceId;
+    if (!active?.profile || !workspace) return;
+    const token = await active.token();
+    const headers = { Authorization: `Bearer ${token}` };
+    const [quotesRes, customersRes, typesRes] = await Promise.all([
+      fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/quotations`), { headers }),
+      fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/customers?brand=${encodeURIComponent(workspace)}`), { headers }),
+      fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/job-types`), { headers }),
+    ]);
+    if (!quotesRes.ok || !customersRes.ok || !typesRes.ok) throw new Error('Unable to load quote-first options. Check customer and published job type setup.');
+    const [quotesData, customersData, typesData] = await Promise.all([quotesRes.json(), customersRes.json(), typesRes.json()]) as [
+      { quotations?: ApiQuotationRecord[] }, { customers?: QuoteFirstCustomer[] }, QuoteFirstJobType[]
+    ];
+    const rows = (quotesData.quotations ?? []).filter(row => row.job_id == null);
+    setQuoteFirstRows(rows);
+    setQuoteFirstCustomers(customersData.customers ?? []);
+    setQuoteFirstTypes((typesData ?? []).filter(type => type.brand_id === workspace && type.status === 'ACTIVE' && type.policy_status === 'PUBLISHED' && type.current_policy_version_id));
+    setQuoteFirstSelectedId(previous => rows.some(row => row.id === previous) ? previous : '');
+  }, []);
+
+  useEffect(() => {
+    if (isAuthenticatedWorkspace) void reloadQuoteFirst().catch(error => setQuoteFirstMessage(error instanceof Error ? error.message : 'Unable to load quote-first quotations.'));
+  }, [isAuthenticatedWorkspace, activeWorkspaceId, reloadQuoteFirst]);
 
   const jobsRequestSeqRef = useRef(0);
   const jobsAbortRef = useRef<AbortController | null>(null);
@@ -420,7 +476,7 @@ export const QuotesAcceptanceView: React.FC = () => {
     ? isActiveD1QuoteValid && d1Quote
       ? {
           id: d1Quote.id,
-          jobId: d1Quote.job_id,
+          jobId: d1Quote.job_id ?? currentJob.id,
           customerId: d1Quote.customer_id || currentJob?.customerId || '',
           brandId: (d1Quote.brand_id as Quote['brandId']) || currentJob?.brandId || 'solarcell',
           externalMyobRef: d1Quote.external_myob_ref || d1Quote.id,
@@ -605,6 +661,7 @@ export const QuotesAcceptanceView: React.FC = () => {
 
   const inspectDispatchRecovery = async (action?: {path:string;body:Record<string,unknown>}) => {
     if (!session || !d1Quote || !activeWorkspaceId || !isActiveD1QuoteValid) return;
+    if (!d1Quote.job_id) return;
     const workspace=d1Quote.workspace_id, quote=d1Quote.id;
     const job=d1Quote.job_id, actionSeq=++actionRequestSeqRef.current;
     const isCurrentAction=()=>actionRequestSeqRef.current===actionSeq && latestSelectionRef.current.workspaceId===workspace && latestSelectionRef.current.jobId===job;
@@ -738,6 +795,129 @@ export const QuotesAcceptanceView: React.FC = () => {
     }
   };
 
+  const createQuoteFirst = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!session || !activeWorkspaceId || quoteFirstBusy) return;
+    const selectedDraft = quoteFirstRows.find(row => row.id === quoteFirstSelectedId && row.acceptance_status === 'DRAFT');
+    const customer = quoteFirstCustomers.find(item => item.id === quoteFirstCustomerId);
+    const type = quoteFirstTypes.find(item => item.id === quoteFirstJobTypeId);
+    if ((!selectedDraft && (!customer || !type || !quoteFirstJobTitle.trim() || !quoteFirstAddress.trim())) || !quoteFirstScope.trim()) {
+      setQuoteFirstMessage('Choose a customer and published job type, and enter the job title and site address.');
+      return;
+    }
+    const amount = quoteFirstAmount.trim();
+    if (amount.length > 18 || !/^\d+(?:\.\d{1,2})?$/.test(amount)) { setQuoteFirstMessage('Enter a non-negative total with at most two decimal places.'); return; }
+    const [whole, fraction = ''] = amount.split('.');
+    const gross = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
+    const subtotal = (gross * 10n + 5n) / 11n;
+    const calculatedGross = subtotal + (subtotal + 5n) / 10n;
+    if (calculatedGross !== gross || gross > BigInt(Number.MAX_SAFE_INTEGER)) { setQuoteFirstMessage('This total cannot be represented exactly with the current GST calculation.'); return; }
+    setQuoteFirstBusy(true); setQuoteFirstMessage('');
+    try {
+      const token = await session.token();
+      const response = await fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(activeWorkspaceId)}/quotations${selectedDraft ? `/${encodeURIComponent(selectedDraft.id)}` : ''}`), {
+        method: selectedDraft ? 'PATCH' : 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(selectedDraft
+          ? { title: quoteFirstScope.trim(), line_items: [{ id: 'ITEM-01', description: quoteFirstScope.trim(), quantity: 1, unit_price: Number(subtotal) / 100 }] }
+          : { customer_id: customer!.id, brand_id: activeWorkspaceId, job_type_id: type!.id,
+            customer_name: customer!.name, job_title: quoteFirstJobTitle.trim(), site_address: quoteFirstAddress.trim(),
+            title: quoteFirstScope.trim(), line_items: [{ id: 'ITEM-01', description: quoteFirstScope.trim(), quantity: 1, unit_price: Number(subtotal) / 100 }] }),
+      });
+      const data = await response.json().catch(() => ({})) as { quotation?: ApiQuotationRecord; detail?: string };
+      if (!response.ok || !data.quotation || data.quotation.job_id !== null) throw new Error(data.detail || `Quote creation failed (${response.status}).`);
+      setQuoteFirstMessage(selectedDraft ? 'Draft quotation updated. Published terms will be frozen when you send it.' : 'Draft quote-first quotation created. Send it to the customer for acceptance before conversion.');
+      setQuoteFirstSelectedId(data.quotation.id);
+      await reloadQuoteFirst();
+    } catch (error) { setQuoteFirstMessage(error instanceof Error ? error.message : 'Unable to create quote-first quotation.'); }
+    finally { setQuoteFirstBusy(false); }
+  };
+
+  const quoteFirstPortalKey = (workspaceId: string, quoteId: string) => `${workspaceId}:${quoteId}`;
+  const selectedQuoteFirstPortalUrl = quoteFirstSelectedId && activeWorkspaceId
+    ? quoteFirstPortalLinks[quoteFirstPortalKey(activeWorkspaceId, quoteFirstSelectedId)] || ''
+    : '';
+  const editingQuoteFirstDraft = quoteFirstRows.some(row => row.id === quoteFirstSelectedId && row.acceptance_status === 'DRAFT');
+
+  const selectQuoteFirst = (quoteId: string) => {
+    setQuoteFirstSelectedId(quoteId);
+    setQuoteFirstRecipientEmail('');
+    setQuoteFirstMessage('');
+    const selected = quoteFirstRows.find(row => row.id === quoteId);
+    if (selected?.acceptance_status === 'DRAFT') {
+      setQuoteFirstScope(selected.title);
+      setQuoteFirstAmount(selected.total.toFixed(2));
+    }
+  };
+
+  const runQuoteFirstAction = async (action: 'send' | 'accept' | 'create-job') => {
+    const row = quoteFirstRows.find(item => item.id === quoteFirstSelectedId);
+    if (!row || !session || !activeWorkspaceId || quoteFirstBusy || quoteFirstActionLatch.current) return;
+    quoteFirstActionLatch.current = true;
+    setQuoteFirstBusy(true); setQuoteFirstMessage('');
+    try {
+      const token = await session.token();
+      const storageKey = `cabms:quote-first-send:${activeWorkspaceId}:${row.id}`;
+      let sendPayload: { operation_id: string; recipient_email: string } | undefined;
+      if (action === 'send') {
+        const email = quoteFirstRecipientEmail.trim();
+        if (!email) throw new Error('Enter the customer email before sending this quotation.');
+        const saved = window.sessionStorage.getItem(storageKey);
+        if (saved) {
+          sendPayload = JSON.parse(saved) as typeof sendPayload;
+          if (!sendPayload?.operation_id || sendPayload.recipient_email !== email) throw new Error('A previous send operation is pending; retry with its original recipient email.');
+        } else {
+          sendPayload = { operation_id: crypto.randomUUID(), recipient_email: email };
+          window.sessionStorage.setItem(storageKey, JSON.stringify(sendPayload));
+        }
+      }
+      const response = await fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(activeWorkspaceId)}/quotations/${encodeURIComponent(row.id)}/${action}`), {
+        method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: action === 'send' ? JSON.stringify(sendPayload) : action === 'accept' ? JSON.stringify({ accepted_by_name: quoteFirstCustomers.find(item => item.id === row.customer_id)?.name || 'Customer' }) : '{}',
+      });
+      const data = await response.json().catch(() => ({})) as { job_id?: string; already_converted?: boolean; detail?: string; quotation?: ApiQuotationRecord; acceptance_token?: string };
+      if (!response.ok) throw new Error(data.detail || `Quotation action failed (${response.status}).`);
+      if (action === 'send') {
+        if (data.acceptance_token) {
+          const portalUrl = `${window.location.origin}/?quote_token=${encodeURIComponent(data.acceptance_token)}`;
+          setQuoteFirstPortalLinks(previous => ({ ...previous, [quoteFirstPortalKey(activeWorkspaceId, row.id)]: portalUrl }));
+        }
+        setQuoteFirstMessage('Quotation sent. Share the customer portal link below for customer acceptance.');
+      } else if (action === 'create-job') setQuoteFirstMessage(data.already_converted
+        ? `This quotation was already converted to job ${data.job_id}; no duplicate job was created.`
+        : `Quotation converted to job ${data.job_id}.`);
+      else setQuoteFirstMessage('Customer acceptance recorded. The accepted quote is ready for job conversion.');
+      await reloadQuoteFirst();
+      if (action === 'create-job') await loadPersistedJobs();
+    } catch (error) { setQuoteFirstMessage(error instanceof Error ? error.message : 'Quotation action failed.'); }
+    finally { quoteFirstActionLatch.current = false; setQuoteFirstBusy(false); }
+  };
+
+  const quoteFirstPanel = isAuthenticatedWorkspace ? (
+    <section className="cabms-card p-4 space-y-4" data-testid="quote-first-panel" aria-label="Quote-first quotations">
+      <div><h2 className="font-bold text-(--cabms-text-primary)">Quote-first workflow</h2><p className="text-xs text-(--cabms-text-secondary)">Create a customer quotation before a compliance job exists, record customer acceptance, then convert the accepted quote into a job.</p></div>
+      <form onSubmit={createQuoteFirst} className="grid gap-3 sm:grid-cols-2 text-xs">
+        <label className="space-y-1">Customer<select aria-label="Quote-first customer" required disabled={Boolean(quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT'))} value={quoteFirstCustomerId} onChange={e => setQuoteFirstCustomerId(e.target.value)} className="w-full cabms-input rounded p-2"><option value="">Select customer</option>{quoteFirstCustomers.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+        <label className="space-y-1">Published job type<select aria-label="Quote-first job type" required disabled={Boolean(quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT'))} value={quoteFirstJobTypeId} onChange={e=>setQuoteFirstJobTypeId(e.target.value)} className="w-full cabms-input rounded p-2"><option value="">Select job type</option>{quoteFirstTypes.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+        <label className="space-y-1">Quote scope<input aria-label="Quote-first scope" required value={quoteFirstScope} onChange={e=>setQuoteFirstScope(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
+        <label className="space-y-1">Total inc GST ($)<input aria-label="Quote-first total" type="text" inputMode="decimal" required value={quoteFirstAmount} onChange={e=>setQuoteFirstAmount(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
+        <label className="space-y-1">Job title<input aria-label="Quote-first job title" required={!editingQuoteFirstDraft} value={quoteFirstJobTitle} onChange={e=>setQuoteFirstJobTitle(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
+        <label className="space-y-1">Site address<input aria-label="Quote-first site address" required={!editingQuoteFirstDraft} value={quoteFirstAddress} onChange={e=>setQuoteFirstAddress(e.target.value)} className="w-full cabms-input rounded p-2" /></label>
+        <button type="submit" disabled={quoteFirstBusy || (Boolean(quoteFirstSelectedId) && !quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT')) || !quoteFirstTypes.length || !quoteFirstCustomers.length} className="sm:col-span-2 px-3 py-2 bg-sky-600 text-white rounded font-bold disabled:opacity-50">{quoteFirstSelectedId && quoteFirstRows.some(row=>row.id===quoteFirstSelectedId&&row.acceptance_status==='DRAFT') ? 'Save draft changes' : 'Create quote-first draft'}</button>
+      </form>
+      <p className="text-xs text-(--cabms-text-secondary)">For an existing draft, customer and job type are fixed to preserve the conversion intent. You can edit the quote scope and total until it is sent.</p>
+      <div className="flex flex-wrap gap-2 items-center"><label htmlFor="quote-first-discovery" className="text-xs">Unlinked quotations:</label><select id="quote-first-discovery" data-testid="quote-first-discovery" value={quoteFirstSelectedId} onChange={e=>selectQuoteFirst(e.target.value)} className="flex-1 min-w-48 cabms-input rounded p-2 text-xs"><option value="">Select a quote</option>{quoteFirstRows.map(row=><option key={row.id} value={row.id}>{row.id} — {row.title} ({row.acceptance_status}, ${row.total.toFixed(2)})</option>)}</select>
+        {(() => { const row=quoteFirstRows.find(item=>item.id===quoteFirstSelectedId); return row ? <>
+          {row.acceptance_status === 'DRAFT' && <><input type="email" aria-label="Quote-first customer email" required placeholder="customer@example.com" value={quoteFirstRecipientEmail} onChange={e=>setQuoteFirstRecipientEmail(e.target.value)} className="cabms-input rounded p-2 text-xs"/><button type="button" disabled={quoteFirstBusy || !quoteFirstRecipientEmail.trim()} onClick={()=>void runQuoteFirstAction('send')} className="px-3 py-2 bg-sky-600 text-white rounded font-bold disabled:opacity-50">Send quote to customer</button></>}
+          {row.acceptance_status === 'SENT' && <><button type="button" disabled={quoteFirstBusy} onClick={()=>void runQuoteFirstAction('accept')} className="px-3 py-2 bg-emerald-700 text-white rounded font-bold disabled:opacity-50">Record customer acceptance</button><span className="text-xs text-(--cabms-text-secondary)">Customer acceptance is also available through the sent portal link.</span></>}
+          {row.acceptance_status === 'ACCEPTED' && row.job_id == null && <button type="button" disabled={quoteFirstBusy} onClick={()=>void runQuoteFirstAction('create-job')} className="px-3 py-2 bg-sky-600 text-white rounded font-bold disabled:opacity-50">Convert accepted quote to job</button>}
+          {row.job_id && <span className="text-emerald-300 text-xs">Converted to job {row.job_id}.</span>}
+        </> : null; })()}
+      </div>
+      {selectedQuoteFirstPortalUrl && <p className="break-all text-xs"><a data-testid="quote-first-portal-link" data-quote-id={quoteFirstSelectedId} href={selectedQuoteFirstPortalUrl} className="text-sky-300 underline">Customer acceptance portal: {selectedQuoteFirstPortalUrl}</a></p>}
+      {quoteFirstMessage && <p role="status" data-testid="quote-first-message" className="text-xs text-(--cabms-text-secondary)">{quoteFirstMessage}</p>}
+    </section>
+  ) : null;
+
   const handlePrepareQuoteSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentJob) return;
@@ -812,19 +992,14 @@ export const QuotesAcceptanceView: React.FC = () => {
 
   if (isAuthenticatedWorkspace && !currentJob) {
     return (
-      <div className="cabms-card p-8 text-center space-y-3" data-testid="d1-jobs-empty">
-        <FontAwesomeIcon icon={faFileLines} className="w-6 h-6 text-(--cabms-text-secondary)" />
-        <h2 className="text-base font-bold text-(--cabms-text-primary)">No Persisted Compliance Jobs Found</h2>
-        <p className="text-xs text-(--cabms-text-secondary) max-w-md mx-auto">
-          Create or convert a compliance job in Jobs &amp; Operations for this workspace before preparing a quotation.
-        </p>
-        <button
-          type="button"
-          onClick={() => void loadPersistedJobs()}
-          className="px-4 py-2 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) text-xs font-bold rounded-lg transition cursor-pointer"
-        >
-          Refresh Workspace Jobs
-        </button>
+      <div className="space-y-4" data-testid="d1-jobs-empty">
+        <div className="cabms-card p-5 text-center space-y-2">
+          <FontAwesomeIcon icon={faFileLines} className="w-6 h-6 text-(--cabms-text-secondary)" />
+          <h2 className="text-base font-bold text-(--cabms-text-primary)">No Persisted Compliance Jobs Found</h2>
+          <p className="text-xs text-(--cabms-text-secondary) max-w-md mx-auto">Create a quote-first quotation below, obtain customer acceptance, then convert it into a compliance job.</p>
+          <button type="button" onClick={() => void loadPersistedJobs()} className="px-4 py-2 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) text-xs font-bold rounded-lg">Refresh Workspace Jobs</button>
+        </div>
+        {quoteFirstPanel}
       </div>
     );
   }
@@ -832,7 +1007,7 @@ export const QuotesAcceptanceView: React.FC = () => {
   if (!currentJob || !jobBrand) {
     return (
       <AccessDeniedView
-        resourceName="Quotations & Terms"
+        resourceName="Quotes"
         requiredRoleDescription="Authorized Workspace Member"
         customExplanation="This work order is not associated with an authorized workspace for your account."
       />
@@ -873,16 +1048,21 @@ export const QuotesAcceptanceView: React.FC = () => {
 
   const copyPortalUrl = async () => {
     if (!activePortalUrl) return;
+    if (!navigator.clipboard?.writeText) {
+      setCopyNotice(`Clipboard access is unavailable. Select and copy the customer portal URL: ${activePortalUrl}`);
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(activePortalUrl);
+      await navigator.clipboard.writeText(activePortalUrl);
       setCopyNotice('Customer portal URL copied to clipboard.');
     } catch {
-      setCopyNotice(`Customer portal URL: ${activePortalUrl}`);
+      setCopyNotice(`Clipboard access was blocked. Select and copy the customer portal URL: ${activePortalUrl}`);
     }
   };
 
   return (
     <div className="space-y-6">
+      {quoteFirstPanel}
       {/* Top Header & Mode Switcher */}
       <div className="cabms-card p-5 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -890,7 +1070,7 @@ export const QuotesAcceptanceView: React.FC = () => {
             <div className="flex items-center space-x-2">
               <FontAwesomeIcon icon={faFileLines} className="w-5 h-5 text-sky-400" />
               <h1 className="text-xl font-bold text-(--cabms-text-primary) tracking-tight">
-                Quotations, Terms Snapshots & Customer Acceptance
+                Quotes
               </h1>
             </div>
             <p className="text-xs text-(--cabms-text-secondary) mt-1">
@@ -1172,8 +1352,8 @@ export const QuotesAcceptanceView: React.FC = () => {
               <span className="text-xs font-bold text-(--cabms-text-secondary) uppercase tracking-wider block">
                 Schedule of Services & Pricing
               </span>
-              <div className="border border-slate-800 rounded-xl overflow-hidden">
-                <table className="w-full text-left text-xs text-(--cabms-text-secondary)">
+              <div className="max-w-full overflow-x-auto rounded-xl border border-slate-800">
+                <table className="min-w-[640px] w-full text-left text-xs text-(--cabms-text-secondary)">
                   <thead className="cabms-surface-subtle text-(--cabms-text-secondary) text-[11px] uppercase border-b cabms-border">
                     <tr>
                       <th className="p-3">Description</th>
@@ -1346,13 +1526,29 @@ export const QuotesAcceptanceView: React.FC = () => {
                 <span className="text-slate-500 text-[11px]">GST 10%: ${quote.gst.toFixed(2)}</span>
               </div>
 
+              {isAuthenticatedWorkspace && isActiveD1QuoteValid && d1Quote && <section className="cabms-card-subtle p-4 space-y-2" data-testid="quote-followup-badge" aria-label="Persisted quotation follow-up schedule">
+                <h3 className="font-semibold">Follow-up schedule</h3>
+                <p className="text-xs text-(--cabms-text-secondary)">Stage 1 targets three business days after issue. Stage 2 targets seven business days, capped before the 14-calendar-day quote expiry. Automated follow-up is sandbox-only; manual uncertain deliveries stay pending reconciliation.</p>
+                {d1Quote.follow_ups.length ? <ul className="flex flex-wrap gap-2">{d1Quote.follow_ups.map(followUp => {
+                  const deliveryPending = followUp.status === 'SCHEDULED' && Boolean(followUp.email_delivery_id);
+                  const label = followUp.stage === 'STAGE_1_COURTESY' ? 'Stage 1 courtesy' : 'Stage 2 expiry warning';
+                  return <li key={followUp.id} className={`rounded border px-2 py-1 text-xs ${deliveryPending
+                    ? 'border-amber-800 bg-amber-950/50 text-amber-200'
+                    : followUp.status === 'SENT' ? 'border-emerald-800 bg-emerald-950/50 text-emerald-200'
+                      : followUp.status === 'CANCELLED' ? 'border-slate-700 bg-slate-800 text-slate-400 line-through'
+                        : 'border-sky-800 bg-sky-950/40 text-sky-200'}`}>
+                    {label}: {deliveryPending ? 'DELIVERY STATUS PENDING' : followUp.status} ({followUp.scheduled_date})
+                  </li>;
+                })}</ul> : <p className="text-xs text-(--cabms-text-secondary)">No follow-up stages are recorded for this quotation.</p>}
+              </section>}
+
               {/* Line Items Table */}
               <div className="space-y-2">
                 <span className="text-xs font-bold text-(--cabms-text-secondary) uppercase tracking-wider block">
                   Quote Scope & Schedule of Items
                 </span>
-                <div className="border border-slate-800 rounded-xl overflow-hidden">
-                  <table className="w-full text-left text-xs text-(--cabms-text-secondary)">
+                <div className="max-w-full overflow-x-auto rounded-xl border border-slate-800" role="region" aria-label="Quote line items; scroll horizontally to view all columns" tabIndex={0}>
+                  <table className="min-w-[640px] w-full text-left text-xs text-(--cabms-text-secondary)">
                     <thead className="cabms-surface-subtle text-(--cabms-text-secondary) text-[11px] uppercase border-b cabms-border">
                       <tr>
                         <th className="p-3">Description</th>

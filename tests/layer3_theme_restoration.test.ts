@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+﻿import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -46,8 +46,8 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
 
   it('App.tsx separates auth and demo presentation while keeping simulated tabs labeled', () => {
     const app = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','jobs','compliance','schedule','templates','super_admin_setup'\]\.includes\(activeTab\);/);
-    assert.match(app, /<DemoBanner operational=\{isLiveOperationalTab\}\/>/);
+    assert.match(app, /const isLiveOperationalTab = operational && \['dashboard','manual_workflow','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'\]\.includes\(visibleTab\);/);
+    assert.match(app, /<DemoBanner operational=\{isLiveOperationalTab\} authenticated=\{operational\} syntheticPreview=\{visibleTab === 'synthetic_documents'\}\/>/);
     assert.match(app, /\{!session && <DemoBanner \/>\}/);
     assert.match(app, /\{!session && <DemoControlsBar \/>\}/);
   });
@@ -197,9 +197,12 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
       );
       await new Promise(r => setTimeout(r, 0));
     });
-    assert.match(dom.window.document.body.textContent || '', /Select a work order above to view its compliance forms and documents\./);
+    assert.match(dom.window.document.body.textContent || '', /Compliance & Forms/);
+    assert.match(dom.window.document.body.textContent || '', /Review job requirements, save answers, attach verified evidence and sign the current version\./);
+    assert.match(dom.window.document.querySelector<HTMLSelectElement>('#compliance-work-order')?.labels?.[0]?.textContent?.trim() ?? '', /^Current work order/, 'work order picker has a visible associated label');
+    assert.match(dom.window.document.body.textContent || '', /No work order selected\. Choose a work order above to view its compliance forms and documents\./);
 
-    const select = dom.window.document.querySelector('select')!;
+    const select = dom.window.document.querySelector('#compliance-work-order')!;
     const reactPropsKey = Object.keys(select).find(k => k.startsWith('__reactProps$'))!;
     for (const val of ['3725630f-417f-4188-91e4-82357376e70f', '872b26d5-866c-43dd-817e-50b1fa4b4bb1', '']) {
       await act(async () => {
@@ -389,12 +392,9 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
     await act(async () => { reactRoot.unmount(); });
   });
 
-  it('Behavioral DEF-05: TemplatesSettingsView detects cleared empty-string editor content and protects against accidental discard', async () => {
+  it('Behavioral DEF-05: TemplatesSettingsView detects cleared empty-string editor content and uses accessible discard confirmation', async () => {
     const { TemplatesSettingsView } = await import('../src/views/TemplatesSettingsView.tsx');
     const dom = setupDom();
-    const origConfirm = dom.window.confirm;
-    let confirmCalls = 0;
-    dom.window.confirm = () => { confirmCalls += 1; return false; };
     const rootEl = dom.window.document.getElementById('root')!;
     const reactRoot = createRoot(rootEl);
     try {
@@ -413,10 +413,19 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
       await act(async () => {
         (searchInput as any)[searchKey].onChange({ target: { value: 'other' } });
       });
-      assert.equal(confirmCalls, 1, 'Clearing editor to empty string triggers dirty confirmation');
+      const dialog = dom.window.document.querySelector('[role="alertdialog"][aria-modal="true"]');
+      assert.ok(dialog, 'Clearing editor to empty string opens an accessible discard confirmation');
+      assert.match(dialog?.textContent || '', /unsaved template edits/i);
+      const cancel = Array.from(dialog?.querySelectorAll('button') || []).find(button => button.textContent?.trim() === 'Keep editing') as HTMLButtonElement;
+      assert.ok(cancel, 'Confirmation offers a clear cancel action');
+      await act(async () => { cancel.click(); });
       assert.equal(searchInput.value, '', 'Declining confirm aborts filter change');
+      await act(async () => { (searchInput as any)[searchKey].onChange({ target: { value: 'other' } }); });
+      const discard = Array.from(dom.window.document.querySelectorAll('[role="alertdialog"] button')).find(button => button.textContent?.trim() === 'Discard edits') as HTMLButtonElement;
+      assert.ok(discard, 'Confirm action is available');
+      await act(async () => { discard.click(); });
+      assert.equal(searchInput.value, 'other', 'Confirming discard resumes the requested filter change');
     } finally {
-      dom.window.confirm = origConfirm;
       await act(async () => { reactRoot.unmount(); });
     }
   });
@@ -517,7 +526,7 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
           titleId: 'sample-preview-title',
           children: React.createElement(React.Fragment, null,
             React.createElement('h3', { id: 'sample-preview-title' }, 'Sample preview'),
-            React.createElement('button', { type: 'button', 'aria-label': 'Close sample preview', id: 'close-preview-btn' }, '✕')
+            React.createElement('button', { type: 'button', 'aria-label': 'Close sample preview', id: 'close-preview-btn' }, 'âœ•')
           ),
         }) : null
       )

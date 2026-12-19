@@ -18,6 +18,7 @@ const types = ['TEXT','LONG_TEXT','NUMBER','DATE','DATETIME','DROPDOWN','CHECKBO
 const columnTypes = ['TEXT','LONG_TEXT','NUMBER','DATE','DATETIME','DROPDOWN','CHECKBOX','MULTIPLE_CHOICE','MULTISELECT','YES_NO_NA','PASS_FAIL','PASS_FAIL_NA'];
 const control = 'w-full p-2.5 cabms-card-subtle rounded border cabms-border text-(--cabms-text-primary) text-xs';
 const button = 'px-2 py-1 cabms-surface-subtle border cabms-border text-(--cabms-text-primary) rounded text-[11px] font-semibold hover:border-amber-500 transition disabled:opacity-50';
+const businessNames: Record<string, string> = { solarcell: 'Solarcell', smart_home: 'Gold Coast Smart Home Solutions', cctv: 'Gold Coast CCTV' };
 
 const getPrecedingFields = (sectionsList: Section[], secIdx: number, fldIdx: number): Field[] => {
  const result: Field[] = [];
@@ -56,14 +57,24 @@ function PreviewControl({field, value, onChange}: {field: Field | Column; value:
  if (opts.length) return <select aria-label={field.label} className={control} value={value ?? ''} onChange={e=>onChange(e.target.value)}><option value="">Select an answer</option>{opts.map(x=><option key={x}>{x}</option>)}</select>;
  if (field.type==='REPEATABLE_TABLE') {
   const schema=(field as Field).validation, rows: Record<string,unknown>[] = Array.isArray(value) ? value : [];
-  return <div>{rows.map((row,index)=><div key={index} className="border cabms-border p-2">{(schema?.columns ?? []).map(column=><label key={column.key}>{column.label}<PreviewControl field={column} value={row[column.key]} onChange={v=>onChange(rows.map((r,n)=>n===index?{...r,[column.key]:v}:r))}/></label>)}<button type="button" className={button} onClick={()=>onChange(rows.filter((_,n)=>n!==index))}>Remove row</button></div>)}<button type="button" className={button} disabled={rows.length >= (schema?.max_rows ?? 0)} onClick={()=>onChange([...rows,{}])}>Add row</button></div>;
+  const maxRows = schema?.max_rows ?? 10;
+  return <div>{rows.map((row,index)=><div key={index} className="border cabms-border p-2">{(schema?.columns ?? []).map(column=><label key={column.key}>{column.label}<PreviewControl field={column} value={row[column.key]} onChange={v=>onChange(rows.map((r,n)=>n===index?{...r,[column.key]:v}:r))}/></label>)}<button type="button" className={button} onClick={()=>onChange(rows.filter((_,n)=>n!==index))}>Remove row</button></div>)}<button type="button" className={button} disabled={rows.length >= maxRows} onClick={()=>onChange([...rows,{}])}>Add row</button></div>;
  }
  return <input aria-label={field.label} className={control} type={field.type==='NUMBER'?'number':field.type==='DATE'?'date':field.type==='DATETIME'?'datetime-local':'text'} value={value ?? ''} onChange={e=>onChange(field.type==='NUMBER' ? (e.target.value==='' ? undefined : Number(e.target.value)) : e.target.value)}/>;
 }
 
 /** Server-backed catalog editor. Job assignment and completion are separate workflows. */
-export function FormLibrary() {
+export type FormLibraryProps = {
+ onFormSelected?: (formId:string)=>void;
+ onFormSelectionChange?: (formId:string,selected:boolean)=>void;
+ headingLevel?: 'h2'|'h3';
+};
+
+export const FormLibrary: React.FC<FormLibraryProps> = ({onFormSelected,onFormSelectionChange,headingLevel='h2'}={}) => {
+ const Heading = headingLevel;
  const session = useG01Session();
+ const businessName = session?.profile?.memberships.find(item => item.workspace_id === session.workspaceId)?.name
+  ?? businessNames[session?.workspaceId ?? ''] ?? session?.workspaceId ?? 'Unknown business';
  const [forms,setForms] = useState<Form[]>([]), [selected,setSelected] = useState<Form | null>(null);
  const [revision,setRevision] = useState<string | null>(null), [sections,setSections] = useState<Section[]>([]);
  const [draftUpdatedAt,setDraftUpdatedAt] = useState<string | null>(null);
@@ -74,6 +85,7 @@ export function FormLibrary() {
  const [scope,setScope] = useState<FormLibraryScope>('ACTIVE'), [page,setPage] = useState(1);
  const [message,setMessage] = useState(''), [busy,setBusy] = useState(false), [preview,setPreview] = useState(false), [dirty,setDirty] = useState(false);
  const [previewAnswers,setPreviewAnswers] = useState<Record<string, any>>({});
+ const [workflowSelectedFormIds,setWorkflowSelectedFormIds] = useState<Set<string>>(()=>new Set());
  const [inspectorTab,setInspectorTab] = useState<'preview'|'details'>('preview');
  const [confirmDelete,setConfirmDelete] = useState(false), [isCreateOpen,setCreateOpen] = useState(false);
  const workspace = session?.workspaceId;
@@ -96,6 +108,7 @@ export function FormLibrary() {
  async function open(id: string) {
   const form = await request<Form>(`/${encodeURIComponent(id)}`);
   setSelected(form);
+  onFormSelected?.(form.id);
   setPreviewAnswers({});
   setConfirmDelete(false);
   const draft = form.revisions?.find(r => r.status === 'DRAFT');
@@ -122,7 +135,7 @@ export function FormLibrary() {
      setBusy(false);
    }
  }
- useEffect(() => { setForms([]); setSelected(null); setRevision(null); setDraftUpdatedAt(null); setHasConflict(false); setSections([]); setCreateOpen(false); setPage(1); if (workspace && session?.profile) void run(list); }, [workspace, session?.profile?.user.id]);
+ useEffect(() => { setForms([]); setSelected(null); setRevision(null); setDraftUpdatedAt(null); setHasConflict(false); setSections([]); setCreateOpen(false); setPage(1); setWorkflowSelectedFormIds(new Set()); if (workspace && session?.profile) void run(list); }, [workspace, session?.profile?.user.id]);
  const updateSections = (next: Section[]) => {
   const cleaned = next.map((section,i)=>({...section,fields:section.fields.map((field,j)=>{
    if (!field.visible_when) return field;
@@ -150,12 +163,12 @@ export function FormLibrary() {
  const catalogPage = getFormLibraryPage(forms,{scope,page,search,category:categoryFilter,status:statusFilter});
  const inspectedRevision = selected?.revisions?.find(r=>r.id===viewRevision);
  return <section id="form-definitions" className="cabms-card p-6 space-y-4" aria-label="Form Definitions">
-  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3"><h2 className="text-base font-bold text-(--cabms-text-primary)">Form Definitions</h2><div className="inline-flex self-start rounded-lg border border-(--cabms-border-base) p-0.5 text-[11px]" aria-label="Form library scope">{(['ACTIVE','ARCHIVED','ALL'] as const).map(tab=><button key={tab} type="button" aria-pressed={scope===tab} onClick={()=>{setScope(tab);setStatusFilter('');setPage(1);}} className={`px-2.5 py-1 rounded-md font-semibold transition ${scope===tab?'bg-amber-500 text-slate-950 shadow-xs':'text-(--cabms-text-secondary) hover:text-(--cabms-text-primary)'}`}>{tab==='ACTIVE'?'Active':tab==='ARCHIVED'?'Archived':`All (${forms.length})`}</button>)}</div></div>
+  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3"><div><Heading className="text-base font-bold text-(--cabms-text-primary)">Form Definitions</Heading><p className="mt-1 text-xs text-(--cabms-text-secondary)">Create a form, add sections and fields, then submit it for review. An authorized administrator must approve it before it can be required for a job type.</p></div><div className="inline-flex self-start rounded-lg border border-(--cabms-border-base) p-0.5 text-[11px]" aria-label="Form library scope">{(['ACTIVE','ARCHIVED','ALL'] as const).map(tab=><button key={tab} type="button" aria-pressed={tab===scope} onClick={()=>{setScope(tab);setStatusFilter('');setPage(1);}} className={`px-2.5 py-1 rounded-md font-semibold transition ${scope===tab?'bg-amber-500 text-slate-950 shadow-xs':'text-(--cabms-text-secondary) hover:text-(--cabms-text-primary)'}`}>{tab==='ACTIVE'?'Active':tab==='ARCHIVED'?'Archived':`All (${forms.length})`}</button>)}</div></div>
   {message && !isCreateOpen && !selected && <p role="status" className="text-amber-400">{message}</p>}
   {!workspace || !session?.profile ? <p>A verified workspace session is required to manage forms.</p> : <>
    <button type="button" className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-bold transition cursor-pointer shadow-sm disabled:opacity-50" disabled={busy || dirty} onClick={()=>{setMessage('');setCreateOpen(true);}}>+ Add Form</button>
    <div className="grid gap-2 md:grid-cols-3"><input className={control} aria-label="Search forms" placeholder="Search forms" value={search} onChange={e=>{setSearch(e.target.value);setPage(1);}}/><select className={control} aria-label="Filter category" value={categoryFilter} onChange={e=>{setCategoryFilter(e.target.value);setPage(1);}}><option value="">All categories</option>{categories.map(c=><option key={c}>{c}</option>)}</select><select className={control} aria-label="Filter status" value={statusFilter} onChange={e=>{setStatusFilter(e.target.value);setPage(1);}}><option value="">All statuses</option>{['DRAFT','REVIEW','PUBLISHED','ARCHIVED'].map(s=><option key={s}>{s}</option>)}</select></div>
-   <div className="overflow-x-auto border cabms-border rounded-xl"><table className="w-full text-left text-xs text-(--cabms-text-secondary)"><thead className="cabms-surface-subtle text-(--cabms-text-secondary) text-[11px] uppercase border-b cabms-border"><tr>{['Form Name','Form Code','Category','Business','Current Version','Status','Used by Job Types','Last Updated','Actions'].map(h=><th key={h} className="p-3">{h}</th>)}</tr></thead><tbody>{catalogPage.items.map(f=><tr key={f.id} className="border-b cabms-border last:border-b-0"><td className="p-3 font-semibold text-(--cabms-text-primary)">{f.title}</td><td className="p-3 font-mono">{f.code}</td><td className="p-3">{f.category}</td><td className="p-3 font-medium text-amber-400">{f.brand_id}</td><td className="p-3">{f.display_version || '—'}</td><td className="p-3">{formLibraryStatus(f)}</td><td className="p-3">{f.used_by_job_types ?? 0}</td><td className="p-3 whitespace-nowrap">{f.updated_at ? formatBusinessTime(f.updated_at) : '—'}</td><td className="p-3"><button type="button" className={button} disabled={busy || dirty} onClick={()=>void run(()=>open(f.id))}>View / Edit</button></td></tr>)}{catalogPage.total===0 && <tr><td className="p-3 italic" colSpan={9}>No forms match the selected filters.</td></tr>}</tbody></table></div>
+   <div className="overflow-x-auto border cabms-border rounded-xl"><table className="w-full text-left text-xs text-(--cabms-text-secondary)"><thead className="cabms-surface-subtle text-(--cabms-text-secondary) text-[11px] uppercase border-b cabms-border"><tr>{[...(onFormSelectionChange?['Select']:[]),'Form Name','Form Code','Category','Business','Current Version','Status','Used by Job Types','Last Updated','Actions'].map(h=><th key={h} className="p-3">{h}</th>)}</tr></thead><tbody>{catalogPage.items.map(f=>{const selectable=!!f.published_revision_id&&f.status!=='ARCHIVED';const savedBusiness=f.brand_id===session?.workspaceId?businessName:(businessNames[f.brand_id]??f.brand_id);return <tr key={f.id} className="border-b cabms-border last:border-b-0">{onFormSelectionChange&&<td className="p-2"><input type="checkbox" aria-label={`Select ${f.title} for workflow`} checked={workflowSelectedFormIds.has(f.id)} disabled={!selectable||busy||dirty} onChange={event=>{const selected=event.target.checked;setWorkflowSelectedFormIds(previous=>{const next=new Set(previous);if(selected)next.add(f.id);else next.delete(f.id);return next;});onFormSelectionChange(f.id,selected);}} /></td>}<td className="p-3 font-semibold text-(--cabms-text-primary)">{f.title}</td><td className="p-3 font-mono">{f.code}</td><td className="p-3">{f.category}</td><td className="p-3 font-medium text-amber-400">{savedBusiness}</td><td className="p-3">{f.display_version || '—'}</td><td className="p-3">{formLibraryStatus(f)}</td><td className="p-3">{f.used_by_job_types ?? 0}</td><td className="p-3 whitespace-nowrap">{f.updated_at ? formatBusinessTime(f.updated_at) : '—'}</td><td className="p-3"><button type="button" className={button} disabled={busy || dirty} onClick={()=>void run(()=>open(f.id))}>View / Edit</button></td></tr>})}{catalogPage.total===0 && <tr><td className="p-3 italic" colSpan={onFormSelectionChange?10:9}>No forms match the selected filters.</td></tr>}</tbody></table></div>
    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-(--cabms-text-secondary)" aria-label="Form library pagination"><span>{catalogPage.total===0 ? 'No forms' : `Showing ${(catalogPage.page-1)*10+1}–${Math.min(catalogPage.page*10,catalogPage.total)} of ${catalogPage.total}`}</span><div className="flex items-center gap-2"><button type="button" className={button} disabled={catalogPage.page<=1} onClick={()=>setPage(catalogPage.page-1)}>Previous</button><span>Page {catalogPage.page} of {catalogPage.pages}</span><button type="button" className={button} disabled={catalogPage.page>=catalogPage.pages} onClick={()=>setPage(catalogPage.page+1)}>Next</button></div></div>
    {isCreateOpen && <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4" onKeyDown={e=>{if(e.key==='Escape' && !busy)setCreateOpen(false);}}>
     <div role="dialog" aria-modal="true" aria-label="Add Form Definition" className="cabms-card max-w-md w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl space-y-4 text-xs">
@@ -176,6 +189,7 @@ export function FormLibrary() {
     <div className="overflow-y-auto flex-1 space-y-3 pr-1">
     {message && <p role="status" className="cabms-brand-accent-text">{message}</p>}
     {dirty && <p className="rounded cabms-card-subtle p-3 text-(--cabms-text-secondary)">You have unsaved changes. Save or discard them before closing.</p>}
+    {revision && <p className="rounded cabms-card-subtle p-3 text-(--cabms-text-secondary)">Edit the draft below, save your changes, then submit the draft for review. Publication remains a separate administrator approval step.</p>}
     <div className="cabms-card-subtle p-4 space-y-2"><div className="flex flex-wrap items-start justify-between gap-2"><div><h3 className="text-sm font-bold text-(--cabms-text-primary)">{selected.title}</h3><p className="text-(--cabms-text-secondary)">{selected.code} · {selected.category} · {selected.brand_id}</p></div><span className="rounded border cabms-border px-2 py-1 font-semibold">{formLibraryStatus(selected)}</span></div><p className="text-(--cabms-text-secondary)">{selected.description}</p><p className="text-(--cabms-text-secondary)">Published version: {selected.revisions?.find(r=>r.id===selected.published_revision_id)?.display_version || 'Not published'}</p><div className="flex flex-wrap gap-2">{selected.revisions?.map(r=><button type="button" key={r.id} className={button} disabled={dirty || busy} aria-pressed={viewRevision===r.id} onClick={()=>setViewRevision(r.id)}>{r.status === 'REVIEW' ? 'View review' : r.status === 'DRAFT' ? 'View draft' : `View ${r.display_version || 'Revision'}`}</button>)}</div></div>
     {inspectedRevision && inspectedRevision.id!==revision && <div className="cabms-card-subtle p-4 space-y-3" aria-label="Read-only form revision">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b cabms-border pb-2">
@@ -286,4 +300,4 @@ export function FormLibrary() {
    </div>}
   </>}
  </section>;
-}
+};

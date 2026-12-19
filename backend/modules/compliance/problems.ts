@@ -7,7 +7,7 @@ const problems = {
   HISTORY_IMMUTABLE: [409, 'This version is locked. Create a revision or correction.'],
   FORM_RULE_INVALID: [422, 'Select a published form allowed by this job policy.'],
   FORM_IN_USE: [409, 'Replace the listed policy or template references before archiving.'],
-  ASSIGNEE_INELIGIBLE: [422, 'Choose an active technician from this business.'],
+  ASSIGNEE_INELIGIBLE: [422, 'Choose an active technician from this business, or assign yourself as an Owner Admin or Super Admin.'],
   VISIT_ASSIGNEE_MISMATCH: [422, 'Schedule the visit for the technician currently assigned to the work order.'],
   SCHEDULED_VISIT_ASSIGNMENT_CONFLICT: [409, 'Cancel the scheduled visits before changing the assigned technician.'],
   JOB_STATE_CONFLICT: [409, "This action is unavailable in the job's current state."],

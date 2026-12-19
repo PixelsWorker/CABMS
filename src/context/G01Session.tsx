@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { onIdTokenChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { auth, googleAuthProvider, selectAccountGoogleProvider } from '../services/firebase.ts';
-import { apiGetCurrentUser } from '../services/g01Client.ts';
+import { apiGetCurrentUser, apiRequestWorkspaceAccess } from '../services/g01Client.ts';
+import { revokeSigningSessionsForLogout } from '../services/complianceJobsClient.ts';
 import type { Persona, BrandId } from '../types/cabms.ts';
 
 type Profile = NonNullable<Awaited<ReturnType<typeof apiGetCurrentUser>>['data']>;
@@ -16,6 +17,7 @@ export interface Session {
   workspaceId: BrandId | null;
   selectWorkspace: (id: BrandId) => void;
   invalidate: () => void;
+  requestAccess?: (workspaceId: BrandId, role?: 'office_staff' | 'technician') => Promise<Awaited<ReturnType<typeof apiRequestWorkspaceAccess>>>;
 }
 export const SessionContext = createContext<Session | null>(null);
 export const useG01Session = () => useContext(SessionContext);
@@ -47,6 +49,23 @@ const productionDependencies: SessionDependencies = {
   switchAccount: () => signInWithPopup(auth, selectAccountGoogleProvider).then(() => undefined),
   getCurrentUser: apiGetCurrentUser,
 };
+function formatSignInError(err: unknown): string {
+  const code = (err as { code?: string } | null)?.code;
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'Sign-in was cancelled before completing. Click "Sign in with Google" to try again.';
+    case 'auth/popup-blocked':
+      return 'The sign-in popup was blocked by your browser. Allow popups for this site and try again.';
+    case 'auth/network-request-failed':
+      return 'Network error while contacting Google Sign-In. Check your connection and try again.';
+    case 'auth/user-disabled':
+      return 'This Google account has been disabled. Contact your administrator.';
+    default:
+      return 'Google sign-in was not completed. Please try again.';
+  }
+}
+
 export function G01SessionProvider({ children, dependencies = productionDependencies }: { children: React.ReactNode; dependencies?: SessionDependencies }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState(true);
@@ -74,6 +93,11 @@ export function G01SessionProvider({ children, dependencies = productionDependen
     async function handleUser(user: User | null) {
       if (user && signOutPending.current?.uid === user.uid) return;
       if (user && signOutPending.current && signOutPending.current.uid !== user.uid) signOutPending.current = null;
+      const priorActorId = authorizedProfile.current?.user.id;
+      const identityChanged = !!user && !!principal.current && principal.current !== user.uid;
+      if (identityChanged && priorActorId) {
+        await revokeSigningSessionsForLogout(priorActorId, () => user!.getIdToken(), 'ACCOUNT_CHANGED');
+      }
       if (!user || (principal.current && principal.current !== user.uid)) identityEpoch.current++;
       if (!user) {
         principal.current = null;
@@ -104,8 +128,10 @@ export function G01SessionProvider({ children, dependencies = productionDependen
             const code = (error as { code?: string })?.code;
             if (error instanceof AccessVerificationDenied || ['auth/user-disabled', 'auth/user-token-expired', 'auth/invalid-user-token'].includes(code || '') || !sameUser) throw error;
             if (!active || request !== generation.current || dependencies.currentUser()?.uid !== user.uid) return;
-            identityEpoch.current++; wakePendingTokens(); principal.current = null; authorizedProfile.current = null; setProfile(null); setWorkspaceId(null);
-            setLoading(true); setError('CABMS is temporarily unavailable. Retrying access verification.');
+            // A transient verifier outage must not turn an already verified Firebase
+            // user into an anonymous shell. The Worker still authorizes every API
+            // request independently; retain this profile only for UI continuity.
+            setError('CABMS is temporarily unavailable. Retrying access verification.');
             response = await verify();
           }
           if (!active || request !== generation.current || dependencies.currentUser()?.uid !== user.uid) return;
@@ -119,7 +145,8 @@ export function G01SessionProvider({ children, dependencies = productionDependen
       } catch (error) {
         const code = (error as { code?: string })?.code;
         const denied = error instanceof AccessVerificationDenied || ['auth/user-disabled', 'auth/user-token-expired', 'auth/invalid-user-token'].includes(code || '');
-        if (active && request === generation.current) { identityEpoch.current++; wakePendingTokens(); principal.current = null; authorizedProfile.current = null; setProfile(null); setWorkspaceId(null); }
+        const retainVerifiedUi = !!user && sameUser && !denied && principal.current === user.uid && !!authorizedProfile.current;
+        if (active && request === generation.current && !retainVerifiedUi) { identityEpoch.current++; wakePendingTokens(); principal.current = null; authorizedProfile.current = null; setProfile(null); setWorkspaceId(null); }
         if (active && request === generation.current) setError(denied ? 'CABMS access was denied. Sign in again after your membership is restored.' : 'CABMS is temporarily unavailable. Please try signing in again later.');
       } finally {
         if (active && request === generation.current) setLoading(false);
@@ -128,17 +155,23 @@ export function G01SessionProvider({ children, dependencies = productionDependen
     return () => { active = false; generation.current++; identityEpoch.current++; wakePendingTokens(); unsubscribe(); };
   }, [dependencies]);
   const login = async () => {
+    const alreadyAuthorized = !!authorizedProfile.current && principal.current === dependencies.currentUser()?.uid;
     setError('');
-    setLoading(true);
+    // Re-authentication is an inline compliance action. Keep the authorized shell
+    // mounted while the popup is open so local form state is not discarded.
+    if (!alreadyAuthorized) setLoading(true);
     try { await dependencies.signIn(); }
     catch (err) {
-      setLoading(false);
-      setError('Google sign-in was not completed. Please try again.');
+      if (!alreadyAuthorized) {
+        setLoading(false);
+        setError(formatSignInError(err));
+      }
       throw err;
     }
   };
   const logout = async () => {
     const user = dependencies.currentUser();
+    const cabmsActorId = authorizedProfile.current?.user.id;
     const request = ++generation.current;
     identityEpoch.current++;
     wakePendingTokens();
@@ -151,6 +184,12 @@ export function G01SessionProvider({ children, dependencies = productionDependen
     setLoading(true);
     setError('');
     try {
+      if (user && cabmsActorId) {
+        // Revoke page-memory compliance sessions while the Firebase token is
+        // still valid. The helper clears its local secrets even if the Worker
+        // is unavailable, and logout is never held open indefinitely.
+        await revokeSigningSessionsForLogout(cabmsActorId, () => user.getIdToken());
+      }
       await dependencies.signOut();
       if (request !== generation.current) return;
       principal.current = null;
@@ -204,6 +243,12 @@ export function G01SessionProvider({ children, dependencies = productionDependen
     }
     return idToken;
   };
+  const requestAccess = async (workspaceId: BrandId, role: 'office_staff' | 'technician' = 'office_staff') => {
+    const user = dependencies.currentUser();
+    if (!user || signOutPending.current) throw new Error('Sign in with Google before requesting workspace access.');
+    // This uses only Firebase's verified identity token; it never creates a CABMS session.
+    return apiRequestWorkspaceAccess(await user.getIdToken(), workspaceId, role);
+  };
   const selectWorkspace = (id: BrandId) => {
     if (principal.current && dependencies.currentUser()?.uid === principal.current && !signOutPending.current && !verification.current && authorizedProfile.current?.memberships.some(m => m.workspace_id === id)) setWorkspaceId(id);
   };
@@ -227,5 +272,5 @@ export function G01SessionProvider({ children, dependencies = productionDependen
       throw e;
     }
   };
-  return <SessionContext.Provider value={{ profile, loading, error, login, switchAccount, logout, token, workspaceId, selectWorkspace, invalidate }}>{children}</SessionContext.Provider>;
+  return <SessionContext.Provider value={{ profile, loading, error, login, switchAccount, logout, token, workspaceId, selectWorkspace, invalidate, requestAccess }}>{children}</SessionContext.Provider>;
 }

@@ -191,9 +191,11 @@ test('LAYER 4: Components — CustomersView renders directory, search, and dupli
   const html = renderToString(
     React.createElement(CabmsProvider, null, React.createElement(CustomersView))
   );
-  assert.ok(html.includes('Customer Directory') || html.includes('MYOB Business Master'));
+  assert.ok(html.includes('Customers'));
   assert.ok(html.includes('New Customer (MYOB Write-Through)'));
   assert.ok(html.includes('John Citizen'));
+  assert.ok(html.includes('aria-label="Search customers"'));
+  assert.ok(html.includes('aria-label="Filter customers by brand affiliation"'));
 });
 
 test('LAYER 4: Components — JobsView renders work order list, filter controls, and job creation drawer', () => {
@@ -265,7 +267,7 @@ test('LAYER 4: Components — ScheduleView renders calendar grid, technician app
   const html = renderToString(
     React.createElement(CabmsProvider, null, React.createElement(ScheduleView))
   );
-  assert.ok(html.includes('Field Service Dispatch &amp; Calendar Scheduling') || html.includes('Calendar Scheduling'));
+  assert.ok(html.includes('Schedule'));
   assert.ok(html.includes('Dave Miller') || html.includes('Scheduled'));
 });
 
@@ -362,6 +364,7 @@ test('LAYER 4: Communications history reports a failed Worker response', async (
   const originalFetch = globalThis.fetch;
   let historyRequested = false;
   globalThis.fetch = async input => {
+    if (String(input).includes('/customer-document-delivery')) return Response.json({ detail: 'Unavailable in fixture' }, { status: 503 });
     if (String(input).includes('/communications/deliveries')) {
       historyRequested = true;
       return Response.json({}, {status: 503});
@@ -440,13 +443,14 @@ test('LAYER 4: CP-01 — distinct business switches change the header and Brisba
       ctx.setActiveBrandId('smart_home');
       ctx.attemptCompleteJob('JOB-2026-102');
     });
-    assert.equal(container.querySelector('[data-testid="weekly-completed"]')?.textContent, '1');
+    assert.equal(container.querySelector('[data-testid="weekly-completed"]'), null,
+      'completed work remains in the job history but is not summarized on the active dashboard');
     await act(async () => { ctx.setActiveBrandId('solarcell'); });
-    assert.equal(container.querySelector('[data-testid="weekly-completed"]')?.textContent, '0', 'other business completion is excluded');
+    assert.equal(container.querySelector('[data-testid="weekly-completed"]'), null);
     await act(async () => { ctx.setActiveBrandId('smart_home'); ctx.advanceClock(7 * 24); });
-    assert.equal(container.querySelector('[data-testid="weekly-completed"]')?.textContent, '0', 'last week completion is excluded');
+    assert.equal(container.querySelector('[data-testid="weekly-completed"]'), null);
     await act(async () => { ctx.resetDemo(); ctx.setActiveBrandId('smart_home'); });
-    assert.equal(container.querySelector('[data-testid="weekly-completed"]')?.textContent, '0', 'reset restores metric');
+    assert.equal(container.querySelector('[data-testid="weekly-completed"]'), null, 'reset leaves completed work out of the active dashboard');
   });
 });
 
@@ -590,7 +594,7 @@ test('LAYER 4: Gate S — mobile drawer traps/restores focus, isolates backgroun
     await act(async () => { window.document.querySelector<HTMLElement>('.cabms-drawer-backdrop')!.click(); });
     assert.equal(window.document.querySelector('[role="dialog"]'), null);
     await open();
-    await act(async () => { window.document.querySelector<HTMLButtonElement>('nav[aria-label="Mobile navigation"] button[aria-label="Schedule & Calendar"]')!.click(); });
+    await act(async () => { window.document.querySelector<HTMLButtonElement>('nav[aria-label="Mobile navigation"] button[aria-label="Schedule"]')!.click(); });
     assert.equal(ctx.activeTab, 'schedule');
     assert.equal(window.document.querySelector('[role="dialog"]'), null);
     assert.equal(window.document.activeElement, opener);
@@ -1037,6 +1041,9 @@ test('LAYER 4: JobsView — defaults statusFilter to open, filters completed job
     const statusSelect = container.querySelector<HTMLSelectElement>('select.cabms-card-subtle')!;
     assert.ok(statusSelect, 'Status filter select found');
     assert.equal(statusSelect.value, 'open', 'Status filter defaults to open');
+    const selectedJobCard = container.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+    assert.ok(selectedJobCard, 'selected job card is a keyboard-operable button');
+    assert.match(selectedJobCard.textContent ?? '', /Solar PV Inverter/);
 
     // Open modal to create job
     const createBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(

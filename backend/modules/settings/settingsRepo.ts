@@ -108,6 +108,8 @@ export async function updateWorkspaceSettings(
   }
 ): Promise<MutationOutcome> {
   const { workspaceId, expectedVersion, patch, actorUserId, actorUid, requestId, forcedAuditFailure } = params;
+  const updatesDefaultTechnician = Object.prototype.hasOwnProperty.call(patch, 'default_technician_user_id');
+  const defaultTechnicianId = patch.default_technician_user_id;
 
   // 1. Fetch current row
   const current = await authorizedRow<WorkspaceSettingsRow>(db, 'workspace_settings', workspaceId, actorUserId, actorUid, false);
@@ -118,6 +120,18 @@ export async function updateWorkspaceSettings(
   // 2. Early precondition check
   if (current.version !== expectedVersion) {
     return { status: 'PRECONDITION_FAILED', currentVersion: current.version };
+  }
+
+  if (updatesDefaultTechnician && defaultTechnicianId !== null && defaultTechnicianId !== undefined) {
+    const eligible = await db.prepare(`SELECT 1 AS eligible
+      FROM users u JOIN workspace_memberships wm ON wm.user_id=u.id
+      WHERE u.id=? AND u.disabled=0 AND wm.workspace_id=? AND wm.membership_status='ACTIVE'
+        AND (wm.role='technician' OR EXISTS (
+          SELECT 1 FROM workspace_technician_profiles tp
+          WHERE tp.workspace_id=wm.workspace_id AND tp.user_id=wm.user_id AND tp.active=1
+        ))
+      LIMIT 1`).bind(defaultTechnicianId, workspaceId).first();
+    if (!eligible) return { status: 'INVALID_DEFAULT_TECHNICIAN' };
   }
 
   // 3. Filter patch to strictly allowlisted keys
@@ -131,10 +145,14 @@ export async function updateWorkspaceSettings(
     operational_address: patch.operational_address !== undefined ? patch.operational_address : current.operational_address,
     contract_threshold_cents: patch.contract_threshold_cents ?? current.contract_threshold_cents,
     operating_hours: patch.operating_hours !== undefined ? patch.operating_hours : current.operating_hours,
+    default_technician_user_id: patch.default_technician_user_id !== undefined
+      ? patch.default_technician_user_id : (current.default_technician_user_id ?? null),
   };
 
   // 4. Detect No-Op
-  const changedKeys = ALLOWED_SETTINGS_KEYS.filter(key => merged[key] !== current[key]);
+  const changedKeys = ALLOWED_SETTINGS_KEYS.filter(key =>
+    (key !== 'default_technician_user_id' || updatesDefaultTechnician) && merged[key] !== current[key]
+  );
   if (changedKeys.length === 0) {
     return { status: 'NO_OP', current, version: current.version };
   }
@@ -160,6 +178,17 @@ export async function updateWorkspaceSettings(
   const now = new Date().toISOString();
 
   // Statement 1: Conditional Update capturing request nonce
+  const includeDefaultTechnician = updatesDefaultTechnician;
+  const defaultTechnicianGuard = includeDefaultTechnician && merged.default_technician_user_id !== null
+    ? ` AND EXISTS (
+         SELECT 1 FROM users du JOIN workspace_memberships dwm ON dwm.user_id=du.id
+         WHERE du.id=? AND du.disabled=0 AND dwm.workspace_id=? AND dwm.membership_status='ACTIVE'
+           AND (dwm.role='technician' OR EXISTS (
+             SELECT 1 FROM workspace_technician_profiles dtp
+             WHERE dtp.workspace_id=dwm.workspace_id AND dtp.user_id=dwm.user_id AND dtp.active=1
+           ))
+       )`
+    : '';
   const stmt1 = db.prepare(
     `UPDATE workspace_settings
      SET trading_name = ?,
@@ -171,10 +200,11 @@ export async function updateWorkspaceSettings(
          operational_address = ?,
          operating_hours = ?,
          ${patch.contract_threshold_cents === undefined ? '' : 'contract_threshold_cents = ?,'}
+         ${includeDefaultTechnician ? 'default_technician_user_id = ?,' : ''}
          version = version + 1,
          transition_nonce = ?,
          updated_at = ?
-     WHERE workspace_id = ? AND version = ? AND ${currentPrivilege}`
+     WHERE workspace_id = ? AND version = ? AND ${currentPrivilege}${defaultTechnicianGuard}`
   ).bind(
     merged.trading_name,
     merged.tagline,
@@ -185,10 +215,12 @@ export async function updateWorkspaceSettings(
     merged.operational_address,
     merged.operating_hours,
     ...(patch.contract_threshold_cents === undefined ? [] : [patch.contract_threshold_cents]),
+    ...(includeDefaultTechnician ? [merged.default_technician_user_id] : []),
     reqNonce,
     now,
     workspaceId,
-    expectedVersion, workspaceId, actorUserId, actorUid, 'super_admin', 'owner_admin'
+    expectedVersion, workspaceId, actorUserId, actorUid, 'super_admin', 'owner_admin',
+    ...(defaultTechnicianGuard ? [merged.default_technician_user_id, workspaceId] : [])
   );
 
   // Statement 2: Guarded Audit Insertion matching ONLY this request's nonce

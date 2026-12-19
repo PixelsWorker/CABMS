@@ -108,14 +108,15 @@ test('LAYER 7: SSR markup — default compliance form in a labelled mobile fixtu
 test('LAYER 7: Mounted persona matrix exercises four actual roles and denied views', async () => {
   await mountView(React.createElement(React.Fragment, null, React.createElement(Navigation), React.createElement(QuotesAcceptanceView)), async (ctx, container, window) => {
     const states = new Set<string>();
-    const expectedVisible = { super_admin: 10, owner_admin: 10, office_staff: 8, technician: 4 };
+    const expectedVisible = { super_admin: 12, owner_admin: 12, office_staff: 9, technician: 4 };
     for (const persona of ['super_admin', 'owner_admin', 'office_staff', 'technician'] as Persona[]) {
       await act(async () => { ctx.simulateSignIn(persona); });
       assert.equal(ctx.persona, persona);
       const nav = container.querySelector('nav[aria-label="Main navigation"]')!;
       assert.equal(nav.querySelectorAll('button').length, expectedVisible[persona]);
       assert.equal(nav.querySelectorAll('button[title^="Access Denied"]').length, 0);
-      const quotes = nav.querySelector('button[aria-label="Quotations & Terms"]');
+      assert.equal(Boolean(nav.querySelector('button[aria-label="Complete Job Workflow"]')), persona !== 'technician');
+      const quotes = nav.querySelector('button[aria-label="Quotes"]');
       assert.equal(Boolean(quotes), persona !== 'technician');
       // Exercise direct view selection independently of the hidden menu destination.
       await act(async () => { ctx.setActiveTab('quotes'); });

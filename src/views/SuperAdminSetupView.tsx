@@ -33,14 +33,18 @@ let brandSeqCounter = 1;
 
 export const SuperAdminSetupView: React.FC = () => {
   const session = useG01Session();
+  if (session) {
+    return (
+      <div className="space-y-6">
+        <LegalDetailsForm />
+        <p className="cabms-card-subtle border cabms-border p-3 rounded text-xs text-(--cabms-text-secondary)">
+          Business identity and provider configuration are managed in Workspace Settings. Provider test results describe the configured test mode and do not establish a live connection.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="space-y-6">
-      {session && <LegalDetailsForm />}
-      {session && (
-        <div className="cabms-card-subtle border cabms-border p-3 rounded text-xs text-(--cabms-text-secondary)">
-          <strong>Simulated preview:</strong> The system setup controls below are local preview-only and do not modify live D1 workspace configuration.
-        </div>
-      )}
       <DemoSuperAdminSetupView />
     </div>
   );

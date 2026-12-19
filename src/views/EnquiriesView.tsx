@@ -109,16 +109,39 @@ async function enquiryApiRequest<T>(
   return response.json() as Promise<T>;
 }
 
-export const EnquiriesView: React.FC = () => {
-  const session = useG01Session();
-  const { persona, brands, activeBrandId, setActiveTab } = useCabms();
+export type EnquiryManualWorkflowContext = {
+  workspaceId: string;
+  enquiryId: string;
+  customerId?: string;
+  jobId?: string;
+  jobTypeId?: string;
+  customerName?: string;
+  email?: string;
+  phone?: string;
+  siteAddress?: string | null;
+  serviceRequested?: string;
+  notes?: string | null;
+};
 
-  const [enquiries, setEnquiries] = useState<PersistentEnquiry[]>([]);
-  const [counts, setCounts] = useState({ pending: 0, converted: 0, dismissed: 0, total: 0 });
+type EnquiriesViewProps = {
+  onStartManualWorkflow?: (context: EnquiryManualWorkflowContext) => void;
+};
+
+export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkflow }) => {
+  const session = useG01Session();
+  const { persona, setActiveTab } = useCabms();
+
+  const [enquirySnapshot, setEnquirySnapshot] = useState<{
+    scopeKey: string;
+    enquiries: PersistentEnquiry[];
+    counts: EnquiriesListResponse['counts'];
+  }>({ scopeKey: '', enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, total: 0 } });
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | PersistentEnquiry['status']>('ALL');
 
   // Manual intake form state
   const [customerName, setCustomerName] = useState('');
@@ -131,6 +154,7 @@ export const EnquiriesView: React.FC = () => {
 
   // Conversion modal state
   const [convertTarget, setConvertTarget] = useState<PersistentEnquiry | null>(null);
+  const [convertTargetScopeKey, setConvertTargetScopeKey] = useState('');
   const [customerMode, setCustomerMode] = useState<'matched' | 'existing' | 'new'>('new');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [selectedJobTypeId, setSelectedJobTypeId] = useState('');
@@ -139,11 +163,14 @@ export const EnquiriesView: React.FC = () => {
   const [jobTypesLoading, setJobTypesLoading] = useState(false);
   const [jobTypesError, setJobTypesError] = useState('');
   const [workspaceCustomers, setWorkspaceCustomers] = useState<Array<{ id: string; name: string; email: string }>>([]);
+  const [conversionOutcomeUncertain, setConversionOutcomeUncertain] = useState(false);
 
   const generation = useRef(0);
   const creationReqGen = useRef(0);
+  const [startWorkflowAfterConversion, setStartWorkflowAfterConversion] = useState(false);
   const workspaceId = session?.workspaceId ?? '';
   const userId = session?.profile?.user.id;
+  const workspaceName = session?.profile?.memberships.find(m => m.workspace_id === workspaceId)?.name ?? workspaceId;
   const scopeRef = useRef({key: '', revision: 0, mounted: false});
   const scopeKey = JSON.stringify([workspaceId, userId]);
   if (scopeRef.current.key !== scopeKey) {
@@ -158,6 +185,11 @@ export const EnquiriesView: React.FC = () => {
     const revision = scopeRef.current.revision;
     return () => scopeRef.current.mounted && scopeRef.current.revision === revision;
   };
+  // Never render a previous identity's private rows during the render before
+  // the next effect starts its workspace-scoped request.
+  const scopeMatchesSnapshot = enquirySnapshot.scopeKey === scopeKey;
+  const enquiries = scopeMatchesSnapshot ? enquirySnapshot.enquiries : [];
+  const counts = scopeMatchesSnapshot ? enquirySnapshot.counts : { pending: 0, converted: 0, dismissed: 0, total: 0 };
 
   const isTechnician =
     persona === 'technician' ||
@@ -166,6 +198,8 @@ export const EnquiriesView: React.FC = () => {
   const loadEnquiries = useCallback(async () => {
     if (!session || !workspaceId || isTechnician) return;
     const reqId = ++generation.current;
+    const currentScope = captureScope();
+    const requestScopeKey = scopeKey;
     setLoading(true);
     setError('');
     try {
@@ -174,25 +208,25 @@ export const EnquiriesView: React.FC = () => {
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries`,
         token
       );
-      if (generation.current !== reqId) return;
-      setEnquiries(data.enquiries);
-      setCounts(data.counts);
+      if (generation.current !== reqId || !currentScope()) return;
+      setEnquirySnapshot({ scopeKey: requestScopeKey, enquiries: data.enquiries, counts: data.counts });
       if (userId) {
         publishEnquiryCount({ workspace: workspaceId, userId, count: data.counts.pending });
       }
     } catch (err) {
-      if (generation.current !== reqId) return;
+      if (generation.current !== reqId || !currentScope()) return;
       setError(err instanceof Error ? err.message : 'Unable to load website enquiries.');
     } finally {
-      if (generation.current === reqId) {
+      if (generation.current === reqId && currentScope()) {
         setLoading(false);
       }
     }
-  }, [session, workspaceId, userId, isTechnician]);
+  }, [session, workspaceId, userId, isTechnician, scopeKey]);
 
   const loadConversionOptions = useCallback(async (targetEnquiry: PersistentEnquiry) => {
     if (!session || !workspaceId || isTechnician) return;
     const reqId = ++creationReqGen.current;
+    const currentScope = captureScope();
     setJobTypesLoading(true);
     setJobTypesError('');
     setJobTypeOptions([]);
@@ -203,7 +237,7 @@ export const EnquiriesView: React.FC = () => {
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/compliance-jobs?view=creation-options`,
         token
       );
-      if (creationReqGen.current !== reqId) return;
+      if (creationReqGen.current !== reqId || !currentScope()) return;
       const list = Array.isArray(options) ? options : [];
       setJobTypeOptions(list);
       const firstReady = list.find(jt => !jt.missing_mandatory_forms?.length);
@@ -215,7 +249,7 @@ export const EnquiriesView: React.FC = () => {
           `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers`,
           token
         );
-        if (creationReqGen.current === reqId && Array.isArray(custRes.customers)) {
+        if (creationReqGen.current === reqId && currentScope() && Array.isArray(custRes.customers)) {
           setWorkspaceCustomers(custRes.customers);
           if (!targetEnquiry.matched_customer_id && custRes.customers.length > 0) {
             setSelectedCustomerId(prev => prev || custRes.customers[0].id);
@@ -225,10 +259,10 @@ export const EnquiriesView: React.FC = () => {
         // Manual Customer ID entry remains available when customers list is unavailable
       }
     } catch (err) {
-      if (creationReqGen.current !== reqId) return;
+      if (creationReqGen.current !== reqId || !currentScope()) return;
       setJobTypesError(err instanceof Error ? err.message : 'Unable to load active published job types.');
     } finally {
-      if (creationReqGen.current === reqId) {
+      if (creationReqGen.current === reqId && currentScope()) {
         setJobTypesLoading(false);
       }
     }
@@ -243,9 +277,13 @@ export const EnquiriesView: React.FC = () => {
 
   useEffect(() => {
     creationReqGen.current++;
+    setEnquirySnapshot({ scopeKey, enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, total: 0 } });
     setBusy(false);
+    setError('');
     setStatusMessage('');
     setConvertTarget(null);
+    setStartWorkflowAfterConversion(false);
+    setConversionOutcomeUncertain(false);
     setJobTypeOptions([]);
     setJobTypesLoading(false);
     setJobTypesError('');
@@ -255,7 +293,7 @@ export const EnquiriesView: React.FC = () => {
     return () => {
       creationReqGen.current++;
     };
-  }, [workspaceId, userId]);
+  }, [workspaceId, userId, scopeKey]);
 
   if (isTechnician) {
     return (
@@ -281,7 +319,7 @@ export const EnquiriesView: React.FC = () => {
     );
   }
 
-  const handleCreate = async (e: React.FormEvent) => {
+  const handleCreate = async (e: React.FormEvent, shouldStartJob = false) => {
     e.preventDefault();
     if (!workspaceId || busy) return;
     const current = captureScope();
@@ -321,6 +359,23 @@ export const EnquiriesView: React.FC = () => {
           ? `Duplicate submission detected; returned existing enquiry ${result.enquiry.id}.`
           : `Enquiry ${result.enquiry.id} saved (${result.enquiry.acknowledgement_status}).`
       );
+      if (shouldStartJob && result.enquiry.status === 'PENDING_REVIEW') {
+        openConvertModal(result.enquiry, true);
+      } else if (shouldStartJob && result.enquiry.converted_job_id && onStartManualWorkflow) {
+        onStartManualWorkflow({
+          workspaceId,
+          enquiryId: result.enquiry.id,
+          customerId: result.enquiry.matched_customer_id ?? undefined,
+          jobId: result.enquiry.converted_job_id,
+          jobTypeId: result.enquiry.converted_job_type_id ?? undefined,
+          customerName: result.enquiry.customer_name,
+          email: result.enquiry.email,
+          phone: result.enquiry.phone,
+          siteAddress: result.enquiry.site_address,
+          serviceRequested: result.enquiry.service_requested,
+          notes: result.enquiry.notes,
+        });
+      }
       await loadEnquiries();
       if (current() && userId) invalidateOtherTabs(workspaceId);
     } catch (err) {
@@ -392,18 +447,73 @@ export const EnquiriesView: React.FC = () => {
     }
   };
 
-  const openConvertModal = (enq: PersistentEnquiry) => {
+  const openConvertModal = (enq: PersistentEnquiry, startWorkflow = false) => {
     setError('');
     setStatusMessage('');
+    setConversionOutcomeUncertain(false);
+    setStartWorkflowAfterConversion(startWorkflow);
     setConvertTarget(enq);
+    setConvertTargetScopeKey(scopeKey);
     setConversionSiteAddress(enq.site_address ?? '');
     setCustomerMode(enq.matched_customer_id ? 'matched' : 'new');
     setSelectedCustomerId(enq.matched_customer_id ?? '');
     void loadConversionOptions(enq);
   };
 
+  const handoffConvertedEnquiry = (enquiry: PersistentEnquiry, jobId: string, customerId: string) => {
+    setConvertTarget(null);
+    setConversionOutcomeUncertain(false);
+    setStatusMessage(`Converted ${enquiry.id} to job ${jobId} (Customer ${customerId}).`);
+    if (startWorkflowAfterConversion && onStartManualWorkflow) {
+      onStartManualWorkflow({
+        workspaceId,
+        enquiryId: enquiry.id,
+        customerId,
+        jobId,
+        jobTypeId: (enquiry.converted_job_type_id ?? selectedJobTypeId) || undefined,
+        customerName: enquiry.customer_name,
+        email: enquiry.email,
+        phone: enquiry.phone,
+        siteAddress: enquiry.site_address || conversionSiteAddress.trim(),
+        serviceRequested: enquiry.service_requested,
+        notes: enquiry.notes,
+      });
+    }
+    setStartWorkflowAfterConversion(false);
+  };
+
+  const checkConversionOutcome = async (enquiryId: string) => {
+    if (!workspaceId || !session || busy) return;
+    const current = captureScope();
+    setBusy(true);
+    setError('');
+    try {
+      const token = await session.token();
+      if (!current()) return;
+      const response = await enquiryApiRequest<EnquiriesListResponse>(
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries`, token
+      );
+      if (!current()) return;
+      const saved = response.enquiries.find(item => item.id === enquiryId);
+      if (saved?.converted_job_id) {
+        handoffConvertedEnquiry(saved, saved.converted_job_id, saved.matched_customer_id ?? '');
+        await loadEnquiries();
+        return;
+      }
+      setConversionOutcomeUncertain(false);
+      setError('No job is currently linked to this enquiry. It is safe to retry conversion.');
+    } catch (err) {
+      if (current()) {
+        setConversionOutcomeUncertain(true);
+        setError(`Conversion status could not be verified. Do not retry yet. ${err instanceof Error ? err.message : ''}`.trim());
+      }
+    } finally {
+      if (current()) setBusy(false);
+    }
+  };
+
   const handleConvert = async () => {
-    if (!workspaceId || !convertTarget || busy) return;
+    if (!workspaceId || !convertTarget || convertTargetScopeKey !== scopeKey || busy) return;
     const current = captureScope();
     if (!conversionSiteAddress.trim() || conversionSiteAddress.trim().length > 500) {
       setError('Enter a site address of at most 500 characters before conversion.');
@@ -445,19 +555,49 @@ export const EnquiriesView: React.FC = () => {
         }
       );
       if (!current()) return;
-      setConvertTarget(null);
-      setStatusMessage(`Converted ${res.enquiry.id} to job ${res.job_id} (Customer ${res.customer_id}).`);
+      handoffConvertedEnquiry(res.enquiry, res.job_id, res.customer_id);
       await loadEnquiries();
       if (current() && userId) invalidateOtherTabs(workspaceId);
     } catch (err) {
-      if (current()) setError(err instanceof Error ? err.message : 'Failed to convert enquiry.');
+      if (!current()) return;
+      setConversionOutcomeUncertain(true);
+      setError('Conversion response was not confirmed. Checking whether a job was linked…');
+      try {
+        const token = await session.token();
+        if (!current()) return;
+        const response = await enquiryApiRequest<EnquiriesListResponse>(
+          `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries`, token
+        );
+        if (!current()) return;
+        const saved = response.enquiries.find(item => item.id === convertTarget.id);
+        if (saved?.converted_job_id) {
+          handoffConvertedEnquiry(saved, saved.converted_job_id, saved.matched_customer_id ?? customerIdForRequest);
+          await loadEnquiries();
+          if (current() && userId) invalidateOtherTabs(workspaceId);
+        } else {
+          setConversionOutcomeUncertain(false);
+          setError('No job is currently linked to this enquiry. It is safe to retry conversion.');
+        }
+      } catch (statusError) {
+        if (current()) {
+          setConversionOutcomeUncertain(true);
+          setError(`Could not verify whether a job was created. Do not retry yet. ${statusError instanceof Error ? statusError.message : ''}`.trim());
+        }
+      }
     } finally {
       if (current()) setBusy(false);
     }
   };
 
-  const pendingEnquiries = enquiries.filter(e => e.status === 'PENDING_REVIEW');
-  const processedEnquiries = enquiries.filter(e => e.status !== 'PENDING_REVIEW');
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredEnquiries = enquiries.filter(enquiry => {
+    const matchesStatus = statusFilter === 'ALL' || enquiry.status === statusFilter;
+    const matchesSearch = !normalizedQuery || [enquiry.id, enquiry.customer_name, enquiry.email, enquiry.phone,
+      enquiry.service_requested, enquiry.site_address ?? ''].some(value => value.toLowerCase().includes(normalizedQuery));
+    return matchesStatus && matchesSearch;
+  });
+  const pendingEnquiries = filteredEnquiries.filter(e => e.status === 'PENDING_REVIEW');
+  const processedEnquiries = filteredEnquiries.filter(e => e.status !== 'PENDING_REVIEW');
   const readyJobTypes = jobTypeOptions.filter(jt => !jt.missing_mandatory_forms?.length);
   const selectedJobType = jobTypeOptions.find(jt => jt.id === selectedJobTypeId);
   const conversionCustomerInvalid = customerMode === 'existing' && !selectedCustomerId.trim();
@@ -478,7 +618,7 @@ export const EnquiriesView: React.FC = () => {
             <div className="flex items-center space-x-2">
               <FontAwesomeIcon icon={faInbox} className="w-5 h-5 text-purple-400" />
               <h1 className="text-xl font-bold text-(--cabms-text-primary)">
-                Website Enquiries ({brands[activeBrandId]?.name ?? workspaceId})
+                Website Enquiries ({workspaceName})
               </h1>
             </div>
             <p className="text-xs text-(--cabms-text-secondary) mt-1">
@@ -510,7 +650,30 @@ export const EnquiriesView: React.FC = () => {
           </div>
         )}
 
-        <form onSubmit={e => void handleCreate(e)} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t border-slate-800">
+        <div className="grid grid-cols-1 gap-3 rounded-lg cabms-card-subtle p-3 sm:grid-cols-2">
+          <label htmlFor="enquiries-search" className="flex flex-col gap-1 text-xs font-semibold text-(--cabms-text-secondary)">
+            Search enquiries
+            <input id="enquiries-search" type="search" value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
+              placeholder="Name, email, phone, address, service or enquiry ID" className="cabms-input rounded px-3 py-2 text-xs text-(--cabms-text-primary)" />
+          </label>
+          <label htmlFor="enquiries-status-filter" className="flex flex-col gap-1 text-xs font-semibold text-(--cabms-text-secondary)">
+            Status
+            <select id="enquiries-status-filter" value={statusFilter} onChange={e => setStatusFilter(e.target.value as typeof statusFilter)}
+              className="cabms-input rounded px-3 py-2 text-xs text-(--cabms-text-primary)">
+              <option value="ALL">All statuses</option>
+              <option value="PENDING_REVIEW">Pending review</option>
+              <option value="CONVERTED_TO_JOB">Converted to job</option>
+              <option value="DISMISSED">Dismissed</option>
+              <option value="SPAM_BLOCKED">Spam blocked</option>
+            </select>
+          </label>
+          <p className="text-xs text-(--cabms-text-secondary) sm:col-span-2" role="status">Showing {filteredEnquiries.length} of {counts.total} enquiries in this workspace.</p>
+        </div>
+
+        <form onSubmit={e => {
+          const submitter = (e.nativeEvent as SubmitEvent).submitter;
+          void handleCreate(e, Boolean(submitter && (submitter as HTMLButtonElement).dataset.action === 'save-start-job'));
+        }} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-2 border-t border-slate-800">
           <label className="flex flex-col gap-1 text-xs font-semibold text-(--cabms-text-secondary)">
             Customer name
             <input
@@ -577,7 +740,7 @@ export const EnquiriesView: React.FC = () => {
               placeholder="Optional enquiry details"
             />
           </label>
-          <div className="sm:col-span-2 lg:col-span-3 flex justify-end">
+          <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap justify-end gap-2">
             <button
               type="submit"
               disabled={busy}
@@ -586,6 +749,15 @@ export const EnquiriesView: React.FC = () => {
               <FontAwesomeIcon icon={faPlus} className="w-3.5 h-3.5" />
               <span>Save Enquiry</span>
             </button>
+            {onStartManualWorkflow && <button
+              type="submit"
+              data-action="save-start-job"
+              disabled={busy}
+              className="flex items-center space-x-1.5 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold rounded cursor-pointer disabled:opacity-50"
+            >
+              <span>Save &amp; Start Job</span>
+              <FontAwesomeIcon icon={faArrowRight} className="w-3 h-3" />
+            </button>}
           </div>
         </form>
       </div>
@@ -601,7 +773,11 @@ export const EnquiriesView: React.FC = () => {
 
         {pendingEnquiries.length === 0 ? (
           <div className="cabms-card p-6 text-center text-xs text-(--cabms-text-secondary)">
-            No pending enquiries in this workspace.
+            {filteredEnquiries.some(e => e.status === 'PENDING_REVIEW')
+              ? 'No pending enquiries match the current search.'
+              : statusFilter === 'ALL' || statusFilter === 'PENDING_REVIEW'
+                ? 'No pending enquiries in this workspace.'
+                : 'No pending enquiries match the selected status.'}
           </div>
         ) : (
           <div className="space-y-3">
@@ -616,7 +792,9 @@ export const EnquiriesView: React.FC = () => {
                     <div className="text-[11px] text-(--cabms-text-secondary) mt-1 flex flex-wrap gap-3">
                       <span className="flex items-center gap-1">
                         <FontAwesomeIcon icon={faClock} className="w-3 h-3" />
-                        {enq.created_at}
+                        <time dateTime={enq.created_at}>
+                          {Number.isNaN(Date.parse(enq.created_at)) ? enq.created_at : new Date(enq.created_at).toLocaleString('en-AU')}
+                        </time>
                       </span>
                       <span>Source: {enq.source_website}</span>
                       {acknowledgement(enq)}
@@ -674,6 +852,23 @@ export const EnquiriesView: React.FC = () => {
                     <span>Convert to Job</span>
                     <FontAwesomeIcon icon={faArrowRight} className="w-3 h-3" />
                   </button>
+                  {onStartManualWorkflow && (
+                    <button
+                      type="button"
+                      onClick={() => enq.converted_job_id
+                        ? onStartManualWorkflow({
+                            workspaceId, enquiryId: enq.id, jobId: enq.converted_job_id,
+                            ...(enq.matched_customer_id ? { customerId: enq.matched_customer_id } : {}),
+                            ...(enq.converted_job_type_id ? { jobTypeId: enq.converted_job_type_id } : {}),
+                            customerName: enq.customer_name, email: enq.email, phone: enq.phone,
+                            siteAddress: enq.site_address, serviceRequested: enq.service_requested, notes: enq.notes,
+                          })
+                        : openConvertModal(enq, true)}
+                      className="px-3 py-1.5 cabms-button-secondary text-xs font-semibold rounded cursor-pointer"
+                    >
+                      {enq.converted_job_id ? 'Continue Job' : 'Start Job'}
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -716,7 +911,7 @@ export const EnquiriesView: React.FC = () => {
       )}
 
       {/* Conversion Modal */}
-      {convertTarget && (
+      {convertTarget && convertTargetScopeKey === scopeKey && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
           <div className="cabms-card rounded-xl max-w-md w-full p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
@@ -726,7 +921,7 @@ export const EnquiriesView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => setConvertTarget(null)}
+                onClick={() => { setConvertTarget(null); setStartWorkflowAfterConversion(false); setConversionOutcomeUncertain(false); }}
                 className="text-xs text-(--cabms-text-secondary) cursor-pointer"
               >
                 ✕
@@ -839,12 +1034,17 @@ export const EnquiriesView: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={!canSubmitConversion}
+                disabled={!canSubmitConversion || conversionOutcomeUncertain}
                 onClick={() => void handleConvert()}
                 className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded cursor-pointer disabled:opacity-50"
               >
-                Confirm Conversion
+                {startWorkflowAfterConversion ? 'Convert & Start Job' : 'Confirm Conversion'}
               </button>
+              {conversionOutcomeUncertain && <button type="button" disabled={busy}
+                onClick={() => void checkConversionOutcome(convertTarget.id)}
+                className="px-3 py-1.5 cabms-surface-subtle border cabms-border rounded cursor-pointer disabled:opacity-50">
+                Check conversion status
+              </button>}
             </div>
           </div>
         </div>

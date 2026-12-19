@@ -62,6 +62,7 @@ test('authenticated UI saves enquiry, converts it, and reloads persisted records
  assert.equal(inboxButton.querySelector('.cabms-nav-badge'),null);
  await render(React.createElement(WebsiteInboxView));
  await waitForReact(() => assert.equal(button('Refresh saved enquiries').disabled, false));
+ await waitForReact(() => assert.match(container.textContent!, /No saved demo enquiries in this workspace yet/));
  const inputs=container.querySelectorAll('input');
  await act(async()=>{input(inputs[0],'Synthetic customer');input(inputs[1],'Synthetic installation');});
  rejectNext=true;

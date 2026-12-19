@@ -1,6 +1,6 @@
 import type { D1Database, D1PreparedStatement } from '../../db/d1.ts';
 import type { Env } from '../../types.ts';
-import { isValidEmailAddress, prepareEmailDelivery } from '../../services/emailService.ts';
+import { isValidEmailAddress, prepareEmailDelivery, resolveSenderIdentity } from '../../services/emailService.ts';
 import { approvedMembership } from '../../workers/privilegedApproval.ts';
 
 export type CommunicationKind = 'REVIEW' | 'REMINDER' | 'CERTIFICATE';
@@ -29,6 +29,14 @@ export function invalidCommunicationField(kind: CommunicationKind, content: stri
 export function renderCommunicationTemplate(kind: CommunicationKind, content: string, values: Record<string, string>): string | null {
   if (invalidCommunicationField(kind, content)) return null;
   return content.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (_token, key: string) => values[key] ?? '');
+}
+export function configuredCommunicationReviewUrl(value: string | null): string | null {
+  if (!value || value.length > 2048 || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash) return null;
+    return url.toString();
+  } catch { return null; }
 }
 type Outcome = 'SENT' | 'FAILED' | 'UNCERTAIN';
 export interface SyntheticCommunications {
@@ -129,6 +137,9 @@ export async function prepareCommunication(
     .bind(workspace, job).all<{ email: string; name: string; title: string }>();
   const contact = contacts.results.length === 1 ? contacts.results[0] : null;
   if (!policy || !policy.content.trim() || !contact || !isValidEmailAddress(contact.email) || !contact.email.endsWith('.invalid')) return null;
+  const sender = await resolveSenderIdentity(db, workspace);
+  const reviewUrl = configuredCommunicationReviewUrl(sender.review_url);
+  if (kind === 'REVIEW' && !reviewUrl) return null;
   const artifact = artifactId ? await db.prepare(`SELECT artifact_id, job_id, sha256, private_object_key, document_type_id
     FROM communication_certificate_artifacts WHERE workspace_id=? AND job_id=? AND artifact_id=?`)
     .bind(workspace, job, artifactId).first<SavedArtifact>() : null;
@@ -138,7 +149,7 @@ export async function prepareCommunication(
   const due = kind === 'REVIEW' ? now + hour : starts !== null ? Math.max(0, starts - 24 * hour) : now;
   const values: Record<string, string> = {
     customer_name: contact.name, job_title: contact.title, visit_start: visit?.startsAt ?? '',
-    review_url: 'https://cabms-fixture.invalid/review', artifact_reference: artifact?.artifact_id ?? '',
+    review_url: reviewUrl ?? '', artifact_reference: artifact?.artifact_id ?? '',
   };
   const body = renderCommunicationTemplate(kind, policy.content, values);
   if (body === null || !body.trim()) return null;

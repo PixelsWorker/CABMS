@@ -1,36 +1,57 @@
-/**
- * CABMS Firebase Authentication & Client Configuration
- *
- * Configured for Firebase Spark project:
- * - Project: CABMS (cabms-panel)
- * - Number: 813654233421
- * - Identity: Google Sign-In & Firebase Auth
- */
+/** CABMS frontend Firebase config. Development and production use separate projects. */
 
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 
-export const firebaseProjectMetadata = {
-  projectName: 'CABMS',
-  projectId: 'cabms-panel',
-  projectNumber: '813654233421',
+const productionProjectMetadata = {
+  projectName: 'CABMS-Prod',
+  projectId: 'cabms-prod',
+  projectNumber: '475370060763',
+  parentOrg: 'solarcell.au',
+  environmentType: 'production',
+  publicFacingName: 'CABMS-Prod',
+  supportEmail: 'admin@solarcell.au',
+} as const;
+
+const developmentProjectMetadata = {
+  projectName: 'CABMS-Dev',
+  projectId: 'cabms-dev',
+  projectNumber: '499630911203',
   parentOrg: 'chinedigital.com.au',
   environmentType: 'Unspecified',
-  publicFacingName: 'project-813654233421',
   supportEmail: 'admin@chinedigital.com.au',
 } as const;
 
+const developmentModes = new Set(['development', 'demo']);
+export function firebaseConfigForMode(mode: string) {
+  return developmentModes.has(mode) ? developmentFirebaseConfig : productionFirebaseConfig;
+}
+export function firebaseProjectMetadataForMode(mode: string) {
+  return developmentModes.has(mode) ? developmentProjectMetadata : productionProjectMetadata;
+}
+const mode = import.meta.env?.MODE ?? 'production';
+export const firebaseProjectMetadata = firebaseProjectMetadataForMode(mode);
 export const CABMS_FIREBASE_PROJECT_ID = firebaseProjectMetadata.projectId;
 
-export const firebaseConfig = {
-  apiKey: 'AIzaSyD_y4n7pK9H7XwmFxBcFxAOxCWKfR4Rd9M',
-  authDomain: 'cabms-panel.firebaseapp.com',
-  projectId: CABMS_FIREBASE_PROJECT_ID,
-  storageBucket: 'cabms-panel.firebasestorage.app',
-  messagingSenderId: '813654233421',
-  appId: '1:813654233421:web:2c6077f3100122fd472704',
-  measurementId: 'G-RVCXC3XFL0',
+const productionFirebaseConfig = {
+  apiKey: 'AIzaSyDdF-j2H2YhOOffmC_TMHma6YGh3TBQYjVU',
+  authDomain: 'cabms-prod.firebaseapp.com',
+  projectId: productionProjectMetadata.projectId,
+  storageBucket: 'cabms-prod.firebasestorage.app',
+  messagingSenderId: '475370060763',
+  appId: '1:475370060763:web:bb6821bae9aa489e4145fe',
 };
+
+const developmentFirebaseConfig = {
+  apiKey: 'AIzaSyBdC9m8rUsD0MEHRMPDy5Z8b3i600Bjo50',
+  authDomain: 'cabms-dev.firebaseapp.com',
+  projectId: developmentProjectMetadata.projectId,
+  storageBucket: 'cabms-dev.firebasestorage.app',
+  messagingSenderId: '499630911203',
+  appId: '1:499630911203:web:db7ad5da67e4845f05dfd6',
+};
+
+export const firebaseConfig = firebaseConfigForMode(mode);
 
 // Initialize Firebase App (idempotent across reloads)
 export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);

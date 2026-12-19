@@ -17,20 +17,35 @@ test('form library renders ten newest active forms, pages and archived filter', 
  (dom.window.HTMLElement.prototype as any).attachEvent = () => {};
  (dom.window.HTMLElement.prototype as any).detachEvent = () => {};
   const forms = Array.from({length:12},(_,i)=>({id:`id${i}`,title:`Form ${i}`,code:`F${i}`,description:'Test',category:'Safety',brand_id:'solarcell',status:i===11?'ARCHIVED':i===10?'ACTIVE':'DRAFT',current_version:i===10?'draft-00000000-0000-4000-8000-000000000002':null,display_version:i===10?'Revision 1':null,created_at:new Date(Date.UTC(2026,0,i+1)).toISOString(),updated_at:new Date(Date.UTC(2026,0,i+1)).toISOString(),published_revision_id:i===10?'pub-1':null}));
+  const workflowSelections:Array<[string,boolean]> = [];
  setApiFetchHandler(async request => {
-  const match = new URL(request.url).pathname.match(/\/form-definitions\/(id\d+)$/);
+  const pathname = new URL(request.url).pathname;
+  const publishMatch=pathname.match(/\/form-definitions\/(id\d+)\/revisions\/review-1\/approve$/);
+  if(publishMatch&&request.method==='POST'){const form=forms.find(f=>f.id===publishMatch[1])!;form.status='ACTIVE';form.published_revision_id=`published-${form.id}`;form.display_version='Revision 1';return Response.json({success:true});}
+  const match = pathname.match(/\/form-definitions\/(id\d+)$/);
   if (match && request.method === 'PATCH') { const body = await request.json() as {action:string}; if (body.action === 'restore') forms.find(f=>f.id===match[1])!.status='DRAFT'; return Response.json({success:true}); }
   return Response.json(match ? {...forms.find(f=>f.id===match[1]),revisions:[{id:'draft-1',status:'DRAFT',version:'v1.1',display_version:'Draft revision',sections:[]},{id:'review-1',status:'REVIEW',version:'v1.0',display_version:'Awaiting approval',sections:[{title:'Review section',fields:[{key:'result',label:'Inspection result',type:'PASS_FAIL',required:true,instructions:'Inspect the inverter before recording a result.'}]}]}]} : forms);
  });
  const session:Session = { profile:{user:{id:'test',email:'test@example.invalid',display_name:null},memberships:[{workspace_id:'solarcell',role:'owner_admin',name:'Solarcell'}]},loading:false,error:'',login:async()=>{},logout:async()=>{},token:async()=>'test-token',workspaceId:'solarcell',selectWorkspace:()=>{},invalidate:()=>{} };
  const container = dom.window.document.getElementById('root')!; const root=createRoot(container);
  try {
-  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(FormLibrary)));});
+  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(FormLibrary,{onFormSelectionChange:(id,selected)=>workflowSelections.push([id,selected])})));});
+  assert.match(container.textContent || '',/Create a form, add sections and fields, then submit it for review/);
   assert.equal(container.querySelectorAll('tbody tr').length,10);
-  assert.equal(container.querySelector('tbody tr td')?.textContent,'Form 10');
+  assert.equal(container.querySelector('tbody tr td:nth-child(2)')?.textContent,'Form 10');
+  assert.match(container.textContent || '',/Solarcell/,'business column uses the authorized membership label for the saved brand_id');
   assert.match(container.textContent || '',/Revision 1/);
   assert.doesNotMatch(container.textContent || '',/draft-00000000-0000-4000-8000-000000000002/);
-  assert.match(container.textContent || '',/Showing 1–10 of 11/);
+  assert.match(container.textContent || '',/Showing 1\u201310 of 11/);
+  const publishedChoice=container.querySelector<HTMLInputElement>('[aria-label="Select Form 10 for workflow"]');
+  const draftChoice=container.querySelector<HTMLInputElement>('[aria-label="Select Form 9 for workflow"]');
+  assert.ok(publishedChoice&&draftChoice,'workflow selection checkboxes render beside catalog rows');
+  assert.equal(publishedChoice.disabled,false,'an active published form can be selected');
+  assert.equal(draftChoice.disabled,true,'a draft remains unavailable before administrator publication');
+  await act(async()=>{publishedChoice.click();});
+  assert.deepEqual(workflowSelections,[['id10',true]],'checking a published row reports the selected Form Definition ID');
+  await act(async()=>{publishedChoice.click();});
+  assert.deepEqual(workflowSelections,[['id10',true],['id10',false]],'unchecking reports deselection');
   const click=async(label:string)=>{const button=Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.trim()===label);assert.ok(button,`missing ${label}`);await act(async()=>{button.click();});};
   assert.equal(container.querySelector('[aria-label="Form title"]'),null,'creation fields are hidden until Add Form is clicked');
   await click('+ Add Form');
@@ -40,6 +55,7 @@ test('form library renders ten newest active forms, pages and archived filter', 
   assert.equal(container.querySelector('[role="dialog"]'),null);
   await click('View / Edit');
   assert.ok(container.querySelector('[role="dialog"][aria-label="View or edit form definition"]'));
+  assert.match(container.textContent || '',/Publication remains a separate administrator approval step/);
   const publishButtons = Array.from(container.querySelectorAll('button')).filter(b=>b.textContent?.includes('Approve & Publish'));
   assert.equal(publishButtons.length,1);
   assert.equal(publishButtons[0].textContent?.trim(),'Approve & Publish');
@@ -67,13 +83,22 @@ test('form library renders ten newest active forms, pages and archived filter', 
   await click('Discard Changes');
   await click('Close');
   assert.equal(container.querySelector('[role="dialog"]'),null);
-  await click('Next'); assert.equal(container.querySelector('tbody tr td')?.textContent,'Form 0');
-  await click('Archived'); assert.equal(container.querySelector('tbody tr td')?.textContent,'Form 11');
+  await click('Next'); assert.equal(container.querySelector('tbody tr td:nth-child(2)')?.textContent,'Form 0');
+  const unpublishedChoice=container.querySelector<HTMLInputElement>('[aria-label="Select Form 0 for workflow"]');
+  assert.ok(unpublishedChoice&&unpublishedChoice.disabled,'a new form remains unselectable while it is a draft');
+  await click('View / Edit');
+  const publishNewForm=Array.from(container.querySelectorAll('button')).find(b=>b.textContent?.trim()==='Approve & Publish');
+  assert.ok(publishNewForm,'administrator retains the existing approve/publish control');
+  await act(async()=>{publishNewForm.click();await new Promise(resolve=>setTimeout(resolve,0));});
+  const publishedNewChoice=container.querySelector<HTMLInputElement>('[aria-label="Select Form 0 for workflow"]');
+  assert.ok(publishedNewChoice&&!publishedNewChoice.disabled,'form becomes selectable after the existing publish flow refreshes the catalog');
+  await click('Close');
+  await click('Archived'); assert.equal(container.querySelector('tbody tr td:nth-child(2)')?.textContent,'Form 11');
   await click('View / Edit'); await click('Restore');
   assert.match(container.textContent || '',/Form restored/);
   await click('Close'); await click('Active');
-  assert.equal(container.querySelector('tbody tr td')?.textContent,'Form 11');
-  await click('All (12)'); assert.equal(container.querySelector('tbody tr td')?.textContent,'Form 11');
+  assert.equal(container.querySelector('tbody tr td:nth-child(2)')?.textContent,'Form 11');
+  await click('All (12)'); assert.equal(container.querySelector('tbody tr td:nth-child(2)')?.textContent,'Form 11');
   // office_staff must not see Approve & Publish button.
   const staffSession:Session = { ...session, profile:{...session.profile!,memberships:[{workspace_id:'solarcell',role:'office_staff',name:'Solarcell'}]} };
   await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:staffSession},React.createElement(FormLibrary)));});

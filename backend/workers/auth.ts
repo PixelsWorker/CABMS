@@ -24,9 +24,38 @@ export interface DecodedToken {
   aud?: string;
 }
 
+type AuthRejectReason = 'missing_bearer' | 'malformed_bearer' | 'synthetic_token_rejected' | 'project_not_configured' |
+  'firebase_environment_mismatch' |
+  'token_structure_invalid' | 'token_header_invalid' | 'token_payload_invalid' | 'token_time_invalid' |
+  'firebase_provider_claim_invalid' | 'firebase_project_audience_mismatch' | 'firebase_project_issuer_mismatch' |
+  'firebase_subject_invalid' | 'signing_key_unknown' | 'token_signature_invalid' | 'email_unverified' |
+  'token_revoked' | 'account_disabled' | 'identity_mapping_missing' | 'user_inactive';
+
 const GOOGLE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
-export class AuthenticationUnavailable extends Error {}
+export class AuthenticationUnavailable extends Error {
+  constructor(message: string, readonly category: AuthenticationFailureCategory = 'provider_unavailable') { super(message); }
+}
+
+type AuthenticationProviderStage = 'google_jwks' | 'firebase_accounts_lookup';
+type AuthenticationFailureCategory = 'timeout' | 'network_error' | 'provider_unavailable' | 'provider_auth_rejected' | 'invalid_provider_response' | 'configuration_error';
+type AuthRequestDiagnostics = { requestId: string; route: 'auth/me' | 'myob/status' | 'api' };
+const requestDiagnostics = new WeakMap<Request, AuthRequestDiagnostics>();
+
+function safeFailureCategory(error: unknown): AuthenticationFailureCategory {
+  if (error instanceof AuthenticationUnavailable) return error.category;
+  if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) return 'timeout';
+  if (error instanceof Error && error.message === 'Invalid key response') return 'invalid_provider_response';
+  if (error instanceof Error && error.message.startsWith('Failed to fetch Google JWKS:')) return 'provider_unavailable';
+  return 'network_error';
+}
+
+function logProviderFailure(diagnostics: AuthRequestDiagnostics | undefined, stage: AuthenticationProviderStage,
+  category: AuthenticationFailureCategory, startedAt: number): void {
+  if (!diagnostics || !/^req_[0-9a-f-]{36}$/.test(diagnostics.requestId)) return;
+  console.warn(JSON.stringify({ event: 'FIREBASE_VERIFICATION_PROVIDER_FAILURE', request_id: diagnostics.requestId,
+    route: diagnostics.route, stage, category, duration_ms: Math.max(0, Date.now() - startedAt) }));
+}
 
 function base64UrlToUint8Array(base64Url: string): Uint8Array {
   const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
@@ -46,14 +75,14 @@ export function createAuthenticationService(transport: typeof fetch) {
   let pendingJwks: Promise<Record<string, JsonWebKey>> | null = null;
   let lastUnknownKidRefresh = 0;
   let unknownKidRefreshFailed = false;
-async function getGoogleJwks(force = false): Promise<Record<string, JsonWebKey>> {
+  async function getGoogleJwks(force = false): Promise<Record<string, JsonWebKey>> {
   const now = Date.now();
   if (!force && cachedJwks && cachedJwks.expiresAt > now) {
     return cachedJwks.keys;
   }
   if (!pendingJwks) {
     pendingJwks = fetchGoogleJwks()
-      .catch(() => { throw new AuthenticationUnavailable('Identity verification is temporarily unavailable'); })
+      .catch((error: unknown) => { throw new AuthenticationUnavailable('Identity verification is temporarily unavailable', safeFailureCategory(error)); })
       .finally(() => { pendingJwks = null; });
   }
   return pendingJwks;
@@ -95,15 +124,18 @@ async function fetchGoogleJwks(): Promise<Record<string, JsonWebKey>> {
  */
 async function verifyFirebaseToken(
   token: string,
-  projectId: string
+  projectId: string,
+  onReject?: (reason: AuthRejectReason) => void,
+  onProviderFailure?: (stage: AuthenticationProviderStage, category: AuthenticationFailureCategory, startedAt: number) => void,
 ): Promise<DecodedToken | null> {
+  const reject = (reason: AuthRejectReason): null => { onReject?.(reason); return null; };
   if (!projectId || !token || typeof token !== 'string') {
-    return null;
+    return reject('project_not_configured');
   }
 
   const parts = token.split('.');
   if (parts.length !== 3) {
-    return null;
+    return reject('token_structure_invalid');
   }
 
   const [headerB64, payloadB64, sigB64] = parts;
@@ -114,11 +146,11 @@ async function verifyFirebaseToken(
     const headerJson = new TextDecoder().decode(base64UrlToUint8Array(headerB64));
     header = JSON.parse(headerJson);
   } catch {
-    return null;
+    return reject('token_header_invalid');
   }
 
   if (!header || typeof header !== 'object' || Array.isArray(header) || header.alg !== 'RS256' || !header.kid || typeof header.kid !== 'string') {
-    return null; // Must be RS256 with key ID
+    return reject('token_header_invalid'); // Must be RS256 with key ID
   }
 
   // 2. Parse payload
@@ -127,60 +159,68 @@ async function verifyFirebaseToken(
     const payloadJson = new TextDecoder().decode(base64UrlToUint8Array(payloadB64));
     payload = JSON.parse(payloadJson);
   } catch {
-    return null;
+    return reject('token_payload_invalid');
   }
 
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return null;
+    return reject('token_payload_invalid');
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
 
   // Expiration check: exp must be integer in the future
   if (typeof payload.exp !== 'number' || !Number.isSafeInteger(payload.exp) || payload.exp <= 0 || payload.exp <= nowSec) {
-    return null;
+    return reject('token_time_invalid');
   }
 
   // Issued at check: iat must be in the past (allow 300s clock skew)
   if (typeof payload.iat !== 'number' || !Number.isSafeInteger(payload.iat) || payload.iat <= 0 || payload.iat > nowSec + 300) {
-    return null;
+    return reject('token_time_invalid');
   }
 
   // Auth time check
   if (typeof payload.auth_time !== 'number' || !Number.isSafeInteger(payload.auth_time) || payload.auth_time <= 0 || payload.auth_time > nowSec + 300) {
-    return null;
+    return reject('token_time_invalid');
   }
-  if (payload.auth_time > payload.iat || payload.iat >= payload.exp) return null;
+  if (payload.auth_time > payload.iat || payload.iat >= payload.exp) return reject('token_time_invalid');
 
   const firebase = payload.firebase as { sign_in_provider?: unknown } | undefined;
-  if (!firebase || firebase.sign_in_provider !== 'google.com') return null;
+  if (!firebase || firebase.sign_in_provider !== 'google.com') return reject('firebase_provider_claim_invalid');
 
   // Audience check: must match Firebase Project ID
   if (payload.aud !== projectId) {
-    return null;
+    return reject('firebase_project_audience_mismatch');
   }
 
   // Issuer check: must strictly match https://securetoken.google.com/<projectId>
   const expectedIss = `https://securetoken.google.com/${projectId}`;
   if (payload.iss !== expectedIss) {
-    return null;
+    return reject('firebase_project_issuer_mismatch');
   }
 
   // Subject check: must be non-empty string <= 128 characters
   const sub = payload.sub;
   if (typeof sub !== 'string' || !sub.trim() || sub.length > 128) {
-    return null;
+    return reject('firebase_subject_invalid');
   }
 
   // 3. Cryptographic signature check
   try {
     const hadCurrentCache = !!cachedJwks && cachedJwks.expiresAt > Date.now();
-    const jwks = await getGoogleJwks();
+    const loadJwks = async (force = false) => {
+      const startedAt = Date.now();
+      try { return await getGoogleJwks(force); }
+      catch (error) {
+        onProviderFailure?.('google_jwks', safeFailureCategory(error), startedAt);
+        throw error;
+      }
+    };
+    const jwks = await loadJwks();
     let jwk = jwks[header.kid];
     if (!jwk && hadCurrentCache && (pendingJwks || Date.now() - lastUnknownKidRefresh >= (unknownKidRefreshFailed ? 5000 : 30000))) {
       if (!pendingJwks) lastUnknownKidRefresh = Date.now();
       try {
-        const refreshed = await getGoogleJwks(true);
+        const refreshed = await loadJwks(true);
         unknownKidRefreshFailed = false;
         jwk = refreshed[header.kid];
       } catch (error) {
@@ -189,7 +229,7 @@ async function verifyFirebaseToken(
       }
     }
     if (!jwk && unknownKidRefreshFailed) throw new AuthenticationUnavailable('Identity verification is temporarily unavailable');
-    if (!jwk) return null;
+    if (!jwk) return reject('signing_key_unknown');
 
     const cryptoKey = await crypto.subtle.importKey(
       'jwk',
@@ -210,11 +250,11 @@ async function verifyFirebaseToken(
     );
 
     if (!valid) {
-      return null;
+      return reject('token_signature_invalid');
     }
   } catch (error) {
     if (error instanceof AuthenticationUnavailable) throw error;
-    return null;
+    return reject('token_signature_invalid');
   }
 
   return {
@@ -236,21 +276,100 @@ async function verifyFirebaseToken(
  */
 async function decodeAndValidateToken(
   token: string,
-  env?: Env
+  env?: Env,
+  onReject?: (reason: AuthRejectReason) => void,
+  onProviderFailure?: (stage: AuthenticationProviderStage, category: AuthenticationFailureCategory, startedAt: number) => void,
 ): Promise<DecodedToken | null> {
   if (!token || typeof token !== 'string') {
+    onReject?.('malformed_bearer');
     return null;
   }
 
   // Test credentials never enter the deployable verification path.
-  if (token.startsWith('test-token:')) return null;
+  if (token.startsWith('test-token:')) { onReject?.('synthetic_token_rejected'); return null; }
 
   // Real tokens: fail closed if Firebase project ID is missing
   if (!env?.FIREBASE_PROJECT_ID) {
+    onReject?.('project_not_configured');
     return null;
   }
 
-  return verifyFirebaseToken(token, env.FIREBASE_PROJECT_ID);
+  return verifyFirebaseToken(token, env.FIREBASE_PROJECT_ID, onReject, onProviderFailure);
+}
+
+type FirebaseLookupUser = { localId?: string; disabled?: boolean; validSince?: string };
+type FirebaseLookupOutcome =
+  | { ok: true; user: FirebaseLookupUser }
+  | { ok: false; reason: 'TOKEN_REVOKED' };
+
+const ACCOUNT_LOOKUP_TIMEOUT_MS = 8000;
+const ACCOUNT_LOOKUP_MAX_ATTEMPTS = 2;
+const ACCOUNT_LOOKUP_RETRY_DELAY_MS = 100;
+const inFlightAccountLookups = new Map<string, Promise<FirebaseLookupOutcome>>();
+
+async function executeFirebaseAccountLookup(token: string, apiKey: string): Promise<FirebaseLookupOutcome> {
+  const url = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`;
+  for (let attempt = 1; attempt <= ACCOUNT_LOOKUP_MAX_ATTEMPTS; attempt++) {
+    try {
+      const res = await transport(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token }),
+        signal: AbortSignal.timeout(ACCOUNT_LOOKUP_TIMEOUT_MS),
+      });
+      if (res.status >= 500 || res.status === 429) {
+        if (attempt < ACCOUNT_LOOKUP_MAX_ATTEMPTS) {
+          await new Promise(resolve => setTimeout(resolve, ACCOUNT_LOOKUP_RETRY_DELAY_MS));
+          continue;
+        }
+        throw new AuthenticationUnavailable('Identity provider verification temporarily unavailable', 'provider_unavailable');
+      }
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          throw new AuthenticationUnavailable('Firebase Identity Toolkit authentication failed', 'provider_auth_rejected');
+        }
+        try {
+          const errJson = (await res.json()) as { error?: { message?: string } };
+          const msg = errJson.error?.message;
+          if (msg && (msg.startsWith('API_KEY_') || msg === 'PROJECT_NOT_FOUND')) {
+            throw new AuthenticationUnavailable('Firebase configuration error', 'configuration_error');
+          }
+          if (msg === 'INVALID_ID_TOKEN' || msg === 'USER_NOT_FOUND' || msg === 'TOKEN_EXPIRED') {
+            return { ok: false, reason: 'TOKEN_REVOKED' };
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof AuthenticationUnavailable) throw parseErr;
+        }
+        return { ok: false, reason: 'TOKEN_REVOKED' };
+      }
+      const data = (await res.json()) as { users?: FirebaseLookupUser[] };
+      const user = data.users?.[0];
+      if (!user || typeof user !== 'object') {
+        return { ok: false, reason: 'TOKEN_REVOKED' };
+      }
+      return { ok: true, user };
+    } catch (err) {
+      if (err instanceof AuthenticationUnavailable) throw err;
+      if (attempt < ACCOUNT_LOOKUP_MAX_ATTEMPTS) {
+        await new Promise(resolve => setTimeout(resolve, ACCOUNT_LOOKUP_RETRY_DELAY_MS));
+        continue;
+      }
+      throw new AuthenticationUnavailable('Account status verification unavailable', safeFailureCategory(err));
+    }
+  }
+  throw new AuthenticationUnavailable('Account status verification unavailable', 'provider_unavailable');
+}
+
+function lookupFirebaseAccountDeduplicated(token: string, apiKey: string): Promise<FirebaseLookupOutcome> {
+  const cacheKey = `${apiKey}:${token}`;
+  const existing = inFlightAccountLookups.get(cacheKey);
+  if (existing) return existing;
+
+  const promise = executeFirebaseAccountLookup(token, apiKey).finally(() => {
+    inFlightAccountLookups.delete(cacheKey);
+  });
+  inFlightAccountLookups.set(cacheKey, promise);
+  return promise;
 }
 
 /**
@@ -262,64 +381,32 @@ async function checkFirebaseAccountStatus(
   token: string,
   authTime: number,
   apiKey: string,
-  expectedUid?: string
+  expectedUid?: string,
 ): Promise<{ valid: boolean; reason?: 'TOKEN_REVOKED' | 'ACCOUNT_DISABLED' }> {
-  try {
-    const res = await transport(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (res.status >= 500 || res.status === 429) {
-      throw new AuthenticationUnavailable('Identity provider verification temporarily unavailable');
-    }
-    if (!res.ok) {
-      if (res.status === 401 || res.status === 403) {
-        throw new AuthenticationUnavailable('Firebase Identity Toolkit authentication failed (HTTP ' + res.status + ')');
-      }
-      try {
-        const errJson = (await res.json()) as { error?: { message?: string } };
-        const msg = errJson.error?.message;
-        if (msg && (msg.startsWith('API_KEY_') || msg === 'PROJECT_NOT_FOUND')) {
-          throw new AuthenticationUnavailable('Firebase configuration error: ' + msg);
-        }
-        if (msg === 'INVALID_ID_TOKEN' || msg === 'USER_NOT_FOUND' || msg === 'TOKEN_EXPIRED') {
-          return { valid: false, reason: 'TOKEN_REVOKED' };
-        }
-      } catch (parseErr) {
-        if (parseErr instanceof AuthenticationUnavailable) throw parseErr;
-      }
-      return { valid: false, reason: 'TOKEN_REVOKED' };
-    }
-    const data = (await res.json()) as { users?: Array<{ localId?: string; disabled?: boolean; validSince?: string }> };
-    const user = data.users?.[0];
-    if (!user || typeof user !== 'object') {
-      return { valid: false, reason: 'TOKEN_REVOKED' };
-    }
-    if (expectedUid && (!user.localId || user.localId !== expectedUid)) {
-      return { valid: false, reason: 'TOKEN_REVOKED' };
-    }
-    if (user.disabled === true) {
-      return { valid: false, reason: 'ACCOUNT_DISABLED' };
-    }
-    if (user.validSince !== undefined) {
-      if (typeof user.validSince !== 'string' || !/^\d+$/.test(user.validSince)) {
-        throw new AuthenticationUnavailable('Malformed validSince timestamp from identity provider');
-      }
-      const validSinceSec = parseInt(user.validSince, 10);
-      if (!Number.isSafeInteger(validSinceSec) || validSinceSec <= 0) {
-        throw new AuthenticationUnavailable('Invalid validSince timestamp from identity provider');
-      }
-      if (authTime < validSinceSec) {
-        return { valid: false, reason: 'TOKEN_REVOKED' };
-      }
-    }
-    return { valid: true };
-  } catch (err) {
-    if (err instanceof AuthenticationUnavailable) throw err;
-    throw new AuthenticationUnavailable('Account status verification unavailable');
+  const outcome = await lookupFirebaseAccountDeduplicated(token, apiKey);
+  if (!outcome.ok) {
+    return { valid: false, reason: outcome.reason };
   }
+  const { user } = outcome;
+  if (expectedUid && (!user.localId || user.localId !== expectedUid)) {
+    return { valid: false, reason: 'TOKEN_REVOKED' };
+  }
+  if (user.disabled === true) {
+    return { valid: false, reason: 'ACCOUNT_DISABLED' };
+  }
+  if (user.validSince !== undefined) {
+    if (typeof user.validSince !== 'string' || !/^\d+$/.test(user.validSince)) {
+      throw new AuthenticationUnavailable('Malformed validSince timestamp from identity provider', 'invalid_provider_response');
+    }
+    const validSinceSec = parseInt(user.validSince, 10);
+    if (!Number.isSafeInteger(validSinceSec) || validSinceSec <= 0) {
+      throw new AuthenticationUnavailable('Invalid validSince timestamp from identity provider', 'invalid_provider_response');
+    }
+    if (authTime < validSinceSec) {
+      return { valid: false, reason: 'TOKEN_REVOKED' };
+    }
+  }
+  return { valid: true };
 }
 
 /**
@@ -328,87 +415,71 @@ async function checkFirebaseAccountStatus(
 async function authenticateRequest(
   db: D1Database,
   request: Request,
-  env?: Env
+  env?: Env,
+  diagnostic?: AuthRequestDiagnostics
 ): Promise<AuthContext | null> {
-  const authHeader = request.headers.get('Authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+  const requestDiagnostic = diagnostic ?? requestDiagnostics.get(request);
+  const reject = (reason: AuthRejectReason) => {
+    if (requestDiagnostic && /^req_[0-9a-f-]{36}$/.test(requestDiagnostic.requestId)) {
+      console.info(JSON.stringify({
+        event: 'AUTHENTICATION_REJECTED', request_id: requestDiagnostic.requestId,
+        route: requestDiagnostic.route, reason,
+        authorization_header_present: request.headers.has('Authorization'),
+      }));
+    }
     return null;
-  }
+  };
+  const accept = (auth: AuthContext): AuthContext => {
+    if (requestDiagnostic && /^req_[0-9a-f-]{36}$/.test(requestDiagnostic.requestId)) {
+      console.info(JSON.stringify({
+        event: 'AUTHENTICATION_ACCEPTED', request_id: requestDiagnostic.requestId,
+        route: requestDiagnostic.route, authorization_header_present: request.headers.has('Authorization'),
+      }));
+    }
+    return auth;
+  };
+  const authHeader = request.headers.get('Authorization');
+  if (!authHeader) return reject('missing_bearer');
+  if (!authHeader.startsWith('Bearer ')) return reject('malformed_bearer');
 
   const token = authHeader.substring(7).trim();
-  const decoded = await decodeAndValidateToken(token, env);
-  if (!decoded) {
-    return null;
-  }
-  if (!decoded.emailVerified) return null;
+  if (!token) return reject('malformed_bearer');
+  let tokenRejectReason: AuthRejectReason | undefined;
+  const decoded = await decodeAndValidateToken(token, env, reason => { tokenRejectReason = reason; },
+    (stage, category, startedAt) => logProviderFailure(requestDiagnostic, stage, category, startedAt));
+  if (!decoded) return reject(tokenRejectReason ?? 'token_structure_invalid');
+  if (!decoded.emailVerified) return reject('email_unverified');
+
+  if (!env?.FIREBASE_PROJECT_ID || decoded.aud !== env.FIREBASE_PROJECT_ID) return reject('firebase_environment_mismatch');
+  const pinnedProject = await db.prepare('SELECT firebase_project_id FROM g01_environment_identity WHERE singleton=1')
+    .first<{firebase_project_id:string}>();
+  if (!pinnedProject || pinnedProject.firebase_project_id !== env.FIREBASE_PROJECT_ID) return reject('firebase_environment_mismatch');
 
   // 0. Live provider account revocation & disabled check if API key configured (fail closed)
   if (env?.FIREBASE_API_KEY) {
-    const status = await checkFirebaseAccountStatus(token, decoded.authTime, env.FIREBASE_API_KEY, decoded.uid);
+    const startedAt = Date.now();
+    let status: Awaited<ReturnType<typeof checkFirebaseAccountStatus>>;
+    try { status = await checkFirebaseAccountStatus(token, decoded.authTime, env.FIREBASE_API_KEY, decoded.uid); }
+    catch (error) {
+      logProviderFailure(requestDiagnostic, 'firebase_accounts_lookup', safeFailureCategory(error), startedAt);
+      throw error;
+    }
     if (!status.valid) {
-      return null;
+      return reject(status.reason === 'ACCOUNT_DISABLED' ? 'account_disabled' : 'token_revoked');
     }
   } else if (env?.ENVIRONMENT !== 'test') {
     // In staging/production environments, fail closed if FIREBASE_API_KEY is not configured
-    throw new AuthenticationUnavailable('FIREBASE_API_KEY is required for live account status verification');
+    throw new AuthenticationUnavailable('FIREBASE_API_KEY is required for live account status verification', 'configuration_error');
   }
 
   // 1. Find user from identity mappings
   const mappingStmt = db.prepare(
-    'SELECT user_id FROM user_identity_mappings WHERE provider_id = ? AND provider_subject_id = ?'
-  ).bind('firebase', decoded.uid);
+    'SELECT user_id FROM user_identity_mappings WHERE provider_id = ? AND provider_subject_id = ? AND firebase_project_id = ?'
+  ).bind('firebase', decoded.uid, pinnedProject.firebase_project_id);
 
   const mapping = await mappingStmt.first<{ user_id: string }>();
-
-  let userId: string;
-  if (mapping) {
-    userId = mapping.user_id;
-  } else if (decoded.email && decoded.emailVerified === true) {
-    // The protected operator's first sign-in is UID discovery only. Its
-    // mapping must be provisioned by the separately authorized operator path.
-    if (decoded.email.trim().toLowerCase() === 'admin@chinedigital.com.au') return null;
-    // STRICT: Only link if email identity is VERIFIED (email_verified === true)
-    // Never link unverified emails or create uninvited accounts
-    const userStmt = db.prepare('SELECT id FROM users WHERE email = ?').bind(decoded.email);
-    const existing = await userStmt.first<{ id: string }>();
-    if (!existing) {
-      return null; // No uninvited self-service signup
-    }
-
-    // Eligibility, ownership and the returned profile share a transaction.
-    // The conditional assertion deliberately violates NOT NULL if a newly
-    // inserted mapping becomes ineligible inside the batch, rolling it back.
-    const mapId = `map_${crypto.randomUUID()}`;
-    const now = new Date().toISOString();
-    const results = await db.batch<{ id: string; email: string; display_name: string | null }>([
-      db.prepare(`INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at)
-        SELECT ?, u.id, 'firebase', ?, ? FROM users u
-        WHERE u.id = ? AND u.email = ? AND u.disabled = 0
-          AND NOT EXISTS (SELECT 1 FROM workspace_memberships wm WHERE wm.user_id = u.id AND wm.role IN ('super_admin', 'owner_admin'))
-        ON CONFLICT(provider_id, provider_subject_id) DO NOTHING`)
-        .bind(mapId, decoded.uid, now, existing.id, decoded.email),
-      db.prepare(`INSERT INTO user_identity_mappings (id, user_id, provider_id, provider_subject_id, created_at)
-        SELECT ?, NULL, NULL, NULL, NULL
-        WHERE EXISTS (SELECT 1 FROM user_identity_mappings WHERE id = ?)
-          AND NOT EXISTS (
-            SELECT 1 FROM user_identity_mappings m JOIN users u ON u.id = m.user_id
-            WHERE m.id = ? AND m.provider_id = 'firebase' AND m.provider_subject_id = ?
-              AND u.id = ? AND u.email = ? AND u.disabled = 0
-              AND NOT EXISTS (SELECT 1 FROM workspace_memberships wm WHERE wm.user_id = u.id AND wm.role IN ('super_admin', 'owner_admin'))
-          )`).bind(`assert_${crypto.randomUUID()}`, mapId, mapId, decoded.uid, existing.id, decoded.email),
-      db.prepare(`SELECT u.id, u.email, u.display_name FROM user_identity_mappings m JOIN users u ON u.id = m.user_id
-        WHERE m.provider_id = 'firebase' AND m.provider_subject_id = ? AND u.id = ? AND u.email = ? AND u.disabled = 0
-          AND NOT EXISTS (SELECT 1 FROM workspace_memberships wm WHERE wm.user_id = u.id AND wm.role IN ('super_admin', 'owner_admin'))`)
-        .bind(decoded.uid, existing.id, decoded.email),
-    ]);
-    if (results.length !== 3 || results.some(result => !result.success)) return null;
-    const linked = results[2].results[0];
-    if (!linked) return null;
-    return { userId: linked.id, email: linked.email, displayName: linked.display_name,
-      providerId: 'firebase', providerSubjectId: decoded.uid };
-  } else {
-    return null;
-  }
+  if (!mapping) return reject('identity_mapping_missing');
+  const userId = mapping.user_id;
 
   // 2. Fetch user profile and verify active account status
   const userRow = await db.prepare(
@@ -416,19 +487,22 @@ async function authenticateRequest(
   ).bind(userId).first<{ id: string; email: string; display_name: string | null; disabled?: number }>();
 
   if (!userRow || userRow.disabled === 1) {
-    return null;
+    return reject('user_inactive');
   }
 
-  return {
+  return accept({
     userId: userRow.id,
     email: userRow.email,
     displayName: userRow.display_name,
     providerId: 'firebase',
     providerSubjectId: decoded.uid,
-  };
+  });
 }
 
-  return { getGoogleJwks, verifyFirebaseToken, decodeAndValidateToken, checkFirebaseAccountStatus, authenticateRequest };
+  const setRequestDiagnostics = (request: Request, requestId: string) => {
+    if (/^req_[0-9a-f-]{36}$/.test(requestId)) requestDiagnostics.set(request, { requestId, route: 'api' });
+  };
+  return { getGoogleJwks, verifyFirebaseToken, decodeAndValidateToken, checkFirebaseAccountStatus, authenticateRequest, setRequestDiagnostics };
 }
 
 export type AuthenticationService = ReturnType<typeof createAuthenticationService>;

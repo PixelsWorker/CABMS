@@ -115,8 +115,23 @@ export function useSettingsResource(kind: 'settings' | 'legal-details') {
       }
     }
   };
+  const discardDraft = () => {
+    const target = key;
+    const currentSession = sessionRef.current;
+    const currentKey = currentSession?.profile && currentSession.workspaceId
+      ? `${currentSession.profile.user.id}:${currentSession.workspaceId}`
+      : '';
+    const entry = entries.current[target] || empty();
+    if (!target || currentKey !== target || entry.loading || entry.saving || entry.reviewRequired || Object.keys(entry.draft).length === 0) {
+      return false;
+    }
+    update(target, { draft: {}, revision: entry.revision + 1, message: 'Local unsaved settings discarded. This action did not change the server.', error: false });
+    return true;
+  };
+  const dirty = Object.keys(state.draft).length > 0;
   return { ...state, value: state.row ? { ...state.row, ...state.draft } : undefined, setField, save, reload: () => load(true),
-    dirty: Object.keys(state.draft).length > 0, active: !!session };
+    discardDraft, scopeKey: key, canDiscard: dirty && !state.loading && !state.saving && !state.reviewRequired,
+    dirty, active: !!session };
 }
 
 export type SettingsResource = ReturnType<typeof useSettingsResource>;

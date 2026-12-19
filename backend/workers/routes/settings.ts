@@ -80,6 +80,7 @@ export async function handleGetWorkspaceSettings(
     status: 200,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'private, no-store, no-transform',
       'ETag': generateStrongETag(settings.version),
       'X-Request-Id': requestId,
     },
@@ -279,6 +280,15 @@ export async function handlePatchWorkspaceSettings(
     }
   }
 
+  if ('default_technician_user_id' in body) {
+    const userId = body.default_technician_user_id;
+    if (userId !== null && (typeof userId !== 'string' || !/^[\w-]{1,128}$/.test(userId))) {
+      validationErrors.push({ pointer: '/default_technician_user_id', code: 'INVALID_USER_REFERENCE', message: 'Choose an eligible workspace technician or clear the default.' });
+    } else {
+      patch.default_technician_user_id = userId as string | null;
+    }
+  }
+
   if (validationErrors.length > 0) {
     logger.warn('VALIDATION_FAILED', 'Payload validation errors', { fields: { errors: validationErrors } });
     return validationErrorResponse('Submitted settings failed validation constraints', validationErrors, requestId);
@@ -305,6 +315,12 @@ export async function handlePatchWorkspaceSettings(
       return resourceNotFoundResponse('Workspace settings not found', requestId);
     }
 
+    if (result.status === 'INVALID_DEFAULT_TECHNICIAN') {
+      return validationErrorResponse('The selected default is not an enabled eligible technician in this workspace.', [
+        { pointer: '/default_technician_user_id', code: 'INELIGIBLE_TECHNICIAN', message: 'Select an enabled member with an active technician role or an explicitly active technician profile.' },
+      ], requestId);
+    }
+
     if (result.status === 'PRECONDITION_FAILED') {
       logger.warn('PRECONDITION_FAILED', 'Settings version conflict', {
         fields: { expected_version: expectedVersion, current_version: result.currentVersion },
@@ -323,6 +339,7 @@ export async function handlePatchWorkspaceSettings(
         status: 200,
         headers: {
           'Content-Type': 'application/json',
+          'Cache-Control': 'private, no-store, no-transform',
           'ETag': generateStrongETag(result.version),
           'X-Request-Id': requestId,
         },
@@ -341,6 +358,7 @@ export async function handlePatchWorkspaceSettings(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store, no-transform',
         'ETag': generateStrongETag(result.newVersion),
         'X-Request-Id': requestId,
       },
@@ -398,6 +416,7 @@ export async function handleGetLegalDetails(
     status: 200,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'private, no-store, no-transform',
       'ETag': generateStrongETag(legal.version),
       'X-Request-Id': requestId,
     },
@@ -583,6 +602,10 @@ export async function handlePatchLegalDetails(
       return resourceNotFoundResponse('Legal issuer details not found', requestId);
     }
 
+    if (result.status === 'INVALID_DEFAULT_TECHNICIAN') {
+      return internalErrorResponse('Unexpected technician-setting outcome while updating legal details', requestId);
+    }
+
     if (result.status === 'PRECONDITION_FAILED') {
       logger.warn('PRECONDITION_FAILED', 'Legal details version conflict', {
         fields: { expected_version: expectedVersion, current_version: result.currentVersion },
@@ -601,6 +624,7 @@ export async function handlePatchLegalDetails(
         status: 200,
         headers: {
           'Content-Type': 'application/json',
+          'Cache-Control': 'private, no-store, no-transform',
           'ETag': generateStrongETag(result.version),
           'X-Request-Id': requestId,
         },
@@ -619,6 +643,7 @@ export async function handlePatchLegalDetails(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store, no-transform',
         'ETag': generateStrongETag(result.newVersion),
         'X-Request-Id': requestId,
       },

@@ -33,8 +33,21 @@ export const G01_MIGRATION_MANIFEST = [
   ['0025_customer_sync_investigations.sql', '9435891f5fa517884363f790a5c6cd172c9fe1d0ea9b5255d33b80942d4eb21f'],
   ['0026_enquiry_acknowledgement_operations.sql', '8b8c3c18f72939790d1c8ca0764ffc0d43585c733d321218971e3af6aed9d341'],
   ['0027_persistent_communications.sql', '5167c2cfd706f0aad09b295ec1d76a1ed2d1a84b6785ae1fe4694b7bbb6bb69b'],
+  ['0028_myob_sandbox_accounting.sql', 'f8354f572927d60097157cd81da34eb0d8afec744414e86a038e05c8eb89f19b'],
+  ['0029_persistent_invoice_workflow.sql', '70d032b8bcb053379daa286de1a8b3d5a721511c659773a0744a3f9a2716b96d'],
   ['0030_quotation_line_item_immutability.sql', 'c6a57ae9253ee2b4cf6fa14ba3cce623c3b342c5c31835059d69d9e23fdb455a'],
   ['0031_evidence_capacity_and_quotation_state.sql', 'e6cbeb9f802aa0223056db4f99080631034152291c1eb59822d802f3cd2534cc'],
+  ['0032_accounting_invoice_draft_rebuild.sql', 'f4984d5a63231ae2d390d5ed74b8fdecdf4e2401d555adbc8ccec2e4d7f9ec5e'],
+  ['0033_google_gmail_transport.sql', 'e5e752bdbde78731fc22ae8d70b9ebd03b1a51071a9dafc32e8526b6e9c8dd67'],
+  ['0034_google_calendar_outbox.sql', 'cb56c8332ac8848adb9c51faff97a09adc4bb979e9b5c1e86bd0ee5f4865bb6c'],
+  ['0035_synthetic_document_preview_receipts.sql', 'e99c371055e45f40646e347a215659305d1d277e7c37ad287da2ed846c2ff403'],
+  ['0037_protected_user_management.sql', 'fa089a76cbaf1cfd33279dc96e70ef81cb63e0337e8d9918166b738e7340b845'],
+  ['0038_single_person_visit_assignment.sql', 'ef77233e6ccb629a8fa9d3b2518a73969156c5c21d78e3c5c8d0d8f5e0a65dc3'],
+  ['0039_quote_first_job_conversion.sql', '8fe43deec8fc3328ab27e086527435cf894f840befb3e1db4b5853da43f8eaa1'],
+  ['0040_compliance_signing_sessions.sql', '0c6fde43c775d5369ae67bd23d9112411c760b4a44292006324f5d055882291c'],
+  ['0041_synthetic_preview_job_record_retention.sql', '975c0f9c0bb314c7c2e31b67d625c8a86e51766d942fc2323b7e8f543e3844b6'],
+  ['0042_allow_published_smoke_preview_retention.sql', 'aeab4594190cfd84e40837442d13c1d79ac268752e41e8940c9ca7aa28c143b5'],
+  ['0043_manual_job_workflow.sql', 'ecadc536bf2e2640c6ae475aad8ccf6fd8cd03f3032a4f285c1373ea76b7c7e6'],
 ] as const;
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../migrations');

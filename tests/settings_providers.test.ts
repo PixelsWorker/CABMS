@@ -6,7 +6,7 @@
  * - Strict owner_admin / super_admin RBAC (office_staff, technician, non-member rejected 403; unauthenticated 401)
  * - Strong ETag + If-Match optimistic concurrency (428, 422, 412)
  * - D1 persistence for SMTP sender identity, MYOB sandbox config, and calendar mapping
- * - Server-side-only secrets (stored in workspace_provider_secrets, NEVER returned to client, redacted in audit logs)
+ * - MYOB client secret remains D1-backed; SMTP password is Worker-env-only and never posted or stored in D1
  * - Simulated/sandbox provider connection tests (clearly labeled simulated: true)
  * - WorkspaceSettingsView JSDOM integration for live D1 provider settings, secret handling, sandbox tests, and audit log
  */
@@ -64,7 +64,7 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     await initProviderTestDb(db);
     fixture = await createFirebaseFixture();
     authService = createAuthenticationService(fixture.transport);
-    env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
+    env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test', SMTP_PASS: 'test-worker-password' };
 
     superAdminAuth = `Bearer ${await fixture.token(G01_TEST_AUTH.superAdmin.uid, G01_TEST_AUTH.superAdmin.email)}`;
     ownerAdminAuth = `Bearer ${await fixture.token(G01_TEST_AUTH.ownerAdmin.uid, G01_TEST_AUTH.ownerAdmin.email)}`;
@@ -143,6 +143,85 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     assert.equal(unknown.status, 422);
   });
 
+  it('keeps ETag-versioned provider responses private and untransformed', async () => {
+    const get = await callProviderRoute('solarcell', undefined, 'GET', { Authorization: ownerAdminAuth });
+    assert.equal(get.status, 200);
+    assert.equal(get.headers.get('ETag'), '"1"', 'GET retains a strong validator');
+    assert.equal(get.headers.get('Cache-Control'), 'private, no-store, no-transform');
+
+    const patch = await callProviderRoute('solarcell', undefined, 'PATCH', {
+      Authorization: ownerAdminAuth, 'If-Match': '"1"',
+    }, { sender_name: 'Header Regression Desk' });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.headers.get('ETag'), '"2"', 'PATCH retains a strong validator');
+    assert.equal(patch.headers.get('Cache-Control'), 'private, no-store, no-transform');
+
+    const test = await callProviderRoute('solarcell', 'test', 'POST', { Authorization: ownerAdminAuth }, { provider: 'smtp' });
+    assert.equal(test.status, 200);
+    assert.equal(test.headers.get('ETag'), '"3"', 'versioned provider-test response retains a strong validator');
+    assert.equal(test.headers.get('Cache-Control'), 'private, no-store, no-transform');
+  });
+
+  it('saves workspace photo limits only for admins, validates bounds, and records one audited D1 change', async () => {
+    const initial = await callProviderRoute('solarcell', undefined, 'GET', { Authorization: ownerAdminAuth });
+    assert.equal(initial.status, 200);
+    assert.equal((await initial.json() as { photo_max_bytes: number | null }).photo_max_bytes, null);
+
+    const invalidValues = [0, 262143, 10485761, 1.5, '1048576'];
+    for (const photo_max_bytes of invalidValues) {
+      const response = await callProviderRoute('solarcell', undefined, 'PATCH', {
+        Authorization: ownerAdminAuth, 'If-Match': '"1"',
+      }, { photo_max_bytes });
+      assert.equal(response.status, 422, `reject invalid photo_max_bytes ${String(photo_max_bytes)}`);
+    }
+
+    const forbidden = await callProviderRoute('solarcell', undefined, 'PATCH', {
+      Authorization: officeStaffAuth, 'If-Match': '"1"',
+    }, { photo_max_bytes: 1048576 });
+    assert.equal(forbidden.status, 403);
+
+    const created = await callProviderRoute('solarcell', undefined, 'PATCH', {
+      Authorization: ownerAdminAuth, 'If-Match': '"1"',
+    }, { photo_max_bytes: 1048576 });
+    assert.equal(created.status, 200);
+    assert.equal(created.headers.get('ETag'), '"2"');
+    const createdBody = await created.json() as { photo_max_bytes: number; photo_limit_validated_at: string; version: number };
+    assert.equal(createdBody.photo_max_bytes, 1048576);
+    assert.equal(createdBody.version, 2);
+    assert.ok(createdBody.photo_limit_validated_at);
+
+    const stored = await db.prepare('SELECT workspace_id, max_bytes, validated_at, validated_by FROM compliance_photo_limits WHERE workspace_id = ?')
+      .bind('solarcell').first<{ workspace_id: string; max_bytes: number; validated_at: string; validated_by: string }>();
+    assert.equal(stored?.workspace_id, 'solarcell');
+    assert.equal(stored?.max_bytes, 1048576);
+    assert.equal(stored?.validated_at, createdBody.photo_limit_validated_at);
+    assert.equal(stored?.validated_by, G01_TEST_AUTH.ownerAdmin.userId);
+
+    const events = await db.prepare("SELECT old_values, new_values FROM provider_config_audit_events WHERE workspace_id = ? AND event_type = 'PROVIDER_CONFIG_UPDATED' ORDER BY created_at")
+      .bind('solarcell').all<{ old_values: string; new_values: string }>();
+    assert.equal(events.results.length, 1);
+    assert.deepEqual(JSON.parse(events.results[0].old_values), { photo_max_bytes: null });
+    assert.deepEqual(JSON.parse(events.results[0].new_values), { photo_max_bytes: 1048576 });
+
+    const updated = await callProviderRoute('solarcell', undefined, 'PATCH', {
+      Authorization: ownerAdminAuth, 'If-Match': '"2"',
+    }, { photo_max_bytes: 2097152 });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.headers.get('ETag'), '"3"');
+    const reloaded = await callProviderRoute('solarcell', undefined, 'GET', { Authorization: ownerAdminAuth });
+    assert.equal(reloaded.status, 200);
+    assert.equal(reloaded.headers.get('ETag'), '"3"');
+    assert.equal((await reloaded.json() as { photo_max_bytes: number }).photo_max_bytes, 2097152);
+    const auditAfterUpdate = await db.prepare("SELECT count(*) AS count FROM provider_config_audit_events WHERE workspace_id = ? AND event_type = 'PROVIDER_CONFIG_UPDATED'")
+      .bind('solarcell').first<{ count: number }>();
+    assert.equal(auditAfterUpdate?.count, 2);
+
+    const stale = await callProviderRoute('solarcell', undefined, 'PATCH', {
+      Authorization: ownerAdminAuth, 'If-Match': '"2"',
+    }, { photo_max_bytes: 3145728 });
+    assert.equal(stale.status, 412);
+  });
+
   it('persists SMTP, MYOB sandbox, calendar mapping, keeps secrets server-side only, and writes redacted audit logs', async () => {
     const secretSmtp = 'super-secret-smtp-password-999';
     const secretMyob = 'super-secret-myob-token-888';
@@ -159,7 +238,6 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
         smtp_port: 2525,
         smtp_username: 'relay_user',
         smtp_transport_mode: 'smtp_relay',
-        smtp_secret: secretSmtp,
         myob_enabled: true,
         myob_company_file_id: 'myob-sbx-001',
         myob_company_file_name: 'Solarcell MYOB Sandbox',
@@ -189,7 +267,8 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       .prepare('SELECT secret_key, secret_value FROM workspace_provider_secrets WHERE workspace_id = ?')
       .bind('solarcell')
       .all<{ secret_key: string; secret_value: string }>();
-    assert.equal(secretRows.results.length, 2);
+    assert.deepEqual(secretRows.results.map(row => row.secret_key), ['myob_client_secret']);
+    assert.equal(secretRows.results.some(row => row.secret_value === secretSmtp), false);
 
     // Verify GET never returns secrets
     const getRes = await callProviderRoute('solarcell', undefined, 'GET', { Authorization: superAdminAuth });
@@ -207,18 +286,22 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     assert.doesNotMatch(auditText, /relay_user/);
     assert.match(auditText, /\[REDACTED\]/);
 
-    // Clear SMTP secret with null
-    const clearRes = await callProviderRoute(
-      'solarcell',
-      undefined,
-      'PATCH',
-      { Authorization: superAdminAuth, 'If-Match': '"2"' },
-      { smtp_secret: null }
+    assert.equal(updated.has_smtp_secret, true, 'SMTP configured flag is derived from Worker environment');
+    assert.equal(updated.has_myob_secret, true);
+  });
+
+  it('rejects a posted SMTP password and never stores it in D1', async () => {
+    const postedPassword = 'must-not-enter-d1-smtp-password';
+    const res = await callProviderRoute(
+      'solarcell', undefined, 'PATCH',
+      { Authorization: ownerAdminAuth, 'If-Match': '"1"' },
+      { smtp_secret: postedPassword, smtp_host: 'smtp.example.invalid' }
     );
-    assert.equal(clearRes.status, 200);
-    const cleared = await clearRes.json();
-    assert.equal(cleared.has_smtp_secret, false);
-    assert.equal(cleared.has_myob_secret, true);
+    assert.equal(res.status, 422);
+    const responseText = await res.text();
+    assert.doesNotMatch(responseText, new RegExp(postedPassword));
+    const d1Rows = await db.prepare('SELECT secret_value FROM workspace_provider_secrets').all<{ secret_value: string }>();
+    assert.equal(d1Rows.results.some(row => row.secret_value === postedPassword), false);
   });
 
   it('executes clearly labeled simulated sandbox connection tests and persists test status & audit', async () => {
@@ -314,20 +397,44 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
 
       const form = container.querySelector('[data-testid="provider-settings-form"]');
       assert.ok(form, 'Provider settings form should be rendered for owner_admin');
+      assert.match(container.textContent!, /MYOB Shared Sandbox 04[\s\S]*Not connected/,
+        'MYOB health must come from the real workspace status route, not synthetic context state');
+      assert.match(container.textContent!, /Not configured for this workspace/,
+        'Unconfigured workspace must not display Shared Sandbox 04 as company identity');
+      assert.match(container.textContent!, /use the HTTPS callback configured for the current CABMS deployment/i,
+        'Authorization guidance must use the configured deployment callback without hardcoding an old tunnel');
+      assert.match(container.textContent!, /does not verify callback reachability or registration/i,
+        'The page must not claim the callback is live or registered');
+      assert.match(container.textContent!, /Connect or Reconnect starts MYOB authorization/i,
+        'The instructions must accurately describe the authorization control on this page');
+      assert.doesNotMatch(container.textContent!, /trycloudflare|Quick Tunnel/i,
+        'Stale tunnel endpoints must not be presented as current setup instructions');
+      assert.match(container.textContent!, /no live sync/i,
+        'Calendar configuration must not be presented as a completed provider sync');
 
-      const secretInput = container.querySelector<HTMLInputElement>('#provider-smtp-secret')!;
-      const reactPropsKey = Object.keys(secretInput).find(k => k.startsWith('__reactProps$'))!;
+      const calendarProvider = container.querySelector<HTMLSelectElement>('#provider-calendar-provider')!;
+      assert.ok(calendarProvider, 'workspace provider admins receive the Calendar provider selector');
+      assert.equal(calendarProvider.value, 'sandbox_local', 'the saved sandbox_local selection is displayed initially');
+      assert.match(container.textContent!, /Worker Calendar gates and a mapped calendar are also required/i,
+        'workspace selection alone must not imply that runtime sync is enabled');
+      const calendarReactPropsKey = Object.keys(calendarProvider).find(k => k.startsWith('__reactProps$'))!;
       await act(async () => {
-        (secretInput as any)[reactPropsKey].onChange({ target: { value: 'ui-secret-42' } });
+        (calendarProvider as any)[calendarReactPropsKey].onChange({ target: { value: 'google_calendar_sandbox' } });
       });
+
+      assert.equal(container.querySelector('#provider-smtp-secret'), null);
+      assert.match(container.querySelector('[data-testid="smtp-worker-secret-note"]')!.textContent || '', /never submitted through this page/);
 
       await act(async () => {
         form!.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
       });
       await settle();
 
-      assert.match(container.textContent!, /Configured \(server-side only\)/);
-      assert.equal(container.querySelector<HTMLInputElement>('#provider-smtp-secret')!.value, '');
+      assert.match(container.textContent!, /SMTP_PASS is managed in the Worker environment/);
+      assert.equal(await db.prepare("SELECT calendar_provider FROM workspace_provider_configs WHERE workspace_id='solarcell'").first('calendar_provider'), 'google_calendar_sandbox',
+        'the selected workspace provider is persisted by the existing settings save');
+      assert.equal(container.querySelector<HTMLSelectElement>('#provider-calendar-provider')!.value, 'google_calendar_sandbox',
+        'the persisted workspace selection remains selected after reload');
 
       const testSmtpBtn = container.querySelector<HTMLButtonElement>('[data-testid="test-smtp-btn"]')!;
       await act(async () => {
@@ -339,6 +446,22 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       assert.ok(testOut, 'Simulated test output should be visible');
       assert.match(testOut!.textContent!, /Simulated Sandbox Test Result/i);
       assert.ok(container.querySelector('[data-testid="provider-audit-log"]'), 'Redacted audit log should be rendered');
+
+      const restrictedSession: Session = {
+        ...session,
+        profile: {
+          ...session.profile!,
+          memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'technician' }],
+        },
+      };
+      await act(async () => {
+        root.render(React.createElement(SessionContext.Provider, { value: restrictedSession },
+          React.createElement(CabmsProvider, null, React.createElement(WorkspaceSettingsView))));
+      });
+      await settle();
+      assert.equal(container.querySelector('[data-testid="provider-settings-form"]'), null,
+        'non-admin workspace members cannot see or edit the provider selector');
+      assert.equal(container.querySelector('#provider-calendar-provider'), null);
     } finally {
       globalThis.fetch = originalFetch;
       resetApiBase();
@@ -376,7 +499,6 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
           smtp_username: 'mailer',
           smtp_use_tls: false,
           smtp_transport_mode: 'smtp_relay',
-          smtp_secret: 'secret-123',
         }),
       }),
       env,
@@ -449,7 +571,6 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       { Authorization: ownerAdminAuth, 'If-Match': '"1"' },
       {
         sender_name: 'Initial Desk',
-        smtp_secret: 'initial-smtp-secret',
         myob_client_secret: 'initial-myob-secret',
       }
     );
@@ -472,7 +593,6 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
             { Authorization: ownerAdminAuth, 'If-Match': '"2"' },
             {
               sender_name: 'Winner Ahead Desk',
-              smtp_secret: 'winner-smtp-secret',
               myob_client_secret: 'winner-myob-secret',
             }
           );
@@ -484,7 +604,7 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
     };
     const raceEnv: Env = { ...env, DB: raceDb };
 
-    // Racer read version 2, then got preempted before db.batch; tries BOTH overwriting smtp_secret and clearing myob_client_secret
+    // Racer read version 2, then got preempted before db.batch and attempts a stale MYOB secret change.
     const racerReq = new Request('http://localhost/api/v1/workspaces/solarcell/provider-settings', {
       method: 'PATCH',
       headers: {
@@ -494,7 +614,6 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       },
       body: JSON.stringify({
         sender_name: 'Stale Loser Desk',
-        smtp_secret: 'rogue-loser-smtp-secret',
         myob_client_secret: null,
       }),
     });
@@ -507,10 +626,7 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       .all<{ secret_key: string; secret_value: string }>();
     assert.deepEqual(
       secretsAfterOverwriteRace.results.map(r => ({ key: r.secret_key, val: r.secret_value })),
-      [
-        { key: 'myob_client_secret', val: 'winner-myob-secret' },
-        { key: 'smtp_secret', val: 'winner-smtp-secret' },
-      ]
+      [{ key: 'myob_client_secret', val: 'winner-myob-secret' }]
     );
 
     // 3. Reverse clear/set race with another mid-flight preemption (version 3 -> 4)
@@ -538,7 +654,7 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       new Request('http://localhost/api/v1/workspaces/solarcell/provider-settings', {
         method: 'PATCH',
         headers: { Authorization: ownerAdminAuth, 'Content-Type': 'application/json', 'If-Match': '"3"' },
-        body: JSON.stringify({ smtp_secret: null, myob_client_secret: 'stale-myob-overwrite' }),
+        body: JSON.stringify({ myob_client_secret: 'stale-myob-overwrite' }),
       }),
       { ...env, DB: raceDb2 },
       'solarcell',
@@ -554,10 +670,7 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       .all<{ secret_key: string; secret_value: string }>();
     assert.deepEqual(
       secretsAfterClearRace.results.map(r => ({ key: r.secret_key, val: r.secret_value })),
-      [
-        { key: 'myob_client_secret', val: 'winner-myob-secret' },
-        { key: 'smtp_secret', val: 'winner-smtp-secret' },
-      ]
+      [{ key: 'myob_client_secret', val: 'winner-myob-secret' }]
     );
 
     // 4. Stale 412 on workspace with no secrets must NOT insert new secret rows
@@ -566,7 +679,7 @@ describe('System & Workspace Provider Settings (D1 + RBAC + Secrets + Sandbox Te
       undefined,
       'PATCH',
       { Authorization: superAdminAuth, 'If-Match': '"99"' },
-      { smtp_secret: 'should-never-exist', myob_client_secret: 'should-never-exist' }
+      { myob_client_secret: 'should-never-exist' }
     );
     assert.equal(staleEmptyWsRes.status, 412);
     const smartHomeSecrets = await db

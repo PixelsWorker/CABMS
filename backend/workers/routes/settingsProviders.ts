@@ -8,7 +8,7 @@
  *
  * Security invariants:
  * - Strict owner_admin / super_admin RBAC on all reads, writes, tests, and audit views.
- * - Server-side-only secrets (smtp_secret, myob_client_secret) stored in workspace_provider_secrets
+ * - MYOB client secret remains server-side in workspace_provider_secrets; SMTP password comes from Worker env
  *   and NEVER returned to clients or written in plaintext to logs/audit.
  * - Strong ETag + If-Match optimistic concurrency on PATCH.
  * - Simulated/sandbox provider tests are explicitly labeled as simulated.
@@ -69,6 +69,8 @@ export interface WorkspaceProviderConfigPublic {
   calendar_sync_status: 'UNCONFIGURED' | 'SYNCED_SANDBOX' | 'ERROR';
   calendar_last_test_at: string | null;
   calendar_last_test_message: string | null;
+  photo_max_bytes: number | null;
+  photo_limit_validated_at: string | null;
   version: number;
   updated_at: string;
 }
@@ -141,7 +143,6 @@ const ALLOWED_PATCH_KEYS = [
   'smtp_username',
   'smtp_use_tls',
   'smtp_transport_mode',
-  'smtp_secret',
   'myob_enabled',
   'myob_environment',
   'myob_company_file_id',
@@ -153,6 +154,7 @@ const ALLOWED_PATCH_KEYS = [
   'fleet_calendar_name',
   'fleet_calendar_id',
   'holiday_region',
+  'photo_max_bytes',
 ] as const;
 
 const REDACTED_KEYS = new Set([
@@ -176,14 +178,14 @@ const currentAdminPrivilege = `EXISTS (
     AND wm.role IN ('super_admin', 'owner_admin') AND ${approvedMembership}
 )`;
 
-async function getSecretFlags(db: D1Database, workspaceId: string): Promise<{ hasSmtpSecret: boolean; hasMyobSecret: boolean }> {
+async function getSecretFlags(db: D1Database, workspaceId: string, env: Env): Promise<{ hasSmtpSecret: boolean; hasMyobSecret: boolean }> {
   const rows = await db
     .prepare('SELECT secret_key FROM workspace_provider_secrets WHERE workspace_id = ?')
     .bind(workspaceId)
     .all<{ secret_key: string }>();
   const keys = new Set((rows.results || []).map(r => r.secret_key));
   return {
-    hasSmtpSecret: keys.has('smtp_secret'),
+    hasSmtpSecret: Boolean(env.SMTP_PASS?.trim()),
     hasMyobSecret: keys.has('myob_client_secret'),
   };
 }
@@ -220,12 +222,14 @@ function toPublicConfig(row: RawProviderConfigRow, flags: { hasSmtpSecret: boole
     calendar_sync_status: row.calendar_sync_status as WorkspaceProviderConfigPublic['calendar_sync_status'],
     calendar_last_test_at: row.calendar_last_test_at,
     calendar_last_test_message: row.calendar_last_test_message,
+    photo_max_bytes: null,
+    photo_limit_validated_at: null,
     version: row.version,
     updated_at: row.updated_at,
   };
 }
 
-async function fetchPublicProviderConfig(db: D1Database, workspaceId: string): Promise<WorkspaceProviderConfigPublic | null> {
+async function fetchPublicProviderConfig(db: D1Database, workspaceId: string, env: Env): Promise<WorkspaceProviderConfigPublic | null> {
   let row = await db
     .prepare('SELECT * FROM workspace_provider_configs WHERE workspace_id = ?')
     .bind(workspaceId)
@@ -249,8 +253,16 @@ async function fetchPublicProviderConfig(db: D1Database, workspaceId: string): P
     if (!row) return null;
   }
 
-  const flags = await getSecretFlags(db, workspaceId);
-  return toPublicConfig(row, flags);
+  const [flags, photoLimit] = await Promise.all([
+    getSecretFlags(db, workspaceId, env),
+    db.prepare('SELECT max_bytes, validated_at FROM compliance_photo_limits WHERE workspace_id = ?')
+      .bind(workspaceId).first<{ max_bytes: number; validated_at: string }>(),
+  ]);
+  return {
+    ...toPublicConfig(row, flags),
+    photo_max_bytes: photoLimit?.max_bytes ?? null,
+    photo_limit_validated_at: photoLimit?.validated_at ?? null,
+  };
 }
 
 function redactAuditValue(key: string, value: unknown): unknown {
@@ -357,7 +369,7 @@ export async function handleSettingsProviders(
 
   // GET /provider-settings
   if (request.method === 'GET') {
-    const config = await fetchPublicProviderConfig(db, workspaceId);
+    const config = await fetchPublicProviderConfig(db, workspaceId, env);
     if (!config) {
       return resourceNotFoundResponse('Workspace provider settings not found', requestId);
     }
@@ -368,6 +380,7 @@ export async function handleSettingsProviders(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store, no-transform',
         'ETag': generateStrongETag(config.version),
         'X-Request-Id': requestId,
       },
@@ -376,7 +389,7 @@ export async function handleSettingsProviders(
 
   // PATCH /provider-settings
   if (request.method === 'PATCH') {
-    return handlePatchProviderSettings(request, db, workspaceId, auth.userId, auth.providerSubjectId, requestId, logger);
+    return handlePatchProviderSettings(request, db, env, workspaceId, auth.userId, auth.providerSubjectId, requestId, logger);
   }
 
   return new Response('Method Not Allowed', { status: 405, headers: { 'X-Request-Id': requestId } });
@@ -385,7 +398,7 @@ export async function handleSettingsProviders(
 function buildSecretMutationStatement(
   db: D1Database,
   workspaceId: string,
-  secretKey: 'smtp_secret' | 'myob_client_secret',
+  secretKey: 'myob_client_secret',
   action: { op: 'set'; value: string } | { op: 'clear' },
   nextVersion: number,
   reqNonce: string,
@@ -425,6 +438,7 @@ function buildSecretMutationStatement(
 async function handlePatchProviderSettings(
   request: Request,
   db: D1Database,
+  env: Env,
   workspaceId: string,
   actorUserId: string,
   actorUid: string,
@@ -497,6 +511,16 @@ async function handlePatchProviderSettings(
     }
   }
 
+  let photo_max_bytes: number | undefined;
+  if ('photo_max_bytes' in body) {
+    if (typeof body.photo_max_bytes !== 'number' || !Number.isSafeInteger(body.photo_max_bytes)
+      || body.photo_max_bytes < 256 * 1024 || body.photo_max_bytes > 10 * 1024 * 1024) {
+      errors.push({ pointer: '/photo_max_bytes', code: 'INVALID_PHOTO_LIMIT', message: 'Photo limit must be a whole number of bytes from 262144 through 10485760' });
+    } else {
+      photo_max_bytes = body.photo_max_bytes;
+    }
+  }
+
   let smtp_use_tls: boolean | undefined;
   if ('smtp_use_tls' in body) {
     if (typeof body.smtp_use_tls !== 'boolean') {
@@ -528,17 +552,6 @@ async function handlePatchProviderSettings(
     errors.push({ pointer: '/holiday_region', code: 'INVALID_ENUM', message: `holiday_region must be one of: ${VALID_HOLIDAY_REGIONS.join(', ')}` });
   }
 
-  let smtpSecretAction: { op: 'set'; value: string } | { op: 'clear' } | undefined;
-  if ('smtp_secret' in body) {
-    if (body.smtp_secret === null || body.smtp_secret === '') {
-      smtpSecretAction = { op: 'clear' };
-    } else if (typeof body.smtp_secret !== 'string' || body.smtp_secret.length > 512) {
-      errors.push({ pointer: '/smtp_secret', code: 'INVALID_SECRET', message: 'smtp_secret must be a string <= 512 characters or null' });
-    } else {
-      smtpSecretAction = { op: 'set', value: body.smtp_secret };
-    }
-  }
-
   let myobSecretAction: { op: 'set'; value: string } | { op: 'clear' } | undefined;
   if ('myob_client_secret' in body) {
     if (body.myob_client_secret === null || body.myob_client_secret === '') {
@@ -554,7 +567,7 @@ async function handlePatchProviderSettings(
     return validationErrorResponse('Submitted provider settings failed validation constraints', errors, requestId);
   }
 
-  const current = await fetchPublicProviderConfig(db, workspaceId);
+  const current = await fetchPublicProviderConfig(db, workspaceId, env);
   if (!current) {
     return resourceNotFoundResponse('Workspace provider settings not found', requestId);
   }
@@ -583,6 +596,7 @@ async function handlePatchProviderSettings(
     fleet_calendar_name: fleet_calendar_name !== undefined ? fleet_calendar_name : current.fleet_calendar_name,
     fleet_calendar_id: fleet_calendar_id !== undefined ? fleet_calendar_id : current.fleet_calendar_id,
     holiday_region: ('holiday_region' in body ? body.holiday_region : current.holiday_region) as WorkspaceProviderConfigPublic['holiday_region'],
+    photo_max_bytes: photo_max_bytes !== undefined ? photo_max_bytes : current.photo_max_bytes,
   };
 
   const changedFields: string[] = [];
@@ -596,21 +610,22 @@ async function handlePatchProviderSettings(
       newValues[key] = redactAuditValue(key, next[key]);
     }
   }
-  if (smtpSecretAction) {
-    changedFields.push('smtp_secret');
-    oldValues.smtp_secret = current.has_smtp_secret ? '[REDACTED]' : null;
-    newValues.smtp_secret = smtpSecretAction.op === 'set' ? '[REDACTED]' : null;
-  }
   if (myobSecretAction) {
     changedFields.push('myob_client_secret');
     oldValues.myob_client_secret = current.has_myob_secret ? '[REDACTED]' : null;
     newValues.myob_client_secret = myobSecretAction.op === 'set' ? '[REDACTED]' : null;
   }
 
+  const photoLimitChanged = photo_max_bytes !== undefined && photo_max_bytes !== current.photo_max_bytes;
+  if (photoLimitChanged) {
+    // photo_max_bytes is already included in `next`, so the generic diff above
+    // records it once in the immutable provider settings audit event.
+  }
+
   if (changedFields.length === 0) {
     return new Response(JSON.stringify(current), {
       status: 200,
-      headers: { 'Content-Type': 'application/json', 'ETag': generateStrongETag(current.version), 'X-Request-Id': requestId },
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store, no-transform', 'ETag': generateStrongETag(current.version), 'X-Request-Id': requestId },
     });
   }
 
@@ -661,16 +676,19 @@ async function handlePatchProviderSettings(
 
   const nextVersion = expectedVersion + 1;
 
-  if (smtpSecretAction) {
-    stmts.push(
-      buildSecretMutationStatement(db, workspaceId, 'smtp_secret', smtpSecretAction, nextVersion, reqNonce, now, actorUserId)
-    );
-  }
-
   if (myobSecretAction) {
     stmts.push(
       buildSecretMutationStatement(db, workspaceId, 'myob_client_secret', myobSecretAction, nextVersion, reqNonce, now, actorUserId)
     );
+  }
+
+  if (photoLimitChanged) {
+    stmts.push(db.prepare(`INSERT INTO compliance_photo_limits(workspace_id,max_bytes,validated_at,validated_by)
+      SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM workspace_provider_configs
+        WHERE workspace_id=? AND version=? AND transition_nonce=?)
+      ON CONFLICT(workspace_id) DO UPDATE SET max_bytes=excluded.max_bytes,
+        validated_at=excluded.validated_at,validated_by=excluded.validated_by`)
+      .bind(workspaceId, photo_max_bytes, now, actorUserId, workspaceId, nextVersion, reqNonce));
   }
 
   stmts.push(
@@ -702,12 +720,12 @@ async function handlePatchProviderSettings(
     const batchRes = await db.batch(stmts);
     const updateChanges = batchRes[0]?.meta?.changes ?? 0;
     if (updateChanges === 0) {
-      const fresh = await fetchPublicProviderConfig(db, workspaceId);
+      const fresh = await fetchPublicProviderConfig(db, workspaceId, env);
       if (!fresh) return resourceNotFoundResponse('Workspace provider settings not found', requestId);
       return preconditionFailedResponse(`Supplied version (${expectedVersion}) does not match current resource version (${fresh.version})`, requestId);
     }
 
-    const updated = await fetchPublicProviderConfig(db, workspaceId);
+    const updated = await fetchPublicProviderConfig(db, workspaceId, env);
     if (!updated) return internalErrorResponse('Failed to reload updated provider settings', requestId);
 
     logger.info('PROVIDER_SETTINGS_UPDATED', 'Provider settings updated with redacted audit', {
@@ -718,6 +736,7 @@ async function handlePatchProviderSettings(
       status: 200,
       headers: {
         'Content-Type': 'application/json',
+        'Cache-Control': 'private, no-store, no-transform',
         'ETag': generateStrongETag(updated.version),
         'X-Request-Id': requestId,
       },
@@ -755,7 +774,7 @@ async function handleTestProviderConnection(
     );
   }
 
-  const current = await fetchPublicProviderConfig(db, workspaceId);
+  const current = await fetchPublicProviderConfig(db, workspaceId, env);
   if (!current) {
     return resourceNotFoundResponse('Workspace provider settings not found', requestId);
   }
@@ -781,10 +800,10 @@ async function handleTestProviderConnection(
       ok = false;
       status = 'FAILED';
       message = '[PROVIDER TEST] TLS is required for smtp_relay (smtp_use_tls must be enabled). Plaintext SMTP authentication is blocked.';
-    } else if (current.smtp_transport_mode === 'smtp_relay' && (!current.smtp_username || !current.has_smtp_secret)) {
+    } else if (current.smtp_transport_mode === 'smtp_relay' && (!current.smtp_username || !env.SMTP_PASS?.trim())) {
       ok = false;
       status = 'FAILED';
-      message = '[PROVIDER TEST] SMTP username and server-side secret are required for smtp_relay.';
+      message = '[PROVIDER TEST] SMTP username and Worker SMTP_PASS are required for smtp_relay.';
     } else if (resolvedTransport.mode === 'SMTP_TCP') {
       ok = false;
       status = 'UNTESTED';
@@ -792,7 +811,7 @@ async function handleTestProviderConnection(
     } else {
       ok = true;
       status = 'PASSED_SANDBOX';
-      const secretNote = current.has_smtp_secret ? 'server-side secret verified' : 'no secret configured (sandbox mode)';
+      const secretNote = current.has_smtp_secret ? 'Worker environment password configured' : 'no Worker SMTP_PASS configured (sandbox mode)';
       message = `[SIMULATED SANDBOX TEST] Verified sender ${resolvedSender.sender_name} <${resolvedSender.sender_email}> via ${current.smtp_host}:${current.smtp_port} (${current.smtp_transport_mode}, ${secretNote}; resolved transport: ${resolvedTransport.mode}). No live external email was sent.`;
     }
     updateSql = `UPDATE workspace_provider_configs
@@ -865,7 +884,7 @@ async function handleTestProviderConnection(
     return preconditionFailedResponse('Provider settings version changed concurrently; retry test', requestId);
   }
 
-  const updated = await fetchPublicProviderConfig(db, workspaceId);
+  const updated = await fetchPublicProviderConfig(db, workspaceId, env);
   if (!updated) {
     return internalErrorResponse('Failed to reload provider settings after test', requestId);
   }
@@ -889,6 +908,7 @@ async function handleTestProviderConnection(
     status: 200,
     headers: {
       'Content-Type': 'application/json',
+      'Cache-Control': 'private, no-store, no-transform',
       'ETag': generateStrongETag(updated.version),
       'X-Request-Id': requestId,
     },

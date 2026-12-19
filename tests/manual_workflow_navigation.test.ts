@@ -186,4 +186,3 @@ test('step observer attaches after authorized sections mount and tracks manual s
   const complianceLink = dom.window.document.querySelector<HTMLAnchorElement>('a[href="#manual-compliance-section"]');
   assert.equal(complianceLink?.getAttribute('aria-current'), 'step', 'scrolling updates the active step');
 });
-

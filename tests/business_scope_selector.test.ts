@@ -32,4 +32,3 @@ test('selector excludes invalid and duplicate membership workspace identifiers',
   assert.match(html, /Solarcell/);
   assert.doesNotMatch(html, /Duplicate|Unauthorized/);
 });
-

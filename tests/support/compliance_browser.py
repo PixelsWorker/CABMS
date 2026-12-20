@@ -238,7 +238,8 @@ with sync_playwright() as pw:
     assert created_visit.value.status==200
     created_visit_id=created_visit.value.json()['visit_id']
     expect(office.get_by_text('Visit saved.',exact=True)).to_be_visible()
-    office.get_by_role('button',name='Reschedule',exact=True).click()
+    created_visit_card=office.get_by_role('article').filter(has_text='Browser-created work order')
+    created_visit_card.get_by_role('button',name='Reschedule',exact=True).click()
     original_day = date.fromisoformat(office.get_by_label('Filter CABMS appointments by date').input_value())
     moved_day = (original_day + timedelta(days=1)).isoformat()
     office.get_by_label('Visit date').fill(moved_day)
@@ -246,11 +247,11 @@ with sync_playwright() as pw:
     office.get_by_label('Duration (minutes)').fill('95')
     office.get_by_role('button',name='Save visit').click()
     expect(office.get_by_label('Filter CABMS appointments by date')).to_have_value(moved_day)
-    moved_visit=office.get_by_role('article').filter(has_text='Browser-created work order')
+    moved_visit=created_visit_card
     expect(moved_visit.get_by_text('14:30 Queensland',exact=False)).to_be_visible()
     expect(moved_visit.get_by_text('95 min',exact=False)).to_be_visible()
     shot(office,'05-calendar.png')
-    moved_visit.get_by_role('button',name='Cancel visit',exact=True).click()
+    moved_visit.get_by_role('button',name='Cancel Visit',exact=True).click()
     office.get_by_label('Cancellation reason').fill('Customer changed the visit')
     office.get_by_role('button',name='Save visit').click()
     expect(moved_visit.locator('p').filter(has_text=re.compile(r'(?:^| · )Cancelled(?: ·|$)'))).to_be_visible()
@@ -420,7 +421,7 @@ with sync_playwright() as pw:
     office.get_by_label('Filter CABMS appointments by date').fill('2025-01-01')
     seeded_visit=office.get_by_role('article').filter(has_text='Switchboard inspection')
     expect(seeded_visit.get_by_text('1 Jan 2025 · 10:00 Queensland · Switchboard inspection',exact=True)).to_be_visible()
-    seeded_visit.get_by_role('button',name='Cancel visit',exact=True).click()
+    seeded_visit.get_by_role('button',name='Cancel Visit',exact=True).click()
     office.get_by_label('Cancellation reason').fill('Reschedule not required after inspection')
     office.get_by_role('button',name='Save visit').click()
     expect(seeded_visit.locator('p').filter(has_text=re.compile(r'(?:^| · )Cancelled(?: ·|$)'))).to_be_visible()

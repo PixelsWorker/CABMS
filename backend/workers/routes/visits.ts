@@ -3,7 +3,7 @@ import {authorizeWorkspaceAccess,type AuthenticationService} from '../auth.ts';
 import {currentMembership} from './complianceJobs.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
 import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
-import { CalendarProviderError, googleCalendarListEvents, resolveWorkspaceCalendarId } from '../../modules/calendar/googleCalendarAdapter.ts';
+import { CalendarProviderError, calendarProviderEnabled, googleCalendarListEvents, resolveWorkspaceCalendarId } from '../../modules/calendar/googleCalendarAdapter.ts';
 import { calendarEventId } from '../../modules/calendar/sync.ts';
 
 type Visit={visit_id:string;job_id:string;technician_id:string;starts_at:string;duration_minutes:number;status:'SCHEDULED'|'CANCELLED';reason:string;version:number};
@@ -131,4 +131,30 @@ export async function handleVisits(request:Request,env:Env,workspace:string,requ
     .bind(workspace,body.job_id,body.technician_id,...who).first())return problem('VISIT_ASSIGNEE_MISMATCH');
   return problem('VERSION_CONFLICT');
  }catch{return await reconcile().catch(()=>null)??problem('OPERATION_UNCONFIRMED');}
+}
+
+export async function handleCalendarConfig(request:Request,env:Env,workspace:string,requestId:string,authentication:AuthenticationService):Promise<Response>{
+ const problem=(code:Parameters<typeof complianceProblem>[0])=>complianceProblem(code,requestId);
+ const reply=(data:unknown)=>Response.json(data,{headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
+ if(request.method!=='GET')return new Response(null,{status:405,headers:{'X-Request-Id':requestId,'Cache-Control':'no-store','Allow':'GET'}});
+ const auth=await authentication.authenticateRequest(env.DB,request,env);
+ if(!auth)return problem('AUTHENTICATION_REQUIRED');
+ // Match the existing complete-calendar read scope used by the Google visits branch.
+ if(!['solarcell','smart_home','cctv'].includes(workspace))return problem('ACTION_DENIED');
+ const member=await authorizeWorkspaceAccess(env.DB,workspace,auth);
+ if(!member||member.role==='technician')return problem('ACTION_DENIED');
+ const syncEnabled=env.CALENDAR_SYNC_ENABLED==='true';
+ const liveEnabled=env.GOOGLE_CALENDAR_LIVE_ENABLED==='true';
+ const writesEnabled=env.GOOGLE_CALENDAR_WRITES_ENABLED==='true';
+ const enabled=calendarProviderEnabled(env);
+ let calendarId:string|null=null;
+ try{calendarId=resolveWorkspaceCalendarId(env,workspace);}catch{calendarId=null;}
+ const calendarUrl=calendarId?`https://calendar.google.com/calendar/u/0/r?src=${encodeURIComponent(calendarId)}`:null;
+ const embedUrl=calendarId?`https://calendar.google.com/calendar/embed?src=${encodeURIComponent(calendarId)}&ctz=Australia%2FBrisbane`:null;
+ let provider:string|null=null;
+ try{
+  const row=await env.DB.prepare('SELECT calendar_provider FROM workspace_provider_configs WHERE workspace_id = ?').bind(workspace).first<{calendar_provider:string}>();
+  if(row?.calendar_provider==='sandbox_local'||row?.calendar_provider==='google_calendar_sandbox')provider=row.calendar_provider;
+ }catch{/* Missing/unavailable optional provider storage is reported as unknown, never inferred local. */}
+ return reply({enabled,provider,calendarId,calendarUrl,embedUrl,mapped:calendarId!==null,syncEnabled,liveEnabled,writesEnabled});
 }

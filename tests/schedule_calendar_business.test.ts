@@ -11,11 +11,7 @@ import {
   buildMonthGrid,
   monthLength,
   parseVisitDateTimeIso,
-  googleEventOverlapsBusinessDay,
-  googleEventTimeLabel,
 } from '../src/views/ScheduleView.tsx';
-import { normalizeGoogleCalendarEvent } from '../backend/workers/routes/visits.ts';
-import { readGoogleCalendar } from '../src/services/googleCalendarReadClient.ts';
 import { ComplianceWork } from '../src/views/ComplianceWork.tsx';
 import { JobsView } from '../src/views/JobsView.tsx';
 import { CabmsProvider, useCabms } from '../src/context/CabmsContext.tsx';
@@ -116,47 +112,7 @@ test('ScheduleView date helpers reject invalid, empty, and 5+ digit year dates w
   assert.equal(parseVisitDateTimeIso('2026-11-02', '25:00'), null);
 });
 
-test('Google all-day and timed multi-day events retain Brisbane-day boundaries and reject malformed dates',()=>{
- const allDay=normalizeGoogleCalendarEvent({id:'all-day',summary:'Maintenance',start:{date:'2026-12-20'},end:{date:'2026-12-22'}},0,new Set());
- assert.deepEqual(allDay,{id:'google-0',title:'Maintenance',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'});
- assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-20'),true);
- assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-21'),true);
- assert.equal(googleEventOverlapsBusinessDay(allDay!,'2026-12-22'),false,'all-day end date is exclusive');
- assert.equal(googleEventTimeLabel(allDay!,'2026-12-21'),'All day','all-day entries never display a fabricated 10:00 time');
-
- const timed=normalizeGoogleCalendarEvent({id:'timed',summary:'Overnight call',start:{dateTime:'2026-12-20T23:30:00+10:00'},end:{dateTime:'2026-12-21T01:30:00+10:00'}},1,new Set());
- assert.deepEqual(timed,{id:'google-1',title:'Overnight call',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'});
- assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-20'),true);
- assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-21'),true,'timed events remain visible on every Brisbane day they overlap');
- assert.equal(googleEventTimeLabel(timed!,'2026-12-21'),'Continues – 01:30');
- assert.equal(googleEventOverlapsBusinessDay(timed!,'2026-12-22'),false,'event end is excluded from the next day');
-
- assert.equal(normalizeGoogleCalendarEvent({id:'bad',start:{date:'2026-02-30'},end:{date:'2026-03-01'}},2,new Set()),null);
- assert.equal(normalizeGoogleCalendarEvent({id:'bad-time',start:{dateTime:'2026-12-20T25:30:00Z'},end:{dateTime:'2026-12-20T26:30:00Z'}},3,new Set()),null);
- assert.equal(normalizeGoogleCalendarEvent({id:'dedup',start:{date:'2026-12-20'},end:{date:'2026-12-21'}},4,new Set(['dedup'])),null);
-});
-
-test('Google read client preserves date-only ranges, rejects malformed date payloads, and stays GET-only',async t=>{
- const originalFetch=globalThis.fetch;let method='';setApiBase('http://localhost');
- globalThis.fetch=(async(_input:RequestInfo|URL,init?:RequestInit)=>{
-  method=init?.method??'GET';
-  return Response.json({status:'available',events:[
-   {id:'day',title:'All-day',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'},
-   {id:'timed',title:'Overnight',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'},
-   {id:'bad-day',title:'Malformed',all_day:true,start_date:'2026-02-30',end_date:'2026-03-01'},
-   {id:'bad-range',title:'Empty',all_day:true,start_date:'2026-12-22',end_date:'2026-12-22'},
-  ]});
- }) as typeof fetch;
- t.after(()=>{globalThis.fetch=originalFetch;resetApiBase();});
- const result=await readGoogleCalendar('solarcell','2026-12-20','2026-12-21',async()=> 'fixture-token');
- assert.equal(method,'GET');
- assert.deepEqual(result.events,[
-  {id:'day',title:'All-day',all_day:true,start_date:'2026-12-20',end_date:'2026-12-22'},
-  {id:'timed',title:'Overnight',starts_at:'2026-12-20T13:30:00.000Z',ends_at:'2026-12-20T15:30:00.000Z'},
- ]);
-});
-
-test('Persistent Schedule displays read-only Google events for each authorized business without sending writes', async t => {
+test('Persistent Schedule uses workspace Calendar config and compact CABMS appointments only', async t => {
   const {dom,cleanup}=setupDom();
   const originalFetch=globalThis.fetch;
   const calls:Array<{url:string;method:string}> = [];
@@ -168,13 +124,11 @@ test('Persistent Schedule displays read-only Google events for each authorized b
   ] as const;
   globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
     const req=new Request(input,init),url=new URL(req.url);calls.push({url:url.pathname+url.search,method:req.method});
-    if(url.pathname.endsWith('/visits')&&url.searchParams.get('source')==='google'){
-      const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Australia/Brisbane',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
-      const date=`${parts.find(p=>p.type==='year')!.value}-${parts.find(p=>p.type==='month')!.value}-${parts.find(p=>p.type==='day')!.value}`;
+    if(url.pathname.endsWith('/calendar-config')){
       const workspace=url.pathname.split('/').at(-2);
-      return Response.json({status:'available',events:[{id:'safe-id',title:`External ${workspace}`,starts_at:`${date}T01:00:00.000Z`,ends_at:`${date}T02:00:00.000Z`}]});
+      return Response.json({mapped:true,provider:'google_calendar',enabled:false,syncEnabled:true,liveEnabled:false,writesEnabled:false,calendarId:`${workspace}@example.invalid`,calendarUrl:'https://calendar.google.com/calendar/u/0/r',embedUrl:`https://calendar.google.com/calendar/embed?src=${workspace}`});
     }
-    if(url.pathname.endsWith('/visits'))return Response.json([]);
+    if(url.pathname.endsWith('/visits'))return Response.json([{visit_id:'visit-1',version:1,job_id:'job-1',technician_id:'tech-1',starts_at:'2026-12-19T23:30:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:'',title:'Solar Service',job_status:'OPEN',technician:'Dave'}]);
     if(url.pathname.endsWith('/compliance-jobs')&&url.searchParams.get('view')==='technicians')return Response.json([]);
     if(url.pathname.endsWith('/compliance-jobs'))return Response.json({jobs:[],after:null});
     return Response.json({});
@@ -184,27 +138,56 @@ test('Persistent Schedule displays read-only Google events for each authorized b
   const tokenCalls:string[]=[];
   for(const [workspace,label] of businesses){
     const session:Session={profile:{user:{id:'office',email:'office@example.invalid',display_name:'Office'},memberships:[{workspace_id:workspace,name:label,role:'office_staff'}]},workspaceId:workspace,selectWorkspace:()=>{},token:async()=>{tokenCalls.push(workspace);return 'fixture-token';},login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
-    await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView)))));
+    await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView,{onJob:()=>{}})))));
     await act(async()=>{await new Promise(resolve=>setTimeout(resolve,25));});
-    assert.match(container.textContent??'',new RegExp(`External ${workspace}`));
-    assert.match(container.textContent??'',/Google Calendar/);
+    assert.ok(container.querySelector('iframe[title="Google Calendar"]'));
+    assert.match(container.textContent??'',/Calendar display mapping: configured/);
+    assert.match(container.textContent??'',/Appointment synchronization: not verified/);
+    const appointmentDate=container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!;
+    assert.ok(appointmentDate && appointmentDate.closest('[hidden]')===null,'CABMS appointment date filter is visible');
+    assert.equal(container.querySelector('[data-testid="calendar-view-day"]')?.closest('[hidden]')?.hasAttribute('hidden'),true,'custom date-view toolbar is retained but hidden');
+    assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.closest('[hidden]')?.hasAttribute('hidden'),true,'custom date grid is retained but hidden');
+    await act(async()=>triggerReactChange(appointmentDate,'2026-12-20'));
+    assert.match(container.textContent??'',/20 Dec 2026 · 09:30 Queensland · Solar Service/,'appointment card shows date and Brisbane time');
+    assert.match(container.textContent??'',/Dave/);
+    assert.match(container.textContent??'',/Scheduled/);
+    for(const control of ['Open Job','Reschedule','Cancel Visit'])assert.ok(Array.from(container.querySelectorAll('button')).some(button=>button.textContent===control),`${control} control remains available`);
+    await act(async()=>triggerReactChange(appointmentDate,'2026-12-21'));
+    assert.doesNotMatch(container.textContent??'',/Solar Service/,'visible CABMS date filter filters the appointment list');
+    await act(async()=>triggerReactChange(appointmentDate,'2026-12-20'));
     await act(async()=>root.render(React.createElement('div')));
   }
   for(const [workspace] of businesses)assert.ok(tokenCalls.includes(workspace),'each authorized business obtains a session token for its read-only request');
-  assert.equal(calls.filter(call=>call.method!=='GET').length,0,'the provider display path sends no write requests');
-  for(const [workspace] of businesses)assert.ok(calls.some(call=>call.url.includes(`/workspaces/${workspace}/visits?source=google`)));
+  assert.equal(calls.filter(call=>call.url.includes('source=google')).length,0,'the frontend makes no provider event-read requests');
+  assert.equal(calls.filter(call=>call.method!=='GET').length,0,'rendering the native calendar sends no writes');
+  for(const [workspace] of businesses)assert.ok(calls.some(call=>call.url.includes(`/workspaces/${workspace}/calendar-config`)));
   await act(async()=>root.unmount());
 });
 
-test('PersistentCalendar defaults to Month, navigates months, retains Day/Week and shows stored job reference', async t => {
+test('PersistentCalendar renders native Google Calendar interface and retains Schedule Visit form', async t => {
   const { dom, cleanup } = setupDom();
   const origFetch = globalThis.fetch;
   let saveCalls = 0;
+  let calendarConfigCalls = 0;
   setApiBase('http://localhost');
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
     const url = new URL(req.url);
     const path = url.pathname;
+    if (path.endsWith('/calendar-config')) {
+      calendarConfigCalls++;
+      return Response.json({
+        mapped: true,
+        enabled: true,
+        syncEnabled: true,
+        liveEnabled: true,
+        writesEnabled: false,
+        provider: 'google_calendar_sandbox',
+        calendarId: 'solarcell-calendar.example.invalid',
+        calendarUrl: 'https://calendar.google.com/calendar/u/0/r?src=solarcell-calendar.example.invalid',
+        embedUrl: 'https://calendar.google.com/calendar/embed?src=solarcell-calendar.example.invalid&ctz=Australia%2FBrisbane',
+      });
+    }
     if (path.endsWith('/visits') && req.method === 'GET') {
       return Response.json([{visit_id:'visit-1',version:1,job_id:'JOB-2026-101',technician_id:'tech-1',starts_at:'2026-11-10T01:00:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:'',title:'Inverter Service',job_status:'OPEN',technician:'Dave'}]);
     }
@@ -271,49 +254,33 @@ test('PersistentCalendar defaults to Month, navigates months, retains Day/Week a
   });
   await flush();
 
-  const monthView=container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-month"]')!;
-  assert.equal(monthView.getAttribute('aria-pressed'),'true','Month is the default');
-  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length,42,'month view renders a compact six-week grid');
-  const nextMonth=Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Next month')!;
-  await act(async()=>nextMonth.click());
-  assert.ok(container.querySelector('[data-testid="calendar-view-month"]'));
-  const prevMonth=Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Previous month')!;
-  await act(async()=>prevMonth.click());
+  // Calendar config is fetched for the workspace
+  assert.equal(calendarConfigCalls, 1, 'calendar config endpoint is called for the workspace');
 
-  const dateInput = container.querySelector<HTMLInputElement>('input[type="date"]')!;
-  assert.ok(dateInput, 'Calendar date input rendered');
+  // Native Google Calendar iframe renders when configured
+  const iframe = container.querySelector('iframe[title="Google Calendar"]') as HTMLIFrameElement | null;
+  assert.ok(iframe, 'Google Calendar iframe renders');
+  assert.ok(iframe!.src.includes('calendar.google.com/calendar/embed'), 'iframe uses Google Calendar embed URL');
 
-  for (const badDate of ['', 'invalid', '20260-11-02', '2026-02-30']) {
-    await act(async () => {
-      triggerReactChange(dateInput, badDate);
-    });
-    assert.match(container.textContent || '', /Enter a valid 4-digit year date/);
-  }
+  // Open in Google Calendar link renders
+  const openLink = Array.from(container.querySelectorAll('a')).find(a => a.textContent?.includes('Open in Google Calendar'));
+  assert.ok(openLink, 'Open in Google Calendar link renders');
+  assert.ok(openLink!.href.includes('calendar.google.com/calendar/u/0/r'), 'link uses Google Calendar URL');
 
-  await act(async () => {
-    triggerReactChange(dateInput, '2026-11-10');
-  });
-  assert.doesNotMatch(container.textContent || '', /Enter a valid 4-digit year date/);
-  assert.match(container.textContent || '', /Agenda for Tuesday 10 November/);
-  assert.match(container.textContent||'',/Job JOB-2026-101/,'calendar visit uses the stored human-readable job ID');
+  // Private embedding notice renders
+  assert.match(container.textContent || '', /Private embedding depends on browser Google sign-in/);
 
-  const weekView = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-week"]')!;
-  await act(async()=>weekView.click());
-  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 7);
-  const nextBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Next week')!;
-  await act(async () => {
-    nextBtn.click();
-  });
-  assert.match(container.textContent || '', /Agenda for Tuesday 17 November/);
-  const dayView = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-day"]')!;
-  await act(async () => dayView.click());
-  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 1);
+  // Schedule Visit button still renders
+  const scheduleBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Schedule visit');
+  assert.ok(scheduleBtn, 'Schedule visit button renders');
 
-  const scheduleBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Schedule visit')!;
-  await act(async () => {
-    scheduleBtn.click();
-  });
+  // Click Schedule Visit opens the form
+  await act(async () => { scheduleBtn!.click(); });
+  await flush();
   const form = container.querySelector('form')!;
+  assert.ok(form, 'Schedule visit form opens');
+
+  // Invalid date validation still works
   const visitDateInput = form.querySelector<HTMLInputElement>('input[type="date"]')!;
   await act(async () => {
     triggerReactChange(visitDateInput, '20260-11-14');
@@ -327,6 +294,219 @@ test('PersistentCalendar defaults to Month, navigates months, retains Day/Week a
   await act(async () => {
     root.unmount();
   });
+});
+
+test('Calendar config failure and missing mapping do not invent a provider or claim appointment sync', async t => {
+  const { dom, cleanup } = setupDom();
+  const originalFetch = globalThis.fetch;
+  setApiBase('http://localhost');
+  let configMode: 'missing' | 'failure' | 'network' = 'missing';
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/calendar-config')) {
+      if (configMode === 'failure') return new Response('Unavailable', { status: 503 });
+      if (configMode === 'network') throw new Error('synthetic network failure');
+      return Response.json({ mapped: false, provider: null, enabled: false, syncEnabled: false, liveEnabled: false, writesEnabled: false,
+        calendarId: null, calendarUrl: null, embedUrl: null });
+    }
+    if (url.pathname.endsWith('/visits')) return Response.json([]);
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json(url.searchParams.has('view') ? [] : { jobs: [], after: null });
+    return Response.json({});
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; resetApiBase(); cleanup(); });
+  const session: Session = { profile: { user: { id: 'u1', email: 'office@example.invalid', display_name: 'Office' },
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }] }, workspaceId: 'solarcell',
+    selectWorkspace: () => {}, token: async () => 'token', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' };
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  assert.equal(container.querySelector('iframe[title="Google Calendar"]'), null);
+  assert.match(container.textContent ?? '', /Provider: unavailable/);
+  assert.match(container.textContent ?? '', /Calendar display mapping: not configured/);
+  assert.match(container.textContent ?? '', /Appointment synchronization: not verified/);
+
+  configMode = 'failure';
+  await act(async () => root.render(React.createElement('div')));
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  assert.match(container.textContent ?? '', /HTTP 503/);
+  assert.equal(container.querySelector('iframe[title="Google Calendar"]'), null);
+  configMode = 'network';
+  await act(async () => root.render(React.createElement('div')));
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  assert.match(container.textContent ?? '', /Calendar configuration unavailable/);
+  assert.match(container.textContent ?? '', /Appointment synchronization: not verified/);
+  await act(async () => root.unmount());
+});
+
+test('Calendar request does not start after a stale workspace token resolves', async t => {
+  const { dom, cleanup } = setupDom();
+  const originalFetch = globalThis.fetch;
+  setApiBase('http://localhost');
+  let resolveSolarToken!: (token: string) => void;
+  const solarToken = new Promise<string>(resolve => { resolveSolarToken = resolve; });
+  const calendarWorkspaces: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/calendar-config')) {
+      const workspace = url.pathname.split('/').at(-2)!;
+      calendarWorkspaces.push(workspace);
+      return Response.json({ mapped: true, provider: 'workspace_provider_b', enabled: false, syncEnabled: false, liveEnabled: false,
+        writesEnabled: false, calendarId: 'b@example.invalid', calendarUrl: 'https://calendar.google.com/calendar/u/0/r?src=b', embedUrl: 'https://calendar.google.com/calendar/embed?src=business-b' });
+    }
+    if (url.pathname.endsWith('/visits')) return Response.json([]);
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json(url.searchParams.has('view') ? [] : { jobs: [], after: null });
+    return Response.json({});
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; resetApiBase(); cleanup(); });
+  const makeSession = (workspaceId: Session['workspaceId']): Session => ({ profile: { user: { id: 'u1', email: 'office@example.invalid', display_name: 'Office' },
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }, { workspace_id: 'smart_home', name: 'Smart Home', role: 'office_staff' }] }, workspaceId,
+    selectWorkspace: () => {}, token: workspaceId === 'solarcell' ? () => solarToken : async () => 'token-b', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' });
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: makeSession('solarcell') }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: makeSession('smart_home') }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  resolveSolarToken('stale-token');
+  await flush();
+  assert.deepEqual(calendarWorkspaces, ['smart_home'], 'the obsolete token completion cannot trigger a request for the prior workspace');
+  assert.ok(container.querySelector('iframe[src*="business-b"]'));
+  await act(async () => root.unmount());
+});
+
+test('Calendar configuration timeout bounds token, fetch, and JSON phases', async t => {
+  const { dom, cleanup } = setupDom();
+  const originalFetch = globalThis.fetch;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  setApiBase('http://localhost');
+  let phase: 'token' | 'fetch' | 'json' = 'token';
+  let expire: (() => void) | null = null;
+  (globalThis as any).setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+    if (delay === 15000) expire = () => typeof callback === 'function' && callback(...args);
+    return originalSetTimeout(callback as any, delay, ...args);
+  }) as unknown as typeof setTimeout;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/calendar-config')) {
+      if (phase === 'fetch') return new Promise<Response>(() => {});
+      if (phase === 'json') return { ok: true, status: 200, json: () => new Promise(() => {}) } as Response;
+      return Response.json({ mapped: true, provider: 'should-not-load', embedUrl: 'https://calendar.google.com/calendar/embed?src=late' });
+    }
+    if (url.pathname.endsWith('/visits')) return Response.json([]);
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json(url.searchParams.has('view') ? [] : { jobs: [], after: null });
+    return Response.json({});
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; globalThis.setTimeout = originalSetTimeout; globalThis.clearTimeout = originalClearTimeout; resetApiBase(); cleanup(); });
+  const session: Session = { profile: { user: { id: 'u1', email: 'office@example.invalid', display_name: 'Office' },
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }] }, workspaceId: 'solarcell', selectWorkspace: () => {},
+    token: () => phase === 'token' ? new Promise<string>(() => {}) : Promise.resolve('token'), login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' };
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  const flush = () => act(async () => { await new Promise(resolve => originalSetTimeout(resolve, 0)); });
+  for (const nextPhase of ['token', 'fetch', 'json'] as const) {
+    phase = nextPhase;
+    expire = null;
+    await act(async () => root.render(React.createElement('div')));
+    await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+    await flush();
+    assert.equal(typeof expire, 'function', `timeout is installed during ${phase}`);
+    await act(async () => expire!());
+    await flush();
+    assert.match(container.textContent ?? '', /Calendar configuration request timed out/, `${phase} timeout is rendered`);
+    assert.equal(container.querySelector('iframe[title="Google Calendar"]'), null);
+  }
+  await act(async () => root.unmount());
+});
+
+test('late rejected Calendar fetch after switching workspace cannot publish an error for the new business', async t => {
+  const { dom, cleanup } = setupDom();
+  const originalFetch = globalThis.fetch;
+  setApiBase('http://localhost');
+  let rejectOld!: (error: Error) => void;
+  const oldRequest = new Promise<Response>((_resolve, reject) => { rejectOld = reject; });
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/calendar-config') && url.pathname.includes('/solarcell/')) return oldRequest;
+    if (url.pathname.endsWith('/calendar-config')) return Response.json({ mapped: true, provider: 'workspace_provider_b', enabled: false, syncEnabled: false,
+      liveEnabled: false, writesEnabled: false, calendarId: 'b@example.invalid', calendarUrl: null, embedUrl: 'https://calendar.google.com/calendar/embed?src=b' });
+    if (url.pathname.endsWith('/visits')) return Response.json([]);
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json(url.searchParams.has('view') ? [] : { jobs: [], after: null });
+    return Response.json({});
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; resetApiBase(); cleanup(); });
+  const makeSession = (workspaceId: Session['workspaceId']): Session => ({ profile: { user: { id: 'u1', email: 'office@example.invalid', display_name: 'Office' },
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }, { workspace_id: 'smart_home', name: 'Smart Home', role: 'office_staff' }] }, workspaceId,
+    selectWorkspace: () => {}, token: async () => 'token', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' });
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: makeSession('solarcell') }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: makeSession('smart_home') }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  assert.match(container.textContent ?? '', /workspace_provider_b/);
+  rejectOld(new Error('obsolete request failed'));
+  await flush();
+  assert.match(container.textContent ?? '', /workspace_provider_b/);
+  assert.doesNotMatch(container.textContent ?? '', /obsolete request failed|Calendar configuration unavailable/);
+  await act(async () => root.unmount());
+});
+
+test('Calendar config response that finishes after a business switch cannot replace the current business mapping', async t => {
+  const { dom, cleanup } = setupDom();
+  const originalFetch = globalThis.fetch;
+  setApiBase('http://localhost');
+  let resolveSolar!: (response: Response) => void;
+  let resolveSolarJson!: (data: unknown) => void;
+  let resolveSmart!: (response: Response) => void;
+  let solarFetchSignal: AbortSignal | null = null;
+  const solarFetch = new Promise<Response>(resolve => { resolveSolar = resolve; });
+  const smartFetch = new Promise<Response>(resolve => { resolveSmart = resolve; });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith('/calendar-config') && url.pathname.includes('/solarcell/')) {
+      solarFetchSignal = init?.signal as AbortSignal;
+      return solarFetch;
+    }
+    if (url.pathname.endsWith('/calendar-config')) return smartFetch;
+    if (url.pathname.endsWith('/visits')) return Response.json([]);
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json(url.searchParams.has('view') ? [] : { jobs: [], after: null });
+    return Response.json({});
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; resetApiBase(); cleanup(); });
+  const makeSession = (workspaceId: Session['workspaceId']): Session => ({ profile: { user: { id: 'u1', email: 'office@example.invalid', display_name: 'Office' },
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }, { workspace_id: 'smart_home', name: 'Smart Home', role: 'office_staff' }] }, workspaceId,
+    selectWorkspace: () => {}, token: async () => 'token', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' });
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: makeSession('solarcell') }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  await flush();
+  const solarResponse = { ok: true, status: 200, json: () => new Promise(resolve => { resolveSolarJson = resolve; }) } as Response;
+  await act(async () => { resolveSolar(solarResponse); await new Promise(resolve => setTimeout(resolve, 0)); });
+  assert.equal(typeof resolveSolarJson, 'function', 'the first response has entered its pending JSON parse');
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: makeSession('smart_home') }, React.createElement(CabmsProvider, null, React.createElement(ScheduleView)))));
+  assert.equal(container.querySelector('iframe[title="Google Calendar"]'), null, 'new workspace shows no prior iframe while its config is pending');
+  assert.doesNotMatch(container.textContent ?? '', /stale_provider/);
+  await act(async () => resolveSmart(Response.json({ mapped: true, provider: 'workspace_provider_b', enabled: false,
+    syncEnabled: false, liveEnabled: false, writesEnabled: false, calendarId: 'b@example.invalid', calendarUrl: 'https://calendar.google.com/calendar/u/0/r?src=b', embedUrl: 'https://calendar.google.com/calendar/embed?src=business-b' })));
+  await flush();
+  assert.match(container.textContent ?? '', /workspace_provider_b/);
+  assert.ok(container.querySelector('iframe[src*="business-b"]'));
+  assert.equal((solarFetchSignal as unknown as AbortSignal | null)?.aborted, true, 'the prior workspace request is aborted');
+
+  await act(async () => { resolveSolarJson({ mapped: true, provider: 'stale_provider', enabled: true, calendarUrl: 'https://calendar.google.com/calendar/u/0/r?src=stale', embedUrl: 'https://calendar.google.com/calendar/embed?src=stale' }); await Promise.resolve(); });
+  await flush();
+  assert.match(container.textContent ?? '', /workspace_provider_b/);
+  assert.ok(container.querySelector('iframe[src*="business-b"]'));
+  assert.equal(container.querySelector('iframe[src*="stale"]'), null);
+  await act(async () => root.unmount());
 });
 
 test('ComplianceWork Business filter scopes displayed jobs and new-job destination without switching activeWorkspace', async t => {

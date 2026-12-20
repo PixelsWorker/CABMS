@@ -307,6 +307,19 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
       emptyBaselineResult.baseline_id);
     const configuredOpen = await post(`${base}/${configuredId}?operation=OPEN`, owner, {}, `open-configured-${runId}`, { 'If-Match': '"1"' });
     assert.equal(configuredOpen.status, 200, await configuredOpen.clone().text());
+    const oneSaveDraft=await post(base,owner,{workflow_kind:'MANUAL',brand_id:'solarcell',customer_id:customerId,title:'Synthetic one-save workflow job',
+      site_address:'3 Synthetic Road',assignee_id:G01_TEST_AUTH.technician.userId},`one-save-create-${runId}`);
+    assert.equal(oneSaveDraft.status,201,await oneSaveDraft.clone().text());
+    const oneSaveJobId=(await oneSaveDraft.json() as {job_id:string}).job_id;
+    const oneSaveOpened=await post(`${base}/${oneSaveJobId}?operation=OPEN`,owner,{},`one-save-open-${runId}`,{'If-Match':'"1"'});
+    assert.equal(oneSaveOpened.status,200,await oneSaveOpened.clone().text());
+    const oneSaveVisitId=`one-save-${runId}`;
+    const oneSaveVisit=await worker.fetch('http://localhost/api/v1/workspaces/solarcell/visits',{method:'POST',headers:{Authorization:owner,'Content-Type':'application/json','Idempotency-Key':`one-save-visit-${runId}`},
+      body:JSON.stringify({visit_id:oneSaveVisitId,job_id:oneSaveJobId,version:1,technician_id:G01_TEST_AUTH.technician.userId,starts_at:'2026-12-20T00:45:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:''})});
+    assert.equal(oneSaveVisit.status,200,await oneSaveVisit.clone().text());
+    assert.equal(await db.prepare('SELECT count(*) FROM compliance_visit_events WHERE workspace_id=\'solarcell\' AND job_id=? AND visit_id=?').bind(oneSaveJobId,oneSaveVisitId).first('count(*)'),1);
+    assert.equal(await db.prepare('SELECT count(*) FROM calendar_sync_outbox WHERE workspace_id=\'solarcell\' AND visit_id=? AND action=\'UPSERT\'').bind(oneSaveVisitId).first('count(*)'),1,
+      'the integrated manual create/open/visit route path enqueues exactly one same-tenant outbox row');
     const blockers = await db.prepare("SELECT code FROM compliance_completion_blockers WHERE job_id=?").bind(configuredId).all<{code:string}>();
     assert.deepEqual(blockers.results, [], 'an explicitly configured empty baseline differs from a missing baseline');
     const completeEmptyBaseline=await post(`${base}/${configuredId}/complete`,owner,{expected_job_version:2},`empty-manual-complete-${runId}`);

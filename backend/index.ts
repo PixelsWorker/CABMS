@@ -28,7 +28,7 @@ import { handleDemoJourney, handleDemoJob } from './workers/routes/demoJourney.t
 import { handleDemoAppointments } from './workers/routes/demoAppointments.ts';
 import { handleJobTypesRoute, handleTemplatesRoute } from './workers/routes/templatesAndContent.ts';
 import { handleFormDefinitions } from './workers/routes/formDefinitions.ts';
-import {handleVisits} from './workers/routes/visits.ts';
+import {handleCalendarConfig,handleVisits} from './workers/routes/visits.ts';
 import { assignStaffRole } from './workers/routes/staffRoles.ts';
 import { handleSignComplete } from './workers/routes/signComplete.ts';
 import { handleComplianceSigningSessions } from './workers/routes/complianceSigningSessions.ts';
@@ -225,6 +225,9 @@ export function createWorker(
 
       const visitsMatch=/^\/api\/v1\/workspaces\/([\w-]+)\/visits$/.exec(pathname);
       if(visitsMatch)return addCors(await handleVisits(request,env,visitsMatch[1],requestId,authentication,communicationClock),env);
+
+      const calendarConfigMatch=/^\/api\/v1\/workspaces\/([\w-]+)\/calendar-config$/.exec(pathname);
+      if(calendarConfigMatch)return addCors(await handleCalendarConfig(request,env,calendarConfigMatch[1],requestId,authentication),env);
 
       const appointmentMatch = /^\/api\/v1\/workspaces\/([^/]+)\/demo-appointments(?:\/([^/]+))?$/.exec(pathname);
       if (appointmentMatch) return addCors(await handleDemoAppointments(request, env, appointmentMatch[1], appointmentMatch[2], requestId, authentication), env);

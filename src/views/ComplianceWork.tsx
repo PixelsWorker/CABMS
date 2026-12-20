@@ -7,6 +7,7 @@ import {applicableFormAnswers} from '../../contracts/applicableFormAnswers.ts';
 import {isConfirmedRejection,JobError,resizePhoto,signIntent,createManualDraftAttempt,saveManualDraftWithForms,type Detail,type Field,type Job,type JobsClient,type Membership,type Requirement,type ManualJobCreateInput,type ManualDraftAttempt} from '../services/complianceJobsClient.ts';
 import {generateUuid} from '../utils/uuid.ts';
 import {JobInvoicePanel} from './JobInvoicePanel.tsx';
+import {parseVisitDateTimeIso} from './ScheduleView.tsx';
 import {BillingCustomerPicker,JobBillingCustomer} from './JobBillingCustomer.tsx';
 import type {invoicesClient} from '../services/invoicesClient.ts';
 import {clearComplianceResume,saveComplianceResume} from '../services/complianceResume.ts';
@@ -194,6 +195,7 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
   {creationWorkspace&&screen==='jobs'&&<CreateJob key={creationWorkspace} workspace={creationWorkspace} canManageFormDefinitions={canManageFormDefinitions} initialCustomer={creationCustomer} initialJobTypeId={initialJobTypeId} onJobTypeSelected={onJobTypeSelected} onCustomerSelectionConsumed={onCustomerSelectionConsumed} onCustomerSelectionRejected={onCustomerSelectionRejected} workflowEmbedded={workflowEmbedded}
   businessName={brands[creationWorkspace]??memberships.find(m=>m.workspace_id===creationWorkspace)?.name??creationWorkspace}
   canSubmit={allowedDestination(creationWorkspace)&&destination===creationWorkspace} api={api}
+  isCurrentContext={()=>latestContext.current.actorId===actorId&&latestContext.current.dataContext===dataContext&&allowedDestination(creationWorkspace)&&destination===creationWorkspace&&(!isCurrentActor||isCurrentActor())}
   close={()=>setCreationWorkspace(null)} created={job=>{const createdJob={id:job.id,workspace_id:job.workspace_id};setCreationWorkspace(null);reload(n=>n+1);setDetail(null);setSlot('');select(createdJob);onWorkOrderSelected?.(job);onWorkOrderCreated?.(job);}}/>}
  {screen==='compliance'&&<section className="cabms-card cw-compliance-header" aria-labelledby="compliance-work-title">
   <div>{!workflowEmbedded&&<p className="cw-eyebrow">WORKSPACE OPERATIONS</p>}{workflowEmbedded?<h3 id="compliance-work-title" className="text-base font-bold">Compliance &amp; Forms</h3>:<h1 id="compliance-work-title">Compliance &amp; Forms</h1>}
@@ -494,7 +496,7 @@ function PhotoPreview({api,job,requirement,photo,index,offline}:{
  </div>;
 }
 
-function CreateJob({workspace,businessName,canSubmit,canManageFormDefinitions,api,close,created,initialCustomer,initialJobTypeId,onJobTypeSelected,onCustomerSelectionConsumed,onCustomerSelectionRejected,workflowEmbedded}:{workspace:string;businessName:string;canSubmit:boolean;canManageFormDefinitions:boolean;api:JobsClient;close:()=>void;created:(job:{id:string;workspace_id:string;title:string;appointment?:{date:string;time:string}})=>void;initialCustomer?:ManualWorkflowCustomerSelection;initialJobTypeId?:string;onJobTypeSelected?:(jobTypeId:string)=>void;onCustomerSelectionConsumed?:()=>void;onCustomerSelectionRejected?:()=>void;workflowEmbedded:boolean}){
+export function CreateJob({workspace,businessName,canSubmit,canManageFormDefinitions,api,close,created,initialCustomer,initialJobTypeId,onJobTypeSelected,onCustomerSelectionConsumed,onCustomerSelectionRejected,isCurrentContext=()=>true,workflowEmbedded}:{workspace:string;businessName:string;canSubmit:boolean;canManageFormDefinitions:boolean;api:JobsClient;close:()=>void;created:(job:{id:string;workspace_id:string;title:string;appointment?:{date:string;time:string}})=>void;initialCustomer?:ManualWorkflowCustomerSelection;initialJobTypeId?:string;onJobTypeSelected?:(jobTypeId:string)=>void;onCustomerSelectionConsumed?:()=>void;onCustomerSelectionRejected?:()=>void;isCurrentContext?:()=>boolean;workflowEmbedded:boolean}){
  const [types,setTypes]=useState<Awaited<ReturnType<JobsClient['publishedTypes']>>|null>(null);
  const [techs,setTechs]=useState<{id:string;display_name?:string|null}[]>([]),[techsLoaded,setTechsLoaded]=useState(false),[assignee,setAssignee]=useState('');
  const [loadAttempt,setLoadAttempt]=useState(0);
@@ -504,9 +506,13 @@ function CreateJob({workspace,businessName,canSubmit,canManageFormDefinitions,ap
  const [appointmentDate,setAppointmentDate]=useState(''),[appointmentTime,setAppointmentTime]=useState('');
  const [selectedForms,setSelectedForms]=useState<string[]>([]);
  const [busy,setBusy]=useState(false),[uncertain,setUncertain]=useState(false);
+ const mounted=useRef(true);
+ useEffect(()=>()=>{mounted.current=false;},[]);
+ const isCurrentAttempt=()=>mounted.current&&isCurrentContext();
  const pending=useRef(false),key=useRef<string|null>(null);
  const request=useRef<Parameters<JobsClient['create']>|null>(null);
  const manualRequestRef=useRef<ManualDraftAttempt|null>(null);
+ const manualAppointmentRef=useRef<{date:string;time:string}|null>(null);
  const scopedCustomer=initialCustomer?.workspaceId===workspace?initialCustomer:undefined;
  const prefilledCustomer=useRef('');
 
@@ -546,11 +552,13 @@ function CreateJob({workspace,businessName,canSubmit,canManageFormDefinitions,ap
   e.preventDefault();
   if(pending.current)return;
   if(workflowEmbedded&&Boolean(appointmentDate)!==Boolean(appointmentTime)){setError('Enter both an appointment date and time, or leave both blank.');return;}
+  if(workflowEmbedded&&appointmentDate&&appointmentTime&&!parseVisitDateTimeIso(appointmentDate,appointmentTime)){setError('Enter a valid appointment date (4-digit year YYYY-MM-DD) and time. No work order was created.');return;}
   if(workflowEmbedded&&!manualRequestRef.current){
    if(!canSubmit||!scopedCustomer||!title.trim()||!siteAddress.trim())return;
    if(!key.current){try{key.current=generateUuid();}catch(err){setError(describe(err));return;}}
    const input:ManualJobCreateInput={workflow_kind:'MANUAL',brand_id:workspace,customer_id:scopedCustomer.id,customer_name:scopedCustomer.name,title:title.trim(),site_address:siteAddress.trim(),assignee_id:assignee||null};
    manualRequestRef.current=createManualDraftAttempt(input,selectedForms,key.current);
+   manualAppointmentRef.current=appointmentDate&&appointmentTime?{date:appointmentDate,time:appointmentTime}:null;
   }
   if(!request.current){
    if(workflowEmbedded){}else{
@@ -563,16 +571,20 @@ function CreateJob({workspace,businessName,canSubmit,canManageFormDefinitions,ap
   pending.current=true;setBusy(true);setError('');
   try{
    const result=workflowEmbedded&&manualRequestRef.current
-    ?await saveManualDraftWithForms(api,workspace,manualRequestRef.current)
+    ?await saveManualDraftWithForms(api,workspace,manualRequestRef.current,isCurrentAttempt)
     :await api.create(...request.current!);
 
+   if(workflowEmbedded&&!isCurrentAttempt())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'The work-order save completed for its original workspace, but the selected account or workspace changed before it could be attached to this workflow. Reopen the saved job in its original workspace.'});
 
-   created({id:result.job_id,workspace_id:workspace,title:title.trim(),...(appointmentDate&&appointmentTime?{appointment:{date:appointmentDate,time:appointmentTime}}:{})});onCustomerSelectionConsumed?.();
+   const appointment=manualAppointmentRef.current;
+   created({id:result.job_id,workspace_id:workspace,title:title.trim(),...(appointment?{appointment}:{})});onCustomerSelectionConsumed?.();
   }
   catch(e){
-   const unknown=uncertain?!isConfirmedRejection(e):!(e instanceof JobError)||e.status>=500;
-   if(!unknown){request.current=null;manualRequestRef.current=null;}
+   const knownDraft=manualRequestRef.current?.receipt;
+   const unknown=knownDraft?false:uncertain?!isConfirmedRejection(e):!(e instanceof JobError)||e.status>=500;
+   if(!unknown&&!knownDraft){request.current=null;manualRequestRef.current=null;manualAppointmentRef.current=null;}
    setUncertain(unknown);setError(unknown?'Creation outcome unknown. Retry the same request to recover the result.':describe(e));
+   if(knownDraft)setError(`Work order ${knownDraft.job_id} was saved, but setup was not fully confirmed. Retry to finish the existing work order; do not create another.`);
   }
   finally{pending.current=false;setBusy(false);}
  }}>
@@ -599,9 +611,9 @@ function CreateJob({workspace,businessName,canSubmit,canManageFormDefinitions,ap
  <label className="cw-field">Service site address<input required maxLength={500} value={siteAddress} disabled={!editable} onChange={e=>setSiteAddress(e.target.value)}/></label>
  <label className="cw-field">Assigned technician<select value={assignee} disabled={!editable} onChange={e=>setAssignee(e.target.value)}><option value="">Unassigned</option>{techs.map(t=><option key={t.id} value={t.id}>{technicianDisplayLabel(t.display_name)}</option>)}</select></label>
  {workflowEmbedded&&<>
-  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-   <label className="cw-field">Appointment date (optional)<input type="date" value={appointmentDate} disabled={!editable} onChange={e=>setAppointmentDate(e.target.value)}/></label>
-   <label className="cw-field">Appointment time (optional)<input type="time" value={appointmentTime} disabled={!editable} onChange={e=>setAppointmentTime(e.target.value)}/></label>
+   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+  <label className="cw-field">Appointment date (optional)<input type="date" value={appointmentDate} disabled={!editable||!!manualRequestRef.current} onChange={e=>setAppointmentDate(e.target.value)}/></label>
+  <label className="cw-field">Appointment time (optional)<input type="time" value={appointmentTime} disabled={!editable||!!manualRequestRef.current} onChange={e=>setAppointmentTime(e.target.value)}/></label>
   </div>
   {formsLoading && <p role="status" className="text-xs text-(--cabms-text-secondary)">Loading published form definitions…</p>}
   {formsError && <p role="alert" className="text-xs text-red-600">{formsError}</p>}

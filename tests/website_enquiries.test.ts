@@ -917,6 +917,7 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   const requestedUrls: string[] = [];
   const startJobContexts: EnquiryManualWorkflowContext[] = [];
   let loseNextConvertResponse = false;
+  let creationOptionsGate: Promise<void> | undefined;
   let customerLookupGate: Promise<void> | undefined;
   mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
@@ -933,6 +934,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     }
     const cjMatch = /^\/api\/v1\/workspaces\/([^/]+)\/compliance-jobs(?:\/([^/]+))?$/.exec(url.pathname);
     if (cjMatch) {
+      if (url.searchParams.get('view') === 'creation-options') {
+        await creationOptionsGate;
+      }
       return handleComplianceJobs(req, env, cjMatch[1], cjMatch[2], `req_${crypto.randomUUID().slice(0, 6)}`, authService);
     }
     const custMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customers(?:\/([^/]+))?$/.exec(url.pathname);
@@ -1054,13 +1058,22 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
 
   // 1a. When only unmapped published job types exist (no ready job types), modal warns and disables Confirm Conversion
   await db.exec("UPDATE job_types SET status = 'ARCHIVED' WHERE workspace_id = 'solarcell' AND id = 'jt-solar-service'");
-  await act(async () => {
-    const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
-    btn.click();
-  });
   const confirmButton = () => Array.from(container.querySelectorAll('button')).find(b => /Confirm Conversion|Convert & Start Job/.test(b.textContent ?? ''))!;
-  assert.match(container.textContent!, /Loading active published job types/);
-  assert.equal(confirmButton().disabled, true);
+  let releaseCreationOptions!: () => void;
+  creationOptionsGate = new Promise<void>(resolve => { releaseCreationOptions = resolve; });
+  try {
+    await act(async () => {
+      const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
+      btn.click();
+    });
+    assert.match(container.textContent!, /Loading active published job types/);
+    assert.equal(confirmButton().disabled, true);
+  } finally {
+    await act(async () => {
+      releaseCreationOptions();
+      creationOptionsGate = undefined;
+    });
+  }
   await waitForReact(() => assert.match(container.textContent!, /Published job types exist in this workspace, but none have complete mandatory form mappings yet/i));
   assert.ok(
     requestedUrls.includes('GET /api/v1/workspaces/solarcell/compliance-jobs?view=creation-options'),

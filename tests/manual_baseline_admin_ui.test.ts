@@ -66,12 +66,12 @@ test('baseline client scopes GET/write paths to the selected workspace and GENER
 
 test('unavailable pinned revision must be explicitly removed before confirm can open', async () => {
   const { JSDOM } = await import('jsdom');
-  const { createRoot } = await import('react-dom/client');
   const { act } = await import('react');
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' });
   const domGlobals = ['window','document','navigator','HTMLElement','HTMLInputElement','HTMLTextAreaElement'];
   const prior = new Map(domGlobals.map(key => [key,Object.getOwnPropertyDescriptor(globalThis,key)]));
   for (const key of domGlobals) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:(dom.window as any)[key]});
+  const { createRoot } = await import('react-dom/client');
   const priorAct=(globalThis as any).IS_REACT_ACT_ENVIRONMENT; (globalThis as any).IS_REACT_ACT_ENVIRONMENT=true;
   const previousFetch = globalThis.fetch;
   globalThis.fetch = async input => {
@@ -99,21 +99,22 @@ test('unavailable pinned revision must be explicitly removed before confirm can 
   }
 });
 
-async function baselineDomHarness(fetcher: (request:Request)=>Promise<Response>, actor='synthetic-actor') {
+let harnessSequence=0;
+async function baselineDomHarness(fetcher: (request:Request)=>Promise<Response>, actor=`synthetic-actor-${++harnessSequence}`) {
   const { JSDOM } = await import('jsdom');
-  const { createRoot } = await import('react-dom/client');
   const { act } = await import('react');
   const dom = new JSDOM('<div id="root"></div>', { url:'http://localhost' });
   const domGlobals=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLTextAreaElement','Event'];
   const prior=new Map(domGlobals.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
   for(const key of domGlobals)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:(dom.window as any)[key]});
+  const { createRoot } = await import('react-dom/client');
   const priorAct=(globalThis as any).IS_REACT_ACT_ENVIRONMENT;
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT=true;
   const previousFetch=globalThis.fetch;
   globalThis.fetch=async(input,init)=>fetcher(new Request(input,init));
-  const root=createRoot(document.getElementById('root')!);
+  let root: ReturnType<typeof createRoot> | null=null;
   const session=(userId=actor)=>({workspaceId:'solarcell',token:async()=>'synthetic-token',profile:{user:{id:userId}}} as any);
-  const mount=async(brandId:'solarcell'|'cctv'='solarcell',userId=actor,isActive=true)=>act(async()=>{root.render(React.createElement(ManualBaselineAdministration,{session:session(userId),brandId,role:'super_admin',isActive}));await new Promise(r=>setTimeout(r,20));});
+  const mount=async(brandId:'solarcell'|'cctv'='solarcell',userId=actor,isActive=true)=>act(async()=>{root=createRoot(document.getElementById('root')!);root.render(React.createElement(ManualBaselineAdministration,{session:session(userId),brandId,role:'super_admin',isActive}));await new Promise(r=>setTimeout(r,20));});
   const click=async(label:string)=>act(async()=>{const button=[...document.querySelectorAll('button')].find(item=>item.textContent===label);assert.ok(button,`Missing button: ${label}; visible buttons: ${[...document.querySelectorAll('button')].map(item=>item.textContent).join('|')}; text: ${document.body.textContent}`);assert.equal(button!.disabled,false,`Button disabled: ${label}`);button!.click();await new Promise(r=>setTimeout(r,0));});
   const fill=async()=>act(async()=>{
     const input=document.querySelector('input[required]') as HTMLInputElement, textarea=document.querySelector('textarea[required]') as HTMLTextAreaElement;
@@ -123,7 +124,7 @@ async function baselineDomHarness(fetcher: (request:Request)=>Promise<Response>,
     setText.call(textarea,'Synthetic approval reason');(textarea as any)._valueTracker?.setValue('');textarea.dispatchEvent(new dom.window.InputEvent('input',{bubbles:true,data:'Synthetic approval reason',inputType:'insertText'}));
     await new Promise(r=>setTimeout(r,0));
   });
-  const unmount=async()=>act(async()=>{root.unmount();});
+  const unmount=async()=>act(async()=>{root?.unmount();root=null;});
   const close=()=>{globalThis.fetch=previousFetch;for(const [key,descriptor] of prior){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else delete (globalThis as any)[key];}(globalThis as any).IS_REACT_ACT_ENVIRONMENT=priorAct;dom.window.close();};
   return {dom,mount,click,fill,unmount,close};
 }
@@ -152,19 +153,20 @@ test('conflict reload failure followed by later successful reload never revives 
 });
 
 test('ambiguous retry survives remount exactly but cannot write for another actor or business', async()=>{
+  const actor='synthetic-ambiguous-retry-actor';
   const writes:Request[]=[];let availability=0;
   const ui=await baselineDomHarness(async request=>{
     const url=new URL(request.url);
     if(request.method==='POST'){writes.push(request);return new Response('',{status:503});}
     if(url.pathname.endsWith('/form-definitions'))return availability++===0?readyForms():Response.json([]);
     return readyBaseline();
-  });
+  },actor);
   try {
     await ui.mount();await ui.fill();await ui.click('Review & Confirm');await ui.click('Confirm & Seal');
     assert.match(document.body.textContent??'',/response was ambiguous/i);
     assert.equal(writes.length,1);
     const firstBody=await writes[0].clone().json();const firstHeaders={match:writes[0].headers.get('If-Match'),key:writes[0].headers.get('Idempotency-Key')};
-    await ui.unmount();await ui.mount('solarcell','synthetic-actor');
+    await ui.unmount();await ui.mount('solarcell',actor);
     assert.equal(document.querySelector('button')?.textContent,'Reload baseline');
     assert.match(document.body.textContent??'',/Retry same request/);
     await ui.click('Retry same request');
@@ -175,7 +177,7 @@ test('ambiguous retry survives remount exactly but cannot write for another acto
     const beforeWrongScope=writes.length;
     await ui.unmount();await ui.mount('solarcell','different-actor');
     assert.doesNotMatch(document.body.textContent??'',/Retry same request/);
-    await ui.unmount();await ui.mount('cctv','synthetic-actor');
+    await ui.unmount();await ui.mount('cctv',actor);
     assert.match(document.body.textContent??'',/matching active workspace/);
     assert.equal(writes.length,beforeWrongScope);
   } finally {await ui.unmount();ui.close();}

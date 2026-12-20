@@ -136,7 +136,7 @@ test('conflict reload failure followed by later successful reload never revives 
   const writes:Request[]=[];let baselineReads=0;
   const ui=await baselineDomHarness(async request=>{
     const url=new URL(request.url);
-    if(request.method==='POST'){writes.push(request);return new Response('',{status:409});}
+    if(request.method==='POST'){writes.push(request);return new Response('',{status:412});}
     if(url.pathname.endsWith('/form-definitions'))return readyForms();
     baselineReads++;return baselineReads===2?new Response('',{status:503}):readyBaseline();
   });

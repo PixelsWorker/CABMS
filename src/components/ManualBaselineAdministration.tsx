@@ -43,7 +43,7 @@ export function ManualBaselineAdministration({session,brandId,role,isActive=true
   if(scopeRef.current!==scope||saving||!canWrite||!workspace||brandId!==workspace||!actor)return;
   if(retry){if(pendingByScope.get(pendingScope)!==retry)return;}
   else {
-   const selectedAreCurrent=selected.length>0&&selected.every(id=>forms.some(form=>form.published_revision_id===id));
+   const selectedAreCurrent=selected.every(id=>forms.some(form=>form.published_revision_id===id));
    if(!baseline||loading||retainExisting||unavailable.length||!approval.trim()||!reason.trim()||approval.trim().length>200||reason.trim().length>500||!selectedAreCurrent||selected.length!==new Set(selected).size)return;
    pending.current={key:generateUuid(),version:baseline.version,body:{brand_id:String(brandId),context_key:'GENERAL',revision_ids:[...selected],approval_reference:approval.trim(),reason:reason.trim()}};pendingByScope.set(pendingScope,pending.current);
   }
@@ -56,7 +56,7 @@ export function ManualBaselineAdministration({session,brandId,role,isActive=true
    else if(await reload())setMessage('Baseline sealed successfully.'); else setMessage('Baseline write succeeded, but the follow-up reload failed. Editing is disabled until a successful reload.');
   } catch(error) {
    if(scopeRef.current!==scope)return;
-   if(error instanceof JobError&&error.status===409){if(pendingByScope.get(pendingScope)===request)pendingByScope.delete(pendingScope);if(pending.current===request)pending.current=null;setBaseline(null);setReview(false);if(await reload())setMessage('Baseline version changed elsewhere. Current state reloaded; review it before submitting again.');else setMessage('Baseline version changed elsewhere and reload failed. Editing is disabled until a successful reload.');}
+   if(error instanceof JobError&&(error.status===409||error.status===412)){if(pendingByScope.get(pendingScope)===request)pendingByScope.delete(pendingScope);if(pending.current===request)pending.current=null;setBaseline(null);setReview(false);if(await reload())setMessage('Baseline version changed elsewhere. Current state reloaded; review it before submitting again.');else setMessage('Baseline version changed elsewhere and reload failed. Editing is disabled until a successful reload.');}
    else if(error instanceof JobError&&error.status<500){if(pendingByScope.get(pendingScope)===request)pendingByScope.delete(pendingScope);if(pending.current===request)pending.current=null;setMessage(error.message);}
    else setMessage('The response was ambiguous. Retry the same request to preserve its idempotency key, body, and baseline version.');
   } finally {if(scopeRef.current===scope)setSaving(false);}
@@ -68,7 +68,7 @@ export function ManualBaselineAdministration({session,brandId,role,isActive=true
   <label className="block text-sm font-medium">Approval reference *<input className="mt-1 min-h-11 w-full rounded-md border border-(--cabms-border-base) bg-(--cabms-surface-subtle) px-3 text-base" required maxLength={200} value={approval} onChange={event=>setApproval(event.target.value)}/></label>
   <label className="block text-sm font-medium">Audit reason *<textarea className="mt-1 min-h-11 w-full rounded-md border border-(--cabms-border-base) bg-(--cabms-surface-subtle) px-3 py-2 text-base" required maxLength={500} value={reason} onChange={event=>setReason(event.target.value)}/></label></fieldset>
   {activePending&&<p role="status">A prior response was ambiguous. Retrying uses the original request without changing its key, body, or version. Do not switch workspace or business before retrying.</p>}
-  <button type="button" className="min-h-11 w-full rounded-md border border-(--cabms-border-focus) px-4 text-base font-semibold disabled:opacity-50 sm:w-auto" disabled={loading||saving||!baseline||retainExisting||(!activePending&&(!approval.trim()||!reason.trim()||unavailable.length>0||!selected.length||selected.some(id=>!forms.some(form=>form.published_revision_id===id))))} onClick={()=>activePending?void send():setReview(true)}>{saving?'Saving…':activePending?'Retry same request':'Review & Confirm'}</button>
+  <button type="button" className="min-h-11 w-full rounded-md border border-(--cabms-border-focus) px-4 text-base font-semibold disabled:opacity-50 sm:w-auto" disabled={loading||saving||!baseline||retainExisting||(!activePending&&(!approval.trim()||!reason.trim()||unavailable.length>0||selected.some(id=>!forms.some(form=>form.published_revision_id===id))))} onClick={()=>activePending?void send():setReview(true)}>{saving?'Saving…':activePending?'Retry same request':'Review & Confirm'}</button>
   {baseline&&<p className="text-xs text-(--cabms-text-secondary)">This write requires a super admin; owner admins may view status only.</p>}</>}
   {!canWrite&&<p className="text-sm text-(--cabms-text-secondary)">Read-only: only a super admin may seal a new baseline.</p>}
   {message&&<p role="status" aria-live="polite">{message}</p>}

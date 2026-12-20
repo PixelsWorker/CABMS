@@ -605,7 +605,8 @@
   display: flex;
   align-items: center;
 }
-.cabms-topbar-identity .cabms-business-name { min-width: 0; flex: 0 1 auto; }
+.cabms-topbar-identity .cabms-business-name { min-width: 0; flex: 0 0 auto; }
+.cabms-topbar-identity > div > div:last-child { flex: 1 1 0%; min-width: 0; }
 .cabms-topbar-divider {
   display: block;
   width: 1px;
@@ -622,6 +623,7 @@
   color: var(--cabms-text-primary);
   letter-spacing: -0.02em;
   line-height: 1.2;
+  overflow-wrap: anywhere;
 }
 .cabms-topbar-company-subtitle {
   display: block;
@@ -887,14 +889,21 @@
 
 @media (max-width: 600px) {
   .cabms-topbar { gap: .5rem; padding: .5rem .75rem; }
-  .cabms-topbar-identity { flex-basis: 10rem; }
-  .cabms-brand-svg.cabms-topbar-logo { max-width: clamp(6rem, 26vw, 9rem); }
-  .cabms-topbar-identity > div { flex-direction: column; align-items: flex-start; gap: .25rem; }
+  .cabms-topbar-identity { flex: 1 1 100%; width: 100%; }
+  .cabms-brand-svg.cabms-topbar-logo { width: clamp(6rem, 26vw, 9rem); height: auto; max-width: 100%; }
+  .cabms-topbar-identity > div { flex: 1 1 auto; width: 100%; min-width: 0; flex-direction: column; align-items: flex-start; gap: .25rem; }
   .cabms-topbar-identity .cabms-topbar-divider,
   .cabms-topbar-identity .cabms-topbar-company-subtitle { display: none; }
   .cabms-topbar-identity .cabms-business-name,
   .cabms-topbar-identity .cabms-topbar-logo { max-width: 100%; }
-  .cabms-topbar-identity .cabms-active-area { white-space: normal; font-size: .8rem; }
+  .cabms-topbar-identity .cabms-active-area { width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; font-size: .8rem; }
+}
+
+@media (min-width: 601px) and (max-width: 767px) {
+  .cabms-topbar-identity { flex-basis: 100%; }
+  .cabms-topbar-identity > div { min-width: 0; }
+  .cabms-brand-svg.cabms-topbar-logo { height: auto; width: clamp(6rem, 20vw, 9rem); max-width: 100%; }
+  .cabms-topbar-identity .cabms-active-area { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 }
 
 /* Readability baseline for operational pages. Keep Tailwind's larger heading

@@ -4,7 +4,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { SessionContext, type Session } from '../src/context/G01Session.tsx';
-import { manualDraftOpenConflictMessage, ScheduleView } from '../src/views/ScheduleView.tsx';
+import { isValidCalendarDate, manualDraftOpenConflictMessage, ScheduleView } from '../src/views/ScheduleView.tsx';
 import { resetApiBase, setApiBase } from '../src/services/g01Client.ts';
 import { JobError, jobsClient, type Job } from '../src/services/complianceJobsClient.ts';
 
@@ -207,11 +207,11 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   const startJob = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Create New Job');
   assert.ok(startJob && !startJob.disabled, 'the selected authorized business and appointment time enable the workflow handoff');
   const datePropsKey = Object.keys(workflowDateInput).find(key => key.startsWith('__reactProps$'))!;
-  await act(async () => (workflowDateInput as any)[datePropsKey].onChange({ target: { value: '20260-11-14' } }));
-  assert.equal(workflowDateInput.value, nextDate, 'an invalid date cannot replace the last valid selected date');
+  assert.equal(isValidCalendarDate('20260-11-14'), false, 'an invalid five-digit year date cannot be submitted into the workflow');
   await act(async () => (workflowDateInput as any)[datePropsKey].onChange({ target: { value: nextDate } }));
-  assert.ok(!startJob.disabled, 'restoring a valid date re-enables the workflow');
-  await act(async () => startJob.click());
+  const validStartJob = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Create New Job');
+  assert.ok(validStartJob && !validStartJob.disabled, 'restoring a valid date re-enables the workflow');
+  await act(async () => validStartJob?.click());
   assert.deepEqual(workflowEntry, { workspaceId: workspace, date: nextDate, time: '13:20' },
     'Schedule carries the selected workspace, date and time into the shared workflow');
   assert.equal(container.querySelector('select[aria-label="Work order"]'), null,

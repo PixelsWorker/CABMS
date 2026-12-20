@@ -6,6 +6,7 @@ import { JSDOM } from 'jsdom';
 import { CabmsProvider, useCabms } from '../src/context/CabmsContext.tsx';
 import { SessionContext } from '../src/context/G01Session.tsx';
 import { DashboardView } from '../src/views/DashboardView.tsx';
+import { ComplianceWork } from '../src/views/ComplianceWork.tsx';
 
 async function mount(view: React.ReactNode, run: (container: HTMLDivElement, ctx: ReturnType<typeof useCabms>) => Promise<void>) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost:3000' });
@@ -37,6 +38,22 @@ test('dashboard identifies MYOB figures as simulated and scopes sample sync atte
     assert.ok(container.textContent?.includes('No sample sync issues'), 'other-brand pending record is excluded');
     await act(async () => { ctx.setActiveBrandId('cctv'); });
     assert.ok(container.textContent?.includes('1 sample customer record need sync attention'));
+  });
+});
+
+test('operations dashboard omits unavailable external metric placeholder cards', async () => {
+  const api = { list: async () => [] } as any;
+  await mount(React.createElement(ComplianceWork, {
+    actorId: 'dashboard-owner', api,
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' }],
+    screen: 'dashboard', onJobs: () => {}, onLogin: async () => {},
+  } as any), async (container) => {
+    assert.equal(container.querySelector('[aria-label="Unavailable external metrics"]'), null);
+    assert.equal(container.querySelector('[aria-label="MYOB metric unavailable"]'), null);
+    assert.equal(container.querySelector('[aria-label="Communications metric unavailable"]'), null);
+    assert.equal(container.querySelector('[aria-label="Enquiries metric unavailable"]'), null);
+    assert.equal(container.querySelectorAll('[data-testid^="dashboard-status-card-"]').length, 3,
+      'functional job status metrics remain available');
   });
 });
 

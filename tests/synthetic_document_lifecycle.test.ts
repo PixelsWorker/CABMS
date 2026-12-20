@@ -34,7 +34,14 @@ async function legacySourceDigest(value: unknown) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function fakeD1(options: { documentCode?: string; linkedFormRevisionId?: string | null; signoffRevisionId?: string; signoffDigest?: string;
+interface FixtureFormField {
+  key: string;
+  label: string;
+  type: string;
+  section: string;
+}
+
+function fakeD1(options: { formFields?: FixtureFormField[]; answers?: Record<string, unknown>; documentCode?: string; linkedFormRevisionId?: string | null; signoffRevisionId?: string; signoffDigest?: string;
   identityOverrides?: Partial<{ customer_name: string; site_address: string; brand_id: string; trading_name: string; assigned_technician: string | null }>;
   withdrawn?: boolean; hasNewerSignoff?: boolean;
   signoffSnapshotOverrides?: Partial<{ schema_version: number; workspace_id: string; job_id: string; occurrence_key: string;
@@ -62,6 +69,7 @@ function fakeD1(options: { documentCode?: string; linkedFormRevisionId?: string 
             const snapshot = { ...signoffSnapshot, workspace_id: String(params[0]), job_id: String(params[1]),
               occurrence_key: String(params[2]), answer_version: Number(params[3]),
               form_revision_id: options.signoffRevisionId ?? 'form-revision-cotc',
+              answers: options.answers ?? signoffSnapshot.answers,
               ...options.signoffSnapshotOverrides };
             return { digest: options.signoffDigest ?? await signoffDigest(snapshot), snapshot_json: JSON.stringify(snapshot),
               revision_id: options.signoffRevisionId ?? 'form-revision-cotc',
@@ -82,10 +90,14 @@ function fakeD1(options: { documentCode?: string; linkedFormRevisionId?: string 
           throw new Error(`Unexpected first query: ${query}`);
         },
         async all<T>() {
-          if (query.includes('FROM form_sections s JOIN form_fields f')) return { results: [
-            { key: 'inspection_result', label: 'Inspection result', type: 'PASS_FAIL', section: 'Tests' },
-            { key: 'site_address', label: 'Site address', type: 'TEXT', section: 'Property' },
-          ] as T[] };
+          if (query.includes('FROM form_sections s JOIN form_fields f')) {
+            assert.deepEqual(params, [request.workspace_id, options.signoffRevisionId ?? 'form-revision-cotc']);
+            assert.match(query, /ORDER BY s\.display_order,s\.id,f\.display_order,f\.id LIMIT 65/);
+            return { results: (options.formFields ?? [
+              { key: 'inspection_result', label: 'Inspection result', type: 'PASS_FAIL', section: 'Tests' },
+              { key: 'site_address', label: 'Site address', type: 'TEXT', section: 'Property' },
+            ]) as T[] };
+          }
           throw new Error(`Unexpected all query: ${query}`);
         },
         async run() {
@@ -231,6 +243,33 @@ async function legacyReceiptRow(state: 'RESERVED' | 'READY_FOR_TEST_DELIVERY') {
   };
 }
 
+async function changedRendererReceiptRow(state: 'RESERVED' | 'READY_FOR_TEST_DELIVERY') {
+  const source = {
+    workspace_id: request.workspace_id, job_id: request.job_id, occurrence_key: request.occurrence_key,
+    answer_version: request.answer_version, signoff_digest: await signoffDigest(signoffSnapshot),
+    job_identity: { customer_name: 'Solarcell synthetic customer', site_address: '1 Solar Street [SYNTHETIC]',
+      brand_id: 'solarcell', assigned_technician: 'Solarcell Technician' },
+    issuer_profile: { trading_name: 'Solarcell Workspace Trading' },
+    template_revision_id: request.template_revision_id, template_version: 'v1',
+    template_content: 'COMPLIANCE CERTIFICATE\n[[CUSTOMER_NAME]]\n[[SITE_ADDRESS]]\nTEST TEMPLATE ONLY',
+    document_type_id: 'doc-cotc', idempotency_key: request.idempotency_key,
+  };
+  const bytes = new TextEncoder().encode('%PDF-1.7\nPREVIOUS RENDERER OUTPUT');
+  return {
+    row: {
+      preview_id: 'previous-renderer-preview-0001', workspace_id: request.workspace_id, job_id: request.job_id,
+      occurrence_key: request.occurrence_key, answer_version: request.answer_version,
+      template_revision_id: request.template_revision_id, document_type_id: 'doc-cotc',
+      idempotency_key: request.idempotency_key, issuer_label: 'SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)',
+      source_sha256: await legacySourceDigest(source),
+      content_sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), byte => byte.toString(16).padStart(2, '0')).join(''),
+      private_object_key: 'private/synthetic-document-previews/previous-renderer-preview-0001.pdf',
+      byte_length: bytes.length, state, created_by: actor.userId, created_at_ms: Date.UTC(2026, 11, 13),
+      retention_policy: 'COTC_MINIMUM_5_YEARS', retention_until_ms: Date.UTC(2031, 11, 13),
+    }, bytes,
+  };
+}
+
 function decodedPdfStreams(bytes: Uint8Array): string[] {
   const source = Buffer.from(bytes).toString('latin1');
   const streams: string[] = [];
@@ -288,7 +327,7 @@ test('synthetic issue lifecycle pins revision/signoff, stores verified bytes, an
     (error: unknown) => error instanceof PdfPreviewError && error.code === 'RECEIPT_UNAVAILABLE');
   const bytes = bucket.objects.get(first.storage_key)!;
   const rendered = decodedPdfStreams(bytes).join('\n');
-  for (const expected of ['SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)', '5 years', 'NOT POPULATED', 'Template revision']) {
+  for (const expected of ['SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)', 'COTC_MINIMUM_5_YEARS', 'Template revision']) {
     assert.ok(rendered.includes(Buffer.from(expected, 'ascii').toString('hex').toUpperCase()), `synthetic PDF includes ${expected}`);
   }
   for (const expected of ['PASS - synthetic saved answer', '1 Example Street [SYNTHETIC]', 'synthetic-user-1', '2026-12-17T10:00:00.000Z']) {
@@ -305,6 +344,49 @@ test('synthetic issue lifecycle pins revision/signoff, stores verified bytes, an
     (error: unknown) => error instanceof PdfPreviewError && error.code === 'STORAGE_VERIFY_FAILED');
 });
 
+test('lifecycle renders all saved textual fields without a 31-row or 220-character cutoff', async () => {
+  const formFields = Array.from({ length: 46 }, (_, index) => ({
+    key: `field_${index}`, label: 'Repeated label', type: 'TEXT', section: `Section ${index}`,
+  }));
+  const answers = Object.fromEntries(formFields.map((field, index) => [field.key, `SAVED_${String(index).padStart(2, '0')}`]));
+  const longAnswer = `${'recorded '.repeat(25)}LONG_TAIL`;
+  assert.ok(longAnswer.length > 220 && longAnswer.length <= 240);
+  formFields.push(
+    { key: 'long', label: 'Long response', type: 'TEXT', section: 'Details' },
+    { key: 'attachment', label: 'Attachment', type: 'FILE', section: 'Details' },
+    { key: 'unanswered', label: 'Unanswered fixture label', type: 'TEXT', section: 'Details' },
+  );
+  const db = fakeD1({ formFields, answers: { ...answers, long: longAnswer, attachment: 'PRIVATE_PAYLOAD_MARKER' } });
+  const bucket = fakeBucket();
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const receipt = await createSyntheticDocumentLifecycle(env, actor, request);
+  const rendered = decodedPdfStreams(bucket.objects.get(receipt.storage_key)!).join('\n');
+  const hex = (value: string) => Buffer.from(value, 'ascii').toString('hex').toUpperCase();
+  for (const answer of [...Object.values(answers), 'LONG_TAIL', 'Section 45']) {
+    assert.ok(rendered.includes(hex(answer)), `signed answer data includes ${answer}`);
+  }
+  for (const excluded of ['Unanswered fixture label', 'PRIVATE_PAYLOAD_MARKER', 'PASS - SYNTHETIC']) {
+    assert.ok(!rendered.includes(hex(excluded)), `preview omits ${excluded}`);
+  }
+});
+
+test('lifecycle refuses form-query overflow and oversized saved values before reserving or storing a preview', async () => {
+  const formFields = Array.from({ length: 65 }, (_, index) => ({
+    key: `field_${index}`, label: `Field ${index}`, type: 'TEXT', section: 'All fields',
+  }));
+  for (const options of [
+    { formFields },
+    { formFields: formFields.slice(0, 1), answers: { field_0: 'recorded '.repeat(30).trim() } },
+  ]) {
+    const db = fakeD1(options);
+    const bucket = fakeBucket();
+    const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+    await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request), { code: 'INVALID_INPUT' });
+    assert.equal(db.receipts.size, 0);
+    assert.equal(bucket.objects.size, 0);
+  }
+});
+
 test('TCA2 synthetic receipt retains at least 12 months and RESERVED storage retries safely', async () => {
   const db = fakeD1(); db.setDocumentCode('TCA2'); const bucket = fakeBucket({ failFirstPut: true });
   const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
@@ -316,7 +398,7 @@ test('TCA2 synthetic receipt retains at least 12 months and RESERVED storage ret
   assert.equal(ready.retention_until_ms, Date.UTC(2027, 11, 13));
   assert.equal(bucket.objects.size, 1);
   const rendered = decodedPdfStreams(bucket.objects.get(ready.storage_key)!).join('\n');
-  assert.ok(rendered.includes(Buffer.from('12 months', 'ascii').toString('hex').toUpperCase()));
+  assert.ok(rendered.includes(Buffer.from('TCA2_MINIMUM_12_MONTHS', 'ascii').toString('hex').toUpperCase()));
 });
 
 test('legacy READY replay preserves its original receipt, hash, and stored content without rewriting', async () => {
@@ -335,6 +417,35 @@ test('legacy READY replay preserves its original receipt, hash, and stored conte
   assert.deepEqual(retrieved.bytes, legacy.bytes);
 });
 
+test('historical READY replay preserves verified bytes when the source matches but renderer output changed', async () => {
+  const db = fakeD1(); const bucket = fakeBucket();
+  const historical = await changedRendererReceiptRow('READY_FOR_TEST_DELIVERY');
+  db.seedReceipt(historical.row); bucket.objects.set(historical.row.private_object_key, historical.bytes);
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const replay = await createSyntheticDocumentLifecycle(env, actor, request);
+  assert.equal(replay.id, historical.row.preview_id);
+  assert.equal(replay.source_sha256, historical.row.source_sha256);
+  assert.equal(replay.content_sha256, historical.row.content_sha256);
+  assert.equal(replay.storage_key, historical.row.private_object_key);
+  assert.equal(replay.byte_length, historical.row.byte_length);
+  assert.equal(bucket.putCount, 0);
+  const retrieved = await retrieveSyntheticDocumentLifecycle(env, actor, 'solarcell', replay.id);
+  assert.deepEqual(retrieved.bytes, historical.bytes);
+  assert.equal(retrieved.receipt.content_sha256, historical.row.content_sha256);
+});
+
+test('historical READY replay rejects a changed source identity', async () => {
+  const db = fakeD1({ identityOverrides: { customer_name: 'Changed synthetic customer' } });
+  const bucket = fakeBucket();
+  const historical = await changedRendererReceiptRow('READY_FOR_TEST_DELIVERY');
+  db.seedReceipt(historical.row); bucket.objects.set(historical.row.private_object_key, historical.bytes);
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'IDEMPOTENCY_CONFLICT');
+  assert.equal(bucket.putCount, 0);
+  assert.deepEqual(bucket.objects.get(historical.row.private_object_key), historical.bytes);
+});
+
 test('legacy RESERVED replay promotes only an already-present, matching immutable object', async () => {
   const db = fakeD1(); const bucket = fakeBucket();
   const legacy = await legacyReceiptRow('RESERVED');
@@ -348,6 +459,47 @@ test('legacy RESERVED replay promotes only an already-present, matching immutabl
   assert.equal(db.receipts.get(replay.id)?.state, 'READY_FOR_TEST_DELIVERY');
   assert.equal(bucket.putCount, 0, 'legacy RESERVED recovery does not regenerate or overwrite the old PDF');
   assert.deepEqual(bucket.objects.get(legacy.row.private_object_key), legacy.bytes);
+});
+
+test('historical RESERVED replay promotes only the exact stored bytes recorded by the reservation', async () => {
+  const db = fakeD1(); const bucket = fakeBucket();
+  const historical = await changedRendererReceiptRow('RESERVED');
+  db.seedReceipt(historical.row); bucket.objects.set(historical.row.private_object_key, historical.bytes);
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const replay = await createSyntheticDocumentLifecycle(env, actor, request);
+  assert.equal(replay.id, historical.row.preview_id);
+  assert.equal(replay.source_sha256, historical.row.source_sha256);
+  assert.equal(replay.content_sha256, historical.row.content_sha256);
+  assert.equal(replay.storage_key, historical.row.private_object_key);
+  assert.equal(replay.state, 'READY_FOR_TEST_DELIVERY');
+  assert.equal(db.receipts.get(replay.id)?.state, 'READY_FOR_TEST_DELIVERY');
+  assert.equal(bucket.putCount, 0);
+  assert.deepEqual(bucket.objects.get(historical.row.private_object_key), historical.bytes);
+});
+
+test('historical RESERVED replay does not regenerate bytes when its recorded object is missing', async () => {
+  const db = fakeD1(); const bucket = fakeBucket();
+  const historical = await changedRendererReceiptRow('RESERVED');
+  db.seedReceipt(historical.row);
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'STORAGE_VERIFY_FAILED');
+  assert.equal(bucket.putCount, 0);
+  assert.equal(bucket.objects.has(historical.row.private_object_key), false);
+  assert.equal(db.receipts.get(historical.row.preview_id)?.state, 'RESERVED');
+});
+
+test('historical RESERVED replay rejects a corrupt object without overwriting it', async () => {
+  const db = fakeD1(); const bucket = fakeBucket();
+  const historical = await changedRendererReceiptRow('RESERVED');
+  const corrupt = new TextEncoder().encode('%PDF-1.7\nCORRUPT PREVIOUS RENDERER OUTPUT');
+  db.seedReceipt(historical.row); bucket.objects.set(historical.row.private_object_key, corrupt);
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  await assert.rejects(() => createSyntheticDocumentLifecycle(env, actor, request),
+    (error: unknown) => error instanceof PdfPreviewError && error.code === 'STORAGE_VERIFY_FAILED');
+  assert.equal(bucket.putCount, 0);
+  assert.deepEqual(bucket.objects.get(historical.row.private_object_key), corrupt);
+  assert.equal(db.receipts.get(historical.row.preview_id)?.state, 'RESERVED');
 });
 
 test('legacy replay rejects changed inputs and safely refuses missing or corrupt RESERVED objects', async t => {

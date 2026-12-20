@@ -88,9 +88,30 @@ function retentionForDocument(code: string, nowMs: number): { policy: string; un
 interface PreviewAnswerField { key: string; label: string; type: string; section: string; value: string; }
 interface PreviewSection { heading: string; lines?: string[]; table?: { columns: string[]; rows: string[][] }; }
 
+// Keep each answer table within the PDF renderer's row limit.
+const SAVED_ANSWER_ROWS_PER_SECTION = 32;
+const MAX_PUBLISHED_FORM_FIELDS = 64;
+const NON_TEXT_ANSWER_TYPES = new Set(['PHOTO', 'FILE', 'SIGNATURE']);
+
+function pdfFormLabel(label: string): string {
+  // The grouped form schemas use these characters in names and headings.
+  return label.replaceAll('\u2014', '-').replaceAll('\u00d7', 'x');
+}
+
+function complianceFamily(normalized: string): string {
+  if (normalized.includes('COTC') || normalized.includes('CERTIFICATEOFTEST')
+    || normalized.includes('TESTINGANDCOMPLIANCE')) return 'Electrical testing and compliance';
+  if (normalized === 'TCA1' || normalized.includes('TCA1TELECOMMUNICATION')) return 'TCA1 cabling advice';
+  if (normalized === 'TCA2' || normalized.includes('TCA2NONCOMPLIANCE')) return 'TCA2 cabling non-compliance notice';
+  if (normalized === 'JSA' || normalized.includes('JSARISKASSESSMENT')) return 'Job safety analysis';
+  if (normalized === 'SMOKE' || normalized === 'SMOKEALARM'
+    || normalized.includes('SMOKEALARMCERTIFICATE')) return 'Smoke alarm compliance';
+  return 'Compliance document';
+}
+
 function complianceTemplateSections(documentCode: string, workspaceId: string, jobId: string, retentionPolicy: string,
   contentLines: string[], answerFields: PreviewAnswerField[], identity: { signerId: string; signedAt: string;
-    customerName: string; siteAddress: string; tradingName: string; brandId: string; assignedTechnician: string }) {
+    customerName: string; siteAddress: string; tradingName: string; brandId: string; assignedTechnician: string }): PreviewSection[] {
   const normalized = documentCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const workspaceName = workspaceId === 'solarcell' ? 'Solarcell'
     : workspaceId === 'smart_home' ? 'Gold Coast Smart Home Solutions'
@@ -115,135 +136,30 @@ function complianceTemplateSections(documentCode: string, workspaceId: string, j
       ],
     } },
   ];
-  const isTca1 = normalized === 'TCA1' || normalized.includes('TCA1TELECOMMUNICATION');
-  const isTca2 = normalized === 'TCA2' || normalized.includes('TCA2NONCOMPLIANCE');
-  const isCotc = normalized.includes('COTC') || normalized.includes('CERTIFICATEOFTEST')
-    || normalized.includes('TESTINGANDCOMPLIANCE');
-  const isJsa = normalized === 'JSA' || normalized.includes('JSARISKASSESSMENT');
-  const isSmokeAlarm = normalized === 'SMOKE' || normalized === 'SMOKEALARM' || normalized.includes('SMOKEALARMCERTIFICATE');
-  const answerRows = answerFields.map(field => [field.label, field.value]).slice(0, 31);
-  const matchingRows = (pattern: RegExp) => answerFields.filter(field => pattern.test(`${field.label} ${field.key} ${field.section}`))
-    .map(field => [field.label, field.value]).slice(0, 31);
-  const unmatchedRows = (used: Set<string>) => answerFields.filter(field => !used.has(field.key))
-    .map(field => [field.label, field.value]).slice(0, 31);
-  const specific: PreviewSection[] = isTca1
-    ? [
-        { heading: 'Registered cabling provider', table: { columns: ['Field', 'Synthetic example / status'], rows: [
-          ['Name', 'Synthetic cabler example'], ['Registration number', 'SYN-CABLER-0001'],
-          ['Registration expiry', '31 Dec 2027 - synthetic date'], ['Address and contact', '[SYNTHETIC PLACEHOLDERS]'],
-          ['Employer', '[CONFIRM WORKSPACE EMPLOYER]'],
-        ] } },
-        { heading: 'Customer, building and cabling work', table: { columns: ['Field', 'Synthetic example / status'], rows: [
-          ['Customer / site', `${identity.customerName} / ${identity.siteAddress}`],
-          ['Work type', '[x] Installed  [ ] Altered  [ ] Repaired  [ ] Relocated  [x] Tested'],
-          ['Cabling type and scope', 'Cat6A structured data cabling - 4 outlets [SYNTHETIC]'],
-          ['Building location / supervision', '[SYNTHETIC PLACEHOLDERS]'],
-        ] } },
-        { heading: 'Certification and cabler sign-off', lines: [
-          'Client template reference: AS/CA S009:2020.',
-          'Declaration wording: [CONFIRM AGAINST APPROVED CLIENT TEMPLATE BEFORE USE].',
-        ], table: { columns: ['Signature field', 'Synthetic preview status'], rows: [
-          ['Cabler signature', 'BLANK - NOT SIGNED'], ['Date', 'NOT POPULATED'],
-        ] } },
-        { heading: 'TCA1 retention confirmation', lines: [
-          `Preview storage setting: ${retentionPolicy}. The supplied TCA1 source discusses 12 months; confirm the approved workspace rule before issue.`,
-        ] },
-      ]
-    : isTca2
-      ? [
-          { heading: 'Cabler, customer and inspected site', table: { columns: ['Field', 'Synthetic example / status'], rows: [
-            ['Cabler', 'Synthetic cabler example - registration SYN-CABLER-0001'],
-            ['Customer / site', `${identity.customerName} / ${identity.siteAddress}`],
-            ['Cabling type / location', 'Cat6A data outlet - office 2 [SYNTHETIC]'],
-          ] } },
-          { heading: 'Non-compliance and risk', lines: [
-            'Risk: [x] Non-compliant - rectification required  [ ] Immediate safety risk',
-            'Observation: Synthetic example - outlet identification and termination test did not match the recorded schedule.',
-            'Applicable requirement: [CONFIRM AGAINST APPROVED SOURCE].',
-            'Required action and due date: [SYNTHETIC PLACEHOLDER].',
-          ] },
-          { heading: 'Customer notice and acknowledgement', lines: [
-            'Who may carry out the work: [CONFIRM EXACT SECTION 6 NOTICE AGAINST APPROVED CLIENT TEMPLATE].',
-            'Electronic acknowledgement: NOT SENT. Recipient: [NOT POPULATED]. Status: NOT COLLECTED.',
-            'Related TCA1 / quotation reference: [SYNTHETIC PLACEHOLDER].',
-          ] },
-          { heading: 'TCA2 retention confirmation', lines: [
-            `Preview storage setting: ${retentionPolicy}. Client-supplied source notes a minimum of 12 months; confirm before issue.`,
-          ] },
-        ]
-      : isJsa
-        ? (() => {
-          const personnel = matchingRows(/person|licen[cs]|competenc|worker|cabler/i);
-          const safety = matchingRows(/ppe|isolation|permit|emergency|contact/i);
-          const taskRisk = matchingRows(/task|step|hazard|risk|control|residual|responsible/i);
-          const assigned = new Set([...personnel, ...safety, ...taskRisk].map(row => row[0]));
-          const remaining = answerFields.filter(field => !assigned.has(field.label)).map(field => [field.label, field.value]).slice(0, 31);
-          return [
-            { heading: 'JSA - job and site identity', table: { columns: ['Field', 'Verified saved value'], rows: [
-              ['Job reference', jobId], ['Workspace', `${workspaceName} [SYNTHETIC BRAND LABEL]`],
-              ['Customer / site', 'Values below are from this completed, signed form snapshot.'],
-            ] } },
-            { heading: 'Personnel and licences', table: { columns: ['Form field', 'Signed answer'], rows: personnel.length ? personnel : [['Personnel / licence details', '[NOT ENTERED IN SIGNED FORM]']] } },
-            { heading: 'PPE, isolations, permits and emergency contacts', table: { columns: ['Form field', 'Signed answer'], rows: safety.length ? safety : [['PPE / isolation / permit details', '[NOT ENTERED IN SIGNED FORM]']] } },
-            { heading: 'Task steps and risk controls', table: { columns: ['Task / hazard field', 'Signed answer'], rows: taskRisk.length ? taskRisk : [['Task / hazard / control details', '[NOT ENTERED IN SIGNED FORM]']] } },
-            { heading: 'Other saved JSA answers', table: { columns: ['Form field', 'Signed answer'], rows: remaining.length ? remaining : [['Additional answers', '[NONE]']] } },
-            { heading: 'JSA retention confirmation', lines: [`Preview storage setting: ${retentionPolicy}. The supplied privacy policy describes a five-year general job-record period; confirm applicability before issue.`] },
-          ];
-        })()
-        : isSmokeAlarm
-          ? (() => {
-            const property = matchingRows(/property|dwelling|storey|bedroom|rental|address/i);
-            const alarms = matchingRows(/room|alarm|make|model|power|interconnect|install|expiry|pass|fail|test|hardwire|electrical/i);
-            const used = new Set([...property, ...alarms].map(row => row[0]));
-            const remaining = answerFields.filter(field => !used.has(field.label)).map(field => [field.label, field.value]).slice(0, 31);
-            return [
-              { heading: 'Smoke alarm compliance status', lines: [
-                `Preview result: ${matchingRows(/compliance status|overall result|inspection result/i)[0]?.[1] ?? '[STATUS NOT ENTERED IN SIGNED FORM]'}`,
-                'DRAFT PREVIEW ONLY - not an issued certificate or determination of legal compliance.',
-              ] },
-              { heading: 'Property details', table: { columns: ['Form field', 'Signed answer'], rows: property.length ? property : [['Property details', '[NOT ENTERED IN SIGNED FORM]']] } },
-              { heading: 'Smoke alarm schedule and test answers', table: { columns: ['Form field', 'Signed answer'], rows: alarms.length ? alarms : [['Alarm schedule / test details', '[NOT ENTERED IN SIGNED FORM]']] } },
-              { heading: 'Other saved smoke alarm answers', table: { columns: ['Form field', 'Signed answer'], rows: remaining.length ? remaining : [['Additional answers', '[NONE]']] } },
-              { heading: 'Hardwired installation cross-reference', lines: [
-                alarms.some(row => /hard.?wired/i.test(row[1])) ? `Linked electrical CoTC: ${matchingRows(/CoTC|certificate of test and compliance/i)[0]?.[1] ?? '[NOT ENTERED IN SIGNED FORM]'}` : 'No hardwired installation is identified in the signed answers.',
-              ] },
-              { heading: 'Smoke alarm retention confirmation', lines: [`Preview storage setting: ${retentionPolicy}. The supplied privacy policy describes a five-year electrical/compliance record period; confirm applicability before issue.`] },
-            ];
-          })()
-        : isCotc
-        ? [
-            { heading: 'Part A - work and standards (synthetic)', table: { columns: ['Field', 'Example / status'], rows: [
-              ['Customer / installation', 'Example Customer / 1 Example Street [SYNTHETIC]'],
-              ['Work scope', 'Lighting circuit repair and safety checks [SYNTHETIC]'],
-              ['Standards', '[x] AS/NZS 3000  [x] AS/NZS 3017  [ ] AS/NZS 5033  [ ] AS/NZS 4777'],
-            ] } },
-            { heading: 'Part B - test results (synthetic only)', table: { columns: [
-              'Circuit', 'Earth continuity (ohm)', 'Insulation resistance (Mohm)', 'Polarity', 'RCD trip (ms)', 'Result',
-            ], rows: [
-              ['Lighting 1', '0.18', '250', 'Pass', '22', 'PASS - SYNTHETIC'],
-              ['Power 1', '0.12', '200', 'Pass', '19', 'PASS - SYNTHETIC'],
-            ] } },
-            { heading: 'Test instrument and certification', table: { columns: ['Field', 'Synthetic example / status'], rows: [
-              ['Instrument make / model / serial', '[SYNTHETIC PLACEHOLDER]'],
-              ['Calibration date', 'NOT POPULATED - synthetic placeholder; verify the instrument record'],
-              ['Licensed electrician signature / date', 'NOT PRESENT - synthetic preview only'],
-              ['Contractor / QTP signature / date', 'NOT PRESENT - synthetic preview only'],
-              ['Legal entity', '[CONFIRM BEFORE ISSUE]'],
-            ] } },
-            { heading: 'CoTC retention confirmation', lines: [
-              `Preview storage setting: ${retentionPolicy}. Client-supplied privacy policy states at least 5 years; confirm the issuer profile before issue.`,
-            ] },
-          ]
-        : [
-            { heading: 'Document content not mapped', lines: [
-              `No dedicated renderer exists for document code ${documentCode}.`,
-              'The electrical CoTC fields are intentionally not used as a fallback.',
-            ] },
-          ];
+
+  if (answerFields.length > MAX_PUBLISHED_FORM_FIELDS) throw new PdfPreviewError('INVALID_INPUT');
+  const savedSections: PreviewSection[] = [{
+    heading: complianceFamily(normalized),
+    lines: [
+      `Published document type: ${documentCode}`,
+      'Saved answers shown below are from the signed form revision. Unanswered fields are unreported.',
+      'Attachment and signature payloads are omitted from this preview.',
+      ...(answerFields.length ? [] : ['No displayable answers were recorded.']),
+    ],
+  }];
+  for (let offset = 0; offset < answerFields.length; offset += SAVED_ANSWER_ROWS_PER_SECTION) {
+    const fields = answerFields.slice(offset, offset + SAVED_ANSWER_ROWS_PER_SECTION);
+    savedSections.push({
+      heading: offset === 0 ? 'Saved form answers' : 'Saved form answers (continued)',
+      table: {
+        columns: ['Form section', 'Published form field', 'Signed answer'],
+        rows: fields.map(field => [pdfFormLabel(field.section), pdfFormLabel(field.label), field.value]),
+      },
+    });
+  }
   return [
     ...shared,
-    { heading: 'Saved answers from this signed form revision', table: { columns: ['Published form field', 'Signed answer'], rows: answerRows.length ? answerRows : [['Saved answers', '[NO DISPLAYABLE ANSWERS]']] } },
-    ...specific,
+    ...savedSections,
     { heading: 'Signed record identity and integrity', table: { columns: ['Field', 'Verified value'], rows: [
       ['Signer user ID', identity.signerId], ['Signed at', identity.signedAt], ['Snapshot digest', '[See pinned record details below]'],
     ] } },
@@ -294,7 +210,7 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
     }
   }
   return renderSyntheticPdfPreview({
-    title: `SYNTHETIC DOCUMENT: ${pdfDocumentTitle}`,
+    title: `SYNTHETIC PREVIEW-ONLY DOCUMENT: ${pdfDocumentTitle}`,
     orientation: normalized.includes('COTC') || normalized.includes('CERTIFICATEOFTEST') ? 'landscape' : 'portrait',
     theme: branding?.theme,
     workspace_label: branding?.label,
@@ -334,7 +250,7 @@ function printableSignedAnswer(value: unknown): string {
   const raw = typeof value === 'string' ? value : typeof value === 'number' || typeof value === 'boolean'
     ? String(value) : JSON.stringify(value);
   if (typeof raw !== 'string') return '[ANSWER NOT DISPLAYABLE]';
-  return raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 220) || '[BLANK]';
+  return raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim() || '[BLANK]';
 }
 
 function wrapStoredTemplateLine(line: string, maxLength = 240): string[] {
@@ -445,12 +361,13 @@ export async function createSyntheticDocumentLifecycle(
   }
   const fieldResult = await env.DB.prepare(`SELECT f.field_key AS key,f.label,f.field_type AS type,s.title AS section
     FROM form_sections s JOIN form_fields f ON f.workspace_id=s.workspace_id AND f.section_id=s.id
-    WHERE s.workspace_id=? AND s.revision_id=? ORDER BY s.display_order,f.display_order LIMIT 64`)
+    WHERE s.workspace_id=? AND s.revision_id=?
+    ORDER BY s.display_order,s.id,f.display_order,f.id LIMIT ${MAX_PUBLISHED_FORM_FIELDS + 1}`)
     .bind(input.workspace_id, signoff.revision_id).all<{key:string;label:string;type:string;section:string}>();
+  if (fieldResult.results.length > MAX_PUBLISHED_FORM_FIELDS) throw new PdfPreviewError('INVALID_INPUT');
   const answers = savedAnswers as Record<string, unknown>;
   const answerFields: PreviewAnswerField[] = fieldResult.results
-    .filter(field => !['PHOTO','FILE','SIGNATURE'].includes(field.type) && Object.hasOwn(answers, field.key))
-    .slice(0, 31)
+    .filter(field => !NON_TEXT_ANSWER_TYPES.has(field.type) && Object.hasOwn(answers, field.key))
     .map(field => ({ key: field.key, label: field.label, type: field.type, section: field.section, value: printableSignedAnswer(answers[field.key]) }));
 
   const rawContentLines = revision.content.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
@@ -523,16 +440,12 @@ export async function createSyntheticDocumentLifecycle(
     && reserved.template_revision_id === revision.id && reserved.document_type_id === revision.document_type_id
     && reserved.issuer_label === SYNTHETIC_ISSUER;
   const legacyReplay = receiptMatchesRequest && reserved.source_sha256 === legacySourceDigest;
-  const currentReplay = receiptMatchesRequest && reserved.source_sha256 === sourceDigest
-    && reserved.content_sha256 === contentDigest && reserved.byte_length === bytes.length;
+  const currentReplay = receiptMatchesRequest && reserved.source_sha256 === sourceDigest;
   if (!receiptMatchesRequest || !currentReplay && !legacyReplay) {
     throw new PdfPreviewError('IDEMPOTENCY_CONFLICT');
   }
   const existing = await store.get(reserved.private_object_key);
-  if (legacyReplay) {
-    // Legacy PDF bytes are immutable and cannot be reproduced by the newer
-    // renderer. Recover only from an already-present object matching its row;
-    // never replace a missing or corrupt object with newly rendered content.
+  if (existing !== null) {
     if (!isStoredObject(existing) || existing.size !== undefined && existing.size !== reserved.byte_length) {
       throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
     }
@@ -540,20 +453,13 @@ export async function createSyntheticDocumentLifecycle(
     if (existingBytes.length !== reserved.byte_length || await sha256(existingBytes) !== reserved.content_sha256) {
       throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
     }
-  } else if (!isStoredObject(existing)) {
-    if (reserved.state !== 'RESERVED') throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
-    // A new reservation may be recovered only by writing the exact bytes whose
-    // source/content hashes and immutable reservation metadata already match.
+  } else if (currentReplay && reserved.state === 'RESERVED'
+    && reserved.content_sha256 === contentDigest && reserved.byte_length === bytes.length) {
+    // Recreate a missing reserved object only when this renderer reproduces
+    // the exact bytes already committed by the immutable reservation.
     await store.put(reserved.private_object_key, bytes);
-  } else if (existing.size !== undefined && existing.size !== reserved.byte_length) {
-    // Existing objects, including RESERVED ones, are never overwritten.
-    throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
   } else {
-    const existingBytes = new Uint8Array(await existing.arrayBuffer());
-    if (existingBytes.length !== reserved.byte_length || await sha256(existingBytes) !== reserved.content_sha256) {
-    // Existing objects, including RESERVED ones, are never overwritten.
-      throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
-    }
+    throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
   }
   const verified = await store.get(reserved.private_object_key);
   if (!isStoredObject(verified) || verified.size !== undefined && verified.size !== reserved.byte_length) {

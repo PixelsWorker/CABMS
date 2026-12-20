@@ -40,7 +40,8 @@ test('persistent Schedule switches between one-day and seven-day views without c
  await act(async()=>day.click());
  assert.equal(strip().querySelectorAll('button').length,1,'day view exposes only the selected date');
  assert.equal(day.getAttribute('aria-pressed'),'true');
- assert.match(container.textContent??'',/Agenda for/);
+ assert.match(container.textContent??'',/Persistent workspace visit agenda/,'native persistent Schedule keeps its workspace visit surface');
+ assert.match(container.textContent??'',/CABMS Visits/,'the CABMS visit agenda remains visible');
  await act(async()=>week.click());
  assert.equal(strip().querySelectorAll('button').length,7,'returning to week view restores the seven-day strip');
  await act(async()=>root.unmount());

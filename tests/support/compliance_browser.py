@@ -1,6 +1,7 @@
 """Loopback-only acceptance slice. Synthetic identities, genuine Worker/D1/private R2."""
 import base64
 import os
+import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -232,28 +233,41 @@ with sync_playwright() as pw:
     work_order_value=work_order_option.get_attribute('value')
     assert work_order_value
     work_order.select_option(value=work_order_value)
-    office.get_by_role('button',name='Save visit').click()
+    with office.expect_response(lambda response: response.request.method=='POST' and '/api/v1/workspaces/solarcell/visits' in response.url) as created_visit:
+        office.get_by_role('button',name='Save visit').click()
+    assert created_visit.value.status==200
+    created_visit_id=created_visit.value.json()['visit_id']
     expect(office.get_by_text('Visit saved.',exact=True)).to_be_visible()
-    office.get_by_role('button',name='Reschedule',exact=True).click()
-    original_day = date.fromisoformat(office.get_by_label('Calendar date').input_value())
+    created_visit_card=office.get_by_role('article').filter(has_text='Browser-created work order')
+    created_visit_card.get_by_role('button',name='Reschedule',exact=True).click()
+    original_day = date.fromisoformat(office.get_by_label('Filter CABMS appointments by date').input_value())
     moved_day = (original_day + timedelta(days=1)).isoformat()
     office.get_by_label('Visit date').fill(moved_day)
     office.get_by_label('Visit time (Queensland)').fill('14:30')
     office.get_by_label('Duration (minutes)').fill('95')
     office.get_by_role('button',name='Save visit').click()
-    expect(office.get_by_label('Calendar date')).to_have_value(moved_day)
-    expect(office.get_by_text('14:30 AEST',exact=False)).to_be_visible()
-    expect(office.get_by_text('95 min',exact=False)).to_be_visible()
+    expect(office.get_by_label('Filter CABMS appointments by date')).to_have_value(moved_day)
+    moved_visit=created_visit_card
+    expect(moved_visit.get_by_text('14:30 Queensland',exact=False)).to_be_visible()
+    expect(moved_visit.get_by_text('95 min',exact=False)).to_be_visible()
     shot(office,'05-calendar.png')
-    moved_visit=office.get_by_role('article').filter(has_text='Browser-created work order')
-    moved_visit.get_by_role('button',name='Cancel visit',exact=True).click()
+    moved_visit.get_by_role('button',name='Cancel Visit',exact=True).click()
     office.get_by_label('Cancellation reason').fill('Customer changed the visit')
     office.get_by_role('button',name='Save visit').click()
-    expect(moved_visit.get_by_text('Visit cancelled',exact=False)).to_be_visible()
+    expect(moved_visit.locator('p').filter(has_text=re.compile(r'(?:^| · )Cancelled(?: ·|$)'))).to_be_visible()
     office.reload()
     nav.get_by_role('button',name='Schedule',exact=True).click()
-    office.get_by_label('Calendar date').fill(moved_day)
-    expect(moved_visit.get_by_text('Visit cancelled',exact=False)).to_be_visible()
+    office.get_by_label('Filter CABMS appointments by date').fill(moved_day)
+    expect(moved_visit.locator('p').filter(has_text=re.compile(r'(?:^| · )Cancelled(?: ·|$)'))).to_be_visible()
+    persisted_visit=office.evaluate("""async ({jobId,visitId})=>{
+      const token=(await (await fetch('/fixture-token?actor=office',{cache:'no-store'})).text()).trim();
+      const response=await fetch('/api/v1/workspaces/solarcell/visits',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+      const rows=await response.json();
+      const matching=rows.filter(row=>row.visit_id===visitId);
+      const row=matching[0];
+      return {status:response.status,count:matching.length,visit:row&&{job_id:row.job_id,starts_at:row.starts_at,duration_minutes:row.duration_minutes,status:row.status}};
+    }""",{'jobId':created_job_id,'visitId':created_visit_id})
+    assert persisted_visit=={'status':200,'count':1,'visit':{'job_id':created_job_id,'starts_at':moved_day+'T04:30:00.000Z','duration_minutes':95,'status':'CANCELLED'}}, f'Created visit missing or incorrect in authorized Solarcell list API after reload: {persisted_visit}'
     moved_visit.get_by_role('button',name='Open Job',exact=True).click()
     expect(office.get_by_role('button',name='Additional',exact=False)).to_be_visible()
     office.get_by_role('button',name='Manage job').click()
@@ -404,13 +418,14 @@ with sync_playwright() as pw:
     expect(admin.get_by_text('Resolution recorded.')).to_be_visible()
     office.set_viewport_size({'width':1280,'height':900})
     nav.get_by_role('button',name='Schedule',exact=True).click()
-    office.get_by_label('Calendar date').fill('2025-01-01')
-    expect(office.get_by_text('10:00 AEST · Switchboard inspection',exact=True)).to_be_visible()
-    office.get_by_role('button',name='Cancel visit',exact=True).click()
+    office.get_by_label('Filter CABMS appointments by date').fill('2025-01-01')
+    seeded_visit=office.get_by_role('article').filter(has_text='Switchboard inspection')
+    expect(seeded_visit.get_by_text('1 Jan 2025 · 10:00 Queensland · Switchboard inspection',exact=True)).to_be_visible()
+    seeded_visit.get_by_role('button',name='Cancel Visit',exact=True).click()
     office.get_by_label('Cancellation reason').fill('Reschedule not required after inspection')
     office.get_by_role('button',name='Save visit').click()
-    expect(office.get_by_text('Visit cancelled',exact=False)).to_be_visible()
-    office.get_by_role('button',name='Open Job',exact=True).click()
+    expect(seeded_visit.locator('p').filter(has_text=re.compile(r'(?:^| · )Cancelled(?: ·|$)'))).to_be_visible()
+    seeded_visit.get_by_role('button',name='Open Job',exact=True).click()
     expect(office.get_by_role('heading',name='Switchboard inspection',exact=True)).to_be_visible()
     expect(office.get_by_text('1 of 1 signed')).to_be_visible()
     office.get_by_role('button',name='Inherited',exact=False).click()

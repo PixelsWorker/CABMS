@@ -58,10 +58,11 @@ export function isConfirmedRejection(error:unknown){
 export const signIntent='I confirm the saved answers and linked evidence for this form occurrence.';
 export const part=encodeURIComponent;
 export function jobsClient(token:()=>Promise<string>){
- async function request<T>(path:string,method='GET',body?:unknown,headers:Record<string,string>={}):Promise<T>{
+ async function request<T>(path:string,method='GET',body?:unknown,headers:Record<string,string>={},isCurrent:()=>boolean=()=>true):Promise<T>{
   let authToken:string;
   try{authToken=await token();}
   catch(err){throw new JobError(401,{detail:err instanceof Error?err.message:'Sign in again to continue.'});}
+  if(!isCurrent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'The workflow selection changed before this request could be sent.'});
   const binary=body instanceof Blob;
   const response=await fetch(buildApiUrl('/api/v1/workspaces/'+path),{method,cache:'no-store',signal:AbortSignal.timeout(20000),
    headers:{Authorization:'Bearer '+authToken,...(body===undefined?{}:{'Content-Type':binary?body.type:'application/json'}),...headers},
@@ -72,32 +73,38 @@ export function jobsClient(token:()=>Promise<string>){
  }
  const path=(w:string,j?:string)=>part(w)+'/compliance-jobs'+(j?'/'+part(j):'');
  const form=(w:string,j:string,s:string)=>path(w,j)+'/forms/'+part(s);
- async function mutation<T=unknown>(url:string,method:string,data:unknown,key:string,lookup:string,headers:Record<string,string>={},verifyTarget?:()=>Promise<void>):Promise<T>{
-  const write=()=>request<T>(url,method,data,{'Idempotency-Key':key,...headers});
-  const read=()=>request<T>(lookup,'GET',undefined,{'Idempotency-Key':key});
-  try {return await write();}
+ async function mutation<T=unknown>(url:string,method:string,data:unknown,key:string,lookup:string,headers:Record<string,string>={},verifyTarget?:()=>Promise<void>,isCurrent:()=>boolean=()=>true):Promise<T>{
+  const ensureCurrent=()=>{if(!isCurrent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'The workflow selection changed during visit recovery. Reopen the same work order to check its visit receipt.'});};
+  const write=()=>request<T>(url,method,data,{'Idempotency-Key':key,...headers},isCurrent);
+  const read=()=>request<T>(lookup,'GET',undefined,{'Idempotency-Key':key},isCurrent);
+  try {ensureCurrent();const result=await write();ensureCurrent();return result;}
   catch(e){
    if(e instanceof JobError && e.status<500)throw e;
-   try{return await read();}
-   catch{
+   try{ensureCurrent();const receipt=await read();ensureCurrent();return receipt;}
+   catch(readError){
+    ensureCurrent();
     throw new JobError(503,{code:'UNKNOWN_RESULT',detail:'Save outcome unknown. Recover this operation using its original reference.'},async()=>{
-     try{await read();}
+     ensureCurrent();
+     try{await read();ensureCurrent();}
      catch(receiptError){
+      ensureCurrent();
       if(!(receiptError instanceof JobError)||receiptError.status!==404)throw receiptError;
        // A receipt endpoint can also use 404 for an inaccessible or deleted
        // target. Verify the job/form still exists before considering retry.
        if(!verifyTarget)throw receiptError;
        await verifyTarget();
+      ensureCurrent();
       // A scoped receipt 404 means this actor still has access to the target,
       // but the idempotent operation has not been recorded. Retry only the
       // original payload with the same key; never mint a new operation here.
-      try { await write(); }
+      try { ensureCurrent();await write();ensureCurrent(); }
       catch(retryError) {
        if(retryError instanceof JobError && retryError.status<500)throw retryError;
        // The retry may have committed even if its response was lost. Confirm
        // using the same receipt before leaving the UI locked for another try.
-       try { await read(); return; }
+       try { ensureCurrent();await read();ensureCurrent();return; }
        catch(finalReceiptError) {
+        ensureCurrent();
         if(finalReceiptError instanceof JobError && finalReceiptError.status===404)
          throw new JobError(503,{code:'UNKNOWN_RESULT',detail:'The retry response was unavailable and its receipt is still missing. Recover this operation using its original reference.'});
         throw finalReceiptError;
@@ -108,32 +115,38 @@ export function jobsClient(token:()=>Promise<string>){
    }
   }
  }
- const verifyJobTarget=(job:Job,occurrence?:string)=>async()=>{
-  const current=await request<Detail>(path(job.workspace_id,job.id));
+ const verifyJobTarget=(job:Job,occurrence?:string,isCurrent:()=>boolean=()=>true)=>async()=>{
+  const current=await request<Detail>(path(job.workspace_id,job.id),'GET',undefined,{},isCurrent);
   if(current.job.id!==job.id||current.job.workspace_id!==job.workspace_id||
     (occurrence!==undefined&&!current.requirements.some(item=>item.occurrence_key===occurrence)))
    throw new JobError(404,{code:'RESOURCE_NOT_FOUND',detail:'The job or form is no longer available to this account.'});
  };
+ const verifyVisitTarget=(workspace:string,data:VisitWrite,isCurrent:()=>boolean=()=>true)=>async()=>{
+  const current=await request<Detail>(path(workspace,data.job_id),'GET',undefined,{},isCurrent);
+  if(current.job.id!==data.job_id||current.job.workspace_id!==workspace||current.job.status!=='OPEN'||
+    current.job.assignee_id!==data.technician_id||current.job.workflow_kind!=='MANUAL')
+   throw new JobError(404,{code:'RESOURCE_NOT_FOUND',detail:'The open work order or assigned technician is no longer available in this workspace.'});
+ };
  return {
-  visits:(w:string)=>request<Visit[]>(part(w)+'/visits'),
-  saveVisit:(w:string,data:VisitWrite,key:string)=>mutation(part(w)+'/visits','POST',data,key,part(w)+'/visits'),
+  visits:(w:string,isCurrent:()=>boolean=()=>true)=>request<Visit[]>(part(w)+'/visits','GET',undefined,{},isCurrent),
+  saveVisit:(w:string,data:VisitWrite,key:string,verifyManualTarget=false,isCurrent:()=>boolean=()=>true)=>mutation(part(w)+'/visits','POST',data,key,part(w)+'/visits',{},verifyManualTarget?verifyVisitTarget(w,data,isCurrent):undefined,isCurrent),
   publishedTypes:(w:string)=>request<{id:string;name:string;brand_id?:string;billing_customer_required?:boolean;current_policy_version_id:string;missing_mandatory_forms:string[];required_forms:{code:string;title:string|null;revision_id:string|null;mapped:boolean}[];optional_forms:{code:string;title:string|null;revision_id:string|null;mapped:boolean}[]}[]>(path(w)+'?view=creation-options'),
   manualBaselineForBrand:(workspace:string,brand:string)=>request<{configured:boolean;brand_id:string;context_key:string;version:number;revision_ids:string[];approval_reference?:string;reason?:string;approved_by?:string;approved_at?:string}>(part(workspace)+'/compliance-jobs?view=manual-baseline&brand_id='+part(brand)+'&context_key=GENERAL'),
   publishedManualBaselineForms:(workspace:string,brand:string)=>request<{id:string;title:string;display_version?:string|null;brand_id:string;status:string;published_revision_id:string|null}[]>(part(workspace)+'/form-definitions?published=1').then(rows=>rows.filter(row=>row.brand_id===brand&&row.status==='ACTIVE'&&!!row.published_revision_id)),
   setManualBaseline:(workspace:string,body:{brand_id:string;context_key:'GENERAL';revision_ids:string[];approval_reference:string;reason:string},version:number,key:string)=>request<{baseline_id:string;configured:true;version:number;revision_ids:string[]}>(part(workspace)+'/compliance-jobs?operation=SET_BASELINE','POST',body,{'If-Match':'"'+version+'"','Idempotency-Key':key}),
-  updateJob:(job:Job,action:'ASSIGN'|'CANCEL'|'ADD',input:Record<string,unknown>,key:string)=>{
+  updateJob:(job:Job,action:'ASSIGN'|'CANCEL'|'ADD',input:Record<string,unknown>,key:string,isCurrent:()=>boolean=()=>true)=>{
     const url=path(job.workspace_id,job.id)+'?operation='+action;
-    return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job));
+    return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job,undefined,isCurrent),isCurrent);
   },
-  openManual:(job:Job,key:string)=>{
+  openManual:(job:Job,key:string,isCurrent:()=>boolean=()=>true)=>{
    if(job.workflow_kind!=='MANUAL')return Promise.reject(new TypeError('Only a manual draft can be opened for scheduling.'));
    const url=path(job.workspace_id,job.id)+'?operation=OPEN';
-   return mutation<ManualJobReceipt>(url,'POST',{},key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job));
+   return mutation<ManualJobReceipt>(url,'POST',{},key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job,undefined,isCurrent),isCurrent);
   },
   manualBaseline:(job:Job)=>request<{configured:boolean;revision_ids:string[]}>(path(job.workspace_id)+'?view=manual-baseline&brand_id='+part(job.brand_id??'')+'&context_key='+part(job.manual_context??'GENERAL')+'&baseline_id='+part(job.manual_baseline_id??'')+'&version='+part(String(job.manual_baseline_version??''))),
   formOptions:(job:Job)=>request<{id:string;title:string;version:string;display_version:string}[]>(path(job.workspace_id,job.id)+'?view=form-options'),
   technicians:(w:string)=>request<{id:string;display_name?:string|null}[]>(path(w)+'?view=technicians'),
-  createManual:(w:string,input:ManualJobCreateInput,key:string)=>request<ManualJobReceipt>(path(w),'POST',input,{'Idempotency-Key':key}),
+  createManual:(w:string,input:ManualJobCreateInput,key:string,isCurrent:()=>boolean=()=>true)=>request<ManualJobReceipt>(path(w),'POST',input,{'Idempotency-Key':key},isCurrent),
   create:(w:string,title:string,type:string,policy:string,key:string,assignee:string|null,customer_name:string,site_address:string,billing_customer_id?:string)=>request<{job_id:string}>(path(w),'POST',
    {title,job_type_id:type,expected_policy_id:policy,assignee_id:assignee,customer_name,site_address,billing_customer_id},{'Idempotency-Key':key}),
   billingCustomers:(w:string,brand:string)=>request<{customers:{id:string;name:string}[]}>(part(w)+'/customers?brand='+part(brand)),
@@ -145,7 +158,7 @@ export function jobsClient(token:()=>Promise<string>){
    do{const page:{jobs:Job[];after:string|null}=await request(path(w)+(after?'?after='+part(after):''));rows.push(...page.jobs);after=page.after;}while(after);
    return rows;
   },
-  detail:(w:string,j:string)=>request<Detail>(path(w,j)),
+  detail:(w:string,j:string,isCurrent:()=>boolean=()=>true)=>request<Detail>(path(w,j),'GET',undefined,{},isCurrent),
   withdraw:(job:Job,r:Requirement,decision:boolean,reason:string,key:string)=>{
    const url=form(job.workspace_id,job.id,r.occurrence_key)+(decision?'/withdrawal-decision':'/withdrawal-request');
    return mutation(url,'POST',{reason,expected_job_version:job.version},key,url,{},verifyJobTarget(job,r.occurrence_key));
@@ -244,18 +257,22 @@ export type ManualDraftAttempt={input:ManualJobCreateInput;revisionIds:readonly 
 export function createManualDraftAttempt(input:ManualJobCreateInput,revisionIds:readonly string[],createKey:string,explicitRepeatRevisionIds:readonly string[]=[]):ManualDraftAttempt {
  return {input:{...input},revisionIds:[...revisionIds],explicitRepeatRevisionIds:[...explicitRepeatRevisionIds],createKey,addKeys:revisionIds.map(()=>generateUuid()),workspace:''};
 }
-export async function saveManualDraftWithForms(api:Pick<JobsClient,'createManual'|'detail'|'updateJob'>,workspace:string,attempt:ManualDraftAttempt):Promise<ManualDraftSaveReceipt> {
+export async function saveManualDraftWithForms(api:Pick<JobsClient,'createManual'|'detail'|'updateJob'>,workspace:string,attempt:ManualDraftAttempt,isCurrent:()=>boolean=()=>true):Promise<ManualDraftSaveReceipt> {
  const target=attempt.workspace||workspace;
  if(attempt.workspace&&attempt.workspace!==workspace)throw new TypeError('Manual draft recovery workspace mismatch.');
+ const ensureCurrent=()=>{if(!isCurrent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'Workspace, role or account changed during work-order setup. The saved job remains attached to its original workspace; reopen that workspace to continue.'});};
  let receipt=attempt.receipt;
- if(!receipt) { receipt=await api.createManual(target,attempt.input,attempt.createKey); attempt.receipt=receipt; attempt.workspace=target; }
  if(!attempt.workspace)attempt.workspace=target;
- let detail=await api.detail(target,receipt.job_id);
+ if(!receipt) { ensureCurrent(); receipt=await api.createManual(target,attempt.input,attempt.createKey,isCurrent); attempt.receipt=receipt; }
+ ensureCurrent();
+ let detail=await api.detail(target,receipt.job_id,isCurrent);
+ ensureCurrent();
  if(detail.job.id!==receipt.job_id||detail.job.workspace_id!==target||detail.job.workflow_kind!=='MANUAL')throw new TypeError('Manual draft target mismatch.');
  let current=detail.job;
  const pinnedBaselineRevisions=current.workflow_kind==='MANUAL'?(detail.manual_baseline_revision_ids??[]):[];
  const skippedBaselineRevisionIds:string[]=[];
  for(let i=0;i<attempt.revisionIds.length;i++) {
+  ensureCurrent();
   const revisionId=attempt.revisionIds[i];
   const occurrenceKey=(attempt.explicitRepeatRevisionIds.includes(revisionId)?'manual-repeat:':'manual-extra:')+attempt.createKey+':'+i;
   const addKey=attempt.addKeys[i];
@@ -267,12 +284,15 @@ export async function saveManualDraftWithForms(api:Pick<JobsClient,'createManual
   }
   if(!addKey||!/^[A-Za-z0-9_-]{1,128}$/.test(addKey))throw new TypeError('Invalid manual draft attachment operation key.');
   if(detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))continue;
-  try { await api.updateJob(current,'ADD',{revision_id:revisionId,occurrence_key:occurrenceKey,reason:'Added during manual draft setup',required:true},addKey); }
-  catch(error) { detail=await api.detail(target,receipt.job_id); if(!detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))throw error; }
-  detail=await api.detail(target,receipt.job_id);
+  try { await api.updateJob(current,'ADD',{revision_id:revisionId,occurrence_key:occurrenceKey,reason:'Added during manual draft setup',required:true},addKey,isCurrent); }
+  catch(error) { ensureCurrent(); detail=await api.detail(target,receipt.job_id,isCurrent); ensureCurrent(); if(!detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))throw error; }
+  ensureCurrent();
+  detail=await api.detail(target,receipt.job_id,isCurrent);
+  ensureCurrent();
   if(!detail.requirements.some(r=>r.occurrence_key===occurrenceKey&&r.revision_id===revisionId))throw new Error('Manual draft attachment could not be confirmed.');
   current=detail.job;
  }
- detail=await api.detail(target,receipt.job_id);
+ detail=await api.detail(target,receipt.job_id,isCurrent);
+ ensureCurrent();
  return {...receipt,version:detail.job.version,status:detail.job.status as 'DRAFT'|'OPEN',skipped_baseline_revision_ids:skippedBaselineRevisionIds};
 }

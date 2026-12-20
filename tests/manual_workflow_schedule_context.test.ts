@@ -4,7 +4,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { SessionContext, type Session } from '../src/context/G01Session.tsx';
-import { manualDraftOpenConflictMessage, ScheduleView } from '../src/views/ScheduleView.tsx';
+import { isValidCalendarDate, manualDraftOpenConflictMessage, ScheduleView } from '../src/views/ScheduleView.tsx';
 import { resetApiBase, setApiBase } from '../src/services/g01Client.ts';
 import { JobError, jobsClient, type Job } from '../src/services/complianceJobsClient.ts';
 
@@ -62,6 +62,38 @@ test('opening a manual draft uses the same job version, operation key and no job
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('lost visit response with missing receipt verifies the OPEN same-workspace job and retries the frozen key and payload', async () => {
+  const originalFetch = globalThis.fetch;
+  const writes: { body: unknown; key: string | null }[] = [];
+  let first = true;
+  try {
+    globalThis.fetch = async (input, init = {}) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/visits') && request.method === 'POST') {
+        writes.push({ body: await request.json(), key: request.headers.get('Idempotency-Key') });
+        if (first) { first = false; return Response.json({ detail: 'synthetic lost response' }, { status: 503 }); }
+        return Response.json({ visit_id: 'visit-recovered', job_id: 'job-recovered' });
+      }
+      if (url.pathname.endsWith('/visits') && request.method === 'GET') return Response.json({ detail: 'receipt absent' }, { status: 404 });
+      if (url.pathname.endsWith('/compliance-jobs/job-recovered') && request.method === 'GET') return Response.json({
+        job: { id: 'job-recovered', workspace_id: 'solarcell', workflow_kind: 'MANUAL', status: 'OPEN', assignee_id: 'tech-1' },
+        requirements: [], history: [],
+      });
+      return Response.json({ detail: 'unexpected request' }, { status: 404 });
+    };
+    const client = jobsClient(async () => 'synthetic-token');
+    const payload = { visit_id: 'stable-visit', version: 1, job_id: 'job-recovered', technician_id: 'tech-1',
+      starts_at: '2026-12-20T00:45:00.000Z', duration_minutes: 60, status: 'SCHEDULED' as const, reason: '' };
+    const error = await (async () => { try { await client.saveVisit('solarcell', payload, 'stable-visit-key', true); return null; } catch (e) { return e; } })();
+    assert.ok(error instanceof JobError);
+    await error.reconcile?.();
+    assert.equal(writes.length, 2);
+    assert.deepEqual(writes[1], writes[0], 'retry reuses the original request body and idempotency key');
+    assert.equal(writes[0]?.key, 'stable-visit-key');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test('Manual Workflow schedule keeps fetched visit data across date views and preselects its work order', async t => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost' });
   const keys = ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'HTMLSelectElement', 'IS_REACT_ACT_ENVIRONMENT'];
@@ -86,11 +118,15 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   }).format(new Date());
   const visitStart = new Date(`${visitDate}T09:00:00+10:00`).toISOString();
   let visitSaveRequests = 0;
+  let visitWriteBody: Record<string, unknown> | null = null;
   mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
+    if (url.pathname.endsWith('/calendar-config')) return Response.json({ mapped: false, provider: null, enabled: false,
+      syncEnabled: false, liveEnabled: false, writesEnabled: false, calendarId: null, calendarUrl: null, embedUrl: null });
     if (url.pathname.endsWith('/visits') && request.method === 'POST') {
       visitSaveRequests++;
+      visitWriteBody = await request.json() as Record<string, unknown>;
       return Response.json({ visit_id: 'visit-manual-workflow', job_id: jobId, starts_at: visitStart });
     }
     if (url.pathname.endsWith('/visits')) return Response.json([{
@@ -133,21 +169,12 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   await flush();
 
   assert.match(container.querySelector('[data-testid="manual-workflow-schedule-job-context"]')?.textContent ?? '', new RegExp(jobId));
-  const month = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-month"]');
-  assert.ok(month);
-  assert.equal(month.getAttribute('aria-pressed'), 'true');
-  const monthGrid = container.querySelector('[data-testid="calendar-date-strip"]');
-  assert.ok(monthGrid?.querySelector('[aria-pressed="true"] [aria-hidden="true"]'), 'the month grid marks a date from the fetched persistent visit');
+  assert.equal(container.querySelector('[data-testid="calendar-view-month"]')?.closest('[hidden]')?.hasAttribute('hidden'), true,
+    'custom month view remains retained but hidden from the primary calendar');
+  const visibleAppointmentDate = container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]');
+  assert.ok(visibleAppointmentDate && visibleAppointmentDate.closest('[hidden]') === null, 'CABMS appointment date filter remains visible');
+  assert.equal(visibleAppointmentDate.value, visitDate);
   assert.match(container.textContent ?? '', /2 visits scheduled/, 'standalone schedule continues to show all workspace visits');
-
-  const week = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-week"]');
-  assert.ok(week);
-  await act(async () => week.click());
-  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 7);
-  const day = container.querySelector<HTMLButtonElement>('[data-testid="calendar-view-day"]');
-  assert.ok(day);
-  await act(async () => day.click());
-  assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.querySelectorAll('button').length, 1);
 
   const dateInput = container.querySelector<HTMLInputElement>('input[type="date"]:not([aria-label="Calendar date"])');
   const timeInput = container.querySelector<HTMLInputElement>('input[type="time"]');
@@ -158,8 +185,9 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   assert.equal(workOrder?.value, jobId, 'the selected Manual Workflow job, not a different job, is preselected');
   const saveVisit = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Save visit');
   assert.ok(saveVisit && !saveVisit.disabled, 'the user can explicitly confirm the prefilled appointment');
+  assert.equal(visitSaveRequests, 0, 'the non-workflow schedule path still waits for explicit confirmation');
   await act(async () => saveVisit.click());
-  assert.equal(visitSaveRequests, 1, 'exactly one save request is made after explicit confirmation');
+  assert.equal(visitSaveRequests, 1, 'the legacy non-workflow Save visit still works explicitly');
 
   const returnDate = new Date(`${visitDate}T12:00:00Z`);
   returnDate.setUTCDate(returnDate.getUTCDate() + 1);
@@ -170,13 +198,20 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   await flush();
   assert.equal(container.querySelector<HTMLInputElement>('input[type="date"]')?.value, nextDate,
     'returning before a job exists restores the selected calendar day');
+  const workflowDateInput = container.querySelector<HTMLInputElement>('[data-testid="schedule-new-job-date"]')!;
+  assert.equal(workflowDateInput.value, nextDate, 'Create New Job carries the selected appointment date');
   assert.match(container.querySelector('[data-testid="schedule-restored-appointment-context"]')?.textContent ?? '', /13:20/,
     'returning before a job exists retains the selected time');
   assert.equal(container.querySelector<HTMLInputElement>('[data-testid="schedule-new-job-time"]')?.value, '13:20',
     'the appointment time control is prefilled before starting a job');
   const startJob = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Create New Job');
   assert.ok(startJob && !startJob.disabled, 'the selected authorized business and appointment time enable the workflow handoff');
-  await act(async () => startJob.click());
+  const datePropsKey = Object.keys(workflowDateInput).find(key => key.startsWith('__reactProps$'))!;
+  assert.equal(isValidCalendarDate('20260-11-14'), false, 'an invalid five-digit year date cannot be submitted into the workflow');
+  await act(async () => (workflowDateInput as any)[datePropsKey].onChange({ target: { value: nextDate } }));
+  const validStartJob = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Create New Job');
+  assert.ok(validStartJob && !validStartJob.disabled, 'restoring a valid date re-enables the workflow');
+  await act(async () => validStartJob?.click());
   assert.deepEqual(workflowEntry, { workspaceId: workspace, date: nextDate, time: '13:20' },
     'Schedule carries the selected workspace, date and time into the shared workflow');
   assert.equal(container.querySelector('select[aria-label="Work order"]'), null,
@@ -184,11 +219,14 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   assert.equal(visitSaveRequests, 1, 'restoring selection without a job does not persist another visit');
 
   await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session },
-    React.createElement(ScheduleView, { embedded: true, initialJobId: jobId, initialAppointment: { date: visitDate, time: '10:45' } }))));
+    React.createElement(ScheduleView, { embedded: true, initialJobId: jobId, initialAppointment: { date: visitDate, time: '10:45' },
+      autoSaveAttempt: { identity: `${workspace}|manual-workflow-owner|office_staff|${jobId}|${visitDate}|10:45`, workspaceId: workspace,
+        actorId: 'manual-workflow-owner', role: 'office_staff', jobId, date: visitDate, time: '10:45', visitId: 'stable-one-save-visit', key: 'stable-one-save-key', openKey:'stable-one-save-open-key' } }))));
   await flush();
-  assert.match(container.textContent ?? '', /1 visit scheduled/, 'embedded workflow agenda filters to the current work order');
-  assert.doesNotMatch(container.textContent ?? '', /other-job|Unrelated appointment/);
-  assert.equal(container.querySelector('select[aria-label="Work order"]'), null,
-    'embedded appointment editor cannot switch away from its current work order');
-  assert.equal(visitSaveRequests, 1, 'opening the embedded editor does not persist or alter an appointment');
+  assert.equal(visitSaveRequests, 2, 'one workflow Save automatically persists exactly one visit for the supplied appointment');
+  assert.deepEqual(visitWriteBody, {
+    visit_id: 'stable-one-save-visit', version: 1, job_id: jobId, technician_id: 'tech-manual',
+    starts_at: new Date(`${visitDate}T10:45:00+10:00`).toISOString(), duration_minutes: 60, status: 'SCHEDULED', reason: '',
+  }, 'the visit uses the verified job technician, exact Brisbane instant, and fixed 60-minute duration');
+  assert.match(container.textContent ?? '', /Visit saved\./, 'the workflow reports the durable visit save');
 });

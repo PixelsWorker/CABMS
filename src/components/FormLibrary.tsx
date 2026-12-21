@@ -6,6 +6,7 @@ import { apiFormCatalog } from '../services/g01Client.ts';
 import { formLibraryStatus, getFormLibraryPage, type FormLibraryScope } from '../utils/formLibraryPagination.ts';
 import { formatBusinessTime } from '../utils/businessTime.ts';
 import { sanitizeFormAnswers } from '../../backend/modules/forms/formAnswers.ts';
+import { SignerGrantAdministration } from './SignerGrantAdministration.tsx';
 
 type Column = { key:string; label:string; type:string; required:boolean; choices?:string[] };
 type Validation = { min?:number; max?:number; min_length?:number; max_length?:number; max_rows?:number; columns?:Column[] };
@@ -243,6 +244,7 @@ export const FormLibrary: React.FC<FormLibraryProps> = ({onFormSelected,onFormSe
         </div>
       )}
     </div>}
+    {canPublish && inspectedRevision?.status==='PUBLISHED' && <SignerGrantAdministration workspaceId={workspace!} formId={selected.id} revisionId={inspectedRevision.id} />}
     <div className="flex flex-wrap items-center justify-end gap-2">
     {selected.status !== 'ARCHIVED' && <button className={button} disabled={busy || dirty} onClick={()=>void run(async()=>{await request(`/${encodeURIComponent(selected.id)}`,'PATCH',{action:'archive'});await list();await open(selected.id);setMessage('Form archived.');})}>Archive</button>}
     {selected.status === 'ARCHIVED' && <button className={button} disabled={busy} onClick={()=>void run(async()=>{await request(`/${encodeURIComponent(selected.id)}`,'PATCH',{action:'restore'});await list();await open(selected.id);setScope('ACTIVE');setStatusFilter('');setPage(1);setMessage('Form restored.');})}>Restore</button>}

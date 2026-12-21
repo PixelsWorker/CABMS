@@ -13,3 +13,4 @@ coverage/
 .preservation/
 graphify-out/
 evidence/
+/.tmp-signer-grants-workerd-*/

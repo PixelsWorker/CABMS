@@ -761,7 +761,7 @@ test('authenticated enquiries: RBAC, workspace isolation, atomic conversion, and
       authService
     ),
   ]);
-  assert.deepEqual([c1.status, c2.status].sort(), [201, 409]);
+  assert.deepEqual([c1.status, c2.status].sort(), [200, 201]);
   const customerCount = await db
     .prepare("SELECT COUNT(*) AS cnt FROM customers WHERE workspace_id = 'solarcell' AND email = 'claire@example.com'")
     .first<{ cnt: number }>();
@@ -1048,6 +1048,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Save & Start Job'))?.click();
   });
   await waitForReact(() => assert.match(container.textContent!, /Convert Enquiry/));
+  assert.match(container.textContent!, /Use Job Template/);
+  assert.match(container.textContent!, /Create New Job/);
+  assert.equal(container.querySelector('[aria-label="Job type"]'), null);
   const startFlowEnquiry = db.getSqliteHandle().prepare("SELECT id FROM website_enquiries WHERE customer_name = 'Start Flow Customer'").get() as { id: string };
   assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 0,
     'Save & Start does not create a job until atomic conversion is confirmed');
@@ -1065,6 +1068,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     await act(async () => {
       const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
       btn.click();
+    });
+    await act(async () => {
+      Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Use Job Template')!.click();
     });
     assert.match(container.textContent!, /Loading active published job types/);
     assert.equal(confirmButton().disabled, true);
@@ -1119,6 +1125,9 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
       const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
       btn.click();
     });
+    await act(async () => {
+      Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Use Job Template')!.click();
+    });
     const addressInput = container.querySelector<HTMLInputElement>('input[aria-label="Conversion site address"]')!;
     assert.ok(addressInput, 'a missing site address is requested before conversion');
     assert.equal(confirmButton().disabled, true);
@@ -1165,6 +1174,41 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     'the workflow handoff references the single atomically-created job');
   assert.ok(requestedUrls.filter(url => url === 'GET /api/v1/workspaces/solarcell/website-enquiries').length >= 2,
     'the uncertain conversion result is reconciled by refetching workspace enquiries');
+
+  const remainingEnquiry = await db.prepare("SELECT id FROM website_enquiries WHERE status='PENDING_REVIEW' AND workspace_id='solarcell'").first<string>('id');
+  assert.ok(remainingEnquiry);
+  await act(async () => {
+    Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!.click();
+  });
+  await act(async () => {
+    Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Create New Job')!.click();
+  });
+  assert.equal(container.querySelector('[aria-label="Job type"]'), null);
+  const manualAddress = container.querySelector<HTMLInputElement>('[aria-label="Conversion site address"]');
+  if (manualAddress) await act(async () => setVal(manualAddress, '18 Fixture Street'));
+  const manualSubmit = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Start Manual Job')!;
+  assert.equal(manualSubmit.disabled, false);
+  const priorRequests = requestedUrls.filter(url => url.startsWith('POST') && url.endsWith('/convert')).length;
+  await act(async () => { manualSubmit.click(); manualSubmit.click(); });
+  await waitForReact(() => assert.equal(startJobContexts.length, 2));
+  assert.equal(requestedUrls.filter(url => url.startsWith('POST') && url.endsWith('/convert')).length, priorRequests + 1);
+  const manualContext = startJobContexts.at(-1)!;
+  assert.equal(manualContext.jobTypeId, undefined);
+  assert.equal(manualContext.enquiryId, remainingEnquiry);
+  assert.equal(await db.prepare("SELECT workflow_kind FROM compliance_jobs WHERE id=?").bind(manualContext.jobId).first('workflow_kind'), 'MANUAL');
+  const processed = Array.from(container.querySelectorAll('button')).filter(button => button.textContent?.trim() === 'Continue Job');
+  assert.equal(processed.length, 2);
+  const manualContinue = processed.find(button => button.closest('.cabms-card-subtle')?.textContent?.includes(manualContext.jobId!));
+  assert.ok(manualContinue);
+  await act(async () => manualContinue.click());
+  const continued = startJobContexts.at(-1)!;
+  assert.deepEqual([continued.jobId, continued.enquiryId, continued.workspaceId, continued.customerId],
+    [manualContext.jobId, manualContext.enquiryId, manualContext.workspaceId, manualContext.customerId],
+    'Continue Job hands off the existing linked draft and customer');
+  assert.equal(await db.prepare('SELECT site_address FROM compliance_jobs WHERE id=?').bind(continued.jobId).first('site_address'),
+    manualContext.siteAddress, 'the reopened job retains the persisted site snapshot');
+  assert.equal(requestedUrls.filter(url => url.startsWith('POST') && url.endsWith('/convert')).length, priorRequests + 1);
+
 });
 
 test('P1 #1 regression: enquiry conversion persists real customer & compliance job records atomically and rejects invalid/missing job_type_id', async t => {
@@ -1351,4 +1395,87 @@ test('conversion requires a real address and snapshots a supplied address', asyn
  for(const value of [undefined,'  ',123]){assert.equal((await convert(value)).status,422);assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM customers WHERE email=?').bind('address-test@example.invalid').first('n'),0);}
  const ok=await convert('  17 Sample Street, Brisbane  ');assert.equal(ok.status,201);const result=await ok.json();
  assert.equal(await db.prepare('SELECT site_address FROM compliance_jobs WHERE id=?').bind(result.job_id).first('site_address'),'17 Sample Street, Brisbane');
+});
+
+
+test('template and manual enquiry handoffs are atomic and replay-safe across all businesses', async t => {
+  const db = await setupEnquiriesDb();
+  t.after(() => db.getSqliteHandle().close());
+  const firebase = await createFirebaseFixture();
+  const worker = createWorker(createAuthenticationService(firebase.transport));
+  const env: EnquiriesEnv = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
+  const admin = G01_TEST_AUTH.superAdmin;
+  const token = await firebase.token(admin.uid, admin.email);
+  const office = G01_TEST_AUTH.officeStaff;
+  const officeToken = await firebase.token(office.uid, office.email);
+  const post = (ws: string, path: string, body: object, bearer = token) => worker.fetch(new Request(
+    `http://localhost/api/v1/workspaces/${ws}/website-enquiries${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+      body: JSON.stringify(body),
+    }), env);
+
+  for (const ws of ['solarcell', 'smart_home', 'cctv']) {
+    const jobType = await seedActivePublishedJobType(db, { workspaceId: ws, jobTypeId: `jt_entry_${ws}` });
+    const baselineId = `baseline_${ws}`;
+    const baseline = await worker.fetch(new Request(`http://localhost/api/v1/workspaces/${ws}/compliance-jobs?operation=SET_BASELINE`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Idempotency-Key': baselineId, 'If-Match': '"0"' },
+      body: JSON.stringify({
+        brand_id: ws, context_key: 'GENERAL', revision_ids: [`rev_${jobType}`],
+        reason: 'Enquiry entry test baseline', approval_reference: 'TEST-BASELINE',
+      }),
+    }), env);
+    assert.ok(baseline.ok, await baseline.clone().text());
+    const pinned = (await baseline.json() as { baseline_id: string }).baseline_id;
+
+    for (const kind of ['TYPED', 'MANUAL']) {
+      const email = `${ws}-${kind.toLowerCase()}@example.invalid`;
+      const intake = await post(ws, '', {
+        workspace_id: ws, customer_name: `Fixture ${ws} ${kind}`, email,
+        phone: '0411222333', site_address: '17 Fixture Street', service_requested: 'Inspection',
+      });
+      assert.equal(intake.status, 201, await intake.clone().text());
+      const { enquiry } = await intake.json() as { enquiry: { id: string } };
+      const path = `/${enquiry.id}/convert`;
+      const body = kind === 'MANUAL' ? { workflow_kind: kind, customer_mode: 'new' }
+        : { job_type_id: jobType, customer_mode: 'new' };
+
+      if (ws !== 'solarcell') assert.equal((await post(ws, path, body, officeToken)).status, 403);
+      if (kind === 'MANUAL') {
+        await db.exec("CREATE TRIGGER reject_enquiry_link BEFORE UPDATE OF converted_job_id ON website_enquiries BEGIN SELECT RAISE(ABORT,'TEST_ENQUIRY_LINK_FAILURE'); END");
+        try {
+          const failed = await post(ws, path, body);
+          assert.equal(failed.status, 500);
+        } finally {
+          await db.exec('DROP TRIGGER reject_enquiry_link');
+        }
+        assert.equal(await db.prepare('SELECT converted_job_id FROM website_enquiries WHERE id=?').bind(enquiry.id).first('converted_job_id'), null);
+        assert.equal(await db.prepare('SELECT count(*) FROM customers WHERE email=?').bind(email).first('count(*)'), 0);
+      }
+
+      const responses = await Promise.all([post(ws, path, body), post(ws, path, body)]);
+      assert.deepEqual(responses.map(response => response.status).sort(), [200, 201]);
+      const payloads = await Promise.all(responses.map(response => response.json())) as Array<{ job_id: string; customer_id: string }>;
+      const [{ job_id: job, customer_id: customer }] = payloads;
+      assert.equal(payloads[1].job_id, job);
+      assert.equal(payloads[1].customer_id, customer);
+      const row = await db.prepare('SELECT workflow_kind,status,job_type_id,manual_baseline_id FROM compliance_jobs WHERE workspace_id=? AND id=?')
+        .bind(ws, job).first<Record<string, unknown>>();
+      assert.deepEqual({ ...row }, kind === 'MANUAL'
+        ? { workflow_kind: 'MANUAL', status: 'DRAFT', job_type_id: null, manual_baseline_id: pinned }
+        : { workflow_kind: 'TYPED', status: 'OPEN', job_type_id: jobType, manual_baseline_id: null });
+      assert.equal(await db.prepare('SELECT matched_customer_id FROM website_enquiries WHERE id=?').bind(enquiry.id).first('matched_customer_id'), customer);
+      assert.equal(await db.prepare('SELECT count(*) FROM customers WHERE email=?').bind(email).first('count(*)'), 1);
+      if (kind === 'MANUAL') {
+        assert.equal(await db.prepare('SELECT customer_id FROM accounting_job_billing_customer WHERE workspace_id=? AND job_id=?')
+          .bind(ws, job).first('customer_id'), customer);
+      }
+      const otherPath = kind === 'MANUAL' ? { job_type_id: jobType } : { workflow_kind: 'MANUAL' };
+      const replay = await post(ws, path, otherPath);
+      assert.equal(replay.status, 200);
+      assert.equal((await replay.json() as { job_id: string }).job_id, job);
+    }
+    assert.equal(await db.prepare('SELECT count(*) FROM compliance_jobs WHERE workspace_id=?').bind(ws).first('count(*)'), 2);
+  }
 });

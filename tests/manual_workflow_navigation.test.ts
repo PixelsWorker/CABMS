@@ -14,6 +14,8 @@ test('verified status transitions re-report the same order and only completion u
   const base = { id: 'job-1', workspace_id: 'solarcell', title: 'Replace switchboard' };
   assert.notEqual(workOrderSelectionReportKey({ ...base, status: 'OPEN' }),
     workOrderSelectionReportKey({ ...base, status: 'COMPLETED' }), 'same order status change is not deduped');
+  assert.notEqual(workOrderSelectionReportKey({ ...base, status: 'OPEN', version: 1 }),
+    workOrderSelectionReportKey({ ...base, status: 'OPEN', version: 2 }), 'assignment revisions refresh the appointment work order');
   assert.equal(manualWorkflowInvoiceAvailable('OPEN', true), false);
   assert.equal(manualWorkflowInvoiceAvailable(undefined, true), false);
   assert.equal(manualWorkflowInvoiceAvailable('COMPLETED', false), false);

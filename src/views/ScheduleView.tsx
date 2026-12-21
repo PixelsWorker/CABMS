@@ -46,11 +46,11 @@ export function resolveScheduleWorkflowWorkspace(scope:'all'|string,activeWorksp
 }
 type AutoSaveAppointmentAttempt={identity:string;workspaceId:string;actorId:string;role:string;jobId:string;date:string;time:string;visitId:string;key:string;openKey:string};
 const frozenAutoVisitPayloads=new Map<string,VisitWrite>();
-export const ScheduleView: React.FC<{onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;autoSaveAttempt?:AutoSaveAppointmentAttempt;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}> = ({onJob,onVisitSaved,initialJobId,initialVisitId,initialAppointment,autoSaveAttempt,businessScope,onStartManualWorkflow,embedded=false}) => {
+export const ScheduleView: React.FC<{onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;workOrderVersion?:number;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;autoSaveAttempt?:AutoSaveAppointmentAttempt;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}> = ({onJob,onVisitSaved,initialJobId,workOrderVersion,initialVisitId,initialAppointment,autoSaveAttempt,businessScope,onStartManualWorkflow,embedded=false}) => {
  const session=useG01Session();
  if(!session)return <SimulatedScheduleView/>;
  if(!session.workspaceId||!session.profile)return <p role="alert">Select an authorized workspace to view visits.</p>;
- return <PersistentCalendar key={session.workspaceId+session.profile.user.id} workspace={session.workspaceId} onJob={onJob} onVisitSaved={onVisitSaved} initialJobId={initialJobId} initialVisitId={initialVisitId} initialAppointment={initialAppointment} autoSaveAttempt={autoSaveAttempt} businessScope={businessScope} onStartManualWorkflow={onStartManualWorkflow} embedded={embedded}/>;
+ return <PersistentCalendar key={session.workspaceId+session.profile.user.id} workspace={session.workspaceId} onJob={onJob} onVisitSaved={onVisitSaved} initialJobId={initialJobId} workOrderVersion={workOrderVersion} initialVisitId={initialVisitId} initialAppointment={initialAppointment} autoSaveAttempt={autoSaveAttempt} businessScope={businessScope} onStartManualWorkflow={onStartManualWorkflow} embedded={embedded}/>;
 };
 
 export const SyntheticScheduleFixture: React.FC = () => {
@@ -630,7 +630,7 @@ export function googleEventTimeLabel(event:GoogleCalendarReadEvent,day:string){
  const endLabel=end>dayEnd?'Continues':localTime(event.ends_at);
  return `${startLabel} – ${endLabel}`;
 }
-function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVisitId,initialAppointment,autoSaveAttempt,businessScope,onStartManualWorkflow,embedded=false}:{workspace:string;onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;autoSaveAttempt?:AutoSaveAppointmentAttempt;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}){
+function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrderVersion,initialVisitId,initialAppointment,autoSaveAttempt,businessScope,onStartManualWorkflow,embedded=false}:{workspace:string;onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;workOrderVersion?:number;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;autoSaveAttempt?:AutoSaveAppointmentAttempt;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}){
  const session=useG01Session()!;
  const api=useMemo(()=>jobsClient(session.token),[session.token]);
  const role=session.profile?.memberships.find(m=>m.workspace_id===workspace)?.role;
@@ -664,7 +664,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
   Promise.all([api.visits(workspace),api.list(workspace),dispatch?api.technicians(workspace):Promise.resolve([])]).then(([v,j,t])=>{
    if(live){setVisits(v);setJobs(j);setStaff(t);}
   }).catch(e=>{if(live)setError(e.message);}).finally(()=>{if(live)setLoading(false);});return()=>{live=false;};
- },[api,workspace,dispatch,tick,initialJobId]);
+ },[api,workspace,dispatch,tick,initialJobId,workOrderVersion]);
  useEffect(()=>{
   let live=true;
   setCalendarConfig({workspace,...emptyCalendarConfig});
@@ -747,7 +747,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
   }
   setEdit(null);setRecovery(null);setNotice('Visit saved.');refresh(n=>n+1);
  };
- const submit=async(e:React.FormEvent)=>{e.preventDefault();if(!edit)return;
+ const submit=async(e:React.FormEvent)=>{e.preventDefault();if(!edit||loading)return;
   if(embedded&&initialJobId&&edit.job_id!==initialJobId){setNotice('This visit belongs to a different work order. Refresh the current work order before scheduling.');return;}
   const attemptToken=activeAutoAttempt?.identity??`${workspace}|${edit.job_id}|${edit.visit_id}`;
   let startsAt=edit.starts_at;
@@ -769,17 +769,33 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
   const assertCurrent=()=>{if(!isCurrentIntent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'Work-order selection changed while this visit operation was in progress. The old visit was not continued; check the current work order before retrying.'});};
   try{
    assertCurrent();
+   if(payload.status!=='CANCELLED'&&(!eligible||selectedJob?.assignee_id!==payload.technician_id)){
+    refresh(n=>n+1);
+    throw new Error('The assigned technician changed. Review the work order before saving the appointment.');
+   }
    if(selectedJob?.status==='DRAFT'&&selectedJob.workflow_kind==='MANUAL'){
-    let openKey=activeAutoAttempt?.openKey??openOperationKeys.current.get(selectedJob.id);
-    if(!openKey){openKey=generateUuid();openOperationKeys.current.set(selectedJob.id,openKey);}
-    const opened=await api.openManual(selectedJob,openKey,isCurrentIntent);
+    // The job may have been opened and assigned while this calendar was mounted.
+    const latest=await api.detail(workspace,selectedJob.id,isCurrentIntent);
     assertCurrent();
-    if((opened.job_id!==undefined&&opened.job_id!==selectedJob.id)||(opened.status!==undefined&&opened.status!=='OPEN'))throw new Error('The saved manual work order could not be opened for scheduling.');
-    const verified=await api.detail(workspace,selectedJob.id,isCurrentIntent);
-    assertCurrent();
-    const operation=!!opened.operation_id&&verified.history?.some(item=>item.operation_id===opened.operation_id&&item.action==='OPEN');
-    if(verified.job.id!==selectedJob.id||verified.job.workspace_id!==workspace||verified.job.workflow_kind!=='MANUAL'||verified.job.status!=='OPEN'||verified.job.assignee_id!==selectedJob.assignee_id||!eligible||!operation)throw new Error('The saved manual work order could not be verified for scheduling. Refresh and try again.');
-    setJobs(items=>items.map(job=>job.id===selectedJob.id&&job.workspace_id===selectedJob.workspace_id?{...job,status:'OPEN',version:verified.job.version}:job));
+    if(latest.job.id!==selectedJob.id||latest.job.workspace_id!==workspace||latest.job.workflow_kind!=='MANUAL'||
+      (latest.job.status!=='DRAFT'&&latest.job.status!=='OPEN')||latest.job.assignee_id!==payload.technician_id||!eligible){
+      refresh(n=>n+1);
+      throw new Error('The work order or technician changed. Refresh and review the appointment before saving.');
+    }
+    let currentJob=latest.job;
+    if(currentJob.status==='DRAFT'){
+     let openKey=activeAutoAttempt?.openKey??openOperationKeys.current.get(selectedJob.id);
+     if(!openKey){openKey=generateUuid();openOperationKeys.current.set(selectedJob.id,openKey);}
+     const opened=await api.openManual(currentJob,openKey,isCurrentIntent);
+     assertCurrent();
+     if((opened.job_id!==undefined&&opened.job_id!==selectedJob.id)||(opened.status!==undefined&&opened.status!=='OPEN'))throw new Error('The saved manual work order could not be opened for scheduling.');
+     const verified=await api.detail(workspace,selectedJob.id,isCurrentIntent);
+     assertCurrent();
+     const operation=!!opened.operation_id&&verified.history?.some(item=>item.operation_id===opened.operation_id&&item.action==='OPEN');
+     if(verified.job.id!==selectedJob.id||verified.job.workspace_id!==workspace||verified.job.workflow_kind!=='MANUAL'||verified.job.status!=='OPEN'||verified.job.assignee_id!==payload.technician_id||!operation)throw new Error('The saved manual work order could not be verified for scheduling. Refresh and try again.');
+     currentJob=verified.job;
+    }
+    setJobs(items=>items.map(job=>job.id===selectedJob.id&&job.workspace_id===selectedJob.workspace_id?currentJob:job));
    }
    let visitKey=visitOperationKeys.current.get(edit.visit_id);
    if(!visitKey){visitKey=generateUuid();visitOperationKeys.current.set(edit.visit_id,visitKey);}
@@ -864,7 +880,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
    }else setNotice('Visit outcome still unknown. Check the receipt again.');
   }finally{if(isCurrentRecovery())setBusy(latches.current.size>0);}
  }}>Check visit receipt</button>}
- {edit&&<form className="cabms-card p-5" onSubmit={submit}><fieldset className="grid gap-3" disabled={busy||!!recovery}><legend>{edit.status==='CANCELLED'?'Cancel visit':edit.version===1?'Schedule visit':'Reschedule visit'}</legend>
+ {edit&&<form className="cabms-card p-5" onSubmit={submit}><fieldset className="grid gap-3" disabled={busy||loading||!!recovery}><legend>{edit.status==='CANCELLED'?'Cancel visit':edit.version===1?'Schedule visit':'Reschedule visit'}</legend>
  {!(embedded&&initialJobId)&&<label>Work order <select className="cabms-input" aria-label="Work order" disabled={edit.version!==1} value={edit.job_id} onChange={e=>{const job=schedulable.find(j=>j.id===e.target.value);if(job)setEdit({...edit,job_id:job.id,technician_id:job.assignee_id??''});}}>{(edit.version===1?schedulable:jobs.filter(j=>j.id===edit.job_id)).map(j=><option key={j.id} value={j.id}>{j.id} — {j.title}</option>)}</select></label>}
  <label>Visit technician <input className="cabms-input" readOnly value={edit.status==='CANCELLED'?(visits.find(v=>v.visit_id===edit.visit_id)?.technician??''):eligible?technicianDisplayLabel(eligible.display_name):'No eligible technician assigned'}/></label>
  <label>Visit date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" required disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={date} onChange={e=>setDate(e.target.value)}/></label>

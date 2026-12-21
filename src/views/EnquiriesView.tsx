@@ -153,6 +153,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string>(() => `enq_${crypto.randomUUID()}`);
 
   // Conversion modal state
+  const [conversionKind, setConversionKind] = useState<'TYPED' | 'MANUAL' | null>(null);
+  const mutationInFlight = useRef<{scope: string} | null>(null);
   const [convertTarget, setConvertTarget] = useState<PersistentEnquiry | null>(null);
   const [convertTargetScopeKey, setConvertTargetScopeKey] = useState('');
   const [customerMode, setCustomerMode] = useState<'matched' | 'existing' | 'new'>('new');
@@ -223,7 +225,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     }
   }, [session, workspaceId, userId, isTechnician, scopeKey]);
 
-  const loadConversionOptions = useCallback(async (targetEnquiry: PersistentEnquiry) => {
+  const loadConversionOptions = useCallback(async (targetEnquiry: PersistentEnquiry, loadTemplates = true) => {
     if (!session || !workspaceId || isTechnician) return;
     const reqId = ++creationReqGen.current;
     const currentScope = captureScope();
@@ -233,10 +235,10 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     setSelectedJobTypeId('');
     try {
       const token = await session.token();
-      const options = await enquiryApiRequest<CreationJobTypeOption[]>(
+      const options = loadTemplates ? await enquiryApiRequest<CreationJobTypeOption[]>(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/compliance-jobs?view=creation-options`,
         token
-      );
+      ) : [];
       if (creationReqGen.current !== reqId || !currentScope()) return;
       const list = Array.isArray(options) ? options : [];
       setJobTypeOptions(list);
@@ -319,10 +321,23 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     );
   }
 
+  const continueLinkedJob = (enquiry: PersistentEnquiry) => {
+    if (enquiry.status !== 'CONVERTED_TO_JOB' || !enquiry.converted_job_id || !onStartManualWorkflow) return;
+    onStartManualWorkflow({
+      workspaceId, enquiryId: enquiry.id, jobId: enquiry.converted_job_id,
+      customerId: enquiry.matched_customer_id ?? undefined,
+      jobTypeId: enquiry.converted_job_type_id ?? undefined,
+      customerName: enquiry.customer_name, email: enquiry.email, phone: enquiry.phone,
+      siteAddress: enquiry.site_address, serviceRequested: enquiry.service_requested, notes: enquiry.notes,
+    });
+  };
+
   const handleCreate = async (e: React.FormEvent, shouldStartJob = false) => {
     e.preventDefault();
-    if (!workspaceId || busy) return;
+    if (!workspaceId || busy || mutationInFlight.current?.scope === scopeKey) return;
     const current = captureScope();
+    const attempt = { scope: scopeKey };
+    mutationInFlight.current = attempt;
     setBusy(true);
     setError('');
     setStatusMessage('');
@@ -361,26 +376,15 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
       );
       if (shouldStartJob && result.enquiry.status === 'PENDING_REVIEW') {
         openConvertModal(result.enquiry, true);
-      } else if (shouldStartJob && result.enquiry.converted_job_id && onStartManualWorkflow) {
-        onStartManualWorkflow({
-          workspaceId,
-          enquiryId: result.enquiry.id,
-          customerId: result.enquiry.matched_customer_id ?? undefined,
-          jobId: result.enquiry.converted_job_id,
-          jobTypeId: result.enquiry.converted_job_type_id ?? undefined,
-          customerName: result.enquiry.customer_name,
-          email: result.enquiry.email,
-          phone: result.enquiry.phone,
-          siteAddress: result.enquiry.site_address,
-          serviceRequested: result.enquiry.service_requested,
-          notes: result.enquiry.notes,
-        });
+      } else if (shouldStartJob) {
+        continueLinkedJob(result.enquiry);
       }
       await loadEnquiries();
       if (current() && userId) invalidateOtherTabs(workspaceId);
     } catch (err) {
       if (current()) setError(err instanceof Error ? err.message : 'Failed to create enquiry.');
     } finally {
+      if (mutationInFlight.current === attempt) mutationInFlight.current = null;
       if (current()) setBusy(false);
     }
   };
@@ -457,7 +461,9 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     setConversionSiteAddress(enq.site_address ?? '');
     setCustomerMode(enq.matched_customer_id ? 'matched' : 'new');
     setSelectedCustomerId(enq.matched_customer_id ?? '');
-    void loadConversionOptions(enq);
+    setWorkspaceCustomers([]);
+    setConversionKind(startWorkflow ? null : 'TYPED');
+    if (!startWorkflow) void loadConversionOptions(enq);
   };
 
   const handoffConvertedEnquiry = (enquiry: PersistentEnquiry, jobId: string, customerId: string) => {
@@ -470,7 +476,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
         enquiryId: enquiry.id,
         customerId,
         jobId,
-        jobTypeId: (enquiry.converted_job_type_id ?? selectedJobTypeId) || undefined,
+        jobTypeId: enquiry.converted_job_type_id ?? undefined,
         customerName: enquiry.customer_name,
         email: enquiry.email,
         phone: enquiry.phone,
@@ -513,14 +519,14 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   };
 
   const handleConvert = async () => {
-    if (!workspaceId || !convertTarget || convertTargetScopeKey !== scopeKey || busy) return;
+    if (!workspaceId || !convertTarget || convertTargetScopeKey !== scopeKey || busy || !conversionKind || mutationInFlight.current?.scope === scopeKey) return;
     const current = captureScope();
     if (!conversionSiteAddress.trim() || conversionSiteAddress.trim().length > 500) {
       setError('Enter a site address of at most 500 characters before conversion.');
       return;
     }
     const chosenJobType = jobTypeOptions.find(jt => jt.id === selectedJobTypeId);
-    if (!chosenJobType || chosenJobType.missing_mandatory_forms?.length) {
+    if (conversionKind === 'TYPED' && (!chosenJobType || chosenJobType.missing_mandatory_forms?.length)) {
       setError('Select an active published job type before converting this enquiry.');
       return;
     }
@@ -535,6 +541,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
       return;
     }
 
+    const attempt = { scope: scopeKey };
+    mutationInFlight.current = attempt;
     setBusy(true);
     setError('');
     setStatusMessage('');
@@ -549,7 +557,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
           body: {
             customer_mode: customerMode,
             ...(customerMode !== 'new' && customerIdForRequest ? { customer_id: customerIdForRequest } : {}),
-            job_type_id: chosenJobType.id,
+            ...(conversionKind === 'MANUAL' ? { workflow_kind: 'MANUAL' } : { job_type_id: chosenJobType?.id }),
             ...(!convertTarget.site_address?.trim() ? { site_address: conversionSiteAddress.trim() } : {}),
           },
         }
@@ -585,6 +593,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
         }
       }
     } finally {
+      if (mutationInFlight.current === attempt) mutationInFlight.current = null;
       if (current()) setBusy(false);
     }
   };
@@ -603,11 +612,9 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   const conversionCustomerInvalid = customerMode === 'existing' && !selectedCustomerId.trim();
   const canSubmitConversion =
     !busy &&
-    !jobTypesLoading &&
-    !jobTypesError &&
     Boolean(conversionSiteAddress.trim()) && conversionSiteAddress.trim().length <= 500 &&
-    Boolean(selectedJobType) &&
-    !selectedJobType?.missing_mandatory_forms?.length &&
+    (conversionKind === 'MANUAL' || (conversionKind === 'TYPED' && !jobTypesLoading && !jobTypesError &&
+      Boolean(selectedJobType) && !selectedJobType?.missing_mandatory_forms?.length)) &&
     !conversionCustomerInvalid;
 
   return (
@@ -855,18 +862,10 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                   {onStartManualWorkflow && (
                     <button
                       type="button"
-                      onClick={() => enq.converted_job_id
-                        ? onStartManualWorkflow({
-                            workspaceId, enquiryId: enq.id, jobId: enq.converted_job_id,
-                            ...(enq.matched_customer_id ? { customerId: enq.matched_customer_id } : {}),
-                            ...(enq.converted_job_type_id ? { jobTypeId: enq.converted_job_type_id } : {}),
-                            customerName: enq.customer_name, email: enq.email, phone: enq.phone,
-                            siteAddress: enq.site_address, serviceRequested: enq.service_requested, notes: enq.notes,
-                          })
-                        : openConvertModal(enq, true)}
+                      onClick={() => openConvertModal(enq, true)}
                       className="px-3 py-1.5 cabms-button-secondary text-xs font-semibold rounded cursor-pointer"
                     >
-                      {enq.converted_job_id ? 'Continue Job' : 'Start Job'}
+                      Start Job
                     </button>
                   )}
                 </div>
@@ -893,7 +892,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
           </div>
           <div className="space-y-1.5 text-xs">
             {processedEnquiries.map(enq => (
-              <div key={enq.id} className="cabms-card-subtle p-2.5 flex items-center justify-between">
+              <div key={enq.id} className="cabms-card-subtle p-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="font-mono font-bold">{enq.id}</span> • {enq.customer_name}
                   {enq.converted_job_id && (
@@ -901,9 +900,15 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                   )}
                   <div className="mt-1">{acknowledgement(enq)}</div>
                 </div>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded border cabms-border">
-                  {enq.status}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded border cabms-border">{enq.status}</span>
+                  {enq.status === 'CONVERTED_TO_JOB' && enq.converted_job_id && onStartManualWorkflow && (
+                    <button type="button" disabled={busy} onClick={() => continueLinkedJob(enq)}
+                      className="cabms-button-secondary min-h-10 rounded px-3 text-xs font-semibold">
+                      Continue Job
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -913,11 +918,11 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
       {/* Conversion Modal */}
       {convertTarget && convertTargetScopeKey === scopeKey && (
         <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
-          <div className="cabms-card rounded-xl max-w-md w-full p-5 space-y-4">
+          <div role="dialog" aria-modal="true" aria-labelledby="enquiry-conversion-title" className="cabms-card rounded-xl max-w-md w-full max-h-[calc(100dvh-2rem)] overflow-y-auto p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <div className="flex items-center space-x-2">
                 <FontAwesomeIcon icon={faFileCircleCheck} className="w-4 h-4 text-purple-400" />
-                <h3 className="text-sm font-bold text-(--cabms-text-primary)">Convert Enquiry {convertTarget.id}</h3>
+                <h3 id="enquiry-conversion-title" className="text-sm font-bold text-(--cabms-text-primary)">Convert Enquiry {convertTarget.id}</h3>
               </div>
               <button
                 type="button"
@@ -928,7 +933,16 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
               </button>
             </div>
 
-            <div className="space-y-2 text-xs">
+            {startWorkflowAfterConversion && <fieldset className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <legend className="mb-2 text-sm font-bold">How should this job start?</legend>
+              {(['TYPED', 'MANUAL'] as const).map(kind => <button key={kind} type="button"
+                aria-pressed={conversionKind === kind} disabled={busy || conversionOutcomeUncertain}
+                className="cabms-button-secondary min-h-10 px-3 py-2 text-sm"
+                onClick={() => { setConversionKind(kind); setError(''); void loadConversionOptions(convertTarget, kind === 'TYPED'); }}>
+                {kind === 'TYPED' ? 'Use Job Template' : 'Create New Job'}
+              </button>)}
+            </fieldset>}
+            {conversionKind && <div className="space-y-2 text-xs">
               {!convertTarget.site_address?.trim() && <label className="block font-bold text-(--cabms-text-secondary)">
                 Site address required
                 <input aria-label="Conversion site address" value={conversionSiteAddress} maxLength={500}
@@ -975,6 +989,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                 </div>
               )}
 
+              {conversionKind === 'TYPED' && <>
               <label className="block font-bold text-(--cabms-text-secondary) pt-2">Job Type</label>
               {jobTypesLoading ? (
                 <p role="status" className="text-(--cabms-text-secondary)">
@@ -1022,9 +1037,10 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                   )}
                 </>
               )}
-            </div>
+              </>}
+            </div>}
 
-            <div className="flex justify-end space-x-2 pt-2 border-t border-slate-800 text-xs">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 text-xs">
               <button
                 type="button"
                 onClick={() => setConvertTarget(null)}
@@ -1038,7 +1054,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                 onClick={() => void handleConvert()}
                 className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded cursor-pointer disabled:opacity-50"
               >
-                {startWorkflowAfterConversion ? 'Convert & Start Job' : 'Confirm Conversion'}
+                {conversionKind === 'MANUAL' ? 'Start Manual Job' : startWorkflowAfterConversion ? 'Convert & Start Job' : 'Confirm Conversion'}
               </button>
               {conversionOutcomeUncertain && <button type="button" disabled={busy}
                 onClick={() => void checkConversionOutcome(convertTarget.id)}

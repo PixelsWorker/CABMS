@@ -20,6 +20,7 @@ import {
   resourceNotFoundResponse,
   validationErrorResponse,
 } from '../problem.ts';
+import { billingStorageReady } from '../../modules/accounting/billingCustomer.ts';
 import { StructuredLogger } from '../logger.ts';
 import { prepareEmailDelivery, type EmailDeliveryRecord } from '../../services/emailService.ts';
 
@@ -61,6 +62,7 @@ const ALLOWED_INTAKE_KEYS = new Set([
 ]);
 
 const ALLOWED_CONVERT_KEYS = new Set([
+  'workflow_kind',
   'customer_mode',
   'customer_id',
   'job_type_id',
@@ -1132,22 +1134,23 @@ async function handleConvertEnquiry(
   const requestedJobTypeId = typeof body.job_type_id === 'string' && body.job_type_id.trim() ? body.job_type_id.trim() : null;
   const requestedJobTitle = typeof body.job_title === 'string' && body.job_title.trim() ? body.job_title.trim().slice(0, 500) : null;
 
-  if (!requestedJobTypeId) {
-    return validationErrorResponse(
-      'An active published job_type_id is required to convert an enquiry to a job.',
-      [{ pointer: '/job_type_id', code: 'REQUIRED', message: 'Active published job_type_id is required' }],
-      requestId
-    );
+  const manual = body.workflow_kind === 'MANUAL';
+  if (body.workflow_kind !== undefined && body.workflow_kind !== 'TYPED' && !manual ||
+      manual && body.job_type_id !== undefined) {
+    return validationErrorResponse('Invalid job workflow selection.', [], requestId);
   }
-
-  const existing = await db
+  const readEnquiry = () => db
     .prepare(`SELECT * FROM website_enquiries WHERE workspace_id = ? AND id = ? AND ${ALLOWED_STAFF_SQL}`)
-    .bind(workspaceId, enquiryId, ...staffBindings(workspaceId, auth))
-    .first<WebsiteEnquiryRow>();
+    .bind(workspaceId, enquiryId, ...staffBindings(workspaceId, auth)).first<WebsiteEnquiryRow>();
+  const converted = (enquiry: WebsiteEnquiryRow, status = 200) => jsonReply({
+    enquiry, customer_id: enquiry.matched_customer_id, job_id: enquiry.converted_job_id,
+  }, requestId, status);
 
+  const existing = await readEnquiry();
   if (!existing) {
     return resourceNotFoundResponse('Enquiry not found in this workspace.', requestId);
   }
+  if (existing.status === 'CONVERTED_TO_JOB' && existing.converted_job_id) return converted(existing);
   if (existing.status !== 'PENDING_REVIEW') {
     return createProblemResponse(
       409,
@@ -1155,6 +1158,14 @@ async function handleConvertEnquiry(
       'conflict',
       'Conflict',
       `Enquiry is already ${existing.status.toLowerCase()} and cannot be converted.`,
+      requestId
+    );
+  }
+
+  if (!manual && !requestedJobTypeId) {
+    return validationErrorResponse(
+      'An active published job_type_id is required to convert an enquiry to a job.',
+      [{ pointer: '/job_type_id', code: 'REQUIRED', message: 'Active published job_type_id is required' }],
       requestId
     );
   }
@@ -1188,7 +1199,15 @@ async function handleConvertEnquiry(
     );
   }
 
-  const jt = await db
+  if (manual && (!await tableExists(db, 'compliance_manual_requirement_baselines') || !await billingStorageReady(db))) {
+    return createProblemResponse(503, 'OPERATIONAL_STORAGE_NOT_READY', 'service-unavailable',
+      'Service Unavailable', 'Manual job storage is not ready for enquiry conversion.', requestId);
+  }
+  const baseline = manual ? await db.prepare(`SELECT id,version FROM compliance_manual_requirement_baselines
+    WHERE workspace_id=? AND brand_id=? AND context_key='GENERAL' AND configured=1 AND sealed=1
+    ORDER BY version DESC LIMIT 1`).bind(workspaceId, workspaceId).first<{id:string;version:number}>() : null;
+
+  const jt = manual ? null : await db
     .prepare(
       `SELECT t.id, t.brand_id, p.id AS policy_id,
          (SELECT COUNT(*)
@@ -1202,14 +1221,14 @@ async function handleConvertEnquiry(
     .bind(workspaceId, requestedJobTypeId)
     .first<{ id: string; brand_id: string; policy_id: string; missing_count: number }>();
 
-  if (!jt) {
+  if (!manual && !jt) {
     return validationErrorResponse(
       'Selected job_type_id is not an active published job type in this workspace.',
       [{ pointer: '/job_type_id', code: 'NOT_FOUND', message: 'Active published job_type_id required' }],
       requestId
     );
   }
-  if (jt.missing_count > 0) {
+  if (jt && jt.missing_count > 0) {
     return validationErrorResponse(
       'Selected job type is missing required legacy form mappings and cannot be used to create a job yet.',
       [{ pointer: '/job_type_id', code: 'LEGACY_MAPPING_REQUIRED', message: 'Job type has unmapped mandatory forms' }],
@@ -1227,7 +1246,9 @@ async function handleConvertEnquiry(
       return validationErrorResponse('A customer_id is required for existing customer linkage.', [], requestId);
     }
     const cust = await db
-      .prepare('SELECT id FROM customers WHERE workspace_id = ? AND id = ?')
+      .prepare(`SELECT id FROM customers c WHERE workspace_id = ? AND id = ?
+        ${manual ? `AND EXISTS (SELECT 1 FROM customer_brand_affiliations a
+          WHERE a.workspace_id=c.workspace_id AND a.customer_id=c.id AND a.brand_id=c.workspace_id)` : ''}`)
       .bind(workspaceId, candidateId)
       .first<{ id: string }>();
     if (!cust) {
@@ -1296,7 +1317,7 @@ async function handleConvertEnquiry(
   const jobTitle = requestedJobTitle ?? `${existing.service_requested} — ${existing.customer_name}`.slice(0, 500);
   const convertedJobId = `JOB-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
   const opId = await sha256Hex(['ENQUIRY_CONVERT', workspaceId, enquiryId, auth.userId, convertedJobId]);
-  const opFingerprint = await sha256Hex([enquiryId, jt.id, jt.policy_id, jobTitle, existing.customer_name, siteAddress]);
+  const opFingerprint = await sha256Hex([enquiryId, jt?.id ?? null, jt?.policy_id ?? null, jobTitle, existing.customer_name, siteAddress]);
   const hasSnapshot = Boolean(
     await db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_job_site_snapshot_create'").first()
   );
@@ -1329,28 +1350,42 @@ async function handleConvertEnquiry(
         workspaceId,
         resolvedCustomerId
       ),
-    db
-      .prepare(
-        `INSERT INTO compliance_jobs (
-           id, workspace_id, job_type_id, policy_id, title, assignee_id, operation_id${hasSnapshot ? ', customer_name, site_address' : ''}${hasBrand ? ', brand_id' : ''}
-         )
-         SELECT ?, ?, ?, ?, ?, NULL, ?${hasSnapshot ? ', ?, ?' : ''}${hasBrand ? ', ?' : ''}
-         WHERE EXISTS (
-           SELECT 1 FROM compliance_operations WHERE id = ? AND workspace_id = ?
-         )`
-      )
-      .bind(
-        convertedJobId,
-        workspaceId,
-        jt.id,
-        jt.policy_id,
-        jobTitle,
-        opId,
-        ...(hasSnapshot ? [existing.customer_name, siteAddress] : []),
-        ...(hasBrand ? [jt.brand_id] : []),
-        opId,
-        workspaceId
-      ),
+    ...(manual ? [
+      db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,status,version,operation_id,
+        customer_name,site_address,workflow_kind,brand_id,manual_context,manual_baseline_id,manual_baseline_version)
+        SELECT ?,?,NULL,NULL,?,'DRAFT',1,?,c.name,?,'MANUAL',?,'GENERAL',?,?
+        FROM customers c WHERE c.workspace_id=? AND c.id=?
+          AND EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=?)`)
+        .bind(convertedJobId, workspaceId, jobTitle, opId, siteAddress, workspaceId,
+          baseline?.id ?? null, baseline?.version ?? null, workspaceId, resolvedCustomerId, opId, workspaceId),
+      db.prepare(`INSERT INTO accounting_job_billing_events(workspace_id,job_id,version,customer_id,actor_id,reason,occurred_at)
+        SELECT ?,?,1,?,?,'Manual job enquiry customer link',?
+        WHERE EXISTS(SELECT 1 FROM compliance_jobs WHERE workspace_id=? AND id=?)`)
+        .bind(workspaceId, convertedJobId, resolvedCustomerId, auth.userId, now, workspaceId, convertedJobId),
+    ] : [
+      db
+        .prepare(
+          `INSERT INTO compliance_jobs (
+             id, workspace_id, job_type_id, policy_id, title, assignee_id, operation_id${hasSnapshot ? ', customer_name, site_address' : ''}${hasBrand ? ', brand_id' : ''}
+           )
+           SELECT ?, ?, ?, ?, ?, NULL, ?${hasSnapshot ? ', ?, ?' : ''}${hasBrand ? ', ?' : ''}
+           WHERE EXISTS (
+             SELECT 1 FROM compliance_operations WHERE id = ? AND workspace_id = ?
+           )`
+        )
+        .bind(
+          convertedJobId,
+          workspaceId,
+          jt!.id,
+          jt!.policy_id,
+          jobTitle,
+          opId,
+          ...(hasSnapshot ? [existing.customer_name, siteAddress] : []),
+          ...(hasBrand ? [jt!.brand_id] : []),
+          opId,
+          workspaceId
+        ),
+    ]),
     db
       .prepare(
         `UPDATE website_enquiries
@@ -1368,7 +1403,7 @@ async function handleConvertEnquiry(
       .bind(
         resolvedCustomerId,
         convertedJobId,
-        jt.id,
+        jt?.id ?? null,
         auth.userId,
         now,
         now,
@@ -1382,7 +1417,6 @@ async function handleConvertEnquiry(
       )
   );
 
-  const updateIndex = batchStatements.length - 1;
   batchStatements.push(prepareAuditEvent(db, {
     workspaceId,
     enquiryId,
@@ -1393,13 +1427,22 @@ async function handleConvertEnquiry(
       customer_mode: customerMode,
       matched_customer_id: resolvedCustomerId,
       converted_job_id: convertedJobId,
-      converted_job_type_id: jt.id,
+      converted_job_type_id: jt?.id ?? null,
     },
   }, true));
-  let batchResults;
+  // A racing conversion can skip all writes, but it must never leave a partial link.
+  batchStatements.push(db.prepare(`INSERT INTO g01_security_assertions(value)
+    SELECT 1 WHERE (EXISTS(SELECT 1 FROM compliance_operations WHERE id=?)
+      OR (?='new' AND EXISTS(SELECT 1 FROM customers WHERE workspace_id=? AND id=?)))
+    AND (NOT EXISTS(SELECT 1 FROM website_enquiries WHERE workspace_id=? AND id=? AND converted_job_id=?)
+      ${manual ? 'OR NOT EXISTS(SELECT 1 FROM accounting_job_billing_events WHERE workspace_id=? AND job_id=? AND customer_id=?)' : ''})`)
+    .bind(opId, customerMode, workspaceId, resolvedCustomerId, workspaceId, enquiryId, convertedJobId,
+      ...(manual ? [workspaceId, convertedJobId, resolvedCustomerId] : [])));
   try {
-    batchResults = await db.batch(batchStatements);
+    await db.batch(batchStatements);
   } catch (err) {
+    const saved = await readEnquiry();
+    if (saved?.status === 'CONVERTED_TO_JOB' && saved.converted_job_id) return converted(saved);
     const msg = err instanceof Error ? err.message : '';
     if (msg.includes('POLICY_UNAVAILABLE') || msg.includes('LEGACY_MAPPING_REQUIRED')) {
       return validationErrorResponse(
@@ -1414,35 +1457,12 @@ async function handleConvertEnquiry(
     throw err;
   }
 
-  const updateMeta = batchResults[updateIndex]?.meta;
-  const updated =
-    updateMeta && updateMeta.changes > 0
-      ? await db
-          .prepare('SELECT * FROM website_enquiries WHERE workspace_id = ? AND id = ?')
-          .bind(workspaceId, enquiryId)
-          .first<WebsiteEnquiryRow>()
-      : null;
-
-  if (!updated) {
-    return createProblemResponse(
-      409,
-      'CONFLICT',
-      'conflict',
-      'Conflict',
-      'Enquiry was already converted or dismissed.',
-      requestId
-    );
+  const updated = await readEnquiry();
+  if (updated?.status === 'CONVERTED_TO_JOB' && updated.converted_job_id) {
+    return converted(updated, updated.converted_job_id === convertedJobId ? 201 : 200);
   }
-
-  return jsonReply(
-    {
-      enquiry: updated,
-      customer_id: resolvedCustomerId,
-      job_id: convertedJobId,
-    },
-    requestId,
-    201
-  );
+  return createProblemResponse(409, 'CONFLICT', 'conflict', 'Conflict',
+    'Enquiry could not be converted.', requestId);
 }
 
 async function handleDismissEnquiry(

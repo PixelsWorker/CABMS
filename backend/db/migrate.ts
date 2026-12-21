@@ -48,6 +48,7 @@ export const G01_MIGRATION_MANIFEST = [
   ['0041_synthetic_preview_job_record_retention.sql', '975c0f9c0bb314c7c2e31b67d625c8a86e51766d942fc2323b7e8f543e3844b6'],
   ['0042_allow_published_smoke_preview_retention.sql', 'aeab4594190cfd84e40837442d13c1d79ac268752e41e8940c9ca7aa28c143b5'],
   ['0043_manual_job_workflow.sql', 'dbff48a2755d6850be12032afdb14f3e0232c3c244d47d839cf8fa6fb0530dd5'],
+  ['0044_asymmetric_pair_bootstrap_roles.sql', 'd03540865e83f0f10c1b7b85fbce814556e84afc7db4664df4da98483308925e'],
 ] as const;
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../migrations');

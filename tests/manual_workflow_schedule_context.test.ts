@@ -118,10 +118,20 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   }).format(new Date());
   const visitStart = new Date(`${visitDate}T09:00:00+10:00`).toISOString();
   let visitSaveRequests = 0;
+  let staleDraft = false;
+  let staleOpenRequests = 0;
   let visitWriteBody: Record<string, unknown> | null = null;
   mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
+    if (staleDraft && url.pathname.endsWith('/compliance-jobs/'+jobId)) {
+      if (request.method === 'POST') {
+        staleOpenRequests++;
+        return Response.json({code:'JOB_STATE_CONFLICT'}, {status:409});
+      }
+      return Response.json({job:{id:jobId,workspace_id:workspace,workflow_kind:'MANUAL',status:'OPEN',
+        version:3,assignee_id:'tech-manual',title:'Manual workflow work order'},requirements:[]});
+    }
     if (url.pathname.endsWith('/calendar-config')) return Response.json({ mapped: false, provider: null, enabled: false,
       syncEnabled: false, liveEnabled: false, writesEnabled: false, calendarId: null, calendarUrl: null, embedUrl: null });
     if (url.pathname.endsWith('/visits') && request.method === 'POST') {
@@ -142,7 +152,7 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
       return Response.json([{ id: 'tech-manual', display_name: 'Synthetic technician' }]);
     }
     if (url.pathname.endsWith('/compliance-jobs')) return Response.json({
-      jobs: [{ id: jobId, workspace_id: workspace, title: 'Manual workflow work order', status: 'OPEN', assignee_id: 'tech-manual' }],
+      jobs: [{ id: jobId, workspace_id: workspace, title: 'Manual workflow work order', status: staleDraft ? 'DRAFT' : 'OPEN', workflow_kind: 'MANUAL', version: staleDraft ? 1 : 3, assignee_id: 'tech-manual' }],
       after: null,
     });
     return Response.json({ detail: 'Unexpected schedule request' }, { status: 404 });
@@ -229,4 +239,16 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
     starts_at: new Date(`${visitDate}T10:45:00+10:00`).toISOString(), duration_minutes: 60, status: 'SCHEDULED', reason: '',
   }, 'the visit uses the verified job technician, exact Brisbane instant, and fixed 60-minute duration');
   assert.match(container.textContent ?? '', /Visit saved\./, 'the workflow reports the durable visit save');
+
+  staleDraft = true;
+  await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session },
+    React.createElement(ScheduleView, { key:'stale-draft', initialJobId:jobId,
+      initialAppointment:{date:visitDate,time:'12:15'} }))));
+  await flush();
+  const saveStale = Array.from(container.querySelectorAll('button')).find(button=>button.textContent?.trim()==='Save visit');
+  assert.ok(saveStale&&!saveStale.disabled);
+  await act(async()=>saveStale.click());
+  assert.equal(staleOpenRequests,0,'fresh detail prevents an obsolete OPEN after technician assignment');
+  assert.equal(visitSaveRequests,3,'the already-open job can be scheduled once');
+
 });

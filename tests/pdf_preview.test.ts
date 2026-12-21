@@ -95,6 +95,12 @@ function encodedText(text: string): string {
   return Buffer.from(text, 'ascii').toString('hex').toUpperCase();
 }
 
+function decodedPdfText(bytes: Uint8Array): string {
+  return decodedPdfStreams(bytes).flatMap(stream =>
+    Array.from(stream.matchAll(/<([0-9A-F]+)> Tj/g), match => Buffer.from(match[1], 'hex').toString('latin1')))
+    .join(' ').replace(/\s+/g, ' ').trim();
+}
+
 async function previewTextForCode(documentCode: string, workspaceId = 'solarcell', withAssets = true,
   answerFields: Array<{key:string;label:string;type:string;section:string;value:string}> = []) {
   const logoFiles: Record<string, string> = {
@@ -151,42 +157,50 @@ test('workspace preview embeds its static PNG logo without an ASSETS binding', a
   }
 });
 
-test('TCA1 has a dedicated cabling renderer and never inherits electrical CoTC content', async () => {
-  const { streams } = await previewTextForCode('TCA1');
-  assert.ok(streams.includes(encodedText('Registered cabling provider')));
-  assert.ok(streams.includes(encodedText('Cat6A structured data cabling')));
-  assert.ok(streams.includes(encodedText('AS/CA S009:2020')));
-  assert.ok(streams.includes(encodedText('[CONFIRM LEGAL ENTITY BEFORE ISSUE]')));
-  assert.ok(streams.includes(encodedText('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE')));
-  assert.equal(streams.includes(encodedText('Licensed electrician')), false);
-  assert.equal(streams.includes(encodedText('AS/NZS 3000')), false);
+test('TCA1 preview shows saved answers without fabricated cabling examples or requirements', async () => {
+  const preview = await previewTextForCode('TCA1', 'solarcell', false, [
+    { key:'provider',label:'Provider name',type:'TEXT',section:'Registered provider',value:'Recorded provider' },
+    { key:'scope',label:'Cabling scope',type:'TEXT',section:'Work details',value:'Recorded cabling scope' },
+  ]);
+  const text = decodedPdfText(preview.bytes);
+  assert.match(text, /TCA1 cabling advice/);
+  assert.match(text, /Provider name/);
+  assert.match(text, /Recorded provider/);
+  assert.match(text, /Cabling scope/);
+  assert.match(text, /Recorded cabling scope/);
+  assert.match(text, /DRAFT - SYNTHETIC DATA - NOT FOR ISSUE/);
+  assert.doesNotMatch(text, /Synthetic cabler example|SYN-CABLER-0001|Cat6A|AS\/CA S009:2020|CONFIRM AGAINST APPROVED CLIENT TEMPLATE/i);
 });
 
-test('CoTC renders separate Part A and Part B tables and keeps certification confirmation together', async () => {
-  const { document, streams, pageStreams } = await previewTextForCode('COTC');
-  const page = document.getPage(0).getSize();
-  assert.ok(page.width > page.height, 'six-column test results use landscape layout');
-  const certificationPage = pageStreams.find(page => page.includes(encodedText('Test instrument and certification')));
-  assert.ok(certificationPage, 'test instrument and certification section is rendered on a page');
-  assert.ok(certificationPage.includes(encodedText('Legal entity')) && certificationPage.includes(encodedText('[CONFIRM BEFORE ISSUE]')),
-    'the legal-entity confirmation row remains on the certification section page');
-  assert.ok(streams.includes(encodedText('Part A - work and standards (synthetic)')));
-  assert.ok(streams.includes(encodedText('Part B - test results (synthetic only)')));
-  assert.ok(streams.includes(encodedText('Earth continuity')));
-  assert.ok(streams.includes(encodedText('Insulation resistance')));
-  assert.ok(streams.includes(encodedText('Contractor / QTP signature / date')));
+test('CoTC preview shows saved answers without fabricated test results or certification claims', async () => {
+  const preview = await previewTextForCode('COTC', 'solarcell', false, [
+    { key:'test_result',label:'Recorded test result',type:'TEXT',section:'Test results',value:'Recorded failure' },
+    { key:'instrument',label:'Instrument details',type:'TEXT',section:'Test equipment',value:'Recorded instrument' },
+  ]);
+  const text = decodedPdfText(preview.bytes);
+  assert.match(text, /Recorded test result/);
+  assert.match(text, /Recorded failure/);
+  assert.match(text, /Instrument details/);
+  assert.match(text, /Recorded instrument/);
+  assert.match(text, /DRAFT - SYNTHETIC DATA - NOT FOR ISSUE/);
+  assert.doesNotMatch(text, /Lighting 1|PASS - SYNTHETIC|Earth continuity|AS\/NZS 3000|Test instrument and certification/i);
 });
 
-test('TCA2 renders its own risk notice and acknowledgement fields, not electrical CoTC content', async () => {
-  const { streams } = await previewTextForCode('TCA2');
-  assert.ok(streams.includes(encodedText('Non-compliance and risk')));
-  assert.ok(streams.includes(encodedText('Who may carry out the work')));
-  assert.ok(streams.includes(encodedText('Electronic acknowledgement')));
-  assert.equal(streams.includes(encodedText('Licensed electrician')), false);
-  assert.equal(streams.includes(encodedText('AS/NZS 3000')), false);
+test('TCA2 preview shows saved notice answers without fabricated risk or legal wording', async () => {
+  const preview = await previewTextForCode('TCA2', 'solarcell', false, [
+    { key:'risk',label:'Recorded risk',type:'TEXT',section:'Assessment',value:'Recorded risk level' },
+    { key:'notice',label:'Notice text',type:'TEXT',section:'Customer notice',value:'Approved source text fixture' },
+  ]);
+  const text = decodedPdfText(preview.bytes);
+  assert.match(text, /Recorded risk/);
+  assert.match(text, /Recorded risk level/);
+  assert.match(text, /Notice text/);
+  assert.match(text, /Approved source text fixture/);
+  assert.match(text, /DRAFT - SYNTHETIC DATA - NOT FOR ISSUE/);
+  assert.doesNotMatch(text, /Non-compliant - rectification required|Who may carry out the work|SYN-CABLER-0001|Cat6A|AS\/NZS 3000/i);
 });
 
-test('JSA and Smoke Alarm use dedicated structured preview sections and exact saved signed answers', async () => {
+test('JSA and Smoke Alarm preview preserve saved section, field and answer text without inferred results', async () => {
   const savedAnswers = [
     { key:'worker_name',label:'Worker name',type:'TEXT',section:'Personnel',value:'Synthetic worker A' },
     { key:'worker_licence',label:'Licence number',type:'TEXT',section:'Personnel',value:'SYN-LIC-001' },
@@ -194,21 +208,24 @@ test('JSA and Smoke Alarm use dedicated structured preview sections and exact sa
     { key:'task_risk',label:'Task steps and risk',type:'REPEATABLE_TABLE',section:'Task risk matrix',value:'[{"step":"Isolate circuit","risk":"Electric shock","control":"Lock out"}]' },
     { key:'rooms',label:'Alarm room schedule',type:'REPEATABLE_TABLE',section:'Alarm schedule',value:'[{"room":"Hallway","make":"Example Alarm","pass":true}]' },
   ];
-  const jsa = await previewTextForCode('JSA', 'solarcell', false, savedAnswers.slice(0,4));
-  assert.ok(jsa.streams.includes(encodedText('Personnel and licences')));
-  assert.ok(jsa.streams.includes(encodedText('Task steps and risk controls')));
-  assert.ok(jsa.streams.includes(encodedText('Synthetic worker A')));
-  assert.ok(jsa.streams.includes(encodedText('Isolate circuit')));
-  assert.equal(jsa.streams.includes(encodedText('Electrical CoTC')), false);
-  const smoke = await previewTextForCode('SMOKE_ALARM', 'smart_home', false, [savedAnswers[4],
+  const jsa = decodedPdfText((await previewTextForCode('JSA', 'solarcell', false, savedAnswers.slice(0,4))).bytes);
+  assert.match(jsa, /Personnel/);
+  assert.match(jsa, /Worker name/);
+  assert.match(jsa, /Synthetic worker A/);
+  assert.match(jsa, /Task risk matrix/);
+  assert.match(jsa, /Isolate circuit/);
+  assert.doesNotMatch(jsa, /Personnel and licences|Task steps and risk controls|NOT ENTERED IN SIGNED FORM/i);
+  const smoke = decodedPdfText((await previewTextForCode('SMOKE_ALARM', 'smart_home', false, [savedAnswers[4],
     { key:'property_type',label:'Dwelling type',type:'DROPDOWN',section:'Property details',value:'Townhouse - synthetic' },
-    { key:'hardwired_ref',label:'Electrical CoTC reference',type:'TEXT',section:'Electrical cross-reference',value:'SYN-COTC-001' }]);
-  assert.ok(smoke.streams.includes(encodedText('Smoke alarm compliance status')));
-  assert.ok(smoke.streams.includes(encodedText('Property details')));
-  assert.ok(smoke.streams.includes(encodedText('Smoke alarm schedule and test answers')));
-  assert.ok(smoke.streams.includes(encodedText('Hallway')));
-  assert.ok(smoke.streams.includes(encodedText('SYN-COTC-001')));
-  assert.ok(smoke.streams.includes(encodedText('synthetic-signer-01')));
+    { key:'hardwired_ref',label:'Electrical CoTC reference',type:'TEXT',section:'Electrical cross-reference',value:'SYN-COTC-001' }])).bytes);
+  assert.match(smoke, /Alarm schedule/);
+  assert.match(smoke, /Alarm room schedule/);
+  assert.match(smoke, /Hallway/);
+  assert.match(smoke, /Property details/);
+  assert.match(smoke, /Townhouse - synthetic/);
+  assert.match(smoke, /Electrical CoTC reference/);
+  assert.match(smoke, /SYN-COTC-001/);
+  assert.doesNotMatch(smoke, /Smoke alarm compliance status|Smoke alarm schedule and test answers|No hardwired installation is identified/i);
 });
 
 test('all five compliance renderers bind workspace/job/customer/site/signed identity and answers for each brand', async () => {
@@ -218,15 +235,16 @@ test('all five compliance renderers bind workspace/job/customer/site/signed iden
     const preview = await previewTextForCode(code, workspace, false, [
       { key: 'answer_marker', label: 'Saved signed answer marker', type: 'TEXT', section: 'Signed source', value: marker },
     ]);
+    const pdfText = decodedPdfText(preview.bytes);
     for (const expected of [brandNames[workspace], `SYNTHETIC_CUSTOMER_${workspace}_${code}`,
-      `SYNTHETIC_SITE_${workspace}_${code}`, 'synthetic-job-1',
+      `SYNTHETIC_SITE_${workspace}_${code}`, 'synthetic-job-1', 'synthetic-occurrence-1', 'PREVIEW-ONLY',
       marker, 'synthetic-signer-01', '2026-12-17T10:00:00.000Z', 'a'.repeat(64)]) {
-      assert.ok(preview.streams.includes(encodedText(expected)), `${workspace}/${code} includes ${expected}`);
+      assert.ok(pdfText.includes(expected), `${workspace}/${code} includes ${expected}`);
     }
     const otherWorkspace = workspace === 'solarcell' ? 'cctv' : 'solarcell';
-    assert.equal(preview.streams.includes(encodedText(`SYNTHETIC_CUSTOMER_${otherWorkspace}_${code}`)), false,
+    assert.equal(pdfText.includes(`SYNTHETIC_CUSTOMER_${otherWorkspace}_${code}`), false,
       `${workspace}/${code} does not include another workspace customer`);
-    assert.equal(preview.streams.includes(encodedText(`SYNTHETIC SIGNED ANSWER ${otherWorkspace} ${code}`)), false,
+    assert.equal(pdfText.includes(`SYNTHETIC SIGNED ANSWER ${otherWorkspace} ${code}`), false,
       `${workspace}/${code} does not include another workspace answer`);
   }
 });

@@ -359,28 +359,6 @@ export async function createSyntheticDocumentLifecycle(
     || typeof signedSnapshot.signed_at !== 'string' || !signedSnapshot.signed_at) {
     throw new PdfPreviewError('SIGNOFF_REQUIRED');
   }
-  const fieldResult = await env.DB.prepare(`SELECT f.field_key AS key,f.label,f.field_type AS type,s.title AS section
-    FROM form_sections s JOIN form_fields f ON f.workspace_id=s.workspace_id AND f.section_id=s.id
-    WHERE s.workspace_id=? AND s.revision_id=?
-    ORDER BY s.display_order,s.id,f.display_order,f.id LIMIT ${MAX_PUBLISHED_FORM_FIELDS + 1}`)
-    .bind(input.workspace_id, signoff.revision_id).all<{key:string;label:string;type:string;section:string}>();
-  if (fieldResult.results.length > MAX_PUBLISHED_FORM_FIELDS) throw new PdfPreviewError('INVALID_INPUT');
-  const answers = savedAnswers as Record<string, unknown>;
-  const answerFields: PreviewAnswerField[] = fieldResult.results
-    .filter(field => !NON_TEXT_ANSWER_TYPES.has(field.type) && Object.hasOwn(answers, field.key))
-    .map(field => ({ key: field.key, label: field.label, type: field.type, section: field.section, value: printableSignedAnswer(answers[field.key]) }));
-
-  const rawContentLines = revision.content.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  const contentLines = rawContentLines.flatMap(line => wrapStoredTemplateLine(line));
-  if (rawContentLines.length > 36 || contentLines.length > 36
-    || rawContentLines.reduce((total, line) => total + line.length, 0) > 8640
-    || rawContentLines.some(line => /[\u0000-\u001f\u007f-\uffff]/.test(line.replaceAll('\u2014', '')))) {
-    throw new PdfPreviewError('INVALID_INPUT');
-  }
-  // Preview output may wrap long source lines for the PDF library's bounded
-  // text field. Hashing and stored template content below still use the
-  // exact published revision; only this presentation copy is wrapped.
-  const pdfContentLines = contentLines.map(line => line.replaceAll('\u2014', '-'));
   const source = {
     workspace_id: input.workspace_id, job_id: input.job_id, occurrence_key: input.occurrence_key,
     answer_version: input.answer_version, signoff_digest: signoff.digest,
@@ -401,49 +379,91 @@ export async function createSyntheticDocumentLifecycle(
     template_content: revision.content, document_type_id: revision.document_type_id,
     idempotency_key: input.idempotency_key,
   }));
-  const nowMs = (options.now ?? Date.now)();
-  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new PdfPreviewError('INVALID_INPUT');
-  const retention = retentionForDocument(revision.document_type_code, nowMs);
-  const bytes = await renderSyntheticComplianceDocumentPreview({
-    document_code: revision.document_type_code, document_title: revision.document_title,
-    workspace_id: input.workspace_id, job_id: input.job_id,
-    retention_policy: retention.policy, template_content_lines: pdfContentLines,
-    template_revision_id: revision.id, template_version: revision.version,
-    occurrence_key: input.occurrence_key, answer_version: input.answer_version, snapshot_digest: signoff.digest,
-    answer_fields: answerFields, signer_id: signedSnapshot.signer, signed_at: signedSnapshot.signed_at,
-    customer_name: printableSignedAnswer(signoff.customer_name), site_address: printableSignedAnswer(signoff.site_address),
-    trading_name: signoff.trading_name ? printableSignedAnswer(signoff.trading_name) : undefined,
-    brand_id: signoff.brand_id ? printableSignedAnswer(signoff.brand_id) : undefined,
-    assigned_technician: signoff.assigned_technician ? printableSignedAnswer(signoff.assigned_technician) : undefined,
-  }, env.ASSETS);
-  const contentDigest = await sha256(bytes);
-  const candidateId = crypto.randomUUID();
-  const candidateKey = `private/synthetic-document-previews/${candidateId}.pdf`;
-  await env.DB.prepare(`INSERT INTO synthetic_document_preview_receipts
-      (preview_id, workspace_id, job_id, occurrence_key, answer_version, template_revision_id,
-       document_type_id, idempotency_key, issuer_label, source_sha256, content_sha256,
-       private_object_key, byte_length, state, created_by, created_at_ms, retention_policy, retention_until_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?)
-    ON CONFLICT(workspace_id, idempotency_key) DO NOTHING`)
-    .bind(candidateId, input.workspace_id, input.job_id, input.occurrence_key, input.answer_version,
-      revision.id, revision.document_type_id, input.idempotency_key, SYNTHETIC_ISSUER, sourceDigest,
-      contentDigest, candidateKey, bytes.length, actor.userId, nowMs, retention.policy, retention.until).run();
-  const reserved = await env.DB.prepare(`SELECT preview_id, workspace_id, job_id, occurrence_key, answer_version, template_revision_id,
+  let reserved: SyntheticReceiptRow | null;
+  reserved = await env.DB.prepare(`SELECT preview_id, workspace_id, job_id, occurrence_key, answer_version, template_revision_id,
       document_type_id, issuer_label, source_sha256, content_sha256, private_object_key, byte_length,
       state, retention_until_ms
     FROM synthetic_document_preview_receipts WHERE workspace_id=? AND idempotency_key=?`)
     .bind(input.workspace_id, input.idempotency_key)
     .first<SyntheticReceiptRow>();
-  if (!reserved) throw new PdfPreviewError('RECEIPT_UNAVAILABLE');
-  const receiptMatchesRequest = reserved.workspace_id === input.workspace_id && reserved.job_id === input.job_id
-    && reserved.occurrence_key === input.occurrence_key && reserved.answer_version === input.answer_version
-    && reserved.template_revision_id === revision.id && reserved.document_type_id === revision.document_type_id
-    && reserved.issuer_label === SYNTHETIC_ISSUER;
-  const legacyReplay = receiptMatchesRequest && reserved.source_sha256 === legacySourceDigest;
-  const currentReplay = receiptMatchesRequest && reserved.source_sha256 === sourceDigest;
-  if (!receiptMatchesRequest || !currentReplay && !legacyReplay) {
+  const matches = (row: SyntheticReceiptRow) => row.workspace_id === input.workspace_id && row.job_id === input.job_id
+    && row.occurrence_key === input.occurrence_key && row.answer_version === input.answer_version
+    && row.template_revision_id === revision.id && row.document_type_id === revision.document_type_id
+    && row.issuer_label === SYNTHETIC_ISSUER;
+  if (reserved && (!matches(reserved) || reserved.source_sha256 !== sourceDigest && reserved.source_sha256 !== legacySourceDigest)) {
     throw new PdfPreviewError('IDEMPOTENCY_CONFLICT');
   }
+  // Existing digests do not directly bind field definitions or document metadata;
+  // retain the existing generation eligibility gate until full identity is provable.
+  let candidateBytes: Uint8Array | undefined;
+  let candidateDigest: string | undefined;
+  let candidateId: string | undefined;
+  {
+    const fieldResult = await env.DB.prepare(`SELECT f.field_key AS key,f.label,f.field_type AS type,s.title AS section
+      FROM form_sections s JOIN form_fields f ON f.workspace_id=s.workspace_id AND f.section_id=s.id
+      WHERE s.workspace_id=? AND s.revision_id=?
+      ORDER BY s.display_order,s.id,f.display_order,f.id LIMIT ${MAX_PUBLISHED_FORM_FIELDS + 1}`)
+      .bind(input.workspace_id, signoff.revision_id).all<{key:string;label:string;type:string;section:string}>();
+    if (fieldResult.results.length > MAX_PUBLISHED_FORM_FIELDS) throw new PdfPreviewError('INVALID_INPUT');
+    const answers = savedAnswers as Record<string, unknown>;
+    const answerFields: PreviewAnswerField[] = fieldResult.results
+      .filter(field => !NON_TEXT_ANSWER_TYPES.has(field.type) && Object.hasOwn(answers, field.key))
+      .map(field => ({ key: field.key, label: field.label, type: field.type, section: field.section, value: printableSignedAnswer(answers[field.key]) }));
+
+    const rawContentLines = revision.content.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const contentLines = rawContentLines.flatMap(line => wrapStoredTemplateLine(line));
+    if (rawContentLines.length > 36 || contentLines.length > 36
+      || rawContentLines.reduce((total, line) => total + line.length, 0) > 8640
+      || rawContentLines.some(line => /[\u0000-\u001f\u007f-\uffff]/.test(line.replaceAll('\u2014', '')))) {
+      throw new PdfPreviewError('INVALID_INPUT');
+    }
+    // Preview output may wrap long source lines for the PDF library's bounded
+    // text field. Hashing and stored template content below still use the
+    // exact published revision; only this presentation copy is wrapped.
+    const pdfContentLines = contentLines.map(line => line.replaceAll('\u2014', '-'));
+    const nowMs = (options.now ?? Date.now)();
+    if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new PdfPreviewError('INVALID_INPUT');
+    const retention = retentionForDocument(revision.document_type_code, nowMs);
+    const bytes = await renderSyntheticComplianceDocumentPreview({
+      document_code: revision.document_type_code, document_title: revision.document_title,
+      workspace_id: input.workspace_id, job_id: input.job_id,
+      retention_policy: retention.policy, template_content_lines: pdfContentLines,
+      template_revision_id: revision.id, template_version: revision.version,
+      occurrence_key: input.occurrence_key, answer_version: input.answer_version, snapshot_digest: signoff.digest,
+      answer_fields: answerFields, signer_id: signedSnapshot.signer, signed_at: signedSnapshot.signed_at,
+      customer_name: printableSignedAnswer(signoff.customer_name), site_address: printableSignedAnswer(signoff.site_address),
+      trading_name: signoff.trading_name ? printableSignedAnswer(signoff.trading_name) : undefined,
+      brand_id: signoff.brand_id ? printableSignedAnswer(signoff.brand_id) : undefined,
+      assigned_technician: signoff.assigned_technician ? printableSignedAnswer(signoff.assigned_technician) : undefined,
+    }, env.ASSETS);
+    const contentDigest = await sha256(bytes);
+    candidateBytes = bytes;
+    candidateDigest = contentDigest;
+    if (!reserved) {
+      candidateId = crypto.randomUUID();
+      const candidateKey = `private/synthetic-document-previews/${candidateId}.pdf`;
+      await env.DB.prepare(`INSERT INTO synthetic_document_preview_receipts
+          (preview_id, workspace_id, job_id, occurrence_key, answer_version, template_revision_id,
+           document_type_id, idempotency_key, issuer_label, source_sha256, content_sha256,
+           private_object_key, byte_length, state, created_by, created_at_ms, retention_policy, retention_until_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?, ?, ?)
+        ON CONFLICT(workspace_id, idempotency_key) DO NOTHING`)
+        .bind(candidateId, input.workspace_id, input.job_id, input.occurrence_key, input.answer_version,
+          revision.id, revision.document_type_id, input.idempotency_key, SYNTHETIC_ISSUER, sourceDigest,
+          contentDigest, candidateKey, bytes.length, actor.userId, nowMs, retention.policy, retention.until).run();
+      reserved = await env.DB.prepare(`SELECT preview_id, workspace_id, job_id, occurrence_key, answer_version, template_revision_id,
+        document_type_id, issuer_label, source_sha256, content_sha256, private_object_key, byte_length,
+        state, retention_until_ms
+      FROM synthetic_document_preview_receipts WHERE workspace_id=? AND idempotency_key=?`)
+      .bind(input.workspace_id, input.idempotency_key)
+      .first<SyntheticReceiptRow>();
+    }
+  }
+  if (!reserved) throw new PdfPreviewError('RECEIPT_UNAVAILABLE');
+  const receiptMatchesRequest = matches(reserved);
+  const legacyReplay = receiptMatchesRequest && reserved.source_sha256 === legacySourceDigest;
+  const currentReplay = receiptMatchesRequest && reserved.source_sha256 === sourceDigest;
+  if (!receiptMatchesRequest || !currentReplay && !legacyReplay) throw new PdfPreviewError('IDEMPOTENCY_CONFLICT');
   const existing = await store.get(reserved.private_object_key);
   if (existing !== null) {
     if (!isStoredObject(existing) || existing.size !== undefined && existing.size !== reserved.byte_length) {
@@ -453,11 +473,12 @@ export async function createSyntheticDocumentLifecycle(
     if (existingBytes.length !== reserved.byte_length || await sha256(existingBytes) !== reserved.content_sha256) {
       throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
     }
-  } else if (currentReplay && reserved.state === 'RESERVED'
-    && reserved.content_sha256 === contentDigest && reserved.byte_length === bytes.length) {
-    // Recreate a missing reserved object only when this renderer reproduces
-    // the exact bytes already committed by the immutable reservation.
-    await store.put(reserved.private_object_key, bytes);
+  } else if (reserved.state === 'RESERVED' && candidateBytes && candidateDigest === reserved.content_sha256
+    && candidateBytes.length === reserved.byte_length && (reserved.preview_id === candidateId || currentReplay)) {
+    // Conditional creation prevents a racing writer's object from being overwritten.
+    // A current reservation is recoverable only if regenerated bytes match exactly.
+    const conditionalStore = store as typeof store & { put(key: string, body: Uint8Array, options: { onlyIf: Headers }): Promise<unknown> };
+    await conditionalStore.put(reserved.private_object_key, candidateBytes, { onlyIf: new Headers({ 'If-None-Match': '*' }) });
   } else {
     throw new PdfPreviewError('STORAGE_VERIFY_FAILED');
   }

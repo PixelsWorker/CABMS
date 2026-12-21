@@ -68,16 +68,20 @@ function validateInput(input: SyntheticPdfPreviewInput) {
   }
 }
 
-function wrapLine(line: string, limit = 84): string[] {
+function wrapLine(line: string, limit = 84, fits: (text: string) => boolean = () => true): string[] {
   const words = line.split(/\s+/).filter(Boolean);
   if (!words.length) return [''];
   const wrapped: string[] = [];
   let current = '';
+  const accepted = (value: string) => value.length <= limit && fits(value);
   for (const word of words) {
-    if (word.length > limit) throw new PdfPreviewError('INVALID_INPUT');
     const next = current ? `${current} ${word}` : word;
-    if (next.length > limit) { wrapped.push(current); current = word; }
-    else current = next;
+    if (accepted(next)) { current = next; continue; }
+    if (current) { wrapped.push(current); current = ''; }
+    for (const char of word) {
+      if (current && !accepted(current + char)) { wrapped.push(current); current = ''; }
+      current += char;
+    }
   }
   if (current) wrapped.push(current);
   return wrapped;
@@ -155,9 +159,9 @@ export async function renderSyntheticPdfPreview(input: SyntheticPdfPreviewInput)
     const contentWidth = pageWidth - MARGIN_X * 2;
     const columnWidth = contentWidth / table.columns.length;
     const fontSize = table.columns.length > 4 ? 7 : 8;
-    const maxChars = Math.max(6, Math.floor((columnWidth - 10) / (fontSize * 0.54)));
+    const maxChars = 240;
     const drawRow = (cells: string[], header: boolean) => {
-      const wrapped = cells.map(cell => wrapLine(cell, maxChars));
+      const wrapped = cells.map(cell => wrapLine(cell, maxChars, text => (header || /CONFIRM/i.test(cell) ? bold : font).widthOfTextAtSize(text, fontSize) <= columnWidth - 8));
       const rowLines = Math.max(...wrapped.map(lines => lines.length));
       const rowHeight = Math.max(24, rowLines * (fontSize + 3) + 8);
       if (y - rowHeight < BOTTOM_Y) {
@@ -189,9 +193,9 @@ export async function renderSyntheticPdfPreview(input: SyntheticPdfPreviewInput)
     const contentWidth = pageWidth - MARGIN_X * 2;
     const columnWidth = contentWidth / table.columns.length;
     const fontSize = table.columns.length > 4 ? 7 : 8;
-    const maxChars = Math.max(6, Math.floor((columnWidth - 10) / (fontSize * 0.54)));
-    return [table.columns, ...table.rows].reduce((height, cells) => {
-      const rowLines = Math.max(...cells.map(cell => wrapLine(cell, maxChars).length));
+    const maxChars = 240;
+    return [table.columns, ...table.rows].reduce((height, cells, index) => {
+      const rowLines = Math.max(...cells.map(cell => wrapLine(cell, maxChars, text => (index === 0 || /CONFIRM/i.test(cell) ? bold : font).widthOfTextAtSize(text, fontSize) <= columnWidth - 8).length));
       return height + Math.max(24, rowLines * (fontSize + 3) + 8);
     }, 0);
   };

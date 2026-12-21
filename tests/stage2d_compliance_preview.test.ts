@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { inflateSync } from 'node:zlib';
-import { PDFArray, PDFDocument, PDFRawStream } from 'pdf-lib';
+import { PDFArray, PDFDocument, PDFRawStream, StandardFonts } from 'pdf-lib';
 import { renderSyntheticComplianceDocumentPreview } from '../backend/modules/documents/syntheticDocumentPreview.ts';
 
 type PreviewInput = Parameters<typeof renderSyntheticComplianceDocumentPreview>[0];
@@ -84,9 +84,40 @@ test('blank answer set stays unknown and oversized or unencodable values fail cl
   const text = (await pageText(await renderSyntheticComplianceDocumentPreview({ ...preview, document_code: 'SMOKE' }))).join(' ');
   assert.match(text, /No displayable answers were recorded/);
   assert.doesNotMatch(text, /No hardwired installation is identified/i);
-  for (const value of ['text '.repeat(50).trim(), 'a'.repeat(85), '漢字']) {
+  for (const value of ['text '.repeat(50).trim(), '漢字']) {
     await assert.rejects(() => renderSyntheticComplianceDocumentPreview({
       ...preview, answer_fields: [{ key: 'answer', label: 'Answer', type: 'TEXT', section: 'Test', value }],
     }), { code: 'INVALID_INPUT' });
+  }
+});
+
+test('a valid unbroken 40-character saved answer wraps without loss', async () => {
+  const value = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn';
+  assert.equal(value.length, 40);
+  const text = await pageText(await renderSyntheticComplianceDocumentPreview({
+    ...preview, document_code: 'TCA2', answer_fields: [{ key: 'answer', label: 'Unique answer label', type: 'TEXT', section: 'Unique test section', value }],
+  }));
+  const labelIndex = text.indexOf('Unique answer label');
+  assert.ok(labelIndex >= 0);
+  const answerLines: string[] = [];
+  for (let i = labelIndex + 1; i < text.length && answerLines.join('').length < value.length; i++) answerLines.push(text[i]);
+  assert.ok(answerLines.length > 1, 'answer is split across rendered line segments');
+  assert.equal(answerLines.join(''), value, 'all answer characters are present in order');
+  const font = await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);
+  const availableWidth = (595.28 - 2 * 48) / 3 - 8;
+  for (const line of answerLines) assert.ok(font.widthOfTextAtSize(line, 8) <= availableWidth, 'line fits without PDF scaling');
+});
+
+test('wide and URL tokens retain every character within cell widths', async () => {
+  for (const value of ['W'.repeat(40), 'https://example.invalid/' + 'pathsegment'.repeat(12)]) {
+    const text = await pageText(await renderSyntheticComplianceDocumentPreview({
+      ...preview, document_code: 'TCA2', answer_fields: [{ key: 'answer', label: 'Unique token', type: 'TEXT', section: 'Unique section', value }],
+    }));
+    const start = text.indexOf('Unique token'); assert.ok(start >= 0);
+    const lines: string[] = [];
+    for (let i = start + 1; i < text.length && lines.join('').length < value.length; i++) lines.push(text[i]);
+    assert.equal(lines.join(''), value);
+    const font = await (await PDFDocument.create()).embedFont(StandardFonts.Helvetica);
+    for (const line of lines) assert.ok(font.widthOfTextAtSize(line, 8) <= (595.28 - 96) / 3 - 8);
   }
 });

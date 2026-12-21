@@ -170,7 +170,8 @@ export function verifyCanonicalApprovalPayload(
 export interface ProtectedAdminPairManifest {
   operation_id: string; nonce: string; audit_reference: string; operation_kind: 'BOOTSTRAP'; generation: 1;
   target_id: string; firebase_project_id: string; owner_authorization_reference: string; operator_uid: string;
-  slot_1_user_id: string; slot_1_uid: string; slot_2_user_id: string; slot_2_uid: string;
+  slot_1_user_id: string; slot_1_uid: string; slot_1_role?: 'super_admin' | 'owner_admin';
+  slot_2_user_id: string; slot_2_uid: string; slot_2_role?: 'super_admin' | 'owner_admin';
   /** Canonical JSON text is signed verbatim for D1 trigger comparison. */
   workspace_scope: string; permitted_action: 'bootstrap_protected_admin_pair'; issued_at: string; expires_at: string; signing_key_id: string;
 }
@@ -211,16 +212,24 @@ export function verifyProtectedAdminPairManifest(
 }
 
 function validateProtectedAdminPairManifest(value: ProtectedAdminPairManifest): void {
-  const keys=['operation_id','nonce','audit_reference','operation_kind','generation','target_id','firebase_project_id',
+  const requiredKeys=['operation_id','nonce','audit_reference','operation_kind','generation','target_id','firebase_project_id',
     'owner_authorization_reference','operator_uid','slot_1_user_id','slot_1_uid','slot_2_user_id','slot_2_uid',
     'workspace_scope','permitted_action','issued_at','expires_at','signing_key_id'];
-  if(!value||typeof value!=='object'||Object.keys(value).some(key=>!keys.includes(key))||keys.some(key=>!(key in value))||
+  const optionalKeys=['slot_1_role','slot_2_role'];
+  const allowedKeys=[...requiredKeys,...optionalKeys];
+  if(!value||typeof value!=='object'||Object.keys(value).some(key=>!allowedKeys.includes(key))||requiredKeys.some(key=>!(key in value))||
     value.operation_kind!=='BOOTSTRAP'||value.generation!==1||value.permitted_action!=='bootstrap_protected_admin_pair'||
     !value.operation_id?.trim()||!value.nonce?.trim()||!value.audit_reference?.trim()||!value.target_id?.trim()||
     !value.firebase_project_id?.trim()||!value.owner_authorization_reference?.trim()||!value.operator_uid?.trim()||
     !value.slot_1_user_id?.trim()||!value.slot_2_user_id?.trim()||value.slot_1_user_id===value.slot_2_user_id||
     !value.slot_1_uid?.trim()||!value.slot_2_uid?.trim()||value.slot_1_uid===value.slot_2_uid||!value.signing_key_id?.trim())
     throw new ManifestValidationError('Protected-admin pair manifest schema is invalid','INVALID_FORMAT');
+  const validRole=(r:unknown)=>r===undefined||r==='super_admin'||r==='owner_admin';
+  if(!validRole(value.slot_1_role)||!validRole(value.slot_2_role))
+    throw new ManifestValidationError('Protected-admin pair manifest role is invalid','INVALID_ROLE');
+  const r1=value.slot_1_role??'super_admin',r2=value.slot_2_role??'super_admin';
+  if(r1!=='super_admin'||(r2!=='super_admin'&&r2!=='owner_admin'))
+    throw new ManifestValidationError('Protected-admin pair only supports super_admin/super_admin or super_admin/owner_admin','INVALID_ROLE');
   let scope:unknown;
   try{scope=JSON.parse(value.workspace_scope);}catch{throw new ManifestValidationError('Workspace scope is invalid','INVALID_SCOPE');}
   if(!Array.isArray(scope)||scope.length<1||scope.length>21||scope.some(id=>typeof id!=='string'||!id.trim())||

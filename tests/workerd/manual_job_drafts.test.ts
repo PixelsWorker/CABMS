@@ -1,30 +1,39 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { G01_MIGRATION_MANIFEST } from '../../backend/db/migrate.ts';
+import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import type { D1Database } from '../../backend/db/d1.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
 import { createFirebaseFixture } from '../support/firebaseTokens.ts';
 
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { JSDOM } from 'jsdom';
+import { CabmsProvider } from '../../src/context/CabmsContext.tsx';
+import { SessionContext, type Session } from '../../src/context/G01Session.tsx';
+import { ManualWorkflowView } from '../../src/views/ManualWorkflowView.tsx';
+import { ScheduleView } from '../../src/views/ScheduleView.tsx';
+import { resetApiBase, setApiBase } from '../../src/services/g01Client.ts';
+import { waitForReact } from '../support/waitForReact.ts';
+
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
 const manualMigrationName = '0043_manual_job_workflow.sql';
-const manualMigrationIndex = G01_MIGRATION_MANIFEST.findIndex(([name]) => name === manualMigrationName);
-if (manualMigrationIndex !== G01_MIGRATION_MANIFEST.length - 1) {
-  throw new Error(`${manualMigrationName} must be the final registered migration for this isolated upgrade fixture`);
-}
-const manualMigrationPath = path.resolve('migrations', manualMigrationName);
+const migrations = loadVerifiedMigrations();
+const manualMigrationIndex = migrations.findIndex(({name}) => name === manualMigrationName);
+assert.ok(manualMigrationIndex >= 0, `${manualMigrationName} must be registered`);
+
 
 test('manual jobs preserve typed behavior, seal pinned baselines, require exact mandatory items, and capture configuration atomically on disposable Worker/D1',
   { timeout: 120_000 }, async t => {
     const directory = mkdtempSync(path.join(tmpdir(), 'cabms-manual-job-d1-'));
     const migrationsDir = path.join(directory, 'migrations');
     mkdirSync(migrationsDir);
-    for (const [name] of G01_MIGRATION_MANIFEST.slice(0, manualMigrationIndex))
-      writeFileSync(path.join(migrationsDir, name), readFileSync(path.resolve('migrations', name)));
+    for (const { name, bytes } of migrations.slice(0, manualMigrationIndex))
+      writeFileSync(path.join(migrationsDir, name), bytes);
     const runId = randomUUID(), workerName = `cabms-manual-job-${runId}`;
     const identity = await createFirebaseFixture();
     const configPath = path.join(directory, 'wrangler.json');
@@ -62,7 +71,7 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
       db.prepare(`INSERT INTO customer_brand_affiliations(customer_id,workspace_id,brand_id,created_at)
         VALUES(?,'solarcell','solarcell',?)`).bind(customerId, now),
     ]);
-    const post = (url: string, auth: string, body: unknown, key = randomUUID(), headers: Record<string, string> = {}) =>
+    const post = (url: string, auth: string, body: unknown, key = randomUUID(), headers: Record<string, string> = {}): Promise<Response> =>
       worker.fetch(url, { method: 'POST', headers: { Authorization: auth, 'Content-Type': 'application/json', 'Idempotency-Key': key, ...headers }, body: JSON.stringify(body) });
 
     const typed = await post(base, owner, { job_type_id: 'jt-solar-service', expected_policy_id: 'pol-solar-service-v1',
@@ -168,7 +177,7 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
       updated_at,customer_name,site_address FROM compliance_jobs WHERE id=?`).bind(typedId).first<Record<string, unknown>>();
     const beforeBilling = await db.prepare('SELECT * FROM accounting_job_billing_events WHERE job_id=?').bind(typedId).all();
     const beforeRequirements = await db.prepare('SELECT * FROM compliance_requirements WHERE job_id=? ORDER BY occurrence_key').bind(typedId).all();
-    writeFileSync(path.join(migrationsDir, manualMigrationName), readFileSync(manualMigrationPath));
+    writeFileSync(path.join(migrationsDir, manualMigrationName), migrations[manualMigrationIndex].bytes);
     await worker.applyD1Migrations('DB');
     assert.deepEqual(await db.prepare(`SELECT id,workspace_id,job_type_id,policy_id,title,status,version,assignee_id,operation_id,
       updated_at,customer_name,site_address FROM compliance_jobs WHERE id=?`).bind(typedId).first(), beforeTyped,
@@ -307,6 +316,19 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
       emptyBaselineResult.baseline_id);
     const configuredOpen = await post(`${base}/${configuredId}?operation=OPEN`, owner, {}, `open-configured-${runId}`, { 'If-Match': '"1"' });
     assert.equal(configuredOpen.status, 200, await configuredOpen.clone().text());
+    const oneSaveDraft=await post(base,owner,{workflow_kind:'MANUAL',brand_id:'solarcell',customer_id:customerId,title:'Synthetic one-save workflow job',
+      site_address:'3 Synthetic Road',assignee_id:G01_TEST_AUTH.technician.userId},`one-save-create-${runId}`);
+    assert.equal(oneSaveDraft.status,201,await oneSaveDraft.clone().text());
+    const oneSaveJobId=(await oneSaveDraft.json() as {job_id:string}).job_id;
+    const oneSaveOpened=await post(`${base}/${oneSaveJobId}?operation=OPEN`,owner,{},`one-save-open-${runId}`,{'If-Match':'"1"'});
+    assert.equal(oneSaveOpened.status,200,await oneSaveOpened.clone().text());
+    const oneSaveVisitId=`one-save-${runId}`;
+    const oneSaveVisit=await worker.fetch('http://localhost/api/v1/workspaces/solarcell/visits',{method:'POST',headers:{Authorization:owner,'Content-Type':'application/json','Idempotency-Key':`one-save-visit-${runId}`},
+      body:JSON.stringify({visit_id:oneSaveVisitId,job_id:oneSaveJobId,version:1,technician_id:G01_TEST_AUTH.technician.userId,starts_at:'2026-12-20T00:45:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:''})});
+    assert.equal(oneSaveVisit.status,200,await oneSaveVisit.clone().text());
+    assert.equal(await db.prepare('SELECT count(*) FROM compliance_visit_events WHERE workspace_id=\'solarcell\' AND job_id=? AND visit_id=?').bind(oneSaveJobId,oneSaveVisitId).first('count(*)'),1);
+    assert.equal(await db.prepare('SELECT count(*) FROM calendar_sync_outbox WHERE workspace_id=\'solarcell\' AND visit_id=? AND action=\'UPSERT\'').bind(oneSaveVisitId).first('count(*)'),1,
+      'the integrated manual create/open/visit route path enqueues exactly one same-tenant outbox row');
     const blockers = await db.prepare("SELECT code FROM compliance_completion_blockers WHERE job_id=?").bind(configuredId).all<{code:string}>();
     assert.deepEqual(blockers.results, [], 'an explicitly configured empty baseline differs from a missing baseline');
     const completeEmptyBaseline=await post(`${base}/${configuredId}/complete`,owner,{expected_job_version:2},`empty-manual-complete-${runId}`);
@@ -453,4 +475,206 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
     assert.deepEqual((await db.prepare('PRAGMA foreign_key_check').all()).results, []);
     assert.equal((await db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND (tbl_name='compliance_jobs' OR sql LIKE '%compliance_jobs%')").first<number>('n')), 26,
       '25 legacy dependency triggers plus the new immutable manual job event guard are present');
+
+    // Run current feature checks only after the historical upgrade assertions above.
+    for (const { name, bytes } of migrations.slice(manualMigrationIndex + 1)) {
+      writeFileSync(path.join(migrationsDir, name), bytes);
+    }
+    await worker.applyD1Migrations('DB');
+
+    const reopenFixtures: Array<{ workspace: 'solarcell' | 'smart_home' | 'cctv'; jobId: string; customerId: string; enquiryId: string; kind: string }> = [];
+    for (const ws of ['solarcell', 'smart_home', 'cctv'] as const) {
+      const prefix = `entry-${ws}-${runId}`;
+      const jobs = `http://localhost/api/v1/workspaces/${ws}/compliance-jobs`;
+      const enquiries = `http://localhost/api/v1/workspaces/${ws}/website-enquiries`;
+      const actor = G01_TEST_AUTH.superAdmin.userId;
+      for (const suffix of ['baseline', 'optional']) {
+        const form = `${prefix}-${suffix}`;
+        const revision = `${form}-revision`;
+        await db.prepare(`INSERT INTO form_definitions(id,workspace_id,brand_id,code,title,created_at,updated_at,created_by)
+          VALUES(?,?,?,?,?,?,?,?)`).bind(form,ws,ws,form,`Synthetic ${suffix}`,now,now,actor).run();
+        await db.prepare(`INSERT INTO form_revisions(id,workspace_id,form_definition_id,version,status,created_at,updated_at,created_by)
+          VALUES(?,?,?,'v1','DRAFT',?,?,?)`).bind(revision,ws,form,now,now,actor).run();
+        await db.prepare("UPDATE form_revisions SET status='REVIEW' WHERE id=?").bind(revision).run();
+        await db.prepare("UPDATE form_revisions SET status='PUBLISHED',approved_by=?,approved_at=? WHERE id=?").bind(actor,now,revision).run();
+        await db.prepare("UPDATE form_definitions SET status='ACTIVE',published_revision_id=? WHERE id=?").bind(revision,form).run();
+      }
+      const mandatory = `${prefix}-baseline-revision`;
+      const optional = `${prefix}-optional-revision`;
+      const template = `${prefix}-template`, policy = `${prefix}-policy`;
+      await db.prepare(`INSERT INTO job_types(id,workspace_id,brand_id,code,name,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,'ACTIVE',?,?)`).bind(template,ws,ws,template,'Synthetic enquiry template',now,now).run();
+      await db.prepare(`INSERT INTO job_type_compliance_policies(id,job_type_id,version,status,created_by,created_at,updated_at)
+        VALUES(?,?,'1.0','DRAFT',?,?,?)`).bind(policy,template,actor,now,now).run();
+      await db.prepare(`INSERT INTO policy_catalog_form_rules(id,workspace_id,policy_version_id,form_revision_id,required,display_order)
+        VALUES(?,?,?,?,1,1)`).bind(`${prefix}-rule`,ws,policy,mandatory).run();
+      await db.prepare("UPDATE job_type_compliance_policies SET status='REVIEW' WHERE id=?").bind(policy).run();
+      await db.prepare("UPDATE job_type_compliance_policies SET status='PUBLISHED',approved_by=?,approved_at=? WHERE id=?").bind(actor,now,policy).run();
+      await db.prepare('UPDATE job_types SET current_policy_version_id=? WHERE id=?').bind(policy,template).run();
+
+      const priorVersion = await db.prepare(`SELECT coalesce(max(version),0) as n FROM compliance_manual_requirement_baselines
+        WHERE workspace_id=? AND brand_id=? AND context_key='GENERAL'`).bind(ws,ws).first<number>('n');
+      const configured = await post(jobs+'?operation=SET_BASELINE',superAdmin,{
+        brand_id:ws,context_key:'GENERAL',revision_ids:[mandatory],reason:'Synthetic enquiry baseline',approval_reference:'FIXTURE',
+      },randomUUID(),{'If-Match':`"${priorVersion}"`});
+      assert.equal(configured.status,200,await configured.clone().text());
+      const {baseline_id: baselineId} = await configured.json() as {baseline_id:string};
+
+      for (const kind of ['TYPED','MANUAL']) {
+        const email=`${ws}-${kind.toLowerCase()}-${runId}@example.invalid`;
+        const intake=await post(enquiries,superAdmin,{workspace_id:ws,customer_name:`Synthetic ${kind} customer`,email,
+          phone:'0411222333',site_address:'5 Synthetic Street',service_requested:'Inspection'});
+        assert.equal(intake.status,201,await intake.clone().text());
+        const {enquiry:lead}=await intake.json() as {enquiry:{id:string}};
+        const url=`${enquiries}/${lead.id}/convert`;
+        const body: Record<string, string>=kind==='MANUAL'?{workflow_kind:'MANUAL',customer_mode:'new'}:{job_type_id:template,customer_mode:'new'};
+        const attempts=await Promise.all([post(url,superAdmin,body),post(url,superAdmin,body)]);
+        assert.deepEqual(attempts.map(r=>r.status).sort(),[200,201],await attempts.find(r=>!r.ok)?.clone().text());
+        const [first,second]=await Promise.all(attempts.map(r=>r.json())) as Array<{job_id:string;customer_id:string}>;
+        assert.deepEqual(first,second);
+        const list=await worker.fetch(enquiries,{headers:{Authorization:superAdmin}});
+        const {enquiries:leads}=await list.json() as {enquiries:Array<{id:string;converted_job_id:string;matched_customer_id:string}>};
+        const linked=leads.find(item=>item.id===lead.id);
+        assert.equal(linked?.converted_job_id,first.job_id);
+        assert.equal(linked?.matched_customer_id,first.customer_id);
+        const detailUrl=`${jobs}/${linked.converted_job_id}`;
+        const readJob=async()=>{
+          const response=await worker.fetch(detailUrl,{headers:{Authorization:superAdmin}});
+          assert.equal(response.status,200,await response.clone().text());
+          return response.json() as Promise<{job:{id:string;version:number;status:string;job_type_id:string|null;manual_baseline_id:string|null};
+            billing_customer?:{customer_id:string};requirements:Array<{revision_id:string;required:number}>;manual_baseline_revision_ids?:string[]}>;
+        };
+        const before=await readJob();
+        assert.equal(before.job.id,first.job_id);
+        assert.equal(before.job.status,kind==='MANUAL'?'DRAFT':'OPEN');
+        assert.equal(before.job.job_type_id,kind==='MANUAL'?null:template);
+        if(kind==='MANUAL'){
+          assert.equal(before.job.manual_baseline_id,baselineId);
+          assert.equal(before.billing_customer?.customer_id,first.customer_id);
+          assert.deepEqual(before.manual_baseline_revision_ids,[mandatory]);
+          const add=(revision:string)=>post(detailUrl+'?operation=ADD',superAdmin,{revision_id:revision,
+            occurrence_key:`manual-extra:${revision}`,required:true,reason:'Synthetic form choice'},randomUUID(),{'If-Match':'"1"'});
+          assert.equal((await add(mandatory)).status,422,'mandatory baseline cannot be duplicated as an additional form');
+          const added=await add(optional);
+          assert.equal(added.status,200,await added.clone().text());
+          const open=await post(detailUrl+'?operation=OPEN',superAdmin,{},randomUUID(),{'If-Match':'"1"'});
+          assert.equal(open.status,200,await open.clone().text());
+          const opened=await readJob();
+          assert.ok(opened.requirements.some(row=>row.revision_id===mandatory&&row.required));
+          assert.ok(opened.requirements.some(row=>row.revision_id===optional&&row.required));
+        } else {
+          assert.ok(before.requirements.some(row=>row.revision_id===mandatory&&row.required));
+        }
+
+        const ready=await readJob();
+        const technician=ws==='solarcell'?G01_TEST_AUTH.technician.userId:actor;
+        if(ws!=='solarcell') {
+          await db.prepare(`INSERT INTO workspace_technician_profiles(workspace_id,user_id,display_name,active,version,created_by,updated_by,created_at,updated_at)
+            VALUES(?,?,'Synthetic scheduling technician',1,1,?,?,?,?)`).bind(ws,actor,actor,actor,now,now).run()
+            .catch(async error => {
+              if(!await db.prepare('SELECT 1 FROM workspace_technician_profiles WHERE workspace_id=? AND user_id=? AND active=1').bind(ws,actor).first()) throw error;
+            });
+        }
+        const assign=await post(detailUrl+'?operation=ASSIGN',superAdmin,{assignee_id:technician},randomUUID(),{'If-Match':`"${ready.job.version}"`});
+        assert.equal(assign.status,200,await assign.clone().text());
+        const stale=await post(detailUrl+'?operation=ASSIGN',superAdmin,{assignee_id:technician},randomUUID(),{'If-Match':`"${ready.job.version}"`});
+        assert.equal(stale.status,412);
+        assert.equal((await stale.json() as {code:string}).code,'VERSION_CONFLICT');
+        if(kind==='MANUAL'){
+          const staleOpen=await post(detailUrl+'?operation=OPEN',superAdmin,{},randomUUID(),{'If-Match':`"${before.job.version}"`});
+          assert.equal(staleOpen.status,409);
+          assert.equal((await staleOpen.json() as {code:string}).code,'JOB_STATE_CONFLICT');
+        }
+        const refreshed=await readJob();
+        assert.equal(refreshed.job.version,ready.job.version+1);
+        const visit={visit_id:`visit-${prefix}-${kind}`,job_id:first.job_id,version:1,technician_id:technician,
+          starts_at:kind==='MANUAL'?'2026-12-24T02:00:00.000Z':'2026-12-23T02:00:00.000Z',
+          duration_minutes:60,status:'SCHEDULED',reason:''};
+        const visits= `http://localhost/api/v1/workspaces/${ws}/visits`;
+        const appointmentKey=randomUUID();
+        const saved=await post(visits,superAdmin,visit,appointmentKey);
+        assert.equal(saved.status,200,await saved.clone().text());
+        assert.equal((await post(visits,superAdmin,visit,appointmentKey)).status,200);
+        const alreadySaved=await post(visits,superAdmin,visit);
+        assert.equal(alreadySaved.status,412);
+        assert.equal((await alreadySaved.json() as {code:string}).code,'VERSION_CONFLICT');
+        assert.equal(await db.prepare('SELECT count(*) n FROM compliance_visit_events WHERE workspace_id=? AND visit_id=?')
+          .bind(ws,visit.visit_id).first('n'),1);
+        assert.equal(await db.prepare('SELECT count(*) FROM customers WHERE workspace_id=? AND email=?').bind(ws,email).first('count(*)'),1);
+        assert.equal((await (await post(url,superAdmin,body)).json() as {job_id:string}).job_id,first.job_id);
+        reopenFixtures.push({
+          workspace: ws, jobId: first.job_id, customerId: first.customer_id, enquiryId: lead.id, kind,
+        });
+        t.diagnostic(`${ws} ${kind}: linked job reopened, customer retained and duplicate conversion prevented`);
+      }
+    }
+
+    const dom = new JSDOM('<!doctype html><div id="root"></div>', {url:'http://localhost'});
+    const globals = new Map<string, PropertyDescriptor | undefined>();
+    const setGlobal = (key:string,value:unknown) => {
+      globals.set(key,Object.getOwnPropertyDescriptor(globalThis,key));
+      Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
+    };
+    for (const name of ['window','document','navigator','HTMLElement','Event','HTMLInputElement',
+      'HTMLSelectElement','HTMLDialogElement','localStorage','sessionStorage'] as const) {
+      setGlobal(name,name==='window'?dom.window:dom.window[name]);
+    }
+    setGlobal('IS_REACT_ACT_ENVIRONMENT',true);
+    const originalFetch = globalThis.fetch;
+    let visitWrites = 0, openWrites = 0;
+    setGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input,init);
+      const url = new URL(request.url);
+      if (url.origin!=='http://localhost'||!url.pathname.startsWith('/api/')) return originalFetch(input,init);
+      if (request.method==='POST'&&url.pathname.endsWith('/visits')) visitWrites++;
+      if (request.method==='POST'&&url.searchParams.get('operation')==='OPEN') openWrites++;
+      return worker.fetch(request.url,{method:request.method,headers:request.headers,
+        ...(request.body?{body:await request.text()}:{})});
+    });
+    setApiBase('http://localhost');
+    const container = dom.window.document.getElementById('root')!;
+    const root = createRoot(container);
+    try {
+      for (const fixture of reopenFixtures) {
+        const session: Session = {
+          profile:{user:{id:G01_TEST_AUTH.superAdmin.userId,email:G01_TEST_AUTH.superAdmin.email,display_name:'Synthetic admin'},
+            memberships:[{workspace_id:fixture.workspace,name:fixture.workspace,role:'super_admin'}]},
+          workspaceId:fixture.workspace,token:async()=>superAdmin.slice(7),selectWorkspace(){},login:async()=>{},logout:async()=>{},invalidate(){},loading:false,error:'',
+        };
+        for (const surface of ['workflow','schedule']) {
+          const date = fixture.kind==='TYPED'
+            ? (surface==='workflow'?'2026-12-25':'2026-12-26')
+            : (surface==='workflow'?'2026-12-27':'2026-12-28');
+          const view = surface==='workflow' ? React.createElement(ManualWorkflowView,{
+            entry:{source:'website_inbox',workspaceId:fixture.workspace,jobId:fixture.jobId,customerId:fixture.customerId,
+              customerName:'Synthetic enquiry customer',enquiryId:fixture.enquiryId,date,time:'11:00'},
+          }) : React.createElement(ScheduleView,{initialJobId:fixture.jobId,initialAppointment:{date,time:'11:00'}});
+          await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},
+            React.createElement(CabmsProvider,{key:`${fixture.workspace}-${surface}-${fixture.kind}`,children:view}))));
+          const save = () => Array.from(container.querySelectorAll('button')).find(button=>button.textContent?.trim()==='Save visit');
+          await waitForReact(()=>assert.ok(save()&&!save()!.matches(':disabled')));
+          const totalBefore=visitWrites;
+          await act(async()=>save()!.form!.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));
+          await waitForReact(()=>assert.equal(visitWrites,totalBefore+1,container.querySelector('[role=alert]')?.textContent??''));
+          const receipt = db.prepare('SELECT count(*) n FROM compliance_visit_events WHERE workspace_id=? AND job_id=? AND starts_at=?')
+            .bind(fixture.workspace,fixture.jobId,`${date}T01:00:00.000Z`);
+          let persisted = 0;
+          for (let retry=0; retry<30 && !persisted; retry++) {
+            await act(async()=>{ persisted = await receipt.first<number>('n') ?? 0; });
+            if (!persisted) await act(async()=>{ await new Promise(resolve=>setTimeout(resolve,40)); });
+          }
+          assert.equal(persisted,1,`${surface} ${fixture.kind} must persist the chosen appointment`);
+          t.diagnostic(`${fixture.workspace} ${surface} rendered against real Worker/D1: ${fixture.kind} reopened and appointment saved`);
+        }
+      }
+      assert.equal(openWrites,0,'reopening linked assigned jobs does not issue a second OPEN');
+    } finally {
+      await act(async()=>root.unmount());
+      resetApiBase();
+      dom.window.close();
+      for (const [key,descriptor] of globals) {
+        if (descriptor) Object.defineProperty(globalThis,key,descriptor);
+        else Reflect.deleteProperty(globalThis,key);
+      }
+    }
   });

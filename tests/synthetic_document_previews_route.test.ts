@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { inflateSync } from 'node:zlib';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { decodePDFRawStream, PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream } from 'pdf-lib/cjs/core';
 import { resolve } from 'node:path';
 import { createLocalD1Database, type D1Database, type LocalD1Database } from '../backend/db/d1.ts';
 import type { Env, WorkspaceAuthContext } from '../backend/types.ts';
@@ -17,6 +18,219 @@ function canonicalJson(value: unknown): string {
   }
   return JSON.stringify(value) ?? 'null';
 }
+
+type PdfToken = { kind: 'string'; bytes: Uint8Array } | { kind: 'array'; values: PdfToken[] } |
+  { kind: 'name' | 'word' | 'dictionary'; value: string };
+
+function decodedAsciiText(bytes: Uint8Array): string {
+  let text = '';
+  for (const byte of bytes) {
+    if (byte < 0x20 || byte > 0x7e) throw new Error(`Unsupported non-printable/non-ASCII byte 0x${byte.toString(16).padStart(2, '0')}`);
+    text += String.fromCharCode(byte);
+  }
+  return text;
+}
+
+const supportedContentOperators=new Set(['q','Q','cm','w','J','j','M','d','ri','i','gs','CS','cs','SC','SCN','sc','scn',
+  'G','g','RG','rg','K','k','m','l','c','v','y','h','re','S','s','f','F','f*','B','B*','n',
+  'BT','ET','Tc','Tw','Tz','TL','Tf','Tr','Ts','Td','TD','Tm','T*','Tj','TJ',"'",'"','Do','BMC','EMC','MP','DP','BX','EX']);
+
+function textFromContentStream(bytes: Uint8Array, fontNames:Set<string>, xObjectNames:Set<string>, extGStateNames:Set<string>): string {
+  const source = Buffer.from(bytes).toString('latin1');
+  let offset = 0;
+  const fail = (message: string): never => { throw new Error(`Unsupported or malformed PDF content stream at byte ${offset}: ${message}`); };
+  const whitespace = (c: number) => c === 0 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
+  const delimiter = (c: number) => whitespace(c) || '()<>[]{}/%'.includes(String.fromCharCode(c));
+  const skip = () => {
+    while (offset < source.length) {
+      if (whitespace(source.charCodeAt(offset))) { offset++; continue; }
+      if (source[offset] === '%') { while (offset < source.length && source[offset] !== '\n' && source[offset] !== '\r') offset++; continue; }
+      break;
+    }
+  };
+  const literal = (): PdfToken => {
+    offset++; let depth = 1; const out: number[] = [];
+    while (offset < source.length && depth > 0) {
+      let c = source.charCodeAt(offset++);
+      if (c === 0x5c) {
+        if (offset >= source.length) fail('trailing string escape');
+        c = source.charCodeAt(offset++);
+        if (c === 0x0d) { if (source.charCodeAt(offset) === 0x0a) offset++; continue; }
+        if (c === 0x0a) continue;
+        const escapes: Record<number, number> = { 110:10, 114:13, 116:9, 98:8, 102:12 };
+        if (escapes[c] !== undefined) out.push(escapes[c]);
+        else if (c >= 48 && c <= 55) {
+          let octal = String.fromCharCode(c);
+          for (let n=0; n<2 && offset<source.length && /[0-7]/.test(source[offset]); n++) octal += source[offset++];
+          out.push(parseInt(octal,8) & 255);
+        } else out.push(c);
+      } else if (c === 0x28) { depth++; out.push(c); }
+      else if (c === 0x29) { if (--depth > 0) out.push(c); }
+      else out.push(c);
+    }
+    if (depth !== 0) fail('unterminated literal string');
+    return { kind:'string', bytes:Uint8Array.from(out) };
+  };
+  const parse = (): PdfToken => {
+    skip(); if (offset >= source.length) fail('unexpected end of stream');
+    const c = source[offset];
+    if (c === '(') return literal();
+    if (c === '<' && source[offset+1] !== '<') {
+      offset++; let hex='';
+      while (offset < source.length && source[offset] !== '>') {
+        const h=source[offset++]; if (/\s/.test(h)) continue; if (!/[0-9a-f]/i.test(h)) fail('invalid hex string'); hex += h;
+      }
+      if (source[offset++] !== '>') fail('unterminated hex string'); if (hex.length%2) hex+='0';
+      return {kind:'string',bytes:Uint8Array.from(Buffer.from(hex,'hex'))};
+    }
+    if (c === '[') {
+      offset++; const values:PdfToken[]=[];
+      while (true) { skip(); if (offset>=source.length) fail('unterminated array'); if (source[offset]===']') {offset++;break;} values.push(parse()); }
+      return {kind:'array',values};
+    }
+    if (c === '<' && source[offset+1] === '<') {
+      offset+=2; let depth=1;
+      while (depth>0) { skip(); if(offset>=source.length)fail('unterminated dictionary'); if(source.startsWith('<<',offset)){offset+=2;depth++;continue;} if(source.startsWith('>>',offset)){offset+=2;depth--;continue;} parse(); }
+      return {kind:'dictionary',value:'<< >>'};
+    }
+    if (c === '/') {
+      const start=++offset; while(offset<source.length&&!delimiter(source.charCodeAt(offset)))offset++;
+      return {kind:'name',value:source.slice(start,offset)};
+    }
+    const start=offset; while(offset<source.length&&!delimiter(source.charCodeAt(offset)))offset++;
+    if (start===offset) fail(`unexpected delimiter ${JSON.stringify(c)}`);
+    return {kind:'word',value:source.slice(start,offset)};
+  };
+  const operands:PdfToken[]=[]; let text='';
+  while (true) {
+    skip(); if(offset>=source.length)break;
+    const token=parse();
+    if(token.kind!=='word' || /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(token.value) || ['true','false','null'].includes(token.value)) { operands.push(token); continue; }
+    const operator=token.value;
+    if(operator==='BI') fail('inline images are outside the supported synthetic PDF profile');
+    if(!supportedContentOperators.has(operator))fail(`unsupported PDF content operator ${operator}`);
+    const operand=operands[operands.length-1];
+    if(operator==='Tj' || operator==="'" || operator==='"') {
+      if(!operand || operand.kind!=='string') throw new Error(`Unsupported or malformed PDF content stream at byte ${offset}: ${operator} requires a string operand`);
+      text+=decodedAsciiText(operand.bytes)+'\n';
+    } else if(operator==='TJ') {
+      if(!operand || operand.kind!=='array') throw new Error(`Unsupported or malformed PDF content stream at byte ${offset}: TJ requires a string/kerning array`);
+      for(const part of operand.values) if(part.kind==='string') text+=decodedAsciiText(part.bytes); else if(part.kind==='word' && /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(part.value)){} else fail('TJ array contains an unsupported operand');
+      text+='\n';
+    } else if(operator==='Tf') {
+      const fontName=operands[operands.length-2];
+      if(!fontName || fontName.kind!=='name' || !fontNames.has(fontName.value)) fail('Tf references a missing or unsupported font resource');
+    } else if(operator==='Tr') {
+      if(!operand || operand.kind!=='word' || Number(operand.value)!==0) fail('unsupported non-default text render mode');
+    } else if(operator==='Do') {
+      if(!operand || operand.kind!=='name' || !xObjectNames.has(operand.value))fail('Do references an unsupported or missing XObject');
+    } else if(operator==='gs') {
+      if(!operand || operand.kind!=='name' || !extGStateNames.has(operand.value))fail('gs references an unsupported or missing graphics state');
+    }
+    operands.length=0;
+  }
+  if(operands.length)fail('trailing operands without an operator');
+  return text;
+}
+
+async function pdfPageText(bytes: Uint8Array): Promise<string[]> {
+  const document=await PDFDocument.load(bytes);
+  return document.getPages().map((page,pageIndex)=>{
+    const contents=page.node.Contents();
+    if(!contents)throw new Error(`Page ${pageIndex+1} is missing content streams`);
+    const values=contents instanceof PDFArray ? contents.asArray() : [contents];
+    if(values.length===0)throw new Error(`Page ${pageIndex+1} has an empty content-stream array`);
+    const resources=page.node.Resources();
+    if(!resources)throw new Error(`Page ${pageIndex+1} is missing resources`);
+    const fontEntry=resources.get(PDFName.of('Font'));
+    if(!fontEntry)throw new Error(`Page ${pageIndex+1} has no font resources`);
+    const fonts=document.context.lookup(fontEntry,PDFDict);
+    const fontNames=new Set<string>();
+    for(const name of fonts.keys()) {
+      const value=fonts.get(name); if(!value)throw new Error(`Page ${pageIndex+1} font ${name} is missing`);
+      const font=document.context.lookup(value,PDFDict);
+      const base=font.get(PDFName.of('BaseFont')); const encoding=font.get(PDFName.of('Encoding'));
+      if(!(base instanceof PDFName) || !['/Helvetica','/Helvetica-Bold'].includes(base.asString()) ||
+        !(encoding instanceof PDFName) || encoding.asString()!=='/WinAnsiEncoding')
+        throw new Error(`Page ${pageIndex+1} uses unsupported font encoding; expected Helvetica/Helvetica-Bold with WinAnsiEncoding`);
+      fontNames.add(name.asString().replace(/^\//,''));
+    }
+    const xObjectNames=new Set<string>();
+    const xObjectEntry=resources.get(PDFName.of('XObject'));
+    if(xObjectEntry){
+      const xObjects=document.context.lookup(xObjectEntry,PDFDict);
+      for(const name of xObjects.keys()){
+        const value=xObjects.get(name); if(!value)throw new Error(`Page ${pageIndex+1} XObject ${name} is missing`);
+        const resolved=document.context.lookup(value); const dict=resolved instanceof PDFRawStream?resolved.dict:resolved;
+        if(!(dict instanceof PDFDict) || dict.get(PDFName.of('Subtype'))?.toString()!='/Image')
+          throw new Error(`Page ${pageIndex+1} uses unsupported XObject ${name}; Form XObjects are not parsed`);
+        xObjectNames.add(name.asString().replace(/^\//,''));
+      }
+    }
+    const extGStateNames=new Set<string>();
+    const extGStateEntry=resources.get(PDFName.of('ExtGState'));
+    if(extGStateEntry){
+      const states=document.context.lookup(extGStateEntry,PDFDict);
+      for(const name of states.keys()){
+        const value=states.get(name); if(!value)throw new Error(`Page ${pageIndex+1} graphics state ${name} is missing`);
+        const state=document.context.lookup(value,PDFDict);
+        for(const key of state.keys())if(!['/Type','/ca','/CA'].includes(key.toString()))throw new Error(`Page ${pageIndex+1} uses unsupported graphics-state effect ${key}`);
+        for(const key of [PDFName.of('ca'),PDFName.of('CA')]){const alpha=state.get(key);if(alpha){const number=document.context.lookup(alpha,PDFNumber);if(number.asNumber()<=0)throw new Error(`Page ${pageIndex+1} graphics state makes text invisible`);}}
+        extGStateNames.add(name.asString().replace(/^\//,''));
+      }
+    }
+    return values.map((value,streamIndex)=>{
+      const stream=document.context.lookup(value);
+      if(!(stream instanceof PDFRawStream))throw new Error(`Page ${pageIndex+1} content stream ${streamIndex+1} is not a parsed raw stream`);
+      try { return textFromContentStream(decodePDFRawStream(stream).decode(),fontNames,xObjectNames,extGStateNames); }
+      catch(error){throw new Error(`Page ${pageIndex+1} content stream ${streamIndex+1} could not be decoded/parsed: ${String(error)}`);}
+    }).join('\n');
+  });
+}
+
+test('PDF page text extraction is scoped to text-showing page operands and fails closed', async () => {
+  const document=await PDFDocument.create(); const page=document.addPage(); const font=await document.embedFont(StandardFonts.Helvetica);
+  page.drawText('PAGE-CONTENT-MARKER',{font});
+  const orphan=PDFRawStream.of(PDFDict.withContext(document.context),Buffer.from('BT (ORPHAN-STREAM-MARKER) Tj ET','ascii'));
+  document.context.register(orphan);
+  const saved=await document.save(); const parsed=await PDFDocument.load(saved);
+  assert.ok(parsed.context.enumerateIndirectObjects().some(([,object])=>object instanceof PDFRawStream &&
+    Buffer.from(decodePDFRawStream(object).decode()).toString('latin1').includes('ORPHAN-STREAM-MARKER')),
+  'the unrelated marker is genuinely present in an indirect PDF stream');
+  const text=(await pdfPageText(saved)).join('\n');
+  assert.equal(text.includes('PAGE-CONTENT-MARKER'),true,'the same decoded-text includes check used by the route sees page text');
+  assert.equal(text.includes('ORPHAN-STREAM-MARKER'),false,'the same decoded-text check used by the route cannot see an unrelated indirect stream');
+
+  const malformed=await PDFDocument.create(); const badPage=malformed.addPage(); const malformedFont=await malformed.embedFont(StandardFonts.Helvetica);
+  badPage.drawText('VALID SUPPORTED FONT',{font:malformedFont}); const badDict=PDFDict.withContext(malformed.context);
+  badDict.set(PDFName.of('Filter'),PDFName.of('FlateDecode'));
+  const badRef=malformed.context.register(PDFRawStream.of(badDict,Buffer.from('not-deflate','ascii')));
+  badPage.node.addContentStream(badRef);
+  await assert.rejects(pdfPageText(await malformed.save()),/Page 1 content stream 2 could not be decoded\/parsed/);
+
+  const formDocument=await PDFDocument.create(); const formPage=formDocument.addPage(); const formFont=await formDocument.embedFont(StandardFonts.Helvetica);
+  formPage.drawText('VISIBLE BASELINE',{font:formFont});
+  const form=PDFDict.withContext(formDocument.context); form.set(PDFName.of('Type'),PDFName.of('XObject')); form.set(PDFName.of('Subtype'),PDFName.of('Form'));
+  const xObjects=PDFDict.withContext(formDocument.context); xObjects.set(PDFName.of('HiddenForm'),formDocument.context.register(form));
+  formPage.node.Resources()!.set(PDFName.of('XObject'),xObjects);
+  await assert.rejects(pdfPageText(await formDocument.save()),/unsupported XObject .*Form XObjects are not parsed/);
+
+  const invisible=await PDFDocument.create(); const invisiblePage=invisible.addPage(); const invisibleFont=await invisible.embedFont(StandardFonts.Helvetica);
+  invisiblePage.drawText('VISIBLE BASELINE',{font:invisibleFont});
+  const fontResources=invisible.context.lookup(invisiblePage.node.Resources()!.get(PDFName.of('Font'))!,PDFDict);
+  const resourceName=fontResources.keys()[0].toString();
+  const hiddenText=Buffer.from(`BT ${resourceName} 12 Tf 3 Tr (HIDDEN TEXT) Tj ET`,'ascii');
+  invisiblePage.node.addContentStream(invisible.context.register(PDFRawStream.of(PDFDict.withContext(invisible.context),hiddenText)));
+  await assert.rejects(pdfPageText(await invisible.save()),/content stream 2 could not be decoded\/parsed: Error: Unsupported or malformed PDF content stream.*unsupported non-default text render mode/);
+
+  const clipped=await PDFDocument.create(); const clippedPage=clipped.addPage(); const clippedFont=await clipped.embedFont(StandardFonts.Helvetica);
+  clippedPage.drawText('VISIBLE BASELINE',{font:clippedFont});
+  clippedPage.node.addContentStream(clipped.context.register(PDFRawStream.of(PDFDict.withContext(clipped.context),Buffer.from('0 0 10 10 re W n','ascii'))));
+  await assert.rejects(pdfPageText(await clipped.save()),/content stream 2 could not be decoded\/parsed: Error: Unsupported or malformed PDF content stream.*unsupported PDF content operator W/);
+
+  const empty=await PDFDocument.create(); empty.addPage();
+  await assert.rejects(pdfPageText(await empty.save()),/Page 1 is missing content streams/);
+});
 
 async function insertSignoff(db: D1Database, workspace: string, job: string, occurrence: string,
   answerVersion: number, formRevision: string, digestOverride?: string,
@@ -220,15 +434,6 @@ test('preview route binds all five published certificate types across workspaces
   // fixture aligned with the actual document_type_catalog values.
   const codes = ['TCA1', 'TCA2', 'COTC', 'JSA', 'SMOKE'] as const;
   const generated: Array<{ workspace: string; customer: string; site: string; marker: string }> = [];
-  const pdfText = (bytes: Uint8Array) => {
-    const source = Buffer.from(bytes).toString('latin1');
-    return Array.from(source.matchAll(/stream\r?\n/g)).flatMap(match => {
-      const start = match.index! + match[0].length; const end = source.indexOf('endstream', start);
-      if (end < 0) return [];
-      let stop = end; while (stop > start && (bytes[stop - 1] === 10 || bytes[stop - 1] === 13)) stop--;
-      try { return [inflateSync(bytes.subarray(start, stop)).toString('latin1')]; } catch { return []; }
-    }).join('\n');
-  };
   for (const workspace of workspaces) for (const code of codes) {
     const pair = `${workspace}-${code.toLowerCase().replaceAll('_', '-')}`;
     const templateId = `template-${pair}`, revisionId = `revision-${pair}`, typeId = `doc-${pair}`;
@@ -280,11 +485,10 @@ test('preview route binds all five published certificate types across workspaces
       request(`${workspace}/documents/previews/${created.receipt_id}/content`), env, workspace,
       created.receipt_id, 'content', `req_content_${pair}`, f.authentication);
     assert.equal(contentResponse.status, 200);
-    const text = pdfText(new Uint8Array(await contentResponse.arrayBuffer()));
-    const hex = (value: string) => Buffer.from(value, 'ascii').toString('hex').toUpperCase();
-    assert.ok(text.includes(hex('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE')),
+    const pageText = (await pdfPageText(new Uint8Array(await contentResponse.arrayBuffer()))).join('\n');
+    assert.ok(pageText.includes('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE'),
       `${workspace}/${code} remains visibly watermarked as not for issue`);
-    assert.ok(text.includes(hex('PREVIEW-ONLY')),
+    assert.ok(pageText.includes('PREVIEW-ONLY'),
       `${workspace}/${code} discloses that signed values are preview-only`);
     const technicianName = `${workspace === 'solarcell' ? 'Solarcell' : workspace === 'smart_home' ? 'Smart Home' : 'CCTV'} Technician`;
     const tradingName = `${workspace === 'solarcell' ? 'Solarcell' : workspace === 'smart_home' ? 'Smart Home' : 'CCTV'} Workspace Trading`;
@@ -293,18 +497,18 @@ test('preview route binds all five published certificate types across workspaces
       : [workspace, jobId, customer, site, occurrence, marker, signer, signedAt, digest,
         technicianName, tradingName, '[NOT RECORDED IN VERIFIED WORKSPACE RECORDS]'];
     for (const expected of expectedPdfValues) {
-      assert.ok(text.includes(hex(expected)), `${workspace}/${code} includes signed, scoped value ${expected}`);
+      assert.ok(pageText.includes(expected), `${workspace}/${code} includes signed, scoped value ${expected}`);
     }
-    assert.ok(text.includes(hex('PREVIEW - NOT A LEGAL CERTIFICATE')), `${workspace}/${code} renders U+2014 as a safe ASCII hyphen`);
-    assert.ok(text.includes(hex(`${code} published source line`)), `${workspace}/${code} renders the start of the long template line`);
-    assert.ok(text.includes(hex('synthetic compliance preview')), `${workspace}/${code} renders the ending content of the wrapped template line`);
+    assert.ok(pageText.includes('PREVIEW - NOT A LEGAL CERTIFICATE'), `${workspace}/${code} renders U+2014 as a safe ASCII hyphen`);
+    assert.ok(pageText.includes(`${code} published source line`), `${workspace}/${code} renders the start of the long template line`);
+    assert.ok(pageText.includes('synthetic compliance preview'), `${workspace}/${code} renders the ending content of the wrapped template line`);
     assert.equal((await f.DB.prepare('SELECT digest FROM compliance_signoffs WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=1')
       .bind(workspace, jobId, occurrence).first<{ digest: string }>())?.digest, signedDigestBefore?.digest,
       `${workspace}/${code} signed-record digest remains unchanged`);
     for (const other of generated) {
-      assert.equal(text.includes(hex(other.customer)), false, `${workspace}/${code} does not leak ${other.workspace} customer`);
-      assert.equal(text.includes(hex(other.site)), false, `${workspace}/${code} does not leak ${other.workspace} site`);
-      assert.equal(text.includes(hex(other.marker)), false, `${workspace}/${code} does not leak ${other.workspace} signed answer`);
+      assert.equal(pageText.includes(other.customer), false, `${workspace}/${code} does not leak ${other.workspace} customer`);
+      assert.equal(pageText.includes(other.site), false, `${workspace}/${code} does not leak ${other.workspace} site`);
+      assert.equal(pageText.includes(other.marker), false, `${workspace}/${code} does not leak ${other.workspace} signed answer`);
     }
     const crossWorkspace = workspaces.find(other => other !== workspace)!;
     const crossRead = await handleSyntheticDocumentPreviews(

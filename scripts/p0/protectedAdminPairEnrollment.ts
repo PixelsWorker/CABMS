@@ -38,13 +38,15 @@ export async function bootstrapProtectedAdminPair(
         .bind(mapping.id, mapping.userId, mapping.uid));
     }
   }
+  const slot1Role = manifest.slot_1_role ?? 'super_admin';
+  const slot2Role = manifest.slot_2_role ?? 'super_admin';
   statements.push(db.prepare(`INSERT INTO g01_protected_admin_pair_operations(
     operation_id,nonce,audit_reference,operation_kind,generation,target_database_id,firebase_project_id,authorized_workspace_id,
-    authorized_by,owner_authorization_reference,slot_1_user_id,slot_1_firebase_uid,slot_2_user_id,slot_2_firebase_uid,
+    authorized_by,owner_authorization_reference,slot_1_user_id,slot_1_firebase_uid,slot_1_role,slot_2_user_id,slot_2_firebase_uid,slot_2_role,
     workspace_scope_json,signature_algorithm,signing_key_id,signature_bytes,canonical_manifest_json,created_at)
-    VALUES(?,?,?,'BOOTSTRAP',1,?,?,NULL,NULL,?,?,?,?,?,?, 'Ed25519',?,?,?,?)`).bind(
+    VALUES(?,?,?,'BOOTSTRAP',1,?,?,NULL,NULL,?,?,?,?,?,?,?,?, 'Ed25519',?,?,?,?)`).bind(
       manifest.operation_id,manifest.nonce,manifest.audit_reference,manifest.target_id,manifest.firebase_project_id,
-      manifest.owner_authorization_reference,userIds[0],manifest.slot_1_uid,userIds[1],manifest.slot_2_uid,
+      manifest.owner_authorization_reference,userIds[0],manifest.slot_1_uid,slot1Role,userIds[1],manifest.slot_2_uid,slot2Role,
       manifest.workspace_scope,signed.signing_key_id,signed.signature_bytes,signed.canonical_manifest_json,now));
   for (const mapping of mappingPlan) {
     statements.push(db.prepare(`INSERT INTO user_identity_mappings(id,user_id,provider_id,provider_subject_id,created_at,firebase_project_id)
@@ -56,18 +58,20 @@ export async function bootstrapProtectedAdminPair(
       provider_subject_id,firebase_project_id,established_at) VALUES(?,1,?,?,'firebase',?,?,?)`)
       .bind(index+1,manifest.operation_id,userId,uid,manifest.firebase_project_id,now));
   }
-  for (const userId of userIds) {
+  for (const [slotIdx, userId] of userIds.entries()) {
+    const slotRole = slotIdx === 0 ? slot1Role : slot2Role;
+    const slotUid = slotIdx === 0 ? manifest.slot_1_uid : manifest.slot_2_uid;
     statements.push(db.prepare(`UPDATE privileged_identity_approvals SET revoked_at=?,revoked_by='owner-authorized-pair-bootstrap'
       WHERE user_id=? AND role IN ('owner_admin','super_admin') AND revoked_at IS NULL`).bind(now,userId));
     for (const workspaceId of scope) {
       statements.push(db.prepare(`INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at,membership_status)
-        VALUES(?,?,?,'super_admin',?,?, 'ACTIVE') ON CONFLICT(workspace_id,user_id) DO UPDATE SET
-        role='super_admin',membership_status='ACTIVE',membership_status_updated_at=NULL,membership_status_updated_by=NULL,updated_at=excluded.updated_at`)
-        .bind(`pair_mem_${manifest.generation}_${indexOf(userIds,userId)}_${workspaceId}`,workspaceId,userId,now,now));
+        VALUES(?,?,?,?,?,?, 'ACTIVE') ON CONFLICT(workspace_id,user_id) DO UPDATE SET
+        role=excluded.role,membership_status='ACTIVE',membership_status_updated_at=NULL,membership_status_updated_by=NULL,updated_at=excluded.updated_at`)
+        .bind(`pair_mem_${manifest.generation}_${slotIdx}_${workspaceId}`,workspaceId,userId,slotRole,now,now));
       statements.push(db.prepare(`INSERT INTO privileged_identity_approvals(id,user_id,provider_id,provider_subject_id,workspace_id,role,granted_at,granted_by)
-        VALUES(?,?,'firebase',?,?,'super_admin',?,'owner-authorized-pair-bootstrap')`)
+        VALUES(?,?,'firebase',?,?,?,?, 'owner-authorized-pair-bootstrap')`)
         .bind(`pair_approval_${manifest.operation_id}_${userId}_${workspaceId}`,userId,
-          indexOf(userIds,userId)===1?manifest.slot_1_uid:manifest.slot_2_uid,workspaceId,now));
+          slotUid,workspaceId,slotRole,now));
     }
   }
   statements.push(db.prepare(`INSERT INTO g01_protected_admin_pair_completions(generation,operation_id,target_database_id,

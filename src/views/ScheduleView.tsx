@@ -1,4 +1,5 @@
 import {isConfirmedRejection,jobsClient,JobError,type Visit,type Job as PersistentJob,type VisitWrite} from '../services/complianceJobsClient.ts';
+import { buildApiUrl } from '../services/g01Client.ts';
 /**
  * Area E: Scheduling and Maps
  * Day/Agenda calendar view, multi-calendar sync, rescheduling/cancellation with
@@ -11,7 +12,7 @@ import { G04AppointmentsView } from './G04AppointmentsView.tsx';
 import { formatBusinessTime, formatBusinessCalendarDate } from '../utils/businessTime.ts';
 import { generateUuid } from '../utils/uuid.ts';
 import { technicianDisplayLabel } from '../utils/technicianDisplayLabel.ts';
-import { readGoogleCalendar,type GoogleCalendarReadEvent } from '../services/googleCalendarReadClient.ts';
+import { type GoogleCalendarReadEvent } from '../services/googleCalendarReadClient.ts';
 import { useCabms } from '../context/CabmsContext.tsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
@@ -43,11 +44,13 @@ export function resolveScheduleWorkflowWorkspace(scope:'all'|string,activeWorksp
  if(scope==='all')return selectedWorkspace&&allowed.includes(selectedWorkspace)?selectedWorkspace:null;
  return scope===activeWorkspace&&allowed.includes(activeWorkspace)?activeWorkspace:null;
 }
-export const ScheduleView: React.FC<{onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}> = ({onJob,onVisitSaved,initialJobId,initialVisitId,initialAppointment,businessScope,onStartManualWorkflow,embedded=false}) => {
+type AutoSaveAppointmentAttempt={identity:string;workspaceId:string;actorId:string;role:string;jobId:string;date:string;time:string;visitId:string;key:string;openKey:string};
+const frozenAutoVisitPayloads=new Map<string,VisitWrite>();
+export const ScheduleView: React.FC<{onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;workOrderVersion?:number;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;autoSaveAttempt?:AutoSaveAppointmentAttempt;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}> = ({onJob,onVisitSaved,initialJobId,workOrderVersion,initialVisitId,initialAppointment,autoSaveAttempt,businessScope,onStartManualWorkflow,embedded=false}) => {
  const session=useG01Session();
  if(!session)return <SimulatedScheduleView/>;
  if(!session.workspaceId||!session.profile)return <p role="alert">Select an authorized workspace to view visits.</p>;
- return <PersistentCalendar key={session.workspaceId+session.profile.user.id} workspace={session.workspaceId} onJob={onJob} onVisitSaved={onVisitSaved} initialJobId={initialJobId} initialVisitId={initialVisitId} initialAppointment={initialAppointment} businessScope={businessScope} onStartManualWorkflow={onStartManualWorkflow} embedded={embedded}/>;
+ return <PersistentCalendar key={session.workspaceId+session.profile.user.id} workspace={session.workspaceId} onJob={onJob} onVisitSaved={onVisitSaved} initialJobId={initialJobId} workOrderVersion={workOrderVersion} initialVisitId={initialVisitId} initialAppointment={initialAppointment} autoSaveAttempt={autoSaveAttempt} businessScope={businessScope} onStartManualWorkflow={onStartManualWorkflow} embedded={embedded}/>;
 };
 
 export const SyntheticScheduleFixture: React.FC = () => {
@@ -627,7 +630,7 @@ export function googleEventTimeLabel(event:GoogleCalendarReadEvent,day:string){
  const endLabel=end>dayEnd?'Continues':localTime(event.ends_at);
  return `${startLabel} – ${endLabel}`;
 }
-function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVisitId,initialAppointment,businessScope,onStartManualWorkflow,embedded=false}:{workspace:string;onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}){
+function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrderVersion,initialVisitId,initialAppointment,autoSaveAttempt,businessScope,onStartManualWorkflow,embedded=false}:{workspace:string;onJob?:OpenJob;onVisitSaved?:SavedVisit;initialJobId?:string;workOrderVersion?:number;initialVisitId?:string;initialAppointment?:Pick<ScheduleWorkflowContext,'date'|'time'>;autoSaveAttempt?:AutoSaveAppointmentAttempt;businessScope?:'all'|string;onStartManualWorkflow?:(context:ScheduleWorkflowContext)=>void;embedded?:boolean}){
  const session=useG01Session()!;
  const api=useMemo(()=>jobsClient(session.token),[session.token]);
  const role=session.profile?.memberships.find(m=>m.workspace_id===workspace)?.role;
@@ -639,33 +642,59 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
  const days=calendarView==='month'?buildMonthGrid(anchor,day):buildCalendarDays(anchor,dayCount,day);
  const [visits,setVisits]=useState<Visit[]>([]),[jobs,setJobs]=useState<PersistentJob[]>([]),[staff,setStaff]=useState<{id:string;display_name?:string|null}[]>([]);
  const [loading,setLoading]=useState(true),[error,setError]=useState(''),[notice,setNotice]=useState(''),[tick,refresh]=useState(0);
- const [edit,setEdit]=useState<VisitWrite|null>(null),[time,setTime]=useState(''),[date,setDate]=useState('');
+ const [edit,setEdit]=useState<VisitWrite|null>(null),[time,setTime]=useState(''),[date,setDate]=useState(''),[newJobDate,setNewJobDate]=useState(day);
  const [workflowBusiness,setWorkflowBusiness]=useState('');
- const [googleCalendar,setGoogleCalendar]=useState<{status:'loading'|'available'|'disabled'|'error';events:GoogleCalendarReadEvent[]}>({status:'loading',events:[]});
+ const emptyCalendarConfig={mapped:false,provider:null as string|null,enabled:false,syncEnabled:false,liveEnabled:false,writesEnabled:false,calendarId:null as string|null,calendarUrl:undefined as string|undefined,embedUrl:undefined as string|undefined,loading:true,error:null as string|null};
+ const [calendarConfig,setCalendarConfig]=useState<{workspace:string}&typeof emptyCalendarConfig>({workspace,...emptyCalendarConfig});
+ const currentCalendarConfig=calendarConfig.workspace===workspace?calendarConfig:{workspace,...emptyCalendarConfig};
  const appliedAppointment=useRef('');
+ const autoAppointmentAttempt=useRef('');
  const openOperationKeys=useRef(new Map<string,string>());
  const visitOperationKeys=useRef(new Map<string,string>());
- const [busy,setBusy]=useState(false),[recovery,setRecovery]=useState<JobError|null>(null),latch=useRef(false);
+ const [busy,setBusy]=useState(false),[recovery,setRecovery]=useState<JobError|null>(null),latches=useRef(new Set<string>());
+ const recoveryIntent=useRef({identity:'',generation:-1});
+ const scopeIdentity=`${session.profile?.user.id??''}|${workspace}|${role??''}`;
+ const scopeRef=useRef(scopeIdentity);scopeRef.current=scopeIdentity;
+ const intentIdentity=`${scopeIdentity}|${initialJobId??''}|${autoSaveAttempt?.identity??''}|${edit?.job_id??''}|${edit?.visit_id??''}`;
+ const intentRef=useRef({identity:intentIdentity,generation:0});
+ if(intentRef.current.identity!==intentIdentity)intentRef.current={identity:intentIdentity,generation:intentRef.current.generation+1};
+ const mounted=useRef(true);
+ useEffect(()=>()=>{mounted.current=false;},[]);
  useEffect(()=>{let live=true;setLoading(true);setError('');
   Promise.all([api.visits(workspace),api.list(workspace),dispatch?api.technicians(workspace):Promise.resolve([])]).then(([v,j,t])=>{
    if(live){setVisits(v);setJobs(j);setStaff(t);}
   }).catch(e=>{if(live)setError(e.message);}).finally(()=>{if(live)setLoading(false);});return()=>{live=false;};
- },[api,workspace,dispatch,tick]);
+ },[api,workspace,dispatch,tick,initialJobId,workOrderVersion]);
  useEffect(()=>{
   let live=true;
-  const fmt=(date:Date)=>date.toISOString().slice(0,10);
-  let from:string,to:string;
-  if(calendarView==='month'){
-   const [year,month]=anchor.slice(0,7).split('-').map(Number);
-   from=fmt(new Date(Date.UTC(year,month-1,1)));to=fmt(new Date(Date.UTC(year,month,1)));
-  }else if(calendarView==='week'){
-   from=days[0]??day;to=fmt(new Date(Date.parse(`${days[days.length-1]??day}T00:00:00.000Z`)+86_400_000));
-  }else{from=day;to=fmt(new Date(Date.parse(`${day}T00:00:00.000Z`)+86_400_000));}
-  setGoogleCalendar({status:'loading',events:[]});
-  readGoogleCalendar(workspace,from,to,session.token).then(result=>{if(live)setGoogleCalendar(result);})
-   .catch(()=>{if(live)setGoogleCalendar({status:'error',events:[]});});
-  return()=>{live=false;};
- },[workspace,session.token,calendarView,anchor,day,days[0],days[days.length-1]]);
+  setCalendarConfig({workspace,...emptyCalendarConfig});
+  const controller=new AbortController();
+  let timedOut=false;
+  let rejectTimeout:(error:Error)=>void=()=>{};
+  const timeoutPromise=new Promise<never>((_resolve,reject)=>{rejectTimeout=reject;});
+  const timeout=setTimeout(()=>{timedOut=true;controller.abort();rejectTimeout(new Error('Calendar configuration request timed out'));},15000);
+  const unavailable=(error:string)=>setCalendarConfig({workspace,...emptyCalendarConfig,loading:false,error});
+  const load=async()=>{
+   const token=await session.token();
+   if(!live||controller.signal.aborted)return null;
+   const response=await fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspace)}/calendar-config`),{
+    method:'GET',cache:'no-store',signal:controller.signal,headers:{Authorization:`Bearer ${token}`},
+   });
+   if(!live||controller.signal.aborted)return null;
+   if(!response.ok)throw new Error(`HTTP ${response.status}`);
+   const data=await response.json() as {mapped?:unknown;provider?:unknown;enabled?:unknown;syncEnabled?:unknown;liveEnabled?:unknown;writesEnabled?:unknown;calendarId?:unknown;calendarUrl?:unknown;embedUrl?:unknown};
+   if(!live||controller.signal.aborted)return null;
+   return {mapped:data.mapped===true,provider:typeof data.provider==='string'?data.provider:null,enabled:data.enabled===true,syncEnabled:data.syncEnabled===true,liveEnabled:data.liveEnabled===true,writesEnabled:data.writesEnabled===true,calendarId:typeof data.calendarId==='string'?data.calendarId:null,calendarUrl:typeof data.calendarUrl==='string'?data.calendarUrl:undefined,embedUrl:typeof data.embedUrl==='string'?data.embedUrl:undefined,loading:false,error:null};
+  };
+  void (async()=>{
+   try{
+    const result=await Promise.race([load(),timeoutPromise]);
+    if(live&&!controller.signal.aborted&&result)setCalendarConfig({workspace,...result});
+   }catch(error){if(live&&(timedOut||!controller.signal.aborted)){const message=timedOut?'Calendar configuration request timed out':error instanceof Error&&/^HTTP \d+$/.test(error.message)?error.message:'Calendar configuration unavailable';unavailable(message);}}
+   finally{clearTimeout(timeout);}
+  })();
+  return()=>{live=false;clearTimeout(timeout);controller.abort();};
+ },[workspace,session.token]);
  useEffect(()=>{
   if(!initialVisitId)return;
   const visit=visits.find(item=>item.visit_id===initialVisitId);
@@ -677,16 +706,24 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
  useEffect(()=>{
   if(!initialAppointment||loading||!isValidCalendarDate(initialAppointment.date)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(initialAppointment.time))return;
   const key=`${initialJobId??''}|${initialAppointment.date}|${initialAppointment.time}`;
-  if(appliedAppointment.current===key)return;
-  appliedAppointment.current=key;
-  setDay(initialAppointment.date);setAnchor(initialAppointment.date);setDate(initialAppointment.date);setTime(initialAppointment.time);
+  if(appliedAppointment.current===key&&(!autoSaveAttempt||edit?.job_id===initialJobId||autoAppointmentAttempt.current===autoSaveAttempt.identity))return;
+  setDay(initialAppointment.date);setAnchor(initialAppointment.date);setDate(initialAppointment.date);setTime(initialAppointment.time);setNewJobDate(initialAppointment.date);
   if(!initialJobId)return;
   const job=schedulable.find(item=>item.id===initialJobId);
   if(!job)return;
-  setEdit({visit_id:generateUuid(),version:1,job_id:job.id,technician_id:job.assignee_id??'',starts_at:'',duration_minutes:60,status:'SCHEDULED',reason:''});
- },[initialAppointment?.date,initialAppointment?.time,initialJobId,loading,schedulable]);
+  appliedAppointment.current=key;
+  const visitId=autoSaveAttempt?.jobId===job.id?autoSaveAttempt.visitId:generateUuid();
+  if(autoSaveAttempt?.jobId===job.id)visitOperationKeys.current.set(visitId,autoSaveAttempt.key);
+  setEdit({visit_id:visitId,version:1,job_id:job.id,technician_id:job.assignee_id??'',starts_at:'',duration_minutes:60,status:'SCHEDULED',reason:''});
+ },[initialAppointment?.date,initialAppointment?.time,initialJobId,autoSaveAttempt?.identity,loading,schedulable,edit?.job_id]);
+ useEffect(()=>{
+  if(!initialJobId||!edit||edit.job_id===initialJobId)return;
+  setEdit(null);setRecovery(null);setNotice('');
+ },[initialJobId,edit?.job_id]);
  const selectedJob=jobs.find(j=>j.id===edit?.job_id);
  const eligible=staff.find(t=>t.id===selectedJob?.assignee_id);
+ const activeAutoAttempt=autoSaveAttempt&&autoSaveAttempt.workspaceId===workspace&&autoSaveAttempt.actorId===session.profile?.user.id&&autoSaveAttempt.role===role&&
+  autoSaveAttempt.jobId===edit?.job_id&&autoSaveAttempt.visitId===edit?.visit_id&&edit?.version===1?autoSaveAttempt:undefined;
  const shiftAnchor=(deltaDays:number)=>{
   const base=normalizeCalendarDate(anchor,day);
   const [y,m,d]=base.split('-').map(Number);
@@ -710,45 +747,89 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
   }
   setEdit(null);setRecovery(null);setNotice('Visit saved.');refresh(n=>n+1);
  };
- const submit=async(e:React.FormEvent)=>{e.preventDefault();if(!edit||latch.current)return;
+ const submit=async(e:React.FormEvent)=>{e.preventDefault();if(!edit||loading)return;
+  if(embedded&&initialJobId&&edit.job_id!==initialJobId){setNotice('This visit belongs to a different work order. Refresh the current work order before scheduling.');return;}
+  const attemptToken=activeAutoAttempt?.identity??`${workspace}|${edit.job_id}|${edit.visit_id}`;
   let startsAt=edit.starts_at;
   if(edit.status!=='CANCELLED'){
    const parsed=parseVisitDateTimeIso(date,time);
    if(!parsed){setNotice('Enter a valid visit date (4-digit year YYYY-MM-DD) and time.');return;}
    startsAt=parsed;
   }
-  latch.current=true;setBusy(true);
+  if(latches.current.has(attemptToken))return;
+  latches.current.add(attemptToken);
+  const capturedIntent=intentRef.current.identity,capturedGeneration=intentRef.current.generation;
+  const isCurrentIntent=()=>mounted.current&&scopeRef.current===scopeIdentity&&intentRef.current.identity===capturedIntent&&intentRef.current.generation===capturedGeneration;
+  const rawPayload={...edit,starts_at:startsAt};
+  const frozen=activeAutoAttempt?frozenAutoVisitPayloads.get(activeAutoAttempt.identity):undefined;
+  const payload=frozen??rawPayload;
+  if(activeAutoAttempt&&!frozen)frozenAutoVisitPayloads.set(activeAutoAttempt.identity,payload);
+  setBusy(true);
   let visitAttempted=false;
+  const assertCurrent=()=>{if(!isCurrentIntent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'Work-order selection changed while this visit operation was in progress. The old visit was not continued; check the current work order before retrying.'});};
   try{
+   assertCurrent();
+   if(payload.status!=='CANCELLED'&&(!eligible||selectedJob?.assignee_id!==payload.technician_id)){
+    refresh(n=>n+1);
+    throw new Error('The assigned technician changed. Review the work order before saving the appointment.');
+   }
    if(selectedJob?.status==='DRAFT'&&selectedJob.workflow_kind==='MANUAL'){
-    let openKey=openOperationKeys.current.get(selectedJob.id);
-    if(!openKey){openKey=generateUuid();openOperationKeys.current.set(selectedJob.id,openKey);}
-    const opened=await api.openManual(selectedJob,openKey);
-    if((opened.job_id!==undefined&&opened.job_id!==selectedJob.id)||(opened.status!==undefined&&opened.status!=='OPEN'))throw new Error('The saved manual work order could not be opened for scheduling.');
-    const verified=await api.detail(workspace,selectedJob.id);
-    const operation=!!opened.operation_id&&verified.history?.some(item=>item.operation_id===opened.operation_id&&item.action==='MANUAL OPEN');
-    if(verified.job.id!==selectedJob.id||verified.job.workspace_id!==workspace||verified.job.workflow_kind!=='MANUAL'||verified.job.status!=='OPEN'||verified.job.assignee_id!==selectedJob.assignee_id||!eligible||!operation)throw new Error('The saved manual work order could not be verified for scheduling. Refresh and try again.');
-    setJobs(items=>items.map(job=>job.id===selectedJob.id&&job.workspace_id===selectedJob.workspace_id?{...job,status:'OPEN',version:verified.job.version}:job));
+    // The job may have been opened and assigned while this calendar was mounted.
+    const latest=await api.detail(workspace,selectedJob.id,isCurrentIntent);
+    assertCurrent();
+    if(latest.job.id!==selectedJob.id||latest.job.workspace_id!==workspace||latest.job.workflow_kind!=='MANUAL'||
+      (latest.job.status!=='DRAFT'&&latest.job.status!=='OPEN')||latest.job.assignee_id!==payload.technician_id||!eligible){
+      refresh(n=>n+1);
+      throw new Error('The work order or technician changed. Refresh and review the appointment before saving.');
+    }
+    let currentJob=latest.job;
+    if(currentJob.status==='DRAFT'){
+     if(currentJob.version!==selectedJob.version){
+      refresh(n=>n+1);
+      throw new Error('The draft work-order version changed. Review the latest work order before scheduling.');
+     }
+     let openKey=activeAutoAttempt?.openKey??openOperationKeys.current.get(selectedJob.id);
+     if(!openKey){openKey=generateUuid();openOperationKeys.current.set(selectedJob.id,openKey);}
+     const opened=await api.openManual(currentJob,openKey,isCurrentIntent);
+     assertCurrent();
+     if((opened.job_id!==undefined&&opened.job_id!==selectedJob.id)||(opened.status!==undefined&&opened.status!=='OPEN'))throw new Error('The saved manual work order could not be opened for scheduling.');
+     const verified=await api.detail(workspace,selectedJob.id,isCurrentIntent);
+     assertCurrent();
+     const operation=!!opened.operation_id&&verified.history?.some(item=>item.operation_id===opened.operation_id&&item.action==='OPEN');
+     if(verified.job.id!==selectedJob.id||verified.job.workspace_id!==workspace||verified.job.workflow_kind!=='MANUAL'||verified.job.status!=='OPEN'||verified.job.assignee_id!==payload.technician_id||!operation)throw new Error('The saved manual work order could not be verified for scheduling. Refresh and try again.');
+     currentJob=verified.job;
+    }
+    setJobs(items=>items.map(job=>job.id===selectedJob.id&&job.workspace_id===selectedJob.workspace_id?currentJob:job));
    }
    let visitKey=visitOperationKeys.current.get(edit.visit_id);
    if(!visitKey){visitKey=generateUuid();visitOperationKeys.current.set(edit.visit_id,visitKey);}
    visitAttempted=true;
-   await api.saveVisit(workspace,{...edit,starts_at:startsAt},visitKey);
+   assertCurrent();
+   await api.saveVisit(workspace,payload,visitKey,!!activeAutoAttempt,isCurrentIntent);
+   if(activeAutoAttempt)frozenAutoVisitPayloads.delete(activeAutoAttempt.identity);
+   assertCurrent();
    visitOperationKeys.current.delete(edit.visit_id);saved();
   }
-  catch(e){setNotice(manualDraftOpenConflictMessage(e)??(e instanceof Error?e.message:'Unable to save visit.'));if(visitAttempted&&e instanceof JobError&&e.reconcile)setRecovery(e);if(e instanceof JobError&&e.status===412){setEdit(null);refresh(n=>n+1);}}
-  finally{latch.current=false;setBusy(false);}
+  catch(e){if(!isCurrentIntent())return;setNotice(manualDraftOpenConflictMessage(e)??(e instanceof Error?e.message:'Unable to save visit.'));if(visitAttempted&&e instanceof JobError&&e.reconcile){recoveryIntent.current={identity:capturedIntent,generation:capturedGeneration};setRecovery(e);}if(e instanceof JobError&&e.status===412){if(!activeAutoAttempt)setEdit(null);refresh(n=>n+1);if(activeAutoAttempt&&visitAttempted){void api.visits(workspace,isCurrentIntent).then(rows=>{if(!isCurrentIntent())return;const existing=rows.find(row=>row.visit_id===payload.visit_id);if(existing&&existing.job_id===payload.job_id&&existing.technician_id===payload.technician_id&&existing.starts_at===payload.starts_at&&existing.duration_minutes===payload.duration_minutes&&existing.status===payload.status){frozenAutoVisitPayloads.delete(activeAutoAttempt.identity);visitOperationKeys.current.delete(payload.visit_id);saved();}else setNotice('Visit was not confirmed. The original same-job visit attempt is retained; retry it after reviewing the latest schedule.');}).catch(()=>{if(isCurrentIntent())setNotice('Visit outcome is not confirmed. The original same-job attempt remains available for retry after checking the schedule.');});}}}
+  finally{latches.current.delete(attemptToken);setBusy(latches.current.size>0);}
  };
+ useEffect(()=>{
+  if(!autoSaveAttempt||autoSaveAttempt.workspaceId!==workspace||autoSaveAttempt.actorId!==session.profile?.user.id||autoSaveAttempt.role!==role||autoSaveAttempt.jobId!==initialJobId||!initialJobId||!initialAppointment||initialAppointment.date!==autoSaveAttempt.date||initialAppointment.time!==autoSaveAttempt.time||!edit||edit.job_id!==initialJobId||edit.visit_id!==autoSaveAttempt.visitId||edit.version!==1||loading||!eligible)return;
+  const key=autoSaveAttempt.identity;
+  if(autoAppointmentAttempt.current===key)return;
+  autoAppointmentAttempt.current=key;
+  void submit({preventDefault:()=>undefined} as React.FormEvent);
+ },[autoSaveAttempt?.identity,autoSaveAttempt?.workspaceId,autoSaveAttempt?.actorId,autoSaveAttempt?.role,autoSaveAttempt?.jobId,initialJobId,initialAppointment?.date,initialAppointment?.time,edit,loading,eligible,workspace,session.profile?.user.id,role,submit]);
  const agenda=visits.filter(v=>businessDay(new Date(v.starts_at))===day&&(!embedded||!initialJobId||v.job_id===initialJobId));
- const googleAgenda=googleCalendar.events.filter(event=>googleEventOverlapsBusinessDay(event,day));
  const scheduledCount=agenda.filter(v=>v.status==='SCHEDULED').length;
  const workflowJob=initialJobId?jobs.find(j=>j.id===initialJobId):undefined;
  const workflowJobCanSchedule=!!initialJobId&&schedulable.some(j=>j.id===initialJobId);
  const selectedWorkflowWorkspace=resolveScheduleWorkflowWorkspace(businessScope??workspace,workspace,session.profile?.memberships??[],businessScope==='all'?workflowBusiness||null:workspace);
- return <div className="space-y-6"><p role="note" className="cabms-card p-3 text-sm text-(--cabms-text-secondary)">Persistent workspace visit agenda · Day, Week and Month views. Visits are saved through the authenticated workspace API.</p>
+ return <div className="space-y-6"><p role="note" className="cabms-card p-3 text-sm text-(--cabms-text-secondary)">Persistent workspace visit agenda · Native Google Calendar interface with CABMS visit scheduling. Visits are saved through the authenticated workspace API.</p>
  {initialJobId&&<p role={workflowJobCanSchedule?'status':'alert'} data-testid="manual-workflow-schedule-job-context" className="cabms-card p-3 text-sm text-(--cabms-text-secondary)">{workflowJob?`Complete Job Workflow work order: ${workflowJob.title} · ${workflowJob.id}.`:`Complete Job Workflow work order ${initialJobId} is not available in this workspace.`}{workflowJob&&!workflowJobCanSchedule?' Assign an active eligible technician before scheduling. A saved manual draft will be opened as part of scheduling.':''}</p>}
  <div className="cabms-card p-5 shadow-sm">
  <div className="flex flex-wrap items-center justify-between gap-4">{embedded?<h3 className="text-base font-bold"><FontAwesomeIcon icon={faCalendar}/> Appointment</h3>:<h1 className="text-xl font-bold"><FontAwesomeIcon icon={faCalendar}/> Schedule</h1>}
+ <div hidden aria-hidden="true">
  <div className="flex flex-wrap items-center gap-2 text-xs">
   <div role="group" aria-label="Calendar view" className="flex items-center gap-1">
    <button type="button" aria-pressed={calendarView==='day'} data-testid="calendar-view-day" className="cabms-surface-subtle border cabms-border min-h-control min-w-control px-3 rounded font-semibold cursor-pointer" onClick={()=>changeCalendarView('day')}>Day</button>
@@ -756,49 +837,59 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
    <button type="button" aria-pressed={calendarView==='month'} data-testid="calendar-view-month" className="cabms-surface-subtle border cabms-border min-h-control min-w-control px-3 rounded font-semibold cursor-pointer" onClick={()=>changeCalendarView('month')}>Month</button>
   </div>
   <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" aria-label={`Previous ${calendarView}`} onClick={()=>shiftAnchor(calendarView==='month'?-1:-dayCount)}>Previous {calendarView}</button>
-  <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" onClick={()=>{const today=normalizeCalendarDate(businessDay(new Date()));setDateError('');setDay(today);setAnchor(today);}}>Today</button>
+  <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" onClick={()=>{const today=normalizeCalendarDate(businessDay(new Date()));setDateError('');setDay(today);setAnchor(today);setNewJobDate(today);}}>Today</button>
   <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" aria-label={`Next ${calendarView}`} onClick={()=>shiftAnchor(calendarView==='month'?1:dayCount)}>Next {calendarView}</button>
-  <label>Calendar date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const val=e.target.value;if(!isValidCalendarDate(val)){setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');return;}setDateError('');setDay(val);setAnchor(val);}}/></label>
- </div></div>
+  <label>Calendar date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const val=e.target.value;if(!isValidCalendarDate(val)){setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');return;}setDateError('');setDay(val);setAnchor(val);setNewJobDate(val);}}/></label>
+ </div></div></div>
  {dateError&&<p role="alert" className="mt-2 text-xs text-red-400">{dateError}</p>}
  {initialAppointment&&!edit&&<p role="status" data-testid="schedule-restored-appointment-context" className="cabms-card p-3 text-sm text-(--cabms-text-secondary)">Appointment selection restored: {formatBusinessCalendarDate(initialAppointment.date,{weekday:'long',day:'numeric',month:'long'})} at {initialAppointment.time}. Choose an eligible work order before scheduling.</p>}
  {dispatch&&onStartManualWorkflow&&<div className="cabms-card-subtle flex flex-wrap items-end gap-3 p-3" aria-label="Start work order workflow">
   <div className="min-w-56 flex-1"><p className="text-sm font-semibold">Create New Job</p><p className="text-xs text-(--cabms-text-secondary)">Continue in the shared workflow, then return here to schedule the saved visit.</p></div>
   {businessScope==='all'&&<label className="cw-field">Business<select className="cabms-input" aria-label="Business for new job" value={workflowBusiness} onChange={e=>setWorkflowBusiness(e.target.value)}><option value="">Choose an authorized business</option>{session.profile?.memberships.filter(m=>m.role!=='technician').map(m=><option key={m.workspace_id} value={m.workspace_id}>{m.name}</option>)}</select></label>}
   <label className="cw-field">Appointment time <input className="cabms-input" data-testid="schedule-new-job-time" aria-label="Appointment time for new work order" type="time" value={time} disabled={!!edit} onChange={e=>setTime(e.target.value)}/></label>
-  <button type="button" className="cabms-btn-primary min-h-control px-4" disabled={!selectedWorkflowWorkspace||!!edit||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)} onClick={()=>selectedWorkflowWorkspace&&onStartManualWorkflow({workspaceId:selectedWorkflowWorkspace,date:day,time})}>Create New Job</button>
+  <label className="cw-field">Appointment date <input className="cabms-input" data-testid="schedule-new-job-date" aria-label="Appointment date for new work order" type="date" min="1900-01-01" max="9999-12-31" value={newJobDate} disabled={!!edit} onChange={e=>{const value=e.target.value;setNewJobDate(value);}}/></label>
+  <button type="button" className="cabms-btn-primary min-h-control px-4" disabled={!selectedWorkflowWorkspace||!!edit||!isValidCalendarDate(newJobDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)} onClick={()=>selectedWorkflowWorkspace&&isValidCalendarDate(newJobDate)&&onStartManualWorkflow({workspaceId:selectedWorkflowWorkspace,date:newJobDate,time})}>Create New Job</button>
  </div>}
- {calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED');return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-11 rounded border text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}>{Number(d.slice(8,10))}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
- <section className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-bold uppercase tracking-wider"><FontAwesomeIcon icon={faCalendarDays}/> Agenda for {formatBusinessCalendarDate(day,{weekday:'long',day:'numeric',month:'long'})}</h2>
- <span className="text-xs text-(--cabms-text-secondary)">{scheduledCount} visit{scheduledCount===1?'':'s'} scheduled</span>
+ {currentCalendarConfig.loading&&<div className="cabms-card p-4 text-center text-(--cabms-text-secondary) text-xs"><p role="status">Loading Google Calendar configuration…</p></div>}
+ {!currentCalendarConfig.loading&&currentCalendarConfig.error&&<div className="cabms-card p-4 space-y-2"><p role="alert" className="text-(--cabms-text-secondary) text-xs">{currentCalendarConfig.error} Appointment synchronization: not verified by this view.</p>{currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">Open in Google Calendar</a>:null}</div>}
+ {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&currentCalendarConfig.mapped&&currentCalendarConfig.embedUrl&&<div className="space-y-2"><iframe className="w-full h-[600px] rounded border cabms-border" src={currentCalendarConfig.embedUrl} title="Google Calendar" loading="lazy" referrerPolicy="no-referrer-when-downgrade"/><a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"><FontAwesomeIcon icon={faArrowUpRightFromSquare} className="w-3 h-3"/> Open in Google Calendar</a><p className="text-[10px] text-(--cabms-text-secondary)">Private embedding depends on browser Google sign-in and calendar sharing. Use the link above for full native viewing.</p></div>}
+ {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&(!currentCalendarConfig.mapped||!currentCalendarConfig.embedUrl)&&<div className="cabms-card p-4 space-y-2"><p role="note" className="text-(--cabms-text-secondary) text-xs">Google Calendar display is not configured for this business.</p>{currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">Open in Google Calendar</a>:null}</div>}
+ {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&<p className="text-xs text-(--cabms-text-secondary)">Provider: {currentCalendarConfig.provider??'unavailable'} · Calendar display mapping: {currentCalendarConfig.mapped?'configured':'not configured'} · Sync enabled: {currentCalendarConfig.syncEnabled?'yes':'no'} · Live enabled: {currentCalendarConfig.liveEnabled?'yes':'no'} · Writes enabled: {currentCalendarConfig.writesEnabled?'yes':'no'}. Appointment synchronization: not verified by this view.</p>}
+ <div hidden aria-hidden="true">{calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED');return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);setNewJobDate(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-11 rounded border text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}>{Number(d.slice(8,10))}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);setNewJobDate(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
+ </div>
+ <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-2"><h2 className="text-sm font-bold uppercase tracking-wider"><FontAwesomeIcon icon={faCalendarDays}/> CABMS Visits</h2>
+ <label className="cw-field">Appointment date <input className="cabms-input" data-testid="cabms-appointment-date-filter" aria-label="Filter CABMS appointments by date" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const value=e.target.value;if(isValidCalendarDate(value)){setDateError('');setDay(value);setAnchor(value);setNewJobDate(value);}else setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');}}/></label>
  {dispatch&&!loading&&!error&&<button className="cabms-card px-3 py-2" disabled={!!edit||!schedulable.length} onClick={()=>start()}>Schedule visit</button>}</div>
+ <span className="text-xs text-(--cabms-text-secondary)">{scheduledCount} visit{scheduledCount===1?'':'s'} scheduled</span>
  {dispatch&&!loading&&!error&&!schedulable.length&&<p>Assign an active technician to an open work order to schedule a visit.</p>}
- {loading?<p role="status">Loading visits...</p>:error?<p role="alert">{error} <button onClick={()=>refresh(n=>n+1)}>Retry calendar</button></p>:agenda.length===0?<p className="cabms-card p-5">No visits scheduled for this day.</p>:agenda.map(v=><article className="cabms-card p-5" key={v.visit_id}>
- <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{localTime(v.starts_at)} AEST &middot; {v.title}</strong><p className="font-semibold">Job {v.job_id}</p><p>{v.technician} &middot; {v.duration_minutes} min &middot; {v.status==='CANCELLED'?'Visit cancelled':'Scheduled'}{v.job_status!=='OPEN'&&' · Job '+v.job_status.toLowerCase()}</p></div>
- {onJob&&<button onClick={()=>onJob({id:v.job_id,workspace_id:workspace})}>Open Job</button>}{dispatch&&!edit&&v.status==='SCHEDULED'&&v.job_status==='OPEN'&&<div className="flex gap-3"><button onClick={()=>start(v)}>Reschedule</button><button onClick={()=>start(v,true)}>Cancel visit</button></div>}</div></article>)}
- <section aria-label="Google Calendar read-only events" data-testid="google-calendar-read-only" className="cabms-card p-4 space-y-2">
-  <h3 className="font-semibold">Google Calendar <span className="text-xs text-(--cabms-text-secondary)">(read-only)</span></h3>
-  {googleCalendar.status==='loading'?<p role="status">Loading Google Calendar events…</p>:googleCalendar.status==='disabled'?<p role="note">Google Calendar display is not configured for this business.</p>:googleCalendar.status==='error'?<p role="status">Google Calendar events are unavailable. CABMS visits remain available.</p>:googleAgenda.length===0?<p>No external Google Calendar events for this day.</p>:googleAgenda.map(event=><article key={event.id} className="border-t cabms-border pt-2"><strong>{googleEventTimeLabel(event,day)} · {event.title}</strong></article>)}
- </section></section>
+ {loading?<p role="status">Loading visits...</p>:error?<p role="alert">{error} <button onClick={()=>refresh(n=>n+1)}>Retry calendar</button></p>:agenda.length===0?<p className="cabms-card p-5">No visits scheduled for this day.</p>:agenda.map(v=><article className="cabms-card p-4 text-sm" key={v.visit_id}>
+ <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{formatBusinessCalendarDate(businessDay(new Date(v.starts_at)),{day:'numeric',month:'short',year:'numeric'})} · {localTime(v.starts_at)} Queensland · {v.title}</strong><p>Job {v.job_id} · {v.technician} · {v.duration_minutes} min · {v.status==='CANCELLED'?'Cancelled':'Scheduled'}{v.job_status!=='OPEN'&&' · Job '+v.job_status.toLowerCase()}</p></div>
+ <div className="flex flex-wrap gap-2">{onJob&&<button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded text-xs font-semibold" onClick={()=>onJob({id:v.job_id,workspace_id:workspace})}>Open Job</button>}{dispatch&&!edit&&v.status==='SCHEDULED'&&v.job_status==='OPEN'&&<><button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded text-xs font-semibold" onClick={()=>start(v)}>Reschedule</button><button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded text-xs font-semibold" onClick={()=>start(v,true)}>Cancel Visit</button></>}</div></div></article>)}
+ </section>
  {notice&&<p role="status">{notice}</p>}
- {recovery&&<button disabled={busy} onClick={async()=>{
+ {autoSaveAttempt&&initialAppointment&&initialJobId&&!loading&&!error&&!edit&&!visits.some(v=>v.job_id===initialJobId&&v.status==='SCHEDULED')&&<p role="status">Work order saved; appointment not scheduled because no eligible technician is assigned. Assign an eligible technician, then retry scheduling for this same work order. <button type="button" disabled={busy} onClick={()=>refresh(n=>n+1)}>Refresh and retry same work order</button></p>}
+ {recovery&&recoveryIntent.current.identity===intentRef.current.identity&&recoveryIntent.current.generation===intentRef.current.generation&&<button disabled={busy} onClick={async()=>{
+  const capturedRecovery={...recoveryIntent.current};
+  const isCurrentRecovery=()=>mounted.current&&scopeRef.current===scopeIdentity&&intentRef.current.identity===capturedRecovery.identity&&intentRef.current.generation===capturedRecovery.generation;
+  if(!isCurrentRecovery())return;
   setBusy(true);
-  try{await recovery.reconcile!();saved();}
+  try{await recovery.reconcile!();if(isCurrentRecovery())saved();}
   catch(e){
+   if(!isCurrentRecovery())return;
    if(e instanceof JobError && (e.status===401 || e.status===403)){
     setNotice('Authentication expired or access denied. Sign in again and check the visit receipt before retrying.');
    }else if(isConfirmedRejection(e)){
     setRecovery(null);setEdit(null);refresh(n=>n+1);
     setNotice(e instanceof Error?e.message:'The visit change was rejected.');
    }else setNotice('Visit outcome still unknown. Check the receipt again.');
-  }finally{setBusy(false);}
+  }finally{if(isCurrentRecovery())setBusy(latches.current.size>0);}
  }}>Check visit receipt</button>}
- {edit&&<form className="cabms-card p-5" onSubmit={submit}><fieldset className="grid gap-3" disabled={busy||!!recovery}><legend>{edit.status==='CANCELLED'?'Cancel visit':edit.version===1?'Schedule visit':'Reschedule visit'}</legend>
+ {edit&&<form className="cabms-card p-5" onSubmit={submit}><fieldset className="grid gap-3" disabled={busy||loading||!!recovery}><legend>{edit.status==='CANCELLED'?'Cancel visit':edit.version===1?'Schedule visit':'Reschedule visit'}</legend>
  {!(embedded&&initialJobId)&&<label>Work order <select className="cabms-input" aria-label="Work order" disabled={edit.version!==1} value={edit.job_id} onChange={e=>{const job=schedulable.find(j=>j.id===e.target.value);if(job)setEdit({...edit,job_id:job.id,technician_id:job.assignee_id??''});}}>{(edit.version===1?schedulable:jobs.filter(j=>j.id===edit.job_id)).map(j=><option key={j.id} value={j.id}>{j.id} — {j.title}</option>)}</select></label>}
  <label>Visit technician <input className="cabms-input" readOnly value={edit.status==='CANCELLED'?(visits.find(v=>v.visit_id===edit.visit_id)?.technician??''):eligible?technicianDisplayLabel(eligible.display_name):'No eligible technician assigned'}/></label>
- <label>Visit date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" required disabled={edit.status==='CANCELLED'} value={date} onChange={e=>setDate(e.target.value)}/></label>
- <label>Visit time (Queensland) <input className="cabms-input" type="time" required disabled={edit.status==='CANCELLED'} value={time} onChange={e=>setTime(e.target.value)}/></label>
- <label>Duration (minutes) <input className="cabms-input" type="number" min={1} max={1440} required disabled={edit.status==='CANCELLED'} value={edit.duration_minutes||''} onChange={e=>setEdit({...edit,duration_minutes:Number(e.target.value)})}/></label>
+ <label>Visit date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" required disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={date} onChange={e=>setDate(e.target.value)}/></label>
+ <label>Visit time (Queensland) <input className="cabms-input" type="time" required disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={time} onChange={e=>setTime(e.target.value)}/></label>
+ <label>Duration (minutes) <input className="cabms-input" type="number" min={1} max={1440} required disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={edit.duration_minutes||''} onChange={e=>setEdit({...edit,duration_minutes:Number(e.target.value)})}/></label>
  {edit.status==='CANCELLED'&&<label>Cancellation reason <input className="cabms-input" required maxLength={1000} value={edit.reason} onChange={e=>setEdit({...edit,reason:e.target.value})}/></label>}
- <div className="flex gap-2"><button type="submit" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer" disabled={edit.status!=='CANCELLED'&&!eligible}>Save visit</button><button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded-lg text-xs cursor-pointer" onClick={()=>setEdit(null)}>Discard changes</button></div></fieldset></form>}</div>;
+ <div className="flex gap-2"><button type="submit" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer" disabled={edit.status!=='CANCELLED'&&!eligible}>{activeAutoAttempt&&autoAppointmentAttempt.current===activeAutoAttempt.identity?'Retry visit':'Save visit'}</button>{!activeAutoAttempt&&<button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded-lg text-xs cursor-pointer" onClick={()=>setEdit(null)}>Discard changes</button>}</div></fieldset></form>}</div>;
 }

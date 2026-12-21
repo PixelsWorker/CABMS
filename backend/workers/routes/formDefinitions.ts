@@ -39,6 +39,17 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
    const pub = revs.find(r => r.id === row.published_revision_id);
    row.display_version = (pub?.display_version as string | undefined) ?? null;
   }
+  if (publishedOnly) {
+    const publishedRows: Record<string, unknown>[]=[];
+    for (const row of rows.results) {
+      if (row.status !== 'ACTIVE') continue;
+      for (const revision of byForm.get(String(row.id)) || []) {
+        if (revision.status !== 'PUBLISHED') continue;
+        publishedRows.push({...row, published_revision_id:revision.id, display_version:revision.display_version ?? null});
+      }
+    }
+    return reply(publishedRows);
+  }
   return reply(rows.results);
  }
  if (request.method === 'GET' && id && !revision && !action) {

@@ -26,7 +26,7 @@ import { createFirebaseFixture } from './support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from './support/g01SyntheticFixtures.ts';
 import { INITIAL_JOBS } from '../src/data/seedData.ts';
 
-test('operational dashboard keeps overlapping job filters distinct and marks unavailable metrics without zeroes', () => {
+test('operational dashboard keeps overlapping job filters distinct and omits unavailable external metric placeholders', () => {
   const html = renderToString(React.createElement(ComplianceWork, {
     actorId: 'dashboard-test', api: {} as any, memberships: [], screen: 'dashboard',
     onJobs: () => {}, onLogin: async () => {},
@@ -42,12 +42,11 @@ test('operational dashboard keeps overlapping job filters distinct and marks una
     assert.equal(open.querySelector('details'), null, 'help is a sibling rather than nested in the filter button');
     assert.match(open.parentElement?.textContent ?? '', /Scheduled and In Progress jobs are included in Open/);
     assert.match(open.parentElement?.textContent ?? '', /do not add these figures together/);
+    assert.equal(root.querySelector('[aria-label="Unavailable external metrics"]'), null,
+      'the unavailable external metrics group is omitted');
     for (const label of ['MYOB', 'Communications', 'Enquiries']) {
-      const card = root.querySelector<HTMLElement>(`[aria-label="${label} metric unavailable"]`);
-      assert.ok(card, `${label} metric is clearly marked unavailable`);
-      assert.match(card.textContent ?? '', /Unavailable/);
-      assert.match(card.textContent ?? '', /—/);
-      assert.doesNotMatch(card.textContent ?? '', />0</);
+      assert.equal(root.querySelector(`[aria-label="${label} metric unavailable"]`), null,
+        `${label} unavailable placeholder card is omitted`);
     }
     assert.doesNotMatch(root.body.textContent ?? '', /Live MYOB, communications and enquiry metrics are unavailable/);
     assert.match(root.querySelector('details[open], details')?.querySelector('summary')?.getAttribute('aria-label') ?? '', /Help:/);

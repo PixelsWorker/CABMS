@@ -154,6 +154,7 @@ test('manual OPEN receipt and detail mismatches never create a visit', async t =
       }
       if (url.pathname.endsWith('/compliance-jobs/' + jobId)) {
         detailReads++;
+        if (!openCalls) return Response.json({ job: baseJob, requirements: [], history: [] });
         const job = { ...openedJob, ...(detailOverride as { job?: Record<string, string> }).job };
         return Response.json({ job, requirements: [], history: [{ operation_id: 'open-op', action: historyAction }] });
       }
@@ -171,11 +172,11 @@ test('manual OPEN receipt and detail mismatches never create a visit', async t =
       await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session }, React.createElement(ScheduleView,
         { embedded: true, initialJobId: jobId, initialAppointment: { date: attempt.date, time: attempt.time }, autoSaveAttempt: attempt }))));
       const deadline = Date.now() + 2000;
-      while (!(openCalls === 1 && detailReads === 1 && /could not be verified|could not be opened/.test(dom.window.document.body.textContent ?? '')) && Date.now() < deadline) {
+      while (!(openCalls === 1 && detailReads === 2 && /could not be verified|could not be opened/.test(dom.window.document.body.textContent ?? '')) && Date.now() < deadline) {
         await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
       }
       assert.equal(openCalls, 1, `${label}: expected one completed OPEN request`);
-      assert.equal(detailReads, 1, `${label}: expected one completed detail verification`);
+      assert.equal(detailReads, 2, `${label}: valid DRAFT preflight and one post-OPEN receipt verification`);
       assert.match(dom.window.document.body.textContent ?? '', /could not be verified|could not be opened/, `${label}: expected terminal rejection notice`);
       assert.equal(visits, 0, `${label}: invalid receipt/detail must not post a visit`);
     } finally {
@@ -212,8 +213,10 @@ test('deferred OPEN for a switched work order cannot save or publish a stale vis
       return Response.json({ job_id: id, operation_id: 'open-B', status: 'OPEN', version: 2 });
     }
     const id = url.pathname.endsWith('/'+jobA) ? jobA : jobB;
-    return Response.json({ job: { id, workspace_id: workspace, workflow_kind: 'MANUAL', status: 'OPEN', version: 2, assignee_id: 'tech-race' },
-      requirements: [], history: [{ operation_id: id === jobA ? 'open-A' : 'open-B', action: 'OPEN' }], manual_baseline_revision_ids: [] });
+    const opened = openOps.includes(id);
+    return Response.json({ job: { id, workspace_id: workspace, workflow_kind: 'MANUAL', status: opened ? 'OPEN' : 'DRAFT',
+      version: opened ? 2 : 1, assignee_id: 'tech-race' },
+      requirements: [], history: opened ? [{ operation_id: id === jobA ? 'open-A' : 'open-B', action: 'OPEN' }] : [], manual_baseline_revision_ids: [] });
   };
   setApiBase('http://localhost');
   const session: Session = { profile: { user: { id: actorId, email: 'race@example.invalid', display_name: 'Race User' }, memberships: [{ workspace_id: workspace, name: workspace, role: 'office_staff' }] },
@@ -244,13 +247,14 @@ test('switching from pending job A to job B without appointment clears A editor 
   const globals=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','IS_REACT_ACT_ENVIRONMENT'];const saved=new Map(globals.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
   for(const key of globals)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
   const workspace='solarcell',actorId='switch-owner',jobA='switch-A',jobB='switch-B';let resolveA!:(r:Response)=>void,startedA!:()=>void;const started=new Promise<void>(r=>{startedA=r;});
-  const delayed=new Promise<Response>(r=>{resolveA=r;});const posts:Record<string,unknown>[]=[];let callback=0;
+  const delayed=new Promise<Response>(r=>{resolveA=r;});const posts:Record<string,unknown>[]=[];let callback=0,openStarted=false;
   globalThis.fetch=async(input,init={})=>{const request=new Request(input,init),url=new URL(request.url);if(url.pathname.endsWith('/calendar-config'))return Response.json({mapped:false});
     if(url.pathname.endsWith('/visits')&&request.method==='GET')return Response.json([]);if(url.pathname.endsWith('/visits')&&request.method==='POST'){posts.push(await request.json() as Record<string,unknown>);return Response.json({ok:true});}
     if(url.searchParams.get('view')==='technicians')return Response.json([{id:'tech-switch',display_name:'Tech'}]);
     if(url.pathname.endsWith('/compliance-jobs')&&request.method==='GET')return Response.json({jobs:[jobA,jobB].map(id=>({id,workspace_id:workspace,title:id,status:'DRAFT',workflow_kind:'MANUAL',version:1,assignee_id:'tech-switch'})),after:null});
-    if(url.searchParams.get('operation')==='OPEN'){startedA();return delayed;}
-    return Response.json({job:{id:jobA,workspace_id:workspace,status:'OPEN',workflow_kind:'MANUAL',assignee_id:'tech-switch',version:2},requirements:[],history:[{operation_id:'open-A',action:'OPEN'}]});};
+    if(url.searchParams.get('operation')==='OPEN'){openStarted=true;startedA();return delayed;}
+    return Response.json({job:{id:jobA,workspace_id:workspace,status:openStarted?'OPEN':'DRAFT',workflow_kind:'MANUAL',
+      assignee_id:'tech-switch',version:openStarted?2:1},requirements:[],history:openStarted?[{operation_id:'open-A',action:'OPEN'}]:[]});};
   setApiBase('http://localhost');const session:Session={profile:{user:{id:actorId,email:'switch@example.invalid',display_name:'Owner'},memberships:[{workspace_id:workspace,name:workspace,role:'office_staff'}]},workspaceId:workspace,selectWorkspace:()=>undefined,token:async()=>'token',login:async()=>undefined,logout:async()=>undefined,invalidate:()=>undefined,loading:false,error:''};
   const root=createRoot(dom.window.document.getElementById('root')!);t.after(async()=>{resolveA?.(Response.json({job_id:jobA,operation_id:'open-A',status:'OPEN',version:2}));await act(async()=>root.unmount());globalThis.fetch=originalFetch;resetApiBase();dom.window.close();for(const key of globals){const d=saved.get(key);if(d)Object.defineProperty(globalThis,key,d);else Reflect.deleteProperty(globalThis,key);}});
   const date='2026-12-21';
@@ -357,4 +361,64 @@ test('a delayed token for a guarded visit write is invalidated before the HTTP f
     await assert.rejects(pending,error=>error instanceof JobError&&error.problem.code==='WORKFLOW_SCOPE_CHANGED');
     assert.equal(fetches,0,'scope loss during token acquisition cannot issue even the initial HTTP request');
   }finally{globalThis.fetch=originalFetch;resetApiBase();}
+});
+
+
+test('schedule preflight skips redundant OPEN and refuses stale draft scheduling inputs', async t => {
+  for (const state of ['already open', 'changed assignee', 'changed draft version'] as const) {
+    await t.test(state, async () => {
+      const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' });
+      const globals = ['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','IS_REACT_ACT_ENVIRONMENT'];
+      const saved = new Map(globals.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+      for (const key of globals) Object.defineProperty(globalThis,key,{configurable:true,writable:true,
+        value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+      const originalFetch=globalThis.fetch;
+      const ws='solarcell', id='preflight-job';
+      const draft={id,workspace_id:ws,title:'Synthetic job',status:'DRAFT',workflow_kind:'MANUAL',version:1,assignee_id:'tech-1'};
+      const latest={...draft,status:state==='already open'?'OPEN':'DRAFT',version:2,
+        assignee_id:state==='changed assignee'?'tech-2':'tech-1'};
+      const writes:Array<{path:string;key:string|null}>=[];
+      let reads=0;
+      globalThis.fetch=async (input,init)=>{
+        const request=new Request(input,init),url=new URL(request.url);
+        if(request.method==='POST'){
+          writes.push({path:url.pathname,key:request.headers.get('Idempotency-Key')});
+          return Response.json({ok:true});
+        }
+        if(url.pathname.endsWith('/calendar-config'))return Response.json({mapped:false});
+        if(url.pathname.endsWith('/visits'))return Response.json([]);
+        if(url.searchParams.get('view')==='technicians')return Response.json([{id:'tech-1',display_name:'Tech'}]);
+        if(url.pathname.endsWith('/compliance-jobs'))return Response.json({jobs:[draft],after:null});
+        reads++;
+        return Response.json({job:latest,requirements:[],history:[]});
+      };
+      setApiBase('http://localhost');
+      const root=createRoot(dom.window.document.getElementById('root')!);
+      const actorId='preflight-actor';
+      const session:Session={profile:{user:{id:actorId,email:'synthetic@example.invalid',display_name:'Fixture'},
+        memberships:[{workspace_id:ws,name:ws,role:'office_staff'}]},workspaceId:ws,selectWorkspace(){},
+        token:async()=> 'synthetic-token',login:async()=>{},logout:async()=>{},invalidate(){},loading:false,error:''};
+      const appointment={date:'2026-12-21',time:'10:45'};
+      const attempt={identity:state,workspaceId:ws,actorId,role:'office_staff',jobId:id,...appointment,
+        visitId:'preflight-visit',key:'stable-visit-key',openKey:'stable-open-key'};
+      try {
+        await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},
+          React.createElement(ScheduleView,{embedded:true,initialJobId:id,initialAppointment:appointment,autoSaveAttempt:attempt}))));
+        const expected=state==='already open'?/Visit saved/:/changed/;
+        const deadline=Date.now()+2000;
+        while(!expected.test(dom.window.document.body.textContent??'')&&Date.now()<deadline){
+          await act(async()=>{await new Promise(resolve=>setTimeout(resolve,10));});
+        }
+        assert.match(dom.window.document.body.textContent??'',expected);
+        assert.ok(reads>=1,'fresh detail must be fetched before scheduling');
+        assert.deepEqual(writes,state==='already open'?[{path:`/api/v1/workspaces/${ws}/visits`,key:attempt.key}]:[]);
+      } finally {
+        await act(async()=>root.unmount());
+        globalThis.fetch=originalFetch;
+        resetApiBase();
+        dom.window.close();
+        for(const key of globals){const descriptor=saved.get(key);if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);}
+      }
+    });
+  }
 });

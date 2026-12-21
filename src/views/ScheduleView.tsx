@@ -784,6 +784,10 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
     }
     let currentJob=latest.job;
     if(currentJob.status==='DRAFT'){
+     if(currentJob.version!==selectedJob.version){
+      refresh(n=>n+1);
+      throw new Error('The draft work-order version changed. Review the latest work order before scheduling.');
+     }
      let openKey=activeAutoAttempt?.openKey??openOperationKeys.current.get(selectedJob.id);
      if(!openKey){openKey=generateUuid();openOperationKeys.current.set(selectedJob.id,openKey);}
      const opened=await api.openManual(currentJob,openKey,isCurrentIntent);

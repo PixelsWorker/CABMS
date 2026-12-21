@@ -110,7 +110,7 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
   if (request.method === 'DELETE') {
    let targetUserId: string; try { targetUserId = decodeURIComponent(signerUserId || ''); } catch { return validationErrorResponse('Invalid signer user id',[],requestId); }
    if (!targetUserId || targetUserId.length > 200 || /[\/\\]/.test(targetUserId)) return validationErrorResponse('Invalid signer user id',[],requestId);
-   const result = await env.DB.prepare(`DELETE FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=? AND EXISTS (SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.id=f.published_revision_id AND r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver})`)
+   const result = await env.DB.prepare(`DELETE FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=? AND EXISTS (SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver})`)
     .bind(workspace,revision,targetUserId,workspace,id,revision,...who).run();
    return result.meta.changes === 1 ? reply({revoked:true,workspace_id:workspace,revision_id:revision,user_id:targetUserId}) : resourceNotFoundResponse('Signer grant not found',requestId);
   }
@@ -119,7 +119,7 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
   if (!userId) return validationErrorResponse('user_id is required',[],requestId);
   const eligibleSigner = `EXISTS (
    SELECT 1 FROM form_revisions r
-   JOIN form_definitions f ON f.id=r.form_definition_id AND f.workspace_id=r.workspace_id AND f.status='ACTIVE' AND f.published_revision_id=r.id
+   JOIN form_definitions f ON f.id=r.form_definition_id AND f.workspace_id=r.workspace_id AND f.status='ACTIVE'
    JOIN workspace_memberships wm ON wm.workspace_id=r.workspace_id AND wm.user_id=?
    JOIN users u ON u.id=wm.user_id AND u.disabled=0
    JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'

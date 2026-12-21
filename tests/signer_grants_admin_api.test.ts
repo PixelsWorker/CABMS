@@ -55,3 +55,47 @@ test('signer grant administration scopes list/grant/revoke to current published 
  assert.notEqual((await req(staleBase,owner,'POST',{user_id:G01_TEST_AUTH.officeStaff.userId})).status,201,'stale revision cannot change grants');
  assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=?').bind('solarcell',revision,G01_TEST_AUTH.officeStaff.userId).first<number>('n'),1,'stale request had no side effect');
 });
+
+test('signer grant administration permits revoking and replacing signers on older published revisions after newer revision is published', async t => {
+ const db = createLocalD1Database() as LocalD1Database; t.after(() => db.getSqliteHandle().close());
+ await initializePreOperationalDatabase(db);
+ for (const name of ['0014_c1_null_safe_guards.sql','0015_persistent_job_compliance.sql','0016_compliance_visit_events.sql','0017_operational_job_details.sql','0037_protected_user_management.sql']) await db.exec(sql(name));
+ await installG01TestAuthFixtures(db);
+ const fixture = await createFirebaseFixture(); const worker = createWorker(createAuthenticationService(fixture.transport));
+ const env = { DB: db, ENVIRONMENT: 'test', FIREBASE_PROJECT_ID: 'cabms-test' };
+ const token = async (user: typeof G01_TEST_AUTH[keyof typeof G01_TEST_AUTH]) => `Bearer ${await fixture.token(user.uid,user.email)}`;
+ const owner = await token(G01_TEST_AUTH.ownerAdmin), staff = await token(G01_TEST_AUTH.officeStaff), tech = await token(G01_TEST_AUTH.technician);
+ const req = (p: string, auth: string, method='GET', body?: unknown, ws='solarcell') => worker.fetch(new Request(`http://localhost/api/v1/workspaces/${ws}/${p}`,{method,headers:{Authorization:auth,...(body===undefined?{}:{'Content-Type':'application/json'})},...(body===undefined?{}:{body:JSON.stringify(body)})}),env);
+ const schema={sections:[{title:'Inspection',fields:[{key:'result',label:'Result',type:'PASS_FAIL',required:true}]}]};
+ const form = await req('form-definitions',staff,'POST',{title:'Older Revision Signer Test',code:'OLD-REV-TEST',description:'synthetic',category:'Custom',brand_id:'solarcell',schema});
+ assert.equal(form.status,201); const {id,revision_id:rev1}=await form.json() as {id:string;revision_id:string};
+ let detail=await (await req(`form-definitions/${id}`,staff)).json() as any;
+ assert.equal((await req(`form-definitions/${id}/revisions/${rev1}/review`,staff,'POST',{expected_updated_at:detail.revisions[0].updated_at})).status,200);
+ assert.equal((await req(`form-definitions/${id}/revisions/${rev1}/approve`,owner,'POST')).status,200);
+ const rev1Base=`form-definitions/${id}/revisions/${rev1}/signer-grants`;
+ assert.equal((await req(rev1Base,owner,'POST',{user_id:G01_TEST_AUTH.officeStaff.userId})).status,201);
+ const rev2Res = await req(`form-definitions/${id}/revisions`,staff,'POST',{schema});
+ assert.equal(rev2Res.status,201); const {revision_id:rev2}=await rev2Res.json() as {revision_id:string};
+ detail=await (await req(`form-definitions/${id}`,staff)).json() as any;
+ const rev2Row=detail.revisions.find((r:any)=>r.id===rev2);
+ assert.equal((await req(`form-definitions/${id}/revisions/${rev2}/review`,staff,'POST',{expected_updated_at:rev2Row.updated_at})).status,200);
+ assert.equal((await req(`form-definitions/${id}/revisions/${rev2}/approve`,owner,'POST')).status,200);
+ const rev2Base=`form-definitions/${id}/revisions/${rev2}/signer-grants`;
+ assert.equal((await req(rev2Base,owner,'POST',{user_id:G01_TEST_AUTH.technician.userId})).status,201);
+ // Revoke Revision 1 signer after Revision 2 is published
+ assert.equal((await req(`${rev1Base}/${encodeURIComponent(G01_TEST_AUTH.officeStaff.userId)}`,owner,'DELETE')).status,200);
+ assert.deepEqual(await (await req(rev1Base,owner)).json(),[]);
+ // Grant replacement signer on Revision 1 after Revision 2 is published
+ assert.equal((await req(rev1Base,owner,'POST',{user_id:G01_TEST_AUTH.technician.userId})).status,201);
+ const rev1Grants = await (await req(rev1Base,owner)).json() as any[];
+ assert.equal(rev1Grants.length,1);
+ assert.equal(rev1Grants[0].user_id,G01_TEST_AUTH.technician.userId);
+ // Revision 2 grants remain unaffected
+ const rev2Grants = await (await req(rev2Base,owner)).json() as any[];
+ assert.equal(rev2Grants.length,1);
+ assert.equal(rev2Grants[0].user_id,G01_TEST_AUTH.technician.userId);
+ // Unauthorized and cross-workspace mutations are denied
+ assert.equal((await req(rev1Base,staff,'POST',{user_id:G01_TEST_AUTH.officeStaff.userId})).status,403);
+ assert.equal((await req(`${rev1Base}/${encodeURIComponent(G01_TEST_AUTH.technician.userId)}`,tech,'DELETE')).status,403);
+ assert.notEqual((await req(rev1Base,owner,'POST',{user_id:G01_TEST_AUTH.officeStaff.userId},'smart_home')).status,201);
+});

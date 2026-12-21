@@ -14,7 +14,7 @@ import { WorkflowHelpTooltip } from '../components/WorkflowHelpTooltip.tsx';
 import { JobInvoicePanel } from './JobInvoicePanel.tsx';
 import { generateUuid } from '../utils/uuid.ts';
 
-type WorkOrderSelection = { id: string; workspace_id: string; title?: string; status?: string };
+type WorkOrderSelection = { id: string; workspace_id: string; title?: string; status?: string; version?: number };
 type SavedVisitSelection = { visit_id: string; job_id: string; workspace_id: string };
 type WorkflowState = {
   scope: string;
@@ -60,11 +60,13 @@ export function mergeManualWorkflowOrderSelection(
 ): WorkOrderSelection | null {
   if (!incoming) return null;
   const sameOrder = current?.id === incoming.id && current.workspace_id === incoming.workspace_id;
+  if (sameOrder && current.version !== undefined && incoming.version !== undefined && incoming.version < current.version) return current;
   const merged: WorkOrderSelection = sameOrder
     ? { ...current, id: incoming.id, workspace_id: incoming.workspace_id }
     : { id: incoming.id, workspace_id: incoming.workspace_id };
   if (incoming.title !== undefined) merged.title = incoming.title;
   if (incoming.status !== undefined) merged.status = incoming.status;
+  if (incoming.version !== undefined) merged.version = incoming.version;
   return merged;
 }
 
@@ -230,7 +232,7 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
         activeWorkspace={workspaceId} initialCustomer={current.customer ?? undefined} onCustomerSelectionRejected={clearCustomer}
         initialJob={initialJob} onWorkOrderSelected={selectWorkOrder} onWorkOrderCreated={saveWorkOrder}
         onJobs={() => undefined} onLogin={session.login} />
-      {current.workOrder && <ScheduleView embedded initialJobId={current.workOrder.id} initialAppointment={current.visit?undefined:(current.appointment ?? (entry?.date&&entry?.time?{date:entry.date,time:entry.time}:undefined))} autoSaveAttempt={current.appointmentAttempt?.workspaceId===workspaceId&&current.appointmentAttempt?.actorId===actorId&&current.appointmentAttempt?.role===role&&current.appointmentAttempt?.jobId===current.workOrder.id?current.appointmentAttempt:undefined} onJob={job => selectWorkOrder(job)} onVisitSaved={saveVisit} />}
+      {current.workOrder && <ScheduleView embedded initialJobId={current.workOrder.id} workOrderVersion={current.workOrder.version} initialAppointment={current.visit?undefined:(current.appointment ?? (entry?.date&&entry?.time?{date:entry.date,time:entry.time}:undefined))} autoSaveAttempt={current.appointmentAttempt?.workspaceId===workspaceId&&current.appointmentAttempt?.actorId===actorId&&current.appointmentAttempt?.role===role&&current.appointmentAttempt?.jobId===current.workOrder.id?current.appointmentAttempt:undefined} onJob={job => selectWorkOrder(job)} onVisitSaved={saveVisit} />}
     </section>
 
     <section id="manual-compliance-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-compliance-title">

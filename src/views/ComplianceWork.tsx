@@ -20,12 +20,12 @@ import {FontAwesomeIcon} from '@fortawesome/react-fontawesome';
 import {faExternalLinkAlt} from '@fortawesome/free-solid-svg-icons';
 
 type Screen='dashboard'|'jobs'|'compliance';
-type Props={actorId:string;initialJob?:Pick<Job,'workspace_id'|'id'>;initialCustomer?:ManualWorkflowCustomerSelection;initialJobTypeId?:string;onCustomerSelectionConsumed?:()=>void;onCustomerSelectionRejected?:()=>void;onJobTypeSelected?:(jobTypeId:string)=>void;onWorkOrderSelected?:(job:{id:string;workspace_id:string;title?:string;status?:Job['status']}|null)=>void;onWorkOrderCreated?:(job:{id:string;workspace_id:string;appointment?:{date:string;time:string}})=>void;onStartManualWorkflow?:(context:{workspaceId:string})=>void;initialOccurrenceKey?:string;resumeNotice?:string;onResumeResolved?:()=>void;onForm?:()=>void;activeWorkspace?:string;onWorkspace?:(id:string)=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;memberships:Membership[];screen:Screen;onJobs:()=>void;onLogin:()=>Promise<void>;isCurrentActor?:()=>boolean;workflowEmbedded?:boolean};
+type Props={actorId:string;initialJob?:Pick<Job,'workspace_id'|'id'>;initialCustomer?:ManualWorkflowCustomerSelection;initialJobTypeId?:string;onCustomerSelectionConsumed?:()=>void;onCustomerSelectionRejected?:()=>void;onJobTypeSelected?:(jobTypeId:string)=>void;onWorkOrderSelected?:(job:{id:string;workspace_id:string;title?:string;status?:Job['status'];version?:number}|null)=>void;onWorkOrderCreated?:(job:{id:string;workspace_id:string;appointment?:{date:string;time:string}})=>void;onStartManualWorkflow?:(context:{workspaceId:string})=>void;initialOccurrenceKey?:string;resumeNotice?:string;onResumeResolved?:()=>void;onForm?:()=>void;activeWorkspace?:string;onWorkspace?:(id:string)=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;api:JobsClient;invoiceApi?:ReturnType<typeof invoicesClient>;memberships:Membership[];screen:Screen;onJobs:()=>void;onLogin:()=>Promise<void>;isCurrentActor?:()=>boolean;workflowEmbedded?:boolean};
 const statusLabel={DRAFT:'Draft',OPEN:'Open',SCHEDULED:'Scheduled',IN_PROGRESS:'In progress',COMPLETED:'Completed',CANCELLED:'Cancelled'};
 const dashboardStatusKeys:readonly (keyof typeof statusLabel)[]=['OPEN','SCHEDULED','IN_PROGRESS'];
 const jobKey=(job:Pick<Job,'workspace_id'|'id'>)=>JSON.stringify([job.workspace_id,job.id]);
-export const workOrderSelectionReportKey=(job:Pick<Job,'workspace_id'|'id'|'title'|'status'>)=>
- JSON.stringify([job.workspace_id,job.id,job.title,job.status]);
+export const workOrderSelectionReportKey=(job:Pick<Job,'workspace_id'|'id'|'title'|'status'> & Partial<Pick<Job,'version'>>)=>
+ JSON.stringify([job.workspace_id,job.id,job.title,job.status,job.version]);
 const assignedTechnicianLabel=(job:Pick<Job,'technician'|'assignee_id'>)=>job.technician?.trim()||
  (job.assignee_id?technicianDisplayLabel(null):'Unassigned technician');
 function jobStatuses(job:Job):string[]{
@@ -183,8 +183,8 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
   const key=workOrderSelectionReportKey(visibleDetail.job);
   if(reportedWorkOrder.current===key)return;
   reportedWorkOrder.current=key;
-  onWorkOrderSelected?.({id:visibleDetail.job.id,workspace_id:visibleDetail.job.workspace_id,title:visibleDetail.job.title,status:visibleDetail.job.status});
- },[visibleDetail?.job.id,visibleDetail?.job.workspace_id,visibleDetail?.job.title,visibleDetail?.job.status,onWorkOrderSelected]);
+  onWorkOrderSelected?.({id:visibleDetail.job.id,workspace_id:visibleDetail.job.workspace_id,title:visibleDetail.job.title,status:visibleDetail.job.status,version:visibleDetail.job.version});
+ },[visibleDetail?.job.id,visibleDetail?.job.workspace_id,visibleDetail?.job.title,visibleDetail?.job.status,visibleDetail?.job.version,onWorkOrderSelected]);
  const complianceJobs=activeWorkspace?contextJobs.filter(j=>j.workspace_id===activeWorkspace):contextJobs;
  return <section className="cw space-y-6" aria-label="Compliance operations">
  {resumeMessage&&<p role={resumeNotice?'alert':'status'} className="cw-alert">{resumeMessage}</p>}

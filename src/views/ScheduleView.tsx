@@ -777,7 +777,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,initialVi
     if((opened.job_id!==undefined&&opened.job_id!==selectedJob.id)||(opened.status!==undefined&&opened.status!=='OPEN'))throw new Error('The saved manual work order could not be opened for scheduling.');
     const verified=await api.detail(workspace,selectedJob.id,isCurrentIntent);
     assertCurrent();
-    const operation=!!opened.operation_id&&verified.history?.some(item=>item.operation_id===opened.operation_id&&item.action==='MANUAL OPEN');
+    const operation=!!opened.operation_id&&verified.history?.some(item=>item.operation_id===opened.operation_id&&item.action==='OPEN');
     if(verified.job.id!==selectedJob.id||verified.job.workspace_id!==workspace||verified.job.workflow_kind!=='MANUAL'||verified.job.status!=='OPEN'||verified.job.assignee_id!==selectedJob.assignee_id||!eligible||!operation)throw new Error('The saved manual work order could not be verified for scheduling. Refresh and try again.');
     setJobs(items=>items.map(job=>job.id===selectedJob.id&&job.workspace_id===selectedJob.workspace_id?{...job,status:'OPEN',version:verified.job.version}:job));
    }

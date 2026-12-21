@@ -93,8 +93,8 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
  }
  if ((request.method === 'GET' || request.method === 'POST' || request.method === 'DELETE') && id && revision && action === 'signer-grants') {
   if (member.role !== 'owner_admin' && member.role !== 'super_admin') return accessDeniedResponse('Admin required to manage signing access',requestId);
-  // Grant administration is only available for the exact currently-published revision.
-  const published = await env.DB.prepare(`SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.id=f.published_revision_id AND r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver}`)
+  // Grant administration is available for any published revision of an active form.
+  const published = await env.DB.prepare(`SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver}`)
    .bind(workspace,id,revision,...who).first();
   if (!published) return resourceNotFoundResponse('Published form revision not found',requestId);
   if (request.method === 'GET') {

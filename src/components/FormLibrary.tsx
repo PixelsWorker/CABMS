@@ -244,7 +244,7 @@ export const FormLibrary: React.FC<FormLibraryProps> = ({onFormSelected,onFormSe
         </div>
       )}
     </div>}
-    {canPublish && selected.published_revision_id && viewRevision===selected.published_revision_id && inspectedRevision?.status==='PUBLISHED' && <SignerGrantAdministration workspaceId={workspace!} formId={selected.id} revisionId={selected.published_revision_id} />}
+    {canPublish && inspectedRevision?.status==='PUBLISHED' && <SignerGrantAdministration workspaceId={workspace!} formId={selected.id} revisionId={inspectedRevision.id} />}
     <div className="flex flex-wrap items-center justify-end gap-2">
     {selected.status !== 'ARCHIVED' && <button className={button} disabled={busy || dirty} onClick={()=>void run(async()=>{await request(`/${encodeURIComponent(selected.id)}`,'PATCH',{action:'archive'});await list();await open(selected.id);setMessage('Form archived.');})}>Archive</button>}
     {selected.status === 'ARCHIVED' && <button className={button} disabled={busy} onClick={()=>void run(async()=>{await request(`/${encodeURIComponent(selected.id)}`,'PATCH',{action:'restore'});await list();await open(selected.id);setScope('ACTIVE');setStatusFilter('');setPage(1);setMessage('Form restored.');})}>Restore</button>}

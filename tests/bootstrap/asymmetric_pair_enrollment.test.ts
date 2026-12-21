@@ -354,6 +354,50 @@ describe('P02-A Asymmetric Protected-Pair Enrollment', () => {
     });
   }
 
+  it('binds stored roles to the canonical manifest and rolls back rejected inserts', async () => {
+    const db = createLocalD1Database(':memory:');
+    for (const migration of loadVerifiedMigrations()) await db.exec(new TextDecoder().decode(migration.bytes));
+    await seedSyntheticUsers(db);
+    const { privateKey } = crypto.generateKeyPairSync('ed25519');
+    const signed = signProtectedAdminPairManifest(makeManifest(), privateKey);
+    const { manifest } = signed;
+    const snapshot = async () => Promise.all([
+      'users', 'user_identity_mappings', 'workspace_memberships', 'privileged_identity_approvals',
+      'g01_protected_admin_pair_operations', 'g01_protected_firebase_admins',
+      'g01_protected_admin_pair_completions', 'g01_environment_identity',
+    ].map(async table => (await db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results));
+    const before = await snapshot();
+    const insert = (canonical: string, slot2: string) => db.prepare(`INSERT INTO g01_protected_admin_pair_operations(
+      operation_id,nonce,audit_reference,operation_kind,generation,target_database_id,firebase_project_id,
+      owner_authorization_reference,slot_1_user_id,slot_1_firebase_uid,slot_2_user_id,slot_2_firebase_uid,
+      workspace_scope_json,signature_algorithm,signing_key_id,signature_bytes,canonical_manifest_json,
+      created_at,slot_1_role,slot_2_role
+    ) VALUES(?,?,?,'BOOTSTRAP',1,?,?,?,?,?,?,?,?,'Ed25519',?,?,?,?,'super_admin',?)`)
+      .bind(manifest.operation_id, manifest.nonce, manifest.audit_reference, manifest.target_id,
+        manifest.firebase_project_id, manifest.owner_authorization_reference, manifest.slot_1_user_id,
+        manifest.slot_1_uid, manifest.slot_2_user_id, manifest.slot_2_uid, manifest.workspace_scope,
+        signed.signing_key_id, signed.signature_bytes, canonical, '2026-12-21T03:05:00.000Z', slot2);
+
+    const withRoles = (roles: object) => JSON.stringify({ ...manifest, ...roles });
+    const cases = [
+      ['signed Owner Admin stored as Super Admin', signed.canonical_manifest_json, 'super_admin'],
+      ['canonical Super Admin stored as Owner Admin', withRoles({ slot_2_role: 'super_admin' }), 'owner_admin'],
+      ['canonical slot 1 differs', withRoles({ slot_1_role: 'owner_admin' }), 'owner_admin'],
+      ['omitted slot defaults to Super Admin', withRoles({ slot_2_role: undefined }), 'owner_admin'],
+      ['explicit null', withRoles({ slot_2_role: null }), 'owner_admin'],
+      ['invalid role', withRoles({ slot_2_role: 'technician' }), 'owner_admin'],
+      ['non-string role', withRoles({ slot_2_role: ['owner_admin'] }), 'owner_admin'],
+      ['conflicting duplicate role', `{"slot_2_role":"owner_admin",${withRoles({ slot_2_role: 'super_admin' }).slice(1)}`, 'owner_admin'],
+    ];
+    for (const [label, canonical, stored] of cases) {
+      await assert.rejects(db.batch([
+        db.prepare(`UPDATE users SET display_name='Must roll back' WHERE id=?`).bind(manifest.slot_1_user_id),
+        insert(canonical, stored),
+      ]), { message: 'PROTECTED_ADMIN_PAIR_MANIFEST_ROLE_INVALID' }, label);
+      assert.deepEqual(await snapshot(), before, label);
+    }
+  });
+
   it('rejects conflicting active approvals at pair completion', async () => {
     const db = createLocalD1Database(':memory:');
     for (const { name } of loadVerifiedMigrations()) {

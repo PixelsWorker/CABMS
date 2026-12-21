@@ -15,6 +15,30 @@ BEGIN
   SELECT RAISE(ABORT, 'PAIR_OPERATION_REQUIRES_SLOT1_SUPER_ADMIN');
 END;
 
+-- Missing legacy keys authorize super_admin. Explicit null, invalid types and
+-- duplicate keys must never be interpreted as implicit authorization.
+CREATE TRIGGER g01_protected_admin_pair_operation_manifest_roles
+BEFORE INSERT ON g01_protected_admin_pair_operations
+WHEN CASE
+  WHEN NOT json_valid(NEW.canonical_manifest_json) THEN 1
+  WHEN json_type(NEW.canonical_manifest_json) <> 'object' THEN 1
+  ELSE EXISTS (
+    SELECT 1
+    FROM (
+      SELECT 'slot_1_role' AS role_key, NEW.slot_1_role AS stored_role
+      UNION ALL SELECT 'slot_2_role', NEW.slot_2_role
+    ) slots
+    LEFT JOIN json_each(NEW.canonical_manifest_json) field ON field.key = slots.role_key
+    GROUP BY slots.role_key, slots.stored_role
+    HAVING count(field.key) > 1
+      OR (count(field.key) = 0 AND slots.stored_role IS NOT 'super_admin')
+      OR (count(field.key) = 1 AND (max(field.type) IS NOT 'text' OR max(field.value) IS NOT slots.stored_role))
+  )
+END
+BEGIN
+  SELECT RAISE(ABORT, 'PROTECTED_ADMIN_PAIR_MANIFEST_ROLE_INVALID');
+END;
+
 -- Restore ALL original 0037 completion guard safeguards with role-aware predicates.
 DROP TRIGGER IF EXISTS g01_protected_admin_pair_completion_guard;
 DROP TRIGGER IF EXISTS g01_protected_admin_pair_completion_insert_guard;

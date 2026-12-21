@@ -1590,6 +1590,11 @@ test('signer grant rejects administrator demoted after initial authorization', a
   }), env);
   assert.equal(formResponse.status, 201);
   const form = await formResponse.json() as { id: string; revision_id: string };
+  await db.prepare(`UPDATE form_revisions SET status='REVIEW' WHERE id=?`).bind(form.revision_id).run();
+  await db.prepare(`UPDATE form_revisions SET status='PUBLISHED', approved_by=?, approved_at=? WHERE id=?`)
+    .bind(G01_TEST_AUTH.superAdmin.userId, new Date().toISOString(), form.revision_id).run();
+  await db.prepare(`UPDATE form_definitions SET status='ACTIVE', published_revision_id=? WHERE id=?`)
+    .bind(form.revision_id, form.id).run();
   const request = new Request(`http://localhost/api/v1/workspaces/solarcell/form-definitions/${form.id}/revisions/${form.revision_id}/signer-grants`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
   });

@@ -47,6 +47,34 @@ test('Google Calendar adapter scopes requests to the configured workspace calend
   await assert.rejects(() => googleCalendarRequest({ DB: {} as never, ...configured }, 'solarcell', '../cctv/events', {}, transport), (error: unknown) => error instanceof CalendarProviderError && error.code === 'INVALID_RESOURCE');
 });
 
+test('Google Calendar display reads the mapped business independently of synchronization', async () => {
+  const calls: Array<{ url: string; method: string }> = [];
+  const transport: typeof fetch = async (input, init) => {
+    const url = String(input);
+    calls.push({ url, method: init?.method ?? 'GET' });
+    return url === 'https://oauth2.googleapis.com/token'
+      ? Response.json({ access_token: 'synthetic-access-token', scope: configured.GOOGLE_CALENDAR_OAUTH_SCOPE })
+      : Response.json({ items: [{ id: 'calendar-display-fixture' }] });
+  };
+  const env = { DB: {} as never, ...configured, CALENDAR_SYNC_ENABLED: 'false', GOOGLE_CALENDAR_WRITES_ENABLED: 'false' };
+  const list = (target = env, workspace = 'solarcell') =>
+    googleCalendarListEvents(target, workspace, '2026-12-01', '2026-12-02', transport);
+  const development = await list({ ...env, CALENDAR_SYNC_ENABLED: 'true' });
+  assert.deepEqual(await list(), development);
+  assert.deepEqual(development, [{ id: 'calendar-display-fixture' }]);
+  assert.deepEqual(calls.map(({ url, method }) => [url.split('?')[0], method]), [
+    ['https://oauth2.googleapis.com/token', 'POST'],
+    ['https://www.googleapis.com/calendar/v3/calendars/solarcell-calendar.synthetic.invalid/events', 'GET'],
+    ['https://oauth2.googleapis.com/token', 'POST'],
+    ['https://www.googleapis.com/calendar/v3/calendars/solarcell-calendar.synthetic.invalid/events', 'GET'],
+  ]);
+  await assert.rejects(list({ ...env, GOOGLE_CALENDAR_LIVE_ENABLED: 'false' }), { code: 'DISABLED' });
+  await assert.rejects(list(env, 'unmapped'), { code: 'WORKSPACE_CALENDAR_MISSING' });
+  await assert.rejects(googleCalendarRequest(env, 'solarcell', 'events', {}, transport), { code: 'DISABLED' });
+  await assert.rejects(googleCalendarRequest(env, 'solarcell', 'events', { method: 'POST' }, transport), { code: 'DISABLED' });
+  assert.equal(calls.length, 4);
+});
+
 test('Google Calendar adapter rejects a refresh token response without the configured OAuth scope', async () => {
   const calls: string[] = [];
   const transport: typeof fetch = async input => {

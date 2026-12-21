@@ -157,4 +157,44 @@ test('registered Worker route uses real local auth, membership, role boundaries 
   const missingMappingBody = await missingMapping.json() as { mapped: boolean; calendarId: unknown; calendarUrl: unknown; embedUrl: unknown };
   assert.deepEqual(missingMappingBody, { mapped: false, calendarId: null, calendarUrl: null, embedUrl: null,
     enabled: false, provider: 'sandbox_local', syncEnabled: true, liveEnabled: false, writesEnabled: false });
+
+  const providerCalls: string[] = [];
+  const scope = 'https://www.googleapis.com/auth/calendar.events.owned';
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    providerCalls.push(`${init?.method ?? 'GET'} ${url.split('?')[0]}`);
+    if (url === 'https://oauth2.googleapis.com/token') {
+      return Response.json({ access_token: 'synthetic-access-token', scope });
+    }
+    return Response.json({ items: [{
+      id: 'synthetic-event', summary: 'Calendar display fixture',
+      start: { date: '2026-12-01' }, end: { date: '2026-12-02' },
+    }] });
+  });
+  const readEnv = {
+    ...env, CALENDAR_SYNC_ENABLED: 'false', GOOGLE_CALENDAR_LIVE_ENABLED: 'true',
+    GOOGLE_CALENDAR_IDS_JSON: JSON.stringify({
+      solarcell: 'solarcell-calendar.synthetic.invalid', cctv: 'cctv-calendar.synthetic.invalid',
+    }),
+    GOOGLE_OAUTH_CLIENT_ID: 'synthetic-client', GOOGLE_OAUTH_CLIENT_SECRET: 'synthetic-secret',
+    GOOGLE_OAUTH_REFRESH_TOKEN: 'synthetic-refresh', GOOGLE_CALENDAR_OAUTH_SCOPE: scope,
+  };
+  const display = (workspace: string, token: string) => worker.fetch(new Request(
+    `http://local/api/v1/workspaces/${workspace}/visits?source=google&from=2026-12-01&to=2026-12-02`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  ), readEnv);
+  assert.equal((await display('cctv', staffToken)).status, 403);
+  assert.equal((await display('solarcell', technicianToken)).status, 403);
+  assert.deepEqual(providerCalls, []);
+  const calendar = await display('solarcell', staffToken);
+  assert.equal(calendar.status, 200);
+  assert.deepEqual(await calendar.json(), { status: 'available', events: [{
+    id: 'google-0', title: 'Calendar display fixture', all_day: true,
+    start_date: '2026-12-01', end_date: '2026-12-02',
+  }] });
+  assert.deepEqual(providerCalls, [
+    'POST https://oauth2.googleapis.com/token',
+    'GET https://www.googleapis.com/calendar/v3/calendars/solarcell-calendar.synthetic.invalid/events',
+  ]);
+
 });

@@ -42,8 +42,7 @@ export function resolveWorkspaceCalendarId(env: Env, workspaceId: string): strin
   return id.trim();
 }
 
-function requireEnabled(env: Env) {
-  if (!calendarProviderEnabled(env)) throw new CalendarProviderError('DISABLED');
+function requireOAuthConfiguration(env: Env) {
   if (!env.GOOGLE_OAUTH_CLIENT_ID || !env.GOOGLE_OAUTH_CLIENT_SECRET || !env.GOOGLE_OAUTH_REFRESH_TOKEN) {
     throw new CalendarProviderError('NOT_CONFIGURED');
   }
@@ -53,7 +52,6 @@ function requireEnabled(env: Env) {
 }
 
 async function accessToken(env: Env, transport: typeof fetch): Promise<string> {
-  requireEnabled(env);
   const body = new URLSearchParams({
     client_id: env.GOOGLE_OAUTH_CLIENT_ID!,
     client_secret: env.GOOGLE_OAUTH_CLIENT_SECRET!,
@@ -103,7 +101,19 @@ export async function googleCalendarRequest(
   transport: typeof fetch = fetch,
   query?: URLSearchParams,
 ): Promise<Response> {
-  requireEnabled(env);
+  if (!calendarProviderEnabled(env)) throw new CalendarProviderError('DISABLED');
+  return requestCalendar(env, workspaceId, resource, init, transport, query);
+}
+
+async function requestCalendar(
+  env: Env,
+  workspaceId: string,
+  resource: string,
+  init: RequestInit,
+  transport: typeof fetch,
+  query?: URLSearchParams,
+): Promise<Response> {
+  requireOAuthConfiguration(env);
   if (!/^[A-Za-z0-9_/-]+$/.test(resource) || resource.startsWith('/') || resource.includes('..')) {
     throw new CalendarProviderError('INVALID_RESOURCE');
   }
@@ -160,6 +170,8 @@ export async function googleCalendarListEvents(
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 31 * 86_400_000) {
     throw new CalendarProviderError('INVALID_RESOURCE');
   }
+  // Listing is read-only and uses the live provider switch independently of sync.
+  if (env.GOOGLE_CALENDAR_LIVE_ENABLED !== 'true') throw new CalendarProviderError('DISABLED');
   const events: unknown[] = [];
   let pageToken: string | undefined;
   for (let page = 0; page < 3 && events.length < 500; page++) {
@@ -169,7 +181,7 @@ export async function googleCalendarListEvents(
       fields: 'items(id,summary,status,start,end),nextPageToken',
     });
     if (pageToken) query.set('pageToken', pageToken);
-    const response = await googleCalendarRequest(env, workspaceId, 'events', { method: 'GET' }, transport, query);
+    const response = await requestCalendar(env, workspaceId, 'events', { method: 'GET' }, transport, query);
     let payload: { items?: unknown; nextPageToken?: unknown };
     try { payload = await response.json() as typeof payload; }
     catch { throw new CalendarProviderError('PROVIDER_FAILED', response.status, 'invalid_response'); }

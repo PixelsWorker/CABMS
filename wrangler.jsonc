@@ -21,7 +21,7 @@
   "vars": {
     "ENVIRONMENT": "production",
     "FIREBASE_PROJECT_ID": "cabms-prod",
-    "FIREBASE_API_KEY": "AIzaSyDdF-j2H2YhOOffmC_TMHma6YGh3TBQYjVU"
+    "FIREBASE_API_KEY": "AIzaSyDdF-jH2YhOOffmC_TMHma6YGh3TBQYjVU"
   },
   "env": {
     "dev": {

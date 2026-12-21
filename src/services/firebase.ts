@@ -34,7 +34,7 @@ export const firebaseProjectMetadata = firebaseProjectMetadataForMode(mode);
 export const CABMS_FIREBASE_PROJECT_ID = firebaseProjectMetadata.projectId;
 
 const productionFirebaseConfig = {
-  apiKey: 'AIzaSyDdF-j2H2YhOOffmC_TMHma6YGh3TBQYjVU',
+  apiKey: 'AIzaSyDdF-jH2YhOOffmC_TMHma6YGh3TBQYjVU',
   authDomain: 'cabms-prod.firebaseapp.com',
   projectId: productionProjectMetadata.projectId,
   storageBucket: 'cabms-prod.firebasestorage.app',

@@ -140,13 +140,13 @@ test('Persistent Schedule uses workspace Calendar config and compact CABMS appoi
     const session:Session={profile:{user:{id:'office',email:'office@example.invalid',display_name:'Office'},memberships:[{workspace_id:workspace,name:label,role:'office_staff'}]},workspaceId:workspace,selectWorkspace:()=>{},token:async()=>{tokenCalls.push(workspace);return 'fixture-token';},login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
     await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView,{onJob:()=>{}})))));
     await act(async()=>{await new Promise(resolve=>setTimeout(resolve,25));});
-    assert.ok(container.querySelector('iframe[title="Google Calendar"]'));
+    assert.equal(container.querySelector('iframe[title="Google Calendar"]'),null,'private Google Calendar iframe is replaced by native display');
     assert.match(container.textContent??'',/Calendar display mapping: configured/);
     assert.match(container.textContent??'',/Appointment synchronization: not verified/);
     const appointmentDate=container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!;
     assert.ok(appointmentDate && appointmentDate.closest('[hidden]')===null,'CABMS appointment date filter is visible');
-    assert.equal(container.querySelector('[data-testid="calendar-view-day"]')?.closest('[hidden]')?.hasAttribute('hidden'),true,'custom date-view toolbar is retained but hidden');
-    assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.closest('[hidden]')?.hasAttribute('hidden'),true,'custom date grid is retained but hidden');
+    assert.equal(container.querySelector('[data-testid="calendar-view-day"]')?.closest('[hidden]'),null,'custom date-view toolbar is visible');
+    assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.closest('[hidden]'),null,'custom date grid is visible');
     await act(async()=>triggerReactChange(appointmentDate,'2026-12-20'));
     assert.match(container.textContent??'',/20 Dec 2026 · 09:30 Queensland · Solar Service/,'appointment card shows date and Brisbane time');
     assert.match(container.textContent??'',/Dave/);
@@ -186,6 +186,17 @@ test('PersistentCalendar renders native Google Calendar interface and retains Sc
         calendarId: 'solarcell-calendar.example.invalid',
         calendarUrl: 'https://calendar.google.com/calendar/u/0/r?src=solarcell-calendar.example.invalid',
         embedUrl: 'https://calendar.google.com/calendar/embed?src=solarcell-calendar.example.invalid&ctz=Australia%2FBrisbane',
+      });
+    }
+    if (path.endsWith('/visits') && req.method === 'GET' && url.searchParams.get('source') === 'google') {
+      return Response.json({
+        status: 'available',
+        events: [{
+          id: 'evt-demo-1',
+          title: 'CABMS DEMO — Calendar Connectivity Test',
+          starts_at: '2026-12-23T00:00:00.000Z',
+          ends_at: '2026-12-23T00:30:00.000Z',
+        }],
       });
     }
     if (path.endsWith('/visits') && req.method === 'GET') {
@@ -257,18 +268,20 @@ test('PersistentCalendar renders native Google Calendar interface and retains Sc
   // Calendar config is fetched for the workspace
   assert.equal(calendarConfigCalls, 1, 'calendar config endpoint is called for the workspace');
 
-  // Native Google Calendar iframe renders when configured
-  const iframe = container.querySelector('iframe[title="Google Calendar"]') as HTMLIFrameElement | null;
-  assert.ok(iframe, 'Google Calendar iframe renders');
-  assert.ok(iframe!.src.includes('calendar.google.com/calendar/embed'), 'iframe uses Google Calendar embed URL');
+  // Native Google Calendar display renders without private iframe when configured
+  assert.equal(container.querySelector('iframe[title="Google Calendar"]'), null, 'private Google Calendar iframe is not rendered');
+  assert.match(container.textContent || '', /Google Calendar:/, 'native Google Calendar status is rendered');
+  const appointmentDateInput = container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!;
+  await act(async () => { triggerReactChange(appointmentDateInput, '2026-12-23'); });
+  await flush();
+  assert.match(container.textContent || '', /CABMS DEMO — Calendar Connectivity Test/, 'non-empty Google event renders in CABMS');
+  assert.match(container.textContent || '', /10:00 – 10:30 Queensland/, 'Google event renders in Australia/Brisbane time');
+  assert.match(container.textContent || '', /Google Calendar · Read-only/, 'Google event is labeled read-only');
 
-  // Open in Google Calendar link renders
+  // Open in Google Calendar link renders optionally
   const openLink = Array.from(container.querySelectorAll('a')).find(a => a.textContent?.includes('Open in Google Calendar'));
   assert.ok(openLink, 'Open in Google Calendar link renders');
   assert.ok(openLink!.href.includes('calendar.google.com/calendar/u/0/r'), 'link uses Google Calendar URL');
-
-  // Private embedding notice renders
-  assert.match(container.textContent || '', /Private embedding depends on browser Google sign-in/);
 
   // Schedule Visit button still renders
   const scheduleBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Schedule visit');
@@ -375,7 +388,7 @@ test('Calendar request does not start after a stale workspace token resolves', a
   resolveSolarToken('stale-token');
   await flush();
   assert.deepEqual(calendarWorkspaces, ['smart_home'], 'the obsolete token completion cannot trigger a request for the prior workspace');
-  assert.ok(container.querySelector('iframe[src*="business-b"]'));
+  assert.match(container.textContent ?? '', /workspace_provider_b/);
   await act(async () => root.unmount());
 });
 
@@ -498,14 +511,12 @@ test('Calendar config response that finishes after a business switch cannot repl
     syncEnabled: false, liveEnabled: false, writesEnabled: false, calendarId: 'b@example.invalid', calendarUrl: 'https://calendar.google.com/calendar/u/0/r?src=b', embedUrl: 'https://calendar.google.com/calendar/embed?src=business-b' })));
   await flush();
   assert.match(container.textContent ?? '', /workspace_provider_b/);
-  assert.ok(container.querySelector('iframe[src*="business-b"]'));
   assert.equal((solarFetchSignal as unknown as AbortSignal | null)?.aborted, true, 'the prior workspace request is aborted');
 
   await act(async () => { resolveSolarJson({ mapped: true, provider: 'stale_provider', enabled: true, calendarUrl: 'https://calendar.google.com/calendar/u/0/r?src=stale', embedUrl: 'https://calendar.google.com/calendar/embed?src=stale' }); await Promise.resolve(); });
   await flush();
   assert.match(container.textContent ?? '', /workspace_provider_b/);
-  assert.ok(container.querySelector('iframe[src*="business-b"]'));
-  assert.equal(container.querySelector('iframe[src*="stale"]'), null);
+  assert.doesNotMatch(container.textContent ?? '', /stale_provider/);
   await act(async () => root.unmount());
 });
 

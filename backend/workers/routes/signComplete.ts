@@ -140,10 +140,13 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     const autofillFields = applicable.filter(f => f.type === 'READONLY_AUTOFILL');
     const trustedAutofill: Record<string, string> = {};
     if (autofillFields.length > 0) {
+      const hasEffectiveDetail = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
       const jobRecord = await env.DB.prepare(`
-        SELECT j.id AS job_id, j.title AS job_title, j.customer_name, j.site_address,
+        SELECT j.id AS job_id, ${hasEffectiveDetail ? 'COALESCE(d.title,j.title)' : 'j.title'} AS job_title,
+               j.customer_name, ${hasEffectiveDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address,
                w.name AS business_name, u.display_name AS tech_name, u.email AS tech_email
         FROM compliance_jobs j
+        ${hasEffectiveDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
         JOIN workspaces w ON w.id = j.workspace_id
         LEFT JOIN users u ON u.id = j.assignee_id
         WHERE j.workspace_id = ? AND j.id = ?
@@ -218,7 +221,7 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     if(state.workflow_kind==='MANUAL'){
       const baseline=state.manual_baseline_id&&state.manual_baseline_version!==null&&state.brand_id&&state.manual_context
         ?await env.DB.prepare(`SELECT b.id,count(f.occurrence_key) AS form_count,
-            sum(CASE WHEN r.occurrence_key IS NULL THEN 1 ELSE 0 END) AS missing_count
+            sum(CASE WHEN f.occurrence_key IS NOT NULL AND r.occurrence_key IS NULL THEN 1 ELSE 0 END) AS missing_count
           FROM compliance_manual_requirement_baselines b
           LEFT JOIN compliance_manual_baseline_forms f ON f.workspace_id=b.workspace_id AND f.baseline_id=b.id
           LEFT JOIN compliance_requirements r ON r.workspace_id=b.workspace_id AND r.job_id=?
@@ -238,7 +241,6 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
           .bind(job,workspace,state.manual_baseline_id,state.manual_baseline_version,state.brand_id,state.manual_context,job)
           .first<{id:string;form_count:number;missing_count:number}>():null;
       if(!baseline)blockers.push({code:'POLICY_UNAVAILABLE'});
-      else if(!baseline.form_count)blockers.push({code:'EMPTY_POLICY'});
       else if(baseline.missing_count)blockers.push({code:'MANUAL_BASELINE_ITEM_REQUIRED'});
     }else{
       if(state.invoice===null)blockers.push({code:'POLICY_UNAVAILABLE'});

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { inflateSync } from 'node:zlib';
-import { PDFDocument } from 'pdf-lib';
+import { PDFArray, PDFDocument, PDFRawStream } from 'pdf-lib';
 import { PdfPreviewError, renderSyntheticPdfPreview, storeSyntheticPdfPreview } from '../backend/modules/documents/pdfPreview.ts';
 import { createRevisionBoundSyntheticDocumentPreview, renderSyntheticComplianceDocumentPreview } from '../backend/modules/documents/syntheticDocumentPreview.ts';
 import { embeddedWorkspaceLogoPng } from '../backend/modules/documents/brandLogoPng.ts';
@@ -77,26 +77,25 @@ function documentFixture(options?: { missingRevision?: boolean; missingSignoff?:
   return { DB, get reads() { return reads; }, get writes() { return writes; } };
 }
 
-function decodedPdfStreams(bytes: Uint8Array): string[] {
-  const source = Buffer.from(bytes).toString('latin1');
-  const streams: string[] = [];
-  for (const match of source.matchAll(/stream\r?\n/g)) {
-    const start = match.index! + match[0].length;
-    const end = source.indexOf('endstream', start);
-    if (end < 0) continue;
-    let stop = end;
-    while (stop > start && (bytes[stop - 1] === 10 || bytes[stop - 1] === 13)) stop--;
-    try { streams.push(inflateSync(bytes.subarray(start, stop)).toString('latin1')); } catch { /* non-Flate streams are not page content */ }
-  }
-  return streams;
+async function decodedPdfStreams(bytes: Uint8Array): Promise<string[]> {
+  const document = await PDFDocument.load(bytes);
+  return document.getPages().flatMap(page => {
+    const contents = page.node.Contents();
+    assert.ok(contents instanceof PDFArray);
+    return contents.asArray().map(reference => {
+      const stream = document.context.lookup(reference);
+      assert.ok(stream instanceof PDFRawStream);
+      return inflateSync(stream.getContents()).toString('latin1');
+    });
+  });
 }
 
 function encodedText(text: string): string {
   return Buffer.from(text, 'ascii').toString('hex').toUpperCase();
 }
 
-function decodedPdfText(bytes: Uint8Array): string {
-  return decodedPdfStreams(bytes).flatMap(stream =>
+async function decodedPdfText(bytes: Uint8Array): Promise<string> {
+  return (await decodedPdfStreams(bytes)).flatMap(stream =>
     Array.from(stream.matchAll(/<([0-9A-F]+)> Tj/g), match => Buffer.from(match[1], 'hex').toString('latin1')))
     .join(' ').replace(/\s+/g, ' ').trim();
 }
@@ -139,7 +138,7 @@ async function previewTextForCode(documentCode: string, workspaceId = 'solarcell
       catch { return Buffer.from(stream.contents).toString('latin1'); }
     }).join('\n');
   });
-  return { bytes: pdf, document, pageStreams, streams: decodedPdfStreams(pdf).join('\n'), assetRequests };
+  return { bytes: pdf, document, pageStreams, streams: (await decodedPdfStreams(pdf)).join('\n'), assetRequests };
 }
 
 test('workspace preview embeds its static PNG logo without an ASSETS binding', async () => {
@@ -162,7 +161,7 @@ test('TCA1 preview shows saved answers without fabricated cabling examples or re
     { key:'provider',label:'Provider name',type:'TEXT',section:'Registered provider',value:'Recorded provider' },
     { key:'scope',label:'Cabling scope',type:'TEXT',section:'Work details',value:'Recorded cabling scope' },
   ]);
-  const text = decodedPdfText(preview.bytes);
+  const text = await decodedPdfText(preview.bytes);
   assert.match(text, /TCA1 cabling advice/);
   assert.match(text, /Provider name/);
   assert.match(text, /Recorded provider/);
@@ -177,7 +176,7 @@ test('CoTC preview shows saved answers without fabricated test results or certif
     { key:'test_result',label:'Recorded test result',type:'TEXT',section:'Test results',value:'Recorded failure' },
     { key:'instrument',label:'Instrument details',type:'TEXT',section:'Test equipment',value:'Recorded instrument' },
   ]);
-  const text = decodedPdfText(preview.bytes);
+  const text = await decodedPdfText(preview.bytes);
   assert.match(text, /Recorded test result/);
   assert.match(text, /Recorded failure/);
   assert.match(text, /Instrument details/);
@@ -191,7 +190,7 @@ test('TCA2 preview shows saved notice answers without fabricated risk or legal w
     { key:'risk',label:'Recorded risk',type:'TEXT',section:'Assessment',value:'Recorded risk level' },
     { key:'notice',label:'Notice text',type:'TEXT',section:'Customer notice',value:'Approved source text fixture' },
   ]);
-  const text = decodedPdfText(preview.bytes);
+  const text = await decodedPdfText(preview.bytes);
   assert.match(text, /Recorded risk/);
   assert.match(text, /Recorded risk level/);
   assert.match(text, /Notice text/);
@@ -208,14 +207,14 @@ test('JSA and Smoke Alarm preview preserve saved section, field and answer text 
     { key:'task_risk',label:'Task steps and risk',type:'REPEATABLE_TABLE',section:'Task risk matrix',value:'[{"step":"Isolate circuit","risk":"Electric shock","control":"Lock out"}]' },
     { key:'rooms',label:'Alarm room schedule',type:'REPEATABLE_TABLE',section:'Alarm schedule',value:'[{"room":"Hallway","make":"Example Alarm","pass":true}]' },
   ];
-  const jsa = decodedPdfText((await previewTextForCode('JSA', 'solarcell', false, savedAnswers.slice(0,4))).bytes);
+  const jsa = await decodedPdfText((await previewTextForCode('JSA', 'solarcell', false, savedAnswers.slice(0,4))).bytes);
   assert.match(jsa, /Personnel/);
   assert.match(jsa, /Worker name/);
   assert.match(jsa, /Synthetic worker A/);
   assert.match(jsa, /Task risk matrix/);
   assert.match(jsa, /Isolate circuit/);
   assert.doesNotMatch(jsa, /Personnel and licences|Task steps and risk controls|NOT ENTERED IN SIGNED FORM/i);
-  const smoke = decodedPdfText((await previewTextForCode('SMOKE_ALARM', 'smart_home', false, [savedAnswers[4],
+  const smoke = await decodedPdfText((await previewTextForCode('SMOKE_ALARM', 'smart_home', false, [savedAnswers[4],
     { key:'property_type',label:'Dwelling type',type:'DROPDOWN',section:'Property details',value:'Townhouse - synthetic' },
     { key:'hardwired_ref',label:'Electrical CoTC reference',type:'TEXT',section:'Electrical cross-reference',value:'SYN-COTC-001' }])).bytes);
   assert.match(smoke, /Alarm schedule/);
@@ -235,16 +234,16 @@ test('all five compliance renderers bind workspace/job/customer/site/signed iden
     const preview = await previewTextForCode(code, workspace, false, [
       { key: 'answer_marker', label: 'Saved signed answer marker', type: 'TEXT', section: 'Signed source', value: marker },
     ]);
-    const pdfText = decodedPdfText(preview.bytes);
+    const pdfText = (await decodedPdfText(preview.bytes)).replace(/\s+/g, '');
     for (const expected of [brandNames[workspace], `SYNTHETIC_CUSTOMER_${workspace}_${code}`,
       `SYNTHETIC_SITE_${workspace}_${code}`, 'synthetic-job-1', 'synthetic-occurrence-1', 'PREVIEW-ONLY',
       marker, 'synthetic-signer-01', '2026-12-17T10:00:00.000Z', 'a'.repeat(64)]) {
-      assert.ok(pdfText.includes(expected), `${workspace}/${code} includes ${expected}`);
+      assert.ok(pdfText.includes(expected.replace(/\s+/g, '')), `${workspace}/${code} includes ${expected}`);
     }
     const otherWorkspace = workspace === 'solarcell' ? 'cctv' : 'solarcell';
-    assert.equal(pdfText.includes(`SYNTHETIC_CUSTOMER_${otherWorkspace}_${code}`), false,
+    assert.equal(pdfText.includes(`SYNTHETIC_CUSTOMER_${otherWorkspace}_${code}`.replace(/\s+/g, '')), false,
       `${workspace}/${code} does not include another workspace customer`);
-    assert.equal(pdfText.includes(`SYNTHETIC SIGNED ANSWER ${otherWorkspace} ${code}`), false,
+    assert.equal(pdfText.includes(`SYNTHETIC SIGNED ANSWER ${otherWorkspace} ${code}`.replace(/\s+/g, '')), false,
       `${workspace}/${code} does not include another workspace answer`);
   }
 });
@@ -333,7 +332,7 @@ test('revision-bound synthetic document preview requires owner access, completed
   const bytes = fake.objects.get(preview.storage_key)!;
   const document = await PDFDocument.load(bytes);
   assert.equal(document.getSubject(), 'Synthetic preview only; not an issued business document.');
-  const streams = decodedPdfStreams(bytes).join('\n');
+  const streams = (await decodedPdfStreams(bytes)).join('\n');
   const syntheticIssuerHex = Buffer.from('SYNTHETIC TEST ISSUER (NO LEGAL ENTITY)', 'ascii').toString('hex').toUpperCase();
   const revisionHex = Buffer.from('synthetic-template-revision-v3', 'ascii').toString('hex').toUpperCase();
   assert.ok(streams.includes(syntheticIssuerHex));

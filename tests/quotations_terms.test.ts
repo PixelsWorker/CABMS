@@ -1428,19 +1428,70 @@ test('quotation resend cannot overlap an in-flight send', async t => {
   let calls = 0;
   const { callWorkspace } = makeHarness(db, createAuthenticationService(fixture.transport), {
     now: () => new Date('2026-11-02T00:00:00Z'),
-    emailDispatcher: async () => { calls++; entered(); await gate; return { deliveryId: 'synthetic', status: 'SENT', transport: 'test' }; },
+    emailDispatcher: async () => {
+      calls++;
+      if (calls === 1) {
+        entered();
+        await gate;
+      }
+      return { deliveryId: `synthetic-${calls}`, status: 'SENT', transport: 'test' };
+    },
   });
   const created = await (await callWorkspace('solarcell', '', 'POST', {
     job_id: 'JOB-RACE-1', title: 'Race quote', line_items: [{ description: 'Item', quantity: 1, unit_price: 10 }],
   }, token)).json() as { quotation: { id: string } };
   const first = callWorkspace('solarcell', `${created.quotation.id}/send`, 'POST', { recipient_email: 'x@example.invalid' }, token);
-  await started;
-  const secondPromise = callWorkspace('solarcell', `${created.quotation.id}/resend`, 'POST', { recipient_email: 'x@example.invalid' }, token);
-  await new Promise(resolve => setTimeout(resolve, 50));
-  release();
-  const second = await secondPromise;
-  await first;
-  assert.equal(second.status, 409);
+  let firstOutcome: PromiseSettledResult<Response> | undefined;
+  const firstObserved = first.then(
+    value => { firstOutcome = { status: 'fulfilled', value }; },
+    reason => { firstOutcome = { status: 'rejected', reason }; },
+  );
+  let secondPromise: Promise<Response> | undefined;
+  let second: Response | undefined;
+  let settled: PromiseSettledResult<Response>[] | undefined;
+  let startGuard: ReturnType<typeof setTimeout> | undefined;
+  let responseGuard: ReturnType<typeof setTimeout> | undefined;
+  let cleanupGuard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const entry = await Promise.race([
+      started.then(() => 'entered' as const),
+      firstObserved.then(() => 'settled' as const),
+      new Promise<never>((_, reject) => {
+        startGuard = setTimeout(() => reject(new Error('First quotation dispatch neither entered nor settled')), 5000);
+      }),
+    ]);
+    if (entry === 'settled') {
+      if (firstOutcome?.status === 'rejected') throw firstOutcome.reason;
+      throw new Error('First quotation dispatch settled before entering the held dispatcher');
+    }
+    if (startGuard) clearTimeout(startGuard);
+    secondPromise = callWorkspace('solarcell', `${created.quotation.id}/resend`, 'POST', { recipient_email: 'x@example.invalid' }, token);
+    second = await Promise.race([
+      secondPromise,
+      new Promise<never>((_, reject) => {
+        responseGuard = setTimeout(() => reject(new Error('Competing resend did not settle while the first dispatch was held')), 5000);
+      }),
+    ]);
+    assert.equal(second.status, 409);
+    assert.equal(calls, 1, 'the competing resend must not start a second dispatch while the first is held');
+  } finally {
+    release();
+    if (startGuard) clearTimeout(startGuard);
+    if (responseGuard) clearTimeout(responseGuard);
+    const requests = secondPromise ? [first, secondPromise] : [first];
+    settled = await Promise.race([
+      Promise.allSettled(requests),
+      new Promise<never>((_, reject) => {
+        cleanupGuard = setTimeout(() => reject(new Error('Quotation dispatch requests did not settle after releasing the first dispatch')), 5000);
+      }),
+    ]);
+    if (cleanupGuard) clearTimeout(cleanupGuard);
+  }
+  assert.ok(settled);
+  const firstResult = settled[0];
+  assert.equal(firstResult.status, 'fulfilled');
+  const firstResponse = firstResult.status === 'fulfilled' ? firstResult.value : undefined;
+  assert.equal(firstResponse?.status, 200);
   assert.equal(calls, 1);
 });
 

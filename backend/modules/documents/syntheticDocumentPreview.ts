@@ -103,7 +103,7 @@ function complianceFamily(normalized: string): string {
     || normalized.includes('TESTINGANDCOMPLIANCE')) return 'Electrical testing and compliance';
   if (normalized === 'TCA1' || normalized.includes('TCA1TELECOMMUNICATION')) return 'TCA1 cabling advice';
   if (normalized === 'TCA2' || normalized.includes('TCA2NONCOMPLIANCE')) return 'TCA2 cabling non-compliance notice';
-  if (normalized === 'JSA' || normalized.includes('JSARISKASSESSMENT')) return 'Job safety analysis';
+  if (normalized === 'JSA' || normalized === 'JSA001' || normalized.includes('JSARISKASSESSMENT')) return 'Job safety analysis';
   if (normalized === 'SMOKE' || normalized === 'SMOKEALARM'
     || normalized.includes('SMOKEALARMCERTIFICATE')) return 'Smoke alarm compliance';
   return 'Compliance document';
@@ -111,7 +111,8 @@ function complianceFamily(normalized: string): string {
 
 function complianceTemplateSections(documentCode: string, workspaceId: string, jobId: string, retentionPolicy: string,
   contentLines: string[], answerFields: PreviewAnswerField[], identity: { signerId: string; signedAt: string;
-    customerName: string; siteAddress: string; tradingName: string; brandId: string; assignedTechnician: string }): PreviewSection[] {
+    customerName: string; siteAddress: string; tradingName: string; brandId: string; assignedTechnician: string;
+    snapshotDigest: string; templateRevisionId: string; templateVersion: string; occurrenceKey: string; answerVersion: number }): PreviewSection[] {
   const normalized = documentCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
   const workspaceName = workspaceId === 'solarcell' ? 'Solarcell'
     : workspaceId === 'smart_home' ? 'Gold Coast Smart Home Solutions'
@@ -157,9 +158,85 @@ function complianceTemplateSections(documentCode: string, workspaceId: string, j
       },
     });
   }
+  const isJsa = normalized === 'JSA' || normalized === 'JSA001' || normalized.includes('JSARISKASSESSMENT');
+  const jsaSections: Array<{ heading: string; keys: string[]; lines?: string[] }> = [
+    { heading: '1. Job and site details', keys: ['job_reference', 'assessment_date', 'client_name', 'site_contact_phone', 'site_address', 'suburb_postcode', 'task_description', 'assets'] },
+    { heading: '2. Personnel and competency', keys: ['person_name', 'person_role', 'licence_ticket', 'licence_expiry', 'competency_verified'] },
+    { heading: '3. Risk assessment matrix', keys: ['likelihood', 'consequence', 'risk_rating'], lines: [
+      'Source matrix (rows are likelihood; columns are consequence):',
+      'Likelihood | Insignificant | Minor | Moderate | Major | Severe',
+      'Almost certain | M | H | H | E | E', 'Likely | M | M | H | H | E',
+      'Possible | L | M | M | H | E', 'Unlikely | L | L | M | M | H', 'Rare | L | L | L | M | M',
+      'Source guidance: high risk requires senior sign-off; extreme-risk work requires approval before work starts.',
+    ] },
+    { heading: '4. Task, hazards and controls', keys: ['task_step', 'hazards', 'initial_risk', 'controls', 'residual_risk', 'responsible'] },
+    { heading: '5. PPE and equipment', keys: ['ppe_item', 'ppe_available', 'ppe_notes'] },
+    { heading: '6. Isolation, permits and high-risk work', keys: ['permit_item', 'permit_required', 'permit_details'] },
+    { heading: '7. Emergency preparedness', keys: ['nearest_hospital', 'emergency_contact', 'first_aid_officer', 'first_aid_location', 'assembly_point', 'mobile_reception'] },
+    { heading: '8. Worker declarations', keys: ['worker_name', 'worker_signature', 'worker_role', 'worker_datetime'], lines: [
+      'Worker declarations are preview-only references; the PDF does not contain a signature image or payload.',
+      'Source instruction: each person doing the work reads and signs before starting; stop and contact the supervisor if a hazard cannot be controlled.',
+    ] },
+    { heading: '9. Document control', keys: ['form_number', 'revision', 'issued_by', 'issue_date', 'next_review_date', 'trading_name', 'business_abn', 'contractor_number'] },
+  ];
+  const allJsaKeys = new Set(jsaSections.flatMap(group => group.keys));
+  const additionalJsaFields = answerFields.filter(field => !allJsaKeys.has(field.key));
+  const specializedSections: PreviewSection[] = isJsa ? [savedSections[0], ...jsaSections.flatMap(group => {
+    const fields = answerFields.filter(field => group.keys.includes(field.key));
+    const firstSection = group.heading.startsWith('1.');
+    const rows = firstSection ? [
+      ['Document identity', 'Workspace name (display label)', workspaceName],
+      ['Document identity', 'Issuing business (workspace profile)', identity.tradingName],
+      ['Document identity', 'Job brand (workspace record)', identity.brandId],
+      ['Document identity', 'Legal entity', '[CONFIRM AGAINST APPROVED WORKSPACE PROFILE BEFORE ISSUE]'],
+      ['Document identity', 'ABN / licence / contact', '[CONFIRM AGAINST APPROVED WORKSPACE PROFILE BEFORE ISSUE]'],
+      ['Document identity', 'Document number / date', '[SYNTHETIC REFERENCE] / [SYNTHETIC DATE]'],
+      ['Document identity', 'Job reference', jobId],
+      ['Job snapshot', 'Customer recorded on job', identity.customerName],
+      ['Job snapshot', 'Site recorded on job', identity.siteAddress],
+      ['Job snapshot', 'Assigned internal technician', identity.assignedTechnician],
+      ['Job snapshot', 'Third-party technician', '[NOT RECORDED IN VERIFIED WORKSPACE RECORDS]'],
+      ['Document identity', 'Preview retention setting', retentionPolicy],
+      ...fields.map(field => [pdfFormLabel(field.section), pdfFormLabel(field.label), field.value]),
+    ] : fields.map(field => [pdfFormLabel(field.section), pdfFormLabel(field.label), field.value]);
+    const additionalRows = group.heading.startsWith('9.') ? additionalJsaFields.map(field => [
+      `Additional saved field / ${pdfFormLabel(field.section)}`, pdfFormLabel(field.label), field.value,
+    ]) : [];
+    const section: PreviewSection = { heading: group.heading,
+      lines: [
+        ...(firstSection ? [...(shared[0].lines ?? []), 'Third-party technician: [NOT RECORDED IN VERIFIED WORKSPACE RECORDS]'] : []),
+        ...(group.lines ?? []),
+        ...(group.heading.startsWith('9.') && additionalRows.length
+          ? ['Additional saved fields not in the JSA source-key map are retained below with their published section labels.'] : []),
+        ...(!fields.length && !additionalRows.length ? ['No displayable signed answers recorded for this section.'] : []),
+      ],
+      ...(rows.length || additionalRows.length ? { table: { columns: ['Record / form section', 'Published field', 'Recorded value'], rows: [...rows, ...additionalRows].slice(0, SAVED_ANSWER_ROWS_PER_SECTION) } } : {}),
+    };
+    const allRows = [...rows, ...additionalRows];
+    const continuationSections: PreviewSection[] = [];
+    for (let offset = SAVED_ANSWER_ROWS_PER_SECTION; offset < allRows.length; offset += SAVED_ANSWER_ROWS_PER_SECTION) {
+      continuationSections.push({ heading: `${group.heading} (continued)`, table: {
+        columns: ['Record / form section', 'Published field', 'Recorded value'],
+        rows: allRows.slice(offset, offset + SAVED_ANSWER_ROWS_PER_SECTION),
+      } });
+    }
+    return [section, ...continuationSections];
+  })] : savedSections;
+  if (isJsa) {
+    return [...specializedSections,
+      { heading: 'Signed record integrity and published template text', lines: [
+        'Published template revision text (unexpanded preview text):', ...contentLines,
+        'Snapshot digest (SHA-256):', identity.snapshotDigest,
+      ], table: { columns: ['Field', 'Recorded value'], rows: [
+        ['Signer user ID', identity.signerId], ['Signed at', identity.signedAt],
+        ['Template revision', identity.templateRevisionId], ['Template version', identity.templateVersion],
+        ['Occurrence', identity.occurrenceKey], ['Answer version', String(identity.answerVersion)],
+      ] } },
+    ];
+  }
   return [
     ...shared,
-    ...savedSections,
+    ...specializedSections,
     { heading: 'Signed record identity and integrity', table: { columns: ['Field', 'Verified value'], rows: [
       ['Signer user ID', identity.signerId], ['Signed at', identity.signedAt], ['Snapshot digest', '[See pinned record details below]'],
     ] } },
@@ -209,6 +286,16 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
       // Branding is optional when the static asset binding is unavailable; preview safeguards remain intact.
     }
   }
+  const isJsa = normalized === 'JSA' || normalized === 'JSA001' || normalized.includes('JSARISKASSESSMENT');
+  const sections = complianceTemplateSections(input.document_code, input.workspace_id, input.job_id,
+    input.retention_policy, pdfTemplateLines, input.answer_fields ?? [],
+    { signerId: input.signer_id ?? '[SIGNED USER ID UNAVAILABLE]', signedAt: input.signed_at ?? '[SIGNED TIME UNAVAILABLE]',
+      customerName: input.customer_name ?? '[NOT RECORDED ON JOB]', siteAddress: input.site_address ?? '[NOT RECORDED ON JOB]',
+      tradingName: input.trading_name ?? '[NOT RECORDED IN WORKSPACE PROFILE]',
+      brandId: input.brand_id ?? '[NOT VERIFIED ON JOB]',
+      assignedTechnician: input.assigned_technician ?? '[NO VERIFIED INTERNAL TECHNICIAN ASSIGNMENT]',
+      snapshotDigest: input.snapshot_digest, templateRevisionId: input.template_revision_id,
+      templateVersion: input.template_version, occurrenceKey: input.occurrence_key, answerVersion: input.answer_version });
   return renderSyntheticPdfPreview({
     title: `SYNTHETIC PREVIEW-ONLY DOCUMENT: ${pdfDocumentTitle}`,
     orientation: normalized.includes('COTC') || normalized.includes('CERTIFICATEOFTEST') ? 'landscape' : 'portrait',
@@ -216,18 +303,12 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
     workspace_label: branding?.label,
     logo_png: logoPng,
     sections: [
-      ...complianceTemplateSections(input.document_code, input.workspace_id, input.job_id,
-        input.retention_policy, pdfTemplateLines, input.answer_fields ?? [],
-        { signerId: input.signer_id ?? '[SIGNED USER ID UNAVAILABLE]', signedAt: input.signed_at ?? '[SIGNED TIME UNAVAILABLE]',
-          customerName: input.customer_name ?? '[NOT RECORDED ON JOB]', siteAddress: input.site_address ?? '[NOT RECORDED ON JOB]',
-          tradingName: input.trading_name ?? '[NOT RECORDED IN WORKSPACE PROFILE]',
-          brandId: input.brand_id ?? '[NOT VERIFIED ON JOB]',
-          assignedTechnician: input.assigned_technician ?? '[NO VERIFIED INTERNAL TECHNICIAN ASSIGNMENT]' }),
-      { heading: 'Pinned source revision and completed signoff', lines: [
+      ...sections,
+      ...(!isJsa ? [{ heading: 'Pinned source revision and completed signoff', lines: [
         `Template revision: ${input.template_revision_id}`, `Template version: ${input.template_version}`,
         `Occurrence: ${input.occurrence_key}`, `Answer version: ${input.answer_version}`,
         'Snapshot digest (SHA-256):', input.snapshot_digest,
-      ] },
+      ] }] : []),
     ],
   });
 }
@@ -323,12 +404,13 @@ export async function createSyntheticDocumentLifecycle(
       document_type_id: string; document_type_code: string; document_title: string }>();
   if (!revision) throw new PdfPreviewError('REVISION_UNAVAILABLE');
 
-  const signoff = await env.DB.prepare(`SELECT s.digest, s.snapshot_json, q.revision_id,
-      j.customer_name, j.site_address, j.brand_id, ws.trading_name,
+  const signoffQuery = (withOperationalDetail:boolean) => `SELECT s.digest, s.snapshot_json, q.revision_id,
+      j.customer_name, ${withOperationalDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address, j.brand_id, ws.trading_name,
       CASE WHEN j.assignee_id IS NOT NULL AND m.user_id IS NOT NULL AND u.disabled=0
         THEN u.display_name ELSE NULL END AS assigned_technician
     FROM compliance_signoffs s
     JOIN compliance_jobs j ON j.workspace_id=s.workspace_id AND j.id=s.job_id AND j.status='COMPLETED'
+    ${withOperationalDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
     JOIN compliance_requirements q ON q.workspace_id=s.workspace_id AND q.job_id=s.job_id AND q.occurrence_key=s.occurrence_key
     LEFT JOIN workspace_settings ws ON ws.workspace_id=j.workspace_id
     LEFT JOIN workspace_memberships m ON m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id
@@ -338,10 +420,21 @@ export async function createSyntheticDocumentLifecycle(
       AND NOT EXISTS (SELECT 1 FROM compliance_decisions d WHERE d.workspace_id=s.workspace_id AND d.job_id=s.job_id
         AND d.occurrence_key=s.occurrence_key AND d.kind='WITHDRAW')
       AND NOT EXISTS (SELECT 1 FROM compliance_signoffs newer WHERE newer.workspace_id=s.workspace_id AND newer.job_id=s.job_id
-        AND newer.occurrence_key=s.occurrence_key AND newer.answer_version>s.answer_version)`)
-    .bind(input.workspace_id, input.job_id, input.occurrence_key, input.answer_version)
-    .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
-      brand_id: string | null; trading_name: string | null; assigned_technician: string | null }>();
+        AND newer.occurrence_key=s.occurrence_key AND newer.answer_version>s.answer_version)`;
+  let signoff: { digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
+    brand_id: string | null; trading_name: string | null; assigned_technician: string | null } | null;
+  try {
+    signoff = await env.DB.prepare(signoffQuery(true))
+      .bind(input.workspace_id, input.job_id, input.occurrence_key, input.answer_version)
+      .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
+        brand_id: string | null; trading_name: string | null; assigned_technician: string | null }>();
+  } catch (error) {
+    if (!/no such (table|view).*job_effective_detail/i.test(String(error))) throw error;
+    signoff = await env.DB.prepare(signoffQuery(false))
+      .bind(input.workspace_id, input.job_id, input.occurrence_key, input.answer_version)
+      .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
+        brand_id: string | null; trading_name: string | null; assigned_technician: string | null }>();
+  }
   if (!signoff || !await verifiedSignoffSnapshot(signoff, input, signoff.revision_id)) throw new PdfPreviewError('SIGNOFF_REQUIRED');
   if (!revision.linked_form_revision_id || revision.linked_form_revision_id !== signoff.revision_id) {
     throw new PdfPreviewError('REVISION_UNAVAILABLE');
@@ -359,11 +452,28 @@ export async function createSyntheticDocumentLifecycle(
     || typeof signedSnapshot.signed_at !== 'string' || !signedSnapshot.signed_at) {
     throw new PdfPreviewError('SIGNOFF_REQUIRED');
   }
+  let autofillFields: {results:Array<{field_key:string;autofill_source:string|null}>} = {results:[]};
+  try {
+    autofillFields = await env.DB.prepare(`SELECT f.field_key,f.autofill_source
+      FROM form_sections s JOIN form_fields f ON f.section_id=s.id
+      WHERE f.workspace_id=? AND s.revision_id=? AND f.field_type='READONLY_AUTOFILL'
+      ORDER BY s.display_order,s.id,f.display_order,f.id LIMIT 65`)
+      .bind(input.workspace_id, signoff.revision_id).all<{field_key:string;autofill_source:string|null}>();
+  } catch (error) {
+    if (!/no such column.*autofill_source/i.test(String(error))) throw error;
+  }
+  const snapshotAnswers = savedAnswers as Record<string, unknown>;
+  const snapshotValue = (sourceName: string) => {
+    const field = autofillFields.results.find(f => f.autofill_source === sourceName);
+    const value = field ? snapshotAnswers[field.field_key] : undefined;
+    return typeof value === 'string' && value.trim() ? value : null;
+  };
   const source = {
     workspace_id: input.workspace_id, job_id: input.job_id, occurrence_key: input.occurrence_key,
     answer_version: input.answer_version, signoff_digest: signoff.digest,
-    job_identity: { customer_name: signoff.customer_name, site_address: signoff.site_address,
-      brand_id: signoff.brand_id, assigned_technician: signoff.assigned_technician },
+    job_identity: { customer_name: snapshotValue('customer.name') ?? signoff.customer_name,
+      site_address: snapshotValue('site.address') ?? signoff.site_address,
+      brand_id: signoff.brand_id, assigned_technician: snapshotValue('technician.name') ?? signoff.assigned_technician },
     issuer_profile: { trading_name: signoff.trading_name },
     template_revision_id: revision.id, template_version: revision.version,
     template_content: revision.content, document_type_id: revision.document_type_id,
@@ -431,10 +541,10 @@ export async function createSyntheticDocumentLifecycle(
       template_revision_id: revision.id, template_version: revision.version,
       occurrence_key: input.occurrence_key, answer_version: input.answer_version, snapshot_digest: signoff.digest,
       answer_fields: answerFields, signer_id: signedSnapshot.signer, signed_at: signedSnapshot.signed_at,
-      customer_name: printableSignedAnswer(signoff.customer_name), site_address: printableSignedAnswer(signoff.site_address),
+      customer_name: printableSignedAnswer(source.job_identity.customer_name), site_address: printableSignedAnswer(source.job_identity.site_address),
       trading_name: signoff.trading_name ? printableSignedAnswer(signoff.trading_name) : undefined,
-      brand_id: signoff.brand_id ? printableSignedAnswer(signoff.brand_id) : undefined,
-      assigned_technician: signoff.assigned_technician ? printableSignedAnswer(signoff.assigned_technician) : undefined,
+      brand_id: source.job_identity.brand_id ? printableSignedAnswer(source.job_identity.brand_id) : undefined,
+      assigned_technician: source.job_identity.assigned_technician ? printableSignedAnswer(source.job_identity.assigned_technician) : undefined,
     }, env.ASSETS);
     const contentDigest = await sha256(bytes);
     candidateBytes = bytes;

@@ -1010,12 +1010,16 @@ export async function handleEnquiries(
   const { auth } = access;
 
   if (!enquiryId && !action && request.method === 'GET') {
+    const lifecycleReady = await tableExists(env.DB, 'website_enquiry_lifecycle_state');
+    if (!lifecycleReady) return createProblemResponse(503, 'ENQUIRY_STORAGE_NOT_READY', 'unavailable', 'Service Unavailable', 'Enquiry lifecycle storage is unavailable.', requestId);
     const operationsReady = await tableExists(env.DB, 'website_enquiry_acknowledgement_operations');
     const enquiriesSource = operationsReady
       ? `SELECT e.*, a.state AS acknowledgement_operation_state FROM website_enquiries e
          LEFT JOIN website_enquiry_acknowledgement_operations a ON a.workspace_id = e.workspace_id AND a.enquiry_id = e.id`
       : 'SELECT e.* FROM website_enquiries e';
     const statusFilter = new URL(request.url).searchParams.get('status');
+    const archivedFilter = new URL(request.url).searchParams.get('archived') ?? 'exclude';
+    if (!['exclude','include','only'].includes(archivedFilter)) return validationErrorResponse('archived must be include or only.', [], requestId);
     const validFilter = statusFilter && ['PENDING_REVIEW', 'CONVERTED_TO_JOB', 'DISMISSED', 'SPAM_BLOCKED'].includes(statusFilter)
       ? statusFilter
       : null;
@@ -1023,16 +1027,16 @@ export async function handleEnquiries(
     const rows = validFilter
       ? await env.DB
           .prepare(
-            `${enquiriesSource}
-             WHERE e.workspace_id = ? AND e.status = ? AND ${ALLOWED_STAFF_SQL}
+            `SELECT e.*, ls.archived_at FROM (${enquiriesSource}) e LEFT JOIN website_enquiry_lifecycle_state ls ON ls.workspace_id=e.workspace_id AND ls.enquiry_id=e.id
+             WHERE e.workspace_id = ? AND e.status = ? AND (${archivedFilter==='include'?'1=1':archivedFilter==='only'?'ls.archived_at IS NOT NULL':'ls.archived_at IS NULL'}) AND ${ALLOWED_STAFF_SQL}
              ORDER BY e.created_at DESC, e.id`
           )
           .bind(workspaceId, validFilter, ...staffBindings(workspaceId, auth))
           .all<WebsiteEnquiryRow>()
       : await env.DB
           .prepare(
-            `${enquiriesSource}
-             WHERE e.workspace_id = ? AND ${ALLOWED_STAFF_SQL}
+            `SELECT e.*, ls.archived_at FROM (${enquiriesSource}) e LEFT JOIN website_enquiry_lifecycle_state ls ON ls.workspace_id=e.workspace_id AND ls.enquiry_id=e.id
+             WHERE e.workspace_id = ? AND (${archivedFilter==='include'?'1=1':archivedFilter==='only'?'ls.archived_at IS NOT NULL':'ls.archived_at IS NULL'}) AND ${ALLOWED_STAFF_SQL}
              ORDER BY e.created_at DESC, e.id`
           )
           .bind(workspaceId, ...staffBindings(workspaceId, auth))
@@ -1044,12 +1048,13 @@ export async function handleEnquiries(
            SUM(CASE WHEN status = 'PENDING_REVIEW' THEN 1 ELSE 0 END) AS pending,
            SUM(CASE WHEN status = 'CONVERTED_TO_JOB' THEN 1 ELSE 0 END) AS converted,
            SUM(CASE WHEN status = 'DISMISSED' THEN 1 ELSE 0 END) AS dismissed,
+           (SELECT COUNT(*) FROM website_enquiry_lifecycle_state ls WHERE ls.workspace_id=? AND ls.archived_at IS NOT NULL AND ${ALLOWED_STAFF_SQL.replaceAll('wm.workspace_id = ?', 'wm.workspace_id = ?')}) AS archived,
            COUNT(*) AS total
          FROM website_enquiries
          WHERE workspace_id = ? AND ${ALLOWED_STAFF_SQL}`
       )
-      .bind(workspaceId, ...staffBindings(workspaceId, auth))
-      .first<{ pending: number | null; converted: number | null; dismissed: number | null; total: number }>();
+      .bind(workspaceId, ...staffBindings(workspaceId, auth), workspaceId, ...staffBindings(workspaceId, auth))
+      .first<{ pending: number | null; converted: number | null; dismissed: number | null; archived:number|null; total: number }>();
 
     return jsonReply(
       {
@@ -1058,11 +1063,47 @@ export async function handleEnquiries(
           pending: summary?.pending ?? 0,
           converted: summary?.converted ?? 0,
           dismissed: summary?.dismissed ?? 0,
+          archived: summary?.archived ?? 0,
           total: summary?.total ?? 0,
         },
       },
       requestId
     );
+  }
+
+  if (enquiryId && (action === 'archive' || action === 'restore') && request.method === 'POST') {
+    if (!await tableExists(env.DB,'website_enquiry_lifecycle_state') || !await tableExists(env.DB,'website_enquiry_lifecycle_events')) return createProblemResponse(503,'ENQUIRY_STORAGE_NOT_READY','unavailable','Service Unavailable','Enquiry lifecycle storage is unavailable.',requestId);
+    const before=await env.DB.prepare(`SELECT e.id,e.workspace_id,e.status,e.matched_customer_id,e.converted_job_id,ls.archived_at FROM website_enquiries e LEFT JOIN website_enquiry_lifecycle_state ls ON ls.workspace_id=e.workspace_id AND ls.enquiry_id=e.id WHERE e.workspace_id=? AND e.id=? AND ${ALLOWED_STAFF_SQL}`).bind(workspaceId,enquiryId,...staffBindings(workspaceId,auth)).first<{id:string;workspace_id:string;status:string;matched_customer_id:string|null;converted_job_id:string|null;archived_at:string|null}>();
+    if(!before)return resourceNotFoundResponse('Enquiry not found in this workspace.',requestId);
+    if(before.status==='PENDING_REVIEW')return createProblemResponse(409,'CONFLICT','conflict','Conflict','Only processed enquiries can be archived.',requestId);
+    const archiving=action==='archive'; if(!!before.archived_at===archiving)return jsonReply({enquiry:{...before}},requestId);
+    const now=new Date().toISOString(), eventId=`elc_${crypto.randomUUID()}`;
+    const guard=`EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0 JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase' WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN ('super_admin','owner_admin','office_staff') AND ${approvedMembership})`;
+    const state=env.DB.prepare(`INSERT INTO website_enquiry_lifecycle_state(workspace_id,enquiry_id,archived_at,archived_by_user_id) SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM website_enquiries e WHERE e.workspace_id=? AND e.id=? AND e.status=? AND e.status<>'PENDING_REVIEW' AND ${guard}) ON CONFLICT(workspace_id,enquiry_id) DO UPDATE SET archived_at=excluded.archived_at,archived_by_user_id=excluded.archived_by_user_id WHERE website_enquiry_lifecycle_state.archived_at IS ? AND ${guard}`).bind(workspaceId,enquiryId,archiving?now:null,archiving?auth.userId:null,workspaceId,enquiryId,before.status,...staffBindings(workspaceId,auth),before.archived_at,...staffBindings(workspaceId,auth));
+    const oldJson=JSON.stringify({status:before.status,archived_at:before.archived_at});const newJson=JSON.stringify({status:before.status,archived_at:archiving?now:null});
+    const audit=env.DB.prepare(`INSERT INTO website_enquiry_lifecycle_events(id,workspace_id,enquiry_id,event_type,actor_user_id,request_id,old_state_json,new_state_json,created_at) SELECT ?,?,?,?,?,?,?,?,? WHERE changes()=1`).bind(eventId,workspaceId,enquiryId,archiving?'ARCHIVED':'RESTORED',auth.userId,requestId,oldJson,newJson,now);
+    const markerId=`${eventId}:assert`;
+    const marker=env.DB.prepare('INSERT INTO website_enquiry_lifecycle_batch_assertions(assertion_id) VALUES(?)').bind(markerId);
+    const markState=env.DB.prepare('UPDATE website_enquiry_lifecycle_batch_assertions SET state_changed=changes() WHERE assertion_id=?').bind(markerId);
+    const auditGuarded=env.DB.prepare(`INSERT INTO website_enquiry_lifecycle_events(id,workspace_id,enquiry_id,event_type,actor_user_id,request_id,old_state_json,new_state_json,created_at) SELECT ?,?,?,?,?,?,?,?,? WHERE (SELECT state_changed FROM website_enquiry_lifecycle_batch_assertions WHERE assertion_id=?)=1`).bind(eventId,workspaceId,enquiryId,archiving?'ARCHIVED':'RESTORED',auth.userId,requestId,oldJson,newJson,now,markerId);
+    const markAudit=env.DB.prepare('UPDATE website_enquiry_lifecycle_batch_assertions SET audit_inserted=changes() WHERE assertion_id=?').bind(markerId);
+    const cleanup=env.DB.prepare('DELETE FROM website_enquiry_lifecycle_batch_assertions WHERE assertion_id=?').bind(markerId);
+    const [,changed]=await env.DB.batch([marker,state,markState,auditGuarded,markAudit,cleanup]);
+    if(changed.meta.changes!==1)return createProblemResponse(409,'CONFLICT','conflict','Conflict','Enquiry lifecycle state or audit changed; refresh and retry.',requestId);
+    return jsonReply({enquiry:{...before,archived_at:archiving?now:null}},requestId);
+  }
+  if(enquiryId&&action==='lifecycle-audit'&&request.method==='GET'){
+    if(!await tableExists(env.DB,'website_enquiry_lifecycle_events'))return createProblemResponse(503,'ENQUIRY_STORAGE_NOT_READY','unavailable','Service Unavailable','Enquiry lifecycle storage is unavailable.',requestId);
+    const enquiry=await env.DB.prepare(`SELECT id FROM website_enquiries WHERE workspace_id=? AND id=? AND ${ALLOWED_STAFF_SQL}`).bind(workspaceId,enquiryId,...staffBindings(workspaceId,auth)).first<{id:string}>();
+    if(!enquiry)return resourceNotFoundResponse('Enquiry not found in this workspace.',requestId);
+    const url=new URL(request.url),limitRaw=Number(url.searchParams.get('limit')??50),limit=Math.max(1,Math.min(100,Number.isFinite(limitRaw)?Math.floor(limitRaw):50)),cursor=url.searchParams.get('cursor');
+    let cursorTime:string|null=null,cursorSource:number|null=null,cursorId:string|null=null;
+    if(cursor){try{const decoded=JSON.parse(atob(cursor)) as {w:string;e:string;t:string;s:number;i:string};if(decoded.w!==workspaceId||decoded.e!==enquiryId||!Number.isFinite(Date.parse(decoded.t))||![0,1].includes(decoded.s)||!decoded.i)throw new Error();cursorTime=decoded.t;cursorSource=decoded.s;cursorId=decoded.i;}catch{return validationErrorResponse('Invalid audit cursor.',[],requestId);}}
+    const auditSql=`SELECT id,event_type,actor_user_id,request_id,created_at,details_json AS detail,0 AS source FROM website_enquiry_audit_events WHERE workspace_id=? AND enquiry_id=? UNION ALL SELECT id,event_type,actor_user_id,request_id,created_at,old_state_json||'~'||new_state_json AS detail,1 AS source FROM website_enquiry_lifecycle_events WHERE workspace_id=? AND enquiry_id=?`;
+    const events=await env.DB.prepare(`SELECT * FROM (${auditSql}) WHERE (? IS NULL OR created_at<? OR (created_at=? AND source<?) OR (created_at=? AND source=? AND id<?)) AND ${ALLOWED_STAFF_SQL} ORDER BY created_at DESC,source DESC,id DESC LIMIT ?`).bind(workspaceId,enquiryId,workspaceId,enquiryId,cursorTime,cursorTime,cursorTime,cursorSource,cursorTime,cursorSource,cursorId,workspaceId,auth.userId,auth.providerSubjectId,limit+1).all<{id:string;event_type:string;actor_user_id:string|null;request_id:string;created_at:string;detail:string;source:number}>();
+    const hasMore=events.results.length>limit,rows=events.results.slice(0,limit);
+    const safe=rows.map(event=>{let state:unknown=null;try{if(event.event_type==='ARCHIVED'||event.event_type==='RESTORED'){const [oldRaw,newRaw]=event.detail.split('~');const pick=(raw:string)=>{const value=JSON.parse(raw) as Record<string,unknown>;return {status:typeof value.status==='string'?value.status:null,archived_at:typeof value.archived_at==='string'?value.archived_at:null};};state={old_state:pick(oldRaw!),new_state:pick(newRaw!)};}else{const raw=JSON.parse(event.detail) as Record<string,unknown>;state=Object.fromEntries(Object.entries(raw).filter(([key,value])=>['reason','customer_id','job_id','job_type_id','status'].includes(key)&&typeof value==='string'));}}catch{state=null;}return {id:event.id,event_type:event.event_type,actor_user_id:event.actor_user_id,request_id:event.request_id,created_at:event.created_at,details:state};});
+    const last=rows.at(-1);return jsonReply({events:safe,next_cursor:hasMore&&last?btoa(JSON.stringify({w:workspaceId,e:enquiryId,t:last.created_at,s:last.source,i:last.id})):null},requestId);
   }
 
   if (!enquiryId && !action && request.method === 'POST') {

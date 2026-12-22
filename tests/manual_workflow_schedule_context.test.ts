@@ -7,6 +7,85 @@ import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { isValidCalendarDate, manualDraftOpenConflictMessage, ScheduleView } from '../src/views/ScheduleView.tsx';
 import { resetApiBase, setApiBase } from '../src/services/g01Client.ts';
 import { JobError, jobsClient, type Job } from '../src/services/complianceJobsClient.ts';
+import { ManualWorkflowView } from '../src/views/ManualWorkflowView.tsx';
+import { CabmsProvider } from '../src/context/CabmsContext.tsx';
+
+test('Manual Workflow keeps schedule-origin appointment only for its originating job', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost' });
+  const names = ['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+  for (const name of names) Object.defineProperty(globalThis, name, { configurable:true,writable:true,
+    value:name==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[name] });
+  const appointments: Array<{date:string;time:string}|undefined> = [];
+  const StubSchedule = (props:any) => { appointments.push(props.initialAppointment); return null; };
+  const StubCompliance = (props:any):React.ReactElement => props.screen==='jobs' ? React.createElement('div',null,
+    React.createElement('button',{onClick:()=>props.onWorkOrderSelected({id:'JOB-2',workspace_id:'solarcell'})},'Choose another job'),
+    React.createElement('button',{onClick:()=>props.onWorkOrderSelected(null)},'Clear job'),
+    React.createElement('button',{onClick:()=>props.onWorkOrderSelected({id:'JOB-1',workspace_id:'solarcell'})},'Reselect first job')) : React.createElement('div');
+  const session:Session={profile:{user:{id:'schedule-owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'token',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  t.after(async()=>{await act(async()=>root.unmount());dom.window.close();for(const[name,descriptor]of prior){if(descriptor)Object.defineProperty(globalThis,name,descriptor);else Reflect.deleteProperty(globalThis,name);}});
+  await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,
+    React.createElement(ManualWorkflowView,{entry:{source:'schedule',workspaceId:'solarcell',jobId:'JOB-1',date:'2026-12-24',time:'14:30'},scheduleComponent:StubSchedule,complianceComponent:StubCompliance})))));
+  assert.deepEqual(appointments.at(-1),{date:'2026-12-24',time:'14:30'});
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Choose another job')!.click());
+  assert.equal(appointments.at(-1),undefined,'another selected job must not inherit schedule-origin appointment');
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Clear job')!.click());
+  assert.equal(appointments.at(-1),undefined,'cleared selection must not retain schedule-origin appointment');
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Reselect first job')!.click());
+  assert.equal(appointments.at(-1),undefined,'cleared appointment must not return when the original job is reselected');
+});
+
+test('Manual Workflow carries a schedule appointment to a job created from a handoff with no job ID', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url:'http://localhost' });
+  const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const appointments:Array<{date:string;time:string}|undefined>=[];
+  const StubSchedule=(props:any)=>{appointments.push(props.initialAppointment);return null;};
+  const StubCompliance=(props:any):React.ReactElement=>props.screen==='jobs'?React.createElement('button',{onClick:()=>props.onWorkOrderCreated({id:'CREATED-JOB',workspace_id:'solarcell',appointment:null})},'Create first job'):React.createElement('div');
+  const session:Session={profile:{user:{id:'schedule-owner-no-job',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'token',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  t.after(async()=>{await act(async()=>root.unmount());dom.window.close();for(const[key,descriptor]of prior){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);}});
+  await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ManualWorkflowView,{entry:{source:'schedule',workspaceId:'solarcell',date:'2026-12-25',time:'09:15'},scheduleComponent:StubSchedule,complianceComponent:StubCompliance})))));
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Create first job')!.click());
+  assert.deepEqual(appointments.at(-1),{date:'2026-12-25',time:'09:15'},'a job created from a schedule handoff retains its appointment');
+});
+
+test('Manual Workflow clears a saved visit and pending appointment attempt when the job is cleared', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url:'http://localhost' });
+  const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const scheduleProps:Array<any>=[];
+  const workflowStates:Array<any>=[];
+  const StubSchedule=(props:any)=>{scheduleProps.push(props);return null;};
+  const StubCompliance=(props:any):React.ReactElement=>props.screen==='jobs'?React.createElement('div',null,
+    React.createElement('button',{onClick:()=>props.onWorkOrderCreated({id:'DRAFT-1',workspace_id:'solarcell',appointment:{date:'2026-12-26',time:'10:45'}})},'Create scheduled job'),
+    React.createElement('button',{onClick:()=>props.onWorkOrderSelected(null)},'Clear selected job'),
+    React.createElement('button',{onClick:()=>props.onWorkOrderSelected({id:'DRAFT-1',workspace_id:'solarcell'})},'Reselect cleared job')):React.createElement('div');
+  const session:Session={profile:{user:{id:'schedule-owner-clear',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'token',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  t.after(async()=>{await act(async()=>root.unmount());dom.window.close();for(const[key,descriptor]of prior){if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);}});
+  await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ManualWorkflowView,{entry:{source:'sidebar',workspaceId:'solarcell'},scheduleComponent:StubSchedule,complianceComponent:StubCompliance,onWorkflowStateForTest:(state:any)=>workflowStates.push(state)})))));
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Create scheduled job')!.click());
+  assert.deepEqual(scheduleProps.at(-1)?.initialAppointment,{date:'2026-12-26',time:'10:45'});
+  assert.ok(scheduleProps.at(-1)?.autoSaveAttempt,'created appointment has a pending save attempt');
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Clear selected job')!.click());
+  assert.equal(workflowStates.at(-1)?.workOrder,null);
+  assert.equal(workflowStates.at(-1)?.visit,null,'clear immediately removes the saved visit');
+  assert.equal(workflowStates.at(-1)?.appointment,null,'clear immediately removes the pending appointment');
+  assert.equal(workflowStates.at(-1)?.appointmentAttempt,null,'clear immediately removes the pending save attempt');
+  assert.equal(dom.window.document.querySelectorAll('button').length>0,true,'workflow remains mounted after clear');
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Reselect cleared job')!.click());
+  assert.equal(scheduleProps.at(-1)?.initialAppointment,undefined,'clearing and reselecting does not restore appointment state');
+  assert.equal(scheduleProps.at(-1)?.autoSaveAttempt,undefined,'clearing and reselecting does not restore the pending save attempt');
+  await act(async()=>scheduleProps.at(-1)?.onVisitSaved({visit_id:'VISIT-1',job_id:'DRAFT-1',workspace_id:'solarcell'}));
+  assert.ok(scheduleProps.at(-1)?.initialJobId==='DRAFT-1','saved visit is associated with the selected job');
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Clear selected job')!.click());
+  await act(async()=>Array.from(dom.window.document.querySelectorAll('button')).find(button=>button.textContent==='Reselect cleared job')!.click());
+  assert.equal(scheduleProps.at(-1)?.initialAppointment,undefined,'clearing a job with saved visit state drops it');
+});
 
 test('manual draft lifecycle conflict gives conditional baseline setup guidance', () => {
   const message = manualDraftOpenConflictMessage(new JobError(409, {
@@ -179,8 +258,8 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   await flush();
 
   assert.match(container.querySelector('[data-testid="manual-workflow-schedule-job-context"]')?.textContent ?? '', new RegExp(jobId));
-  assert.equal(container.querySelector('[data-testid="calendar-view-month"]')?.closest('[hidden]')?.hasAttribute('hidden'), true,
-    'custom month view remains retained but hidden from the primary calendar');
+  assert.equal(container.querySelector('[data-testid="calendar-view-month"]')?.closest('[hidden]'), null,
+    'native month view remains available in the primary calendar');
   const visibleAppointmentDate = container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]');
   assert.ok(visibleAppointmentDate && visibleAppointmentDate.closest('[hidden]') === null, 'CABMS appointment date filter remains visible');
   assert.equal(visibleAppointmentDate.value, visitDate);

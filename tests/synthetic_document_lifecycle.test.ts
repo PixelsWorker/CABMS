@@ -373,6 +373,86 @@ test('lifecycle renders all saved textual fields without a 31-row or 220-charact
   }
 });
 
+test('JSA-001 renderer normalization keeps safe retention default and source-oriented layout without private payloads', async () => {
+  const jsaFields: FixtureFormField[] = [
+    { key: 'job_reference', label: 'Job reference', type: 'TEXT', section: 'Job details' },
+    { key: 'person_name', label: 'Person name', type: 'TEXT', section: 'Personnel' },
+    { key: 'likelihood', label: 'Likelihood', type: 'DROPDOWN', section: 'Risk matrix' },
+    { key: 'task_step', label: 'Task step', type: 'TEXT', section: 'Task assessment' },
+    { key: 'ppe_item', label: 'PPE item', type: 'TEXT', section: 'PPE' },
+    { key: 'permit_required', label: 'Permit required', type: 'CHECKBOX', section: 'Permits' },
+    { key: 'nearest_hospital', label: 'Nearest hospital', type: 'TEXT', section: 'Emergency' },
+    { key: 'worker_name', label: 'Worker name', type: 'TEXT', section: 'Worker declaration' },
+    { key: 'form_number', label: 'Form number', type: 'TEXT', section: 'Document control' },
+    { key: 'custom_site_note', label: 'Additional client note', type: 'TEXT', section: 'Site-specific notes' },
+    { key: 'worker_signature', label: 'Worker signature', type: 'SIGNATURE', section: 'Worker declaration' },
+    { key: 'site_photo', label: 'Site photo', type: 'PHOTO', section: 'Task assessment' },
+  ];
+  const answers = Object.fromEntries(jsaFields.map(field => [field.key,
+    field.type === 'SIGNATURE' ? 'PRIVATE_SIGNATURE_PAYLOAD' : field.type === 'PHOTO' ? 'PRIVATE_PHOTO_PAYLOAD' : `SYNTHETIC_${field.key}`]));
+  const db = fakeD1({ formFields: jsaFields, answers, documentCode: 'JSA-001',
+    identityOverrides: { trading_name: 'Solarcell Trading Fixture' } });
+  const bucket = fakeBucket();
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const receipt = await createSyntheticDocumentLifecycle(env, actor,
+    { ...request, idempotency_key: 'synthetic-jsa-layout-0001' }, { now: () => Date.UTC(2026, 11, 13) });
+  assert.equal(receipt.retention_until_ms, Date.UTC(2027, 11, 13),
+    'JSA-001 retains the reviewed one-year default retention period');
+  const bytes = bucket.objects.get(receipt.storage_key)!;
+  const renderedPages = decodedPdfStreams(bytes);
+  const rendered = renderedPages.join('\n');
+  const hex = (value: string) => Buffer.from(value, 'ascii').toString('hex').toUpperCase();
+  for (const heading of [
+    '1. Job and site details', '2. Personnel and competency', '3. Risk assessment matrix',
+    '4. Task, hazards and controls', '5. PPE and equipment', '6. Isolation, permits and high-risk work',
+    '7. Emergency preparedness', '8. Worker declarations', '9. Document control',
+  ]) assert.ok(rendered.includes(hex(heading)), `JSA section appears: ${heading}`);
+  for (const text of ['Almost certain', 'Insignificant', 'Possible', 'Rare', 'extreme-risk', 'approval before work starts']) {
+    assert.ok(rendered.includes(hex(text)), `JSA source risk guidance appears: ${text}`);
+  }
+  assert.ok(rendered.includes(hex('SYNTHETIC_job_reference')));
+  assert.equal(rendered.split(hex('Additional client note')).length - 1, 1, 'an unmapped/custom saved JSA field is rendered exactly once');
+  assert.equal(rendered.split(hex('SYNTHETIC_custom_site_note')).length - 1, 1, 'the custom signed answer is rendered exactly once');
+  assert.ok(rendered.includes(hex('TEST TEMPLATE ONLY')), 'published template text remains in the JSA preview');
+  assert.ok(rendered.includes(hex('Issuing business (workspace profile)')));
+  assert.ok(rendered.includes(hex('Solarcell Trading Fixture')));
+  assert.equal(rendered.includes(hex('Solarcell Trading Fixture [SYNTHETIC PROFILE VALUE]')), false,
+    'recorded workspace values are not mislabeled as synthetic');
+  assert.ok(rendered.includes(hex('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE')));
+  const pageCount = (Buffer.from(bytes).toString('latin1').match(/\/Type\s*\/Page\b/g) ?? []).length;
+  assert.ok(pageCount >= 2, 'the complete source-oriented JSA layout spans more than one rendered page');
+  const watermarkHex = hex('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE');
+  assert.ok(rendered.split(watermarkHex).length - 1 >= pageCount,
+    'each page includes the synthetic NOT FOR ISSUE label');
+  assert.equal(rendered.includes(hex('PRIVATE_SIGNATURE_PAYLOAD')), false, 'raw signature payload is not rendered');
+  assert.equal(rendered.includes(hex('PRIVATE_PHOTO_PAYLOAD')), false, 'raw photo payload is not rendered');
+});
+
+test('JSA synthetic renderer chunks 64 custom signed fields into bounded tables exactly once', async () => {
+  const fields: FixtureFormField[] = Array.from({ length: 64 }, (_, index) => ({
+    key: `custom_${String(index).padStart(2, '0')}`,
+    label: `Custom field ${String(index).padStart(2, '0')}`,
+    type: 'TEXT', section: `Extension section ${index % 3}`,
+  }));
+  const answers = Object.fromEntries(fields.map(field => [field.key, `CUSTOM_VALUE_${field.key}`]));
+  const db = fakeD1({ formFields: fields, answers, documentCode: 'JSA' });
+  const bucket = fakeBucket();
+  const env = { DB: db.DB, ENVIRONMENT: 'test', SYNTHETIC_DOCUMENT_PREVIEWS_ENABLED: 'true', PRIVATE_EVIDENCE: bucket.store as never };
+  const receipt = await createSyntheticDocumentLifecycle(env, actor,
+    { ...request, idempotency_key: 'synthetic-jsa-custom-64-fields' }, { now: () => Date.UTC(2026, 11, 13) });
+  const bytes = bucket.objects.get(receipt.storage_key)!;
+  const rendered = decodedPdfStreams(bytes).join('\n');
+  const hex = (value: string) => Buffer.from(value, 'ascii').toString('hex').toUpperCase();
+  assert.ok(rendered.includes(hex('9. Document control (continued)')),
+    'more than 32 additional fields split into a continuation section rather than exceeding the PDF table limit');
+  for (const field of fields) {
+    assert.equal(rendered.split(hex(field.label)).length - 1, 1, `${field.label} appears exactly once`);
+    assert.equal(rendered.split(hex(answers[field.key])).length - 1, 1, `${field.key} answer appears exactly once`);
+  }
+  assert.ok(rendered.includes(hex('TEST TEMPLATE ONLY')), 'chunking retains pinned template text');
+  assert.ok(rendered.includes(hex('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE')));
+});
+
 test('lifecycle refuses form-query overflow and oversized saved values before reserving or storing a preview', async () => {
   const formFields = Array.from({ length: 65 }, (_, index) => ({
     key: `field_${index}`, label: `Field ${index}`, type: 'TEXT', section: 'All fields',

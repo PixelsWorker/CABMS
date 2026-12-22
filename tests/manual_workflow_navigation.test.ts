@@ -16,6 +16,8 @@ test('verified status transitions re-report the same order and only completion u
     workOrderSelectionReportKey({ ...base, status: 'COMPLETED' }), 'same order status change is not deduped');
   assert.notEqual(workOrderSelectionReportKey({ ...base, status: 'OPEN', version: 1 }),
     workOrderSelectionReportKey({ ...base, status: 'OPEN', version: 2 }), 'assignment revisions refresh the appointment work order');
+  assert.notEqual(workOrderSelectionReportKey({ ...base, status: 'OPEN', workflow_kind: 'MANUAL' }),
+    workOrderSelectionReportKey({ ...base, status: 'OPEN', workflow_kind: 'TYPED' }), 'workflow kind changes must refresh the Complete Job Workflow selection');
   assert.equal(manualWorkflowInvoiceAvailable('OPEN', true), false);
   assert.equal(manualWorkflowInvoiceAvailable(undefined, true), false);
   assert.equal(manualWorkflowInvoiceAvailable('COMPLETED', false), false);
@@ -28,6 +30,8 @@ test('saving a visit preserves only known work-order status and never infers com
   assert.equal(completed.status, 'COMPLETED');
   const draft = manualWorkflowOrderAfterVisit(visit, { id: 'job-1', workspace_id: 'solarcell', title: 'Replace switchboard', status: 'DRAFT' });
   assert.equal(draft.status, 'DRAFT');
+  assert.equal(manualWorkflowOrderAfterVisit(visit, { id: 'job-1', workspace_id: 'solarcell', status: 'OPEN', workflow_kind: 'MANUAL' }).workflow_kind, 'MANUAL',
+    'saving a visit preserves the verified manual workflow kind');
   assert.equal(manualWorkflowOrderAfterVisit(visit, null).status, undefined, 'a visit receipt alone cannot assert work-order status');
 });
 
@@ -44,6 +48,8 @@ test('partial same-order schedule callback preserves metadata while ID or worksp
     { id: 'job-2', workspace_id: 'solarcell' }, 'a different job cannot inherit prior metadata');
   assert.deepEqual(mergeManualWorkflowOrderSelection(known, { id: 'job-1', workspace_id: 'cctv' }),
     { id: 'job-1', workspace_id: 'cctv' }, 'same ID in a different workspace cannot inherit prior metadata');
+  assert.equal(mergeManualWorkflowOrderSelection(null, { id: 'job-3', workspace_id: 'solarcell', workflow_kind: 'MANUAL' })?.workflow_kind, 'MANUAL',
+    'a newly selected job retains its verified workflow kind');
   assert.deepEqual(mergeManualWorkflowOrderSelection(null, scheduleCallback), scheduleCallback,
     'a new workflow scope starts without metadata from a prior scope');
 });

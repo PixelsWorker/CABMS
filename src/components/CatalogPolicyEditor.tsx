@@ -8,6 +8,14 @@ type PublishedForm = { id:string; title:string; code:string; brand_id:string; pu
 export function CatalogPolicyEditor({ jobType, close }: { jobType:JobTypeConfig; close:()=>void }) {
  const session = useG01Session();
  const [forms, setForms] = useState<PublishedForm[]>([]);
+ const historicalForms: PublishedForm[] = (jobType.catalogForms || []).map(f => ({
+   id: f.revision_id, title: f.title, code: f.code, brand_id: jobType.brandId,
+   published_revision_id: f.revision_id,
+ }));
+ const availableForms = [...forms];
+ for (const historical of historicalForms) {
+   if (!availableForms.some(form => form.published_revision_id === historical.published_revision_id)) availableForms.push(historical);
+ }
  const [rulesMap, setRulesMap] = useState<Record<string, { required: boolean }>>(() => {
    const initial: Record<string, { required: boolean }> = {};
    for (const f of jobType.catalogForms || []) {
@@ -131,9 +139,9 @@ export function CatalogPolicyEditor({ jobType, close }: { jobType:JobTypeConfig;
     <h3 id="catalog-policy-editor-title" className="font-bold">Configure {jobType.name}</h3>
     <p className="text-xs">Existing legacy requirements: {jobType.formsRequired.join(', ') || 'none'}. Manage catalog forms in this draft policy:</p>
     {!loading && legacyCodesWithoutExactCandidate.length > 0 && <p role="status" className="text-xs text-amber-300">No exact-code published form is listed for this business for: <span className="font-mono">{legacyCodesWithoutExactCandidate.join(', ')}</span>. The current policy may already have a valid approved predecessor mapping. If review or approval reports <span className="font-mono">LEGACY_MAPPING_REQUIRED</span>, create the exact code for this business in Form Library, submit it for review, and publish it; approval validates workspace, business, and current published revision.</p>}
-    {loading ? <p>Loading published forms…</p> : forms.length === 0 ? <p>No published forms are available for this business.</p> : (
+    {loading ? <p>Loading published forms…</p> : availableForms.length === 0 ? <p>No published forms are available for this business.</p> : (
       <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-        {forms.map(form => {
+        {availableForms.map(form => {
           const isSelected = !!rulesMap[form.published_revision_id];
           const isReq = rulesMap[form.published_revision_id]?.required ?? true;
           return (

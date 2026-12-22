@@ -77,9 +77,13 @@ export async function handleVisits(request:Request,env:Env,workspace:string,requ
  const receipt=()=>env.DB.prepare(`SELECT visit_id,job_id,technician_id,starts_at,duration_minutes,status,reason,version FROM compliance_visit_events WHERE workspace_id=? AND actor_id=? AND operation_key=? AND ${currentMembership}`).bind(workspace,auth.userId,key,...who).first<Visit>();
  if(request.method==='GET'){
   if(key){if(member.role==='technician')return problem('ACTION_DENIED');const row=await receipt();return row?reply(row):problem('RESOURCE_NOT_FOUND');}
+  const hasEffectiveDetail=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
+  const effectiveTitle=hasEffectiveDetail
+   ?`(SELECT d.title FROM job_effective_detail d WHERE d.primary_workspace_id=j.workspace_id AND d.job_id=j.id)`
+   :'j.title';
   const rows=await env.DB.prepare(`SELECT v.visit_id,v.job_id,v.starts_at,v.duration_minutes,
    CASE WHEN v.status='SCHEDULED' AND j.status IN ('CANCELLED','COMPLETED') THEN 'CANCELLED' ELSE v.status END AS status,
-   v.version,v.technician_id,v.reason,j.title,j.status AS job_status,u.display_name AS technician
+   v.version,v.technician_id,v.reason,${effectiveTitle} AS title,j.status AS job_status,u.display_name AS technician
    FROM compliance_visit_events v JOIN compliance_jobs j ON j.workspace_id=v.workspace_id AND j.id=v.job_id JOIN users u ON u.id=v.technician_id
    WHERE v.workspace_id=? AND ${current} AND (?<>'technician' OR (v.technician_id=? AND j.assignee_id=?)) AND ${currentMembership}
    ORDER BY v.starts_at,v.visit_id`).bind(workspace,member.role,auth.userId,auth.userId,...who).all();

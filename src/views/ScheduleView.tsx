@@ -12,7 +12,7 @@ import { G04AppointmentsView } from './G04AppointmentsView.tsx';
 import { formatBusinessTime, formatBusinessCalendarDate } from '../utils/businessTime.ts';
 import { generateUuid } from '../utils/uuid.ts';
 import { technicianDisplayLabel } from '../utils/technicianDisplayLabel.ts';
-import { type GoogleCalendarReadEvent } from '../services/googleCalendarReadClient.ts';
+import { readGoogleCalendar, type GoogleCalendarReadEvent } from '../services/googleCalendarReadClient.ts';
 import { useCabms } from '../context/CabmsContext.tsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import {
@@ -647,6 +647,17 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  const emptyCalendarConfig={mapped:false,provider:null as string|null,enabled:false,syncEnabled:false,liveEnabled:false,writesEnabled:false,calendarId:null as string|null,calendarUrl:undefined as string|undefined,embedUrl:undefined as string|undefined,loading:true,error:null as string|null};
  const [calendarConfig,setCalendarConfig]=useState<{workspace:string}&typeof emptyCalendarConfig>({workspace,...emptyCalendarConfig});
  const currentCalendarConfig=calendarConfig.workspace===workspace?calendarConfig:{workspace,...emptyCalendarConfig};
+ const googleRange=useMemo(()=>{
+  const base=normalizeCalendarDate(calendarView==='month'?`${anchor.slice(0,7)}-01`:days[0]??day,day);
+  const [y,m,d]=base.split('-').map(Number);
+  const span=calendarView==='day'?1:calendarView==='week'?7:Math.min(31,monthLength(base));
+  const from=base;
+  const to=new Date(Date.UTC(y,m-1,d+span)).toISOString().slice(0,10);
+  return {from,to};
+ },[calendarView,anchor,day,days]);
+ const googleScopeKey=`${session.profile?.user.id??''}|${workspace}|${googleRange.from}|${googleRange.to}`;
+ const [googleState,setGoogleState]=useState<{key:string;status:'idle'|'loading'|'available'|'disabled'|'error';events:GoogleCalendarReadEvent[]}>({key:googleScopeKey,status:'idle',events:[]});
+ const currentGoogleState=googleState.key===googleScopeKey?googleState:{key:googleScopeKey,status:currentCalendarConfig.liveEnabled&&dispatch?'loading':'idle',events:[]};
  const appliedAppointment=useRef('');
  const autoAppointmentAttempt=useRef('');
  const openOperationKeys=useRef(new Map<string,string>());
@@ -695,6 +706,22 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
   })();
   return()=>{live=false;clearTimeout(timeout);controller.abort();};
  },[workspace,session.token]);
+ useEffect(()=>{
+  if(!dispatch||currentCalendarConfig.loading||!currentCalendarConfig.liveEnabled||!['solarcell','smart_home','cctv'].includes(workspace)){
+   setGoogleState({key:googleScopeKey,status:currentCalendarConfig.loading?'idle':'disabled',events:[]});
+   return;
+  }
+  let live=true;
+  setGoogleState({key:googleScopeKey,status:'loading',events:[]});
+  readGoogleCalendar(workspace,googleRange.from,googleRange.to,session.token).then(result=>{
+   if(!live)return;
+   setGoogleState({key:googleScopeKey,status:result.status,events:result.events});
+  }).catch(()=>{
+   if(!live)return;
+   setGoogleState({key:googleScopeKey,status:'error',events:[]});
+  });
+  return()=>{live=false;};
+ },[dispatch,currentCalendarConfig.loading,currentCalendarConfig.liveEnabled,workspace,googleRange.from,googleRange.to,googleScopeKey,session.token,tick]);
  useEffect(()=>{
   if(!initialVisitId)return;
   const visit=visits.find(item=>item.visit_id===initialVisitId);
@@ -821,6 +848,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
   void submit({preventDefault:()=>undefined} as React.FormEvent);
  },[autoSaveAttempt?.identity,autoSaveAttempt?.workspaceId,autoSaveAttempt?.actorId,autoSaveAttempt?.role,autoSaveAttempt?.jobId,initialJobId,initialAppointment?.date,initialAppointment?.time,edit,loading,eligible,workspace,session.profile?.user.id,role,submit]);
  const agenda=visits.filter(v=>businessDay(new Date(v.starts_at))===day&&(!embedded||!initialJobId||v.job_id===initialJobId));
+ const googleAgenda=currentGoogleState.status==='available'?currentGoogleState.events.filter(ev=>googleEventOverlapsBusinessDay(ev,day)):[];
  const scheduledCount=agenda.filter(v=>v.status==='SCHEDULED').length;
  const workflowJob=initialJobId?jobs.find(j=>j.id===initialJobId):undefined;
  const workflowJobCanSchedule=!!initialJobId&&schedulable.some(j=>j.id===initialJobId);
@@ -829,7 +857,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  {initialJobId&&<p role={workflowJobCanSchedule?'status':'alert'} data-testid="manual-workflow-schedule-job-context" className="cabms-card p-3 text-sm text-(--cabms-text-secondary)">{workflowJob?`Complete Job Workflow work order: ${workflowJob.title} · ${workflowJob.id}.`:`Complete Job Workflow work order ${initialJobId} is not available in this workspace.`}{workflowJob&&!workflowJobCanSchedule?' Assign an active eligible technician before scheduling. A saved manual draft will be opened as part of scheduling.':''}</p>}
  <div className="cabms-card p-5 shadow-sm">
  <div className="flex flex-wrap items-center justify-between gap-4">{embedded?<h3 className="text-base font-bold"><FontAwesomeIcon icon={faCalendar}/> Appointment</h3>:<h1 className="text-xl font-bold"><FontAwesomeIcon icon={faCalendar}/> Schedule</h1>}
- <div hidden aria-hidden="true">
+ <div>
  <div className="flex flex-wrap items-center gap-2 text-xs">
   <div role="group" aria-label="Calendar view" className="flex items-center gap-1">
    <button type="button" aria-pressed={calendarView==='day'} data-testid="calendar-view-day" className="cabms-surface-subtle border cabms-border min-h-control min-w-control px-3 rounded font-semibold cursor-pointer" onClick={()=>changeCalendarView('day')}>Day</button>
@@ -852,19 +880,27 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  </div>}
  {currentCalendarConfig.loading&&<div className="cabms-card p-4 text-center text-(--cabms-text-secondary) text-xs"><p role="status">Loading Google Calendar configuration…</p></div>}
  {!currentCalendarConfig.loading&&currentCalendarConfig.error&&<div className="cabms-card p-4 space-y-2"><p role="alert" className="text-(--cabms-text-secondary) text-xs">{currentCalendarConfig.error} Appointment synchronization: not verified by this view.</p>{currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">Open in Google Calendar</a>:null}</div>}
- {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&currentCalendarConfig.mapped&&currentCalendarConfig.embedUrl&&<div className="space-y-2"><iframe className="w-full h-[600px] rounded border cabms-border" src={currentCalendarConfig.embedUrl} title="Google Calendar" loading="lazy" referrerPolicy="no-referrer-when-downgrade"/><a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"><FontAwesomeIcon icon={faArrowUpRightFromSquare} className="w-3 h-3"/> Open in Google Calendar</a><p className="text-[10px] text-(--cabms-text-secondary)">Private embedding depends on browser Google sign-in and calendar sharing. Use the link above for full native viewing.</p></div>}
+ {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&currentCalendarConfig.mapped&&<div className="flex flex-wrap items-center justify-between gap-2 py-2">
+  <p role="status" className="text-xs text-(--cabms-text-secondary)">{currentGoogleState.status==='loading'?'Loading Google Calendar events…':currentGoogleState.status==='available'?`Google Calendar: ${currentGoogleState.events.length} event${currentGoogleState.events.length===1?'':'s'} loaded (${googleRange.from} to ${googleRange.to}, Australia/Brisbane).`:currentGoogleState.status==='error'?'Google Calendar events are currently unavailable. Internal CABMS scheduling remains available.':'Google Calendar live read is disabled.'}</p>
+  {currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 cabms-surface-subtle border cabms-border px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"><FontAwesomeIcon icon={faArrowUpRightFromSquare} className="w-3 h-3"/> Open in Google Calendar</a>:null}
+ </div>}
  {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&(!currentCalendarConfig.mapped||!currentCalendarConfig.embedUrl)&&<div className="cabms-card p-4 space-y-2"><p role="note" className="text-(--cabms-text-secondary) text-xs">Google Calendar display is not configured for this business.</p>{currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">Open in Google Calendar</a>:null}</div>}
  {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&<p className="text-xs text-(--cabms-text-secondary)">Provider: {currentCalendarConfig.provider??'unavailable'} · Calendar display mapping: {currentCalendarConfig.mapped?'configured':'not configured'} · Sync enabled: {currentCalendarConfig.syncEnabled?'yes':'no'} · Live enabled: {currentCalendarConfig.liveEnabled?'yes':'no'} · Writes enabled: {currentCalendarConfig.writesEnabled?'yes':'no'}. Appointment synchronization: not verified by this view.</p>}
- <div hidden aria-hidden="true">{calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED');return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);setNewJobDate(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-11 rounded border text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}>{Number(d.slice(8,10))}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);setNewJobDate(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
+ <div>{calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED')||currentGoogleState.events.some(ev=>googleEventOverlapsBusinessDay(ev,d));return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);setNewJobDate(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-11 rounded border text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}>{Number(d.slice(8,10))}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);setNewJobDate(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
  </div>
  <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-2"><h2 className="text-sm font-bold uppercase tracking-wider"><FontAwesomeIcon icon={faCalendarDays}/> CABMS Visits</h2>
  <label className="cw-field">Appointment date <input className="cabms-input" data-testid="cabms-appointment-date-filter" aria-label="Filter CABMS appointments by date" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const value=e.target.value;if(isValidCalendarDate(value)){setDateError('');setDay(value);setAnchor(value);setNewJobDate(value);}else setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');}}/></label>
  {dispatch&&!loading&&!error&&<button className="cabms-card px-3 py-2" disabled={!!edit||!schedulable.length} onClick={()=>start()}>Schedule visit</button>}</div>
  <span className="text-xs text-(--cabms-text-secondary)">{scheduledCount} visit{scheduledCount===1?'':'s'} scheduled</span>
  {dispatch&&!loading&&!error&&!schedulable.length&&<p>Assign an active technician to an open work order to schedule a visit.</p>}
- {loading?<p role="status">Loading visits...</p>:error?<p role="alert">{error} <button onClick={()=>refresh(n=>n+1)}>Retry calendar</button></p>:agenda.length===0?<p className="cabms-card p-5">No visits scheduled for this day.</p>:agenda.map(v=><article className="cabms-card p-4 text-sm" key={v.visit_id}>
+ {loading?<p role="status">Loading visits...</p>:error?<p role="alert">{error} <button onClick={()=>refresh(n=>n+1)}>Retry calendar</button></p>:agenda.length===0&&googleAgenda.length===0?<p className="cabms-card p-5">No visits scheduled for this day.</p>:<>
+ {agenda.map(v=><article className="cabms-card p-4 text-sm" key={v.visit_id}>
  <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{formatBusinessCalendarDate(businessDay(new Date(v.starts_at)),{day:'numeric',month:'short',year:'numeric'})} · {localTime(v.starts_at)} Queensland · {v.title}</strong><p>Job {v.job_id} · {v.technician} · {v.duration_minutes} min · {v.status==='CANCELLED'?'Cancelled':'Scheduled'}{v.job_status!=='OPEN'&&' · Job '+v.job_status.toLowerCase()}</p></div>
  <div className="flex flex-wrap gap-2">{onJob&&<button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded text-xs font-semibold" onClick={()=>onJob({id:v.job_id,workspace_id:workspace})}>Open Job</button>}{dispatch&&!edit&&v.status==='SCHEDULED'&&v.job_status==='OPEN'&&<><button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded text-xs font-semibold" onClick={()=>start(v)}>Reschedule</button><button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded text-xs font-semibold" onClick={()=>start(v,true)}>Cancel Visit</button></>}</div></div></article>)}
+ {googleAgenda.map(ev=><article className="cabms-card p-4 text-sm" key={`google-${ev.id}`} data-testid="google-calendar-event-card">
+  <div className="flex flex-wrap items-center justify-between gap-3"><div><strong>{formatBusinessCalendarDate(day,{day:'numeric',month:'short',year:'numeric'})} · {googleEventTimeLabel(ev,day)} Queensland · {ev.title}</strong><p className="text-xs text-(--cabms-text-secondary)">Google Calendar · Read-only</p></div></div>
+ </article>)}
+ </>}
  </section>
  {notice&&<p role="status">{notice}</p>}
  {autoSaveAttempt&&initialAppointment&&initialJobId&&!loading&&!error&&!edit&&!visits.some(v=>v.job_id===initialJobId&&v.status==='SCHEDULED')&&<p role="status">Work order saved; appointment not scheduled because no eligible technician is assigned. Assign an eligible technician, then retry scheduling for this same work order. <button type="button" disabled={busy} onClick={()=>refresh(n=>n+1)}>Refresh and retry same work order</button></p>}

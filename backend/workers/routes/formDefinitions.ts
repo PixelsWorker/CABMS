@@ -8,7 +8,7 @@ import { validateFormDefinition } from '../../modules/forms/formSchema.ts';
 
 const allowed = (roles: string) => `EXISTS (SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0 JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase' WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role IN (${roles}) AND ${approvedMembership})`;
 const staff = allowed("'super_admin','owner_admin','office_staff'");
-const approver = allowed("'super_admin','owner_admin'");
+const approver = allowed("'super_admin','owner_admin'");const superAdmin = allowed("'super_admin'");
 type Field = { key:string; label:string; type:string; required?:boolean; instructions?:string; choices?:string[]; validation?:object; visible_when?:object; autofill_source?:string };
 type Section = { title:string; description?:string; repeatable?:boolean; fields:Field[] };
 
@@ -43,10 +43,8 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
     const publishedRows: Record<string, unknown>[]=[];
     for (const row of rows.results) {
       if (row.status !== 'ACTIVE') continue;
-      for (const revision of byForm.get(String(row.id)) || []) {
-        if (revision.status !== 'PUBLISHED') continue;
-        publishedRows.push({...row, published_revision_id:revision.id, display_version:revision.display_version ?? null});
-      }
+      const revision = (byForm.get(String(row.id)) || []).find(r => r.id === row.published_revision_id && r.status === 'PUBLISHED');
+      if (revision) publishedRows.push({...row, published_revision_id:revision.id, display_version:revision.display_version ?? null});
     }
     return reply(publishedRows);
   }
@@ -92,7 +90,7 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
   return result.meta.changes === 1 ? reply({success:true}) : fail();
  }
  if ((request.method === 'GET' || request.method === 'POST' || request.method === 'DELETE') && id && revision && action === 'signer-grants') {
-  if (member.role !== 'owner_admin' && member.role !== 'super_admin') return accessDeniedResponse('Admin required to manage signing access',requestId);
+  if (request.method === 'GET' ? member.role !== 'owner_admin' && member.role !== 'super_admin' : member.role !== 'super_admin') return accessDeniedResponse('Admin required to manage signing access',requestId);
   // Grant administration is available for any published revision of an active form.
   const published = await env.DB.prepare(`SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver}`)
    .bind(workspace,id,revision,...who).first();
@@ -110,9 +108,16 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
   if (request.method === 'DELETE') {
    let targetUserId: string; try { targetUserId = decodeURIComponent(signerUserId || ''); } catch { return validationErrorResponse('Invalid signer user id',[],requestId); }
    if (!targetUserId || targetUserId.length > 200 || /[\/\\]/.test(targetUserId)) return validationErrorResponse('Invalid signer user id',[],requestId);
-   const result = await env.DB.prepare(`DELETE FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=? AND EXISTS (SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${approver})`)
-    .bind(workspace,revision,targetUserId,workspace,id,revision,...who).run();
-   return result.meta.changes === 1 ? reply({revoked:true,workspace_id:workspace,revision_id:revision,user_id:targetUserId}) : resourceNotFoundResponse('Signer grant not found',requestId);
+   const eventId = `signer-event-${crypto.randomUUID()}`;
+   const occurredAt = new Date().toISOString();
+   const results = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=? AND EXISTS (SELECT 1 FROM form_definitions f JOIN form_revisions r ON r.workspace_id=f.workspace_id AND r.form_definition_id=f.id AND r.status='PUBLISHED' WHERE f.workspace_id=? AND f.id=? AND f.status='ACTIVE' AND r.id=? AND ${superAdmin})`)
+     .bind(workspace,revision,targetUserId,workspace,id,revision,...who),
+    env.DB.prepare(`INSERT INTO compliance_signer_grant_events (event_id,workspace_id,revision_id,target_user_id,actor_user_id,event_type,occurred_at) SELECT ?,?,?,?,?, 'REVOKED', ? WHERE changes()=1`)
+     .bind(eventId,workspace,revision,targetUserId,auth.userId,occurredAt),
+   ]);
+   if (results.some(r=>!r.success)) return fail();
+   return results[0]?.meta.changes === 1 ? reply({revoked:true,workspace_id:workspace,revision_id:revision,user_id:targetUserId}) : resourceNotFoundResponse('Signer grant not found',requestId);
   }
   let input: unknown; try { input = await request.json(); } catch { return validationErrorResponse('Invalid JSON',[],requestId); }
   const userId = input && typeof input === 'object' && typeof (input as {user_id?:unknown}).user_id === 'string' ? (input as {user_id:string}).user_id.trim() : '';
@@ -126,12 +131,20 @@ export async function handleFormDefinitions(request: Request, env: Env, workspac
    WHERE r.id=? AND r.workspace_id=? AND r.form_definition_id=? AND r.status='PUBLISHED' AND ${approvedMembership}
   )`;
   const target = [userId, revision, workspace, id];
-  const result = await env.DB.prepare(`
+  const eventId = `signer-event-${crypto.randomUUID()}`;
+  const occurredAt = new Date().toISOString();
+  const results = await env.DB.batch([
+   env.DB.prepare(`
    INSERT OR IGNORE INTO compliance_signer_grants (workspace_id, revision_id, user_id)
-   SELECT ?, ?, ? WHERE ${approver} AND ${eligibleSigner}
-  `).bind(workspace,revision,userId,...who,...target).run();
+   SELECT ?, ?, ? WHERE ${superAdmin} AND ${eligibleSigner}
+  `).bind(workspace,revision,userId,...who,...target),
+   env.DB.prepare(`INSERT INTO compliance_signer_grant_events (event_id,workspace_id,revision_id,target_user_id,actor_user_id,event_type,occurred_at) SELECT ?,?,?,?,?, 'GRANTED', ? WHERE changes()=1`)
+    .bind(eventId,workspace,revision,userId,auth.userId,occurredAt),
+  ]);
+  const result = results[0];
+  if (results.some(r=>!r.success)) return fail();
   if (result.meta.changes === 0) {
-   const stillAllowed = await env.DB.prepare(`SELECT 1 WHERE ${approver}`).bind(...who).first();
+   const stillAllowed = await env.DB.prepare(`SELECT 1 WHERE ${superAdmin}`).bind(...who).first();
    if (!stillAllowed) return accessDeniedResponse('Admin required to grant signing access',requestId);
    const existing = await env.DB.prepare(`
     SELECT 1 FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=? AND ${eligibleSigner}

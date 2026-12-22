@@ -6,7 +6,13 @@ const SEND_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
 const APPROVED_SHARED_SENDER = 'admin@solarcell.au';
 const EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 const validEmail = (value: string) => value.length <= 254 && EMAIL_RE.test(value.trim());
-type GmailGateEnv = Pick<Env, 'GOOGLE_GMAIL_LIVE_ENABLED' | 'GOOGLE_GMAIL_WORKSPACES_JSON' | 'GOOGLE_GMAIL_DELIVERY_SCHEMA_READY' | 'GOOGLE_OAUTH_CLIENT_ID' | 'GOOGLE_OAUTH_CLIENT_SECRET' | 'GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN'>;
+type GmailGateEnv = Pick<Env, 'ENVIRONMENT' | 'GOOGLE_GMAIL_LIVE_ENABLED' | 'GOOGLE_GMAIL_WORKSPACES_JSON' | 'GOOGLE_GMAIL_DELIVERY_SCHEMA_READY' | 'GOOGLE_GMAIL_SENDER_EMAIL' | 'GOOGLE_OAUTH_CLIENT_ID' | 'GOOGLE_OAUTH_CLIENT_SECRET' | 'GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN'>;
+
+export function approvedGmailSender(env: Pick<Env, 'ENVIRONMENT' | 'GOOGLE_GMAIL_SENDER_EMAIL'>): string | null {
+  if (env.ENVIRONMENT !== 'development') return APPROVED_SHARED_SENDER;
+  const candidate = env.GOOGLE_GMAIL_SENDER_EMAIL?.trim().toLowerCase() ?? '';
+  return candidate && safeHeader(candidate) && validEmail(candidate) ? candidate : null;
+}
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const isRedirectResponse = (response: Response) => response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400);
@@ -28,6 +34,7 @@ function parseWorkspaceAllowlist(env: GmailGateEnv): Record<string, unknown> | n
 
 export function gmailLiveSendingEnabled(env: GmailGateEnv, workspaceId: string): boolean {
   return gmailWorkspaceOptedIn(env, workspaceId) && env.GOOGLE_GMAIL_DELIVERY_SCHEMA_READY === 'true'
+    && Boolean(approvedGmailSender(env))
     && Boolean(env.GOOGLE_OAUTH_CLIENT_ID?.trim() && env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() && env.GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN?.trim());
 }
 
@@ -69,14 +76,16 @@ function normalizeBody(value: string): string {
 export function encodeGmailRawMessage(input: {
   fromName: string; fromEmail: string; replyTo?: string | null; toEmail: string; toName?: string | null;
   subject: string; bodyText: string; bodyHtml?: string | null;
-}): string {
-  if (input.fromEmail.trim().toLowerCase() !== APPROVED_SHARED_SENDER || !validEmail(input.toEmail)
+}, allowedSender: string = APPROVED_SHARED_SENDER): string {
+  const normalizedAllowed = allowedSender.trim().toLowerCase();
+  if (!safeHeader(normalizedAllowed) || !validEmail(normalizedAllowed)
+    || input.fromEmail.trim().toLowerCase() !== normalizedAllowed || !validEmail(input.toEmail)
     || !input.subject.trim() || !input.bodyText.trim() || !safeHeader(input.fromName) || !safeHeader(input.toEmail)
     || !safeHeader(input.subject) || (input.replyTo && (!safeHeader(input.replyTo) || !validEmail(input.replyTo)))) {
     throw new GmailProviderError('INVALID_MESSAGE');
   }
   const headers = [
-    `From: ${encodedHeader(input.fromName)} <${APPROVED_SHARED_SENDER}>`,
+    `From: ${encodedHeader(input.fromName)} <${normalizedAllowed}>`,
     `To: ${input.toName && safeHeader(input.toName) ? `${encodedHeader(input.toName)} <${input.toEmail}>` : input.toEmail}`,
     ...(input.replyTo ? [`Reply-To: ${input.replyTo}`] : []),
     `Subject: ${encodedHeader(input.subject)}`,
@@ -107,10 +116,11 @@ export async function dispatchViaGoogleGmail(
   if (!gmailLiveSendingEnabled(env, workspaceId)) {
     return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_NOT_CONFIGURED', errorMessage: 'Gmail delivery is not configured for this workspace.' };
   }
-  if (input.fromEmail.trim().toLowerCase() !== APPROVED_SHARED_SENDER) {
+  const allowedSender = approvedGmailSender(env);
+  if (!allowedSender || input.fromEmail.trim().toLowerCase() !== allowedSender) {
     return { status: 'FAILED', providerMessageId: null, errorCode: 'GMAIL_SENDER_MISMATCH', errorMessage: 'Workspace sender does not match the approved shared sender.' };
   }
-  const raw = encodeGmailRawMessage(input);
+  const raw = encodeGmailRawMessage(input, allowedSender);
   let tokenResponse: Response;
   try {
     tokenResponse = await transport(TOKEN_URL, {

@@ -15,7 +15,7 @@
 
 import type { D1Database } from '../db/d1.ts';
 import type { Env } from '../types.ts';
-import { dispatchViaGoogleGmail, gmailLiveSendingEnabled, gmailWorkspaceOptedIn } from './googleGmailAdapter.ts';
+import { approvedGmailSender, dispatchViaGoogleGmail, gmailLiveSendingEnabled, gmailWorkspaceOptedIn } from './googleGmailAdapter.ts';
 
 export type EmailTransportMode = 'SANDBOX_SYNTHETIC' | 'HTTPS_RELAY' | 'SMTP_TCP';
 export type EmailDeliveryStatus = 'QUEUED' | 'SENT' | 'FAILED' | 'UNCERTAIN';
@@ -46,6 +46,8 @@ export interface EmailEnv extends Env {
   GOOGLE_GMAIL_WORKSPACES_JSON?: string;
   GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN?: string;
   GOOGLE_GMAIL_DELIVERY_SCHEMA_READY?: string;
+  GOOGLE_GMAIL_SENDER_EMAIL?: string;
+  ENVIRONMENT?: string;
 }
 
 export interface EmailTransportStatus {
@@ -371,7 +373,8 @@ async function resolveWorkspaceTransport(
 
     if (cfg) {
       if (gmailWorkspaceOptedIn(env ?? {}, workspaceId)) {
-        if (deliverySchemaReady && gmailLiveSendingEnabled(env ?? {}, workspaceId) && cfg.sender_email?.trim().toLowerCase() === 'admin@solarcell.au') {
+        const approvedSender = approvedGmailSender(env ?? {});
+        if (deliverySchemaReady && approvedSender && gmailLiveSendingEnabled(env ?? {}, workspaceId) && cfg.sender_email?.trim().toLowerCase() === approvedSender) {
           return { status: { mode: 'HTTPS_RELAY', provider_name: 'GOOGLE_GMAIL_API', is_synthetic: false, configured_providers: ['HTTPS_RELAY', 'SANDBOX_SYNTHETIC'], reason: 'Owner-enabled Gmail API for this workspace using the approved shared sender.' } };
         }
         return { status: { mode: 'SANDBOX_SYNTHETIC', is_synthetic: true, configured_providers: ['SANDBOX_SYNTHETIC'], reason: 'Gmail is selected for this workspace but its consent, delivery schema, or approved sender configuration is incomplete; live delivery remains disabled.' } };
@@ -1093,7 +1096,8 @@ export async function prepareEmailDelivery(
     fromEmail: input.fromEmailOverride,
     fromName: input.fromNameOverride,
   });
-  if (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' && sender.sender_email.toLowerCase() !== 'admin@solarcell.au') {
+  const approvedSender = approvedGmailSender(env ?? {});
+  if (resolvedTransport.status.provider_name === 'GOOGLE_GMAIL_API' && (!approvedSender || sender.sender_email.toLowerCase() !== approvedSender)) {
     throw new Error('Approved shared Gmail sender is not configured for this workspace.');
   }
 

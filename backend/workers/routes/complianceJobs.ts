@@ -120,6 +120,49 @@ export async function handleComplianceJobs(
   const who = [workspace,auth.userId,auth.providerSubjectId,member.role];
   const view=new URL(request.url).searchParams.get('view');
 
+  if (id && view === 'manual-declarations') {
+    if (!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_job_manual_declarations'").first())
+      return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+    const job = await env.DB.prepare(`SELECT workflow_kind,status,assignee_id FROM compliance_jobs
+      WHERE workspace_id=? AND id=? AND ${currentMembership}`).bind(workspace,id,...who).first<{workflow_kind:string;status:string;assignee_id:string|null}>();
+    if (!job) return complianceProblem('RESOURCE_NOT_FOUND',requestId);
+    if (job.workflow_kind !== 'MANUAL' || (request.method !== 'GET' && job.status !== 'OPEN')) return complianceProblem('ACTION_DENIED',requestId);
+    if (member.role === 'technician' && job.assignee_id !== auth.userId) return complianceProblem('ACTION_DENIED',requestId);
+    if (request.method === 'GET') {
+      const rows = await env.DB.prepare(`SELECT d.id,d.version,d.third_party_name,d.organization,d.declaration,d.actor_id,d.occurred_at
+        FROM compliance_job_manual_declarations d
+        WHERE d.workspace_id=? AND d.job_id=? AND ${currentMembership}
+          AND EXISTS(SELECT 1 FROM compliance_jobs j WHERE j.workspace_id=d.workspace_id AND j.id=d.job_id
+            AND j.workflow_kind='MANUAL' AND (?<>'technician' OR j.assignee_id=?))
+        ORDER BY d.id,d.version`)
+        .bind(workspace,id,...who,member.role,auth.userId).all();
+      return respond({declarations:rows.results});
+    }
+    if (request.method !== 'POST' && request.method !== 'PUT') return new Response(null,{status:405});
+    const input=await request.json().catch(()=>null);
+    if (!input || typeof input !== 'object' || Array.isArray(input) ||
+        Object.keys(input).some(k=>!['id','third_party_name','organization','declaration'].includes(k)) ||
+        !isKey(input.id) || typeof input.third_party_name !== 'string' || !input.third_party_name.trim() || input.third_party_name.trim().length>200 ||
+        (input.organization!==undefined && input.organization!==null && (typeof input.organization!=='string'||input.organization.trim().length>200)) ||
+        typeof input.declaration!=='string' || !input.declaration.trim() || input.declaration.trim().length>4000)
+      return complianceProblem('INVALID_FIELD',requestId);
+    const expected=request.method==='POST'?0:Number((/^"(0|[1-9][0-9]*)"$/.exec(request.headers.get('If-Match')??'')??[])[1]);
+    if (!Number.isSafeInteger(expected) || (request.method==='PUT' && (!request.headers.has('If-Match') || expected < 1)))
+      return complianceProblem('VERSION_REQUIRED',requestId);
+    const next=expected+1;
+    try {
+      const saved=await env.DB.prepare(`INSERT INTO compliance_job_manual_declarations
+        (workspace_id,job_id,id,version,third_party_name,organization,declaration,actor_id,occurred_at)
+        SELECT ?,?,?,?,?,?,?,?,? WHERE ${currentMembership}
+          AND EXISTS(SELECT 1 FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND j.workflow_kind='MANUAL' AND j.status='OPEN'
+            AND (?<>'technician' OR j.assignee_id=?))
+          AND coalesce((SELECT max(version) FROM compliance_job_manual_declarations WHERE workspace_id=? AND job_id=? AND id=?),0)=?
+        RETURNING id,version,third_party_name,organization,declaration,actor_id,occurred_at`)
+        .bind(workspace,id,input.id,next,input.third_party_name.trim(),typeof input.organization==='string'&&input.organization.trim()?input.organization.trim():null,input.declaration.trim(),auth.userId,new Date().toISOString(),...who,workspace,id,member.role,auth.userId,workspace,id,input.id,expected).first();
+      return saved ? respond(saved,request.method==='POST'?201:200) : complianceProblem('VERSION_CONFLICT',requestId);
+    } catch (error) { return complianceProblem(complianceStorageProblem(error),requestId); }
+  }
+
   if (!id && request.method==='GET' && view==='manual-baseline') {
     if (!['owner_admin','super_admin'].includes(member.role)) return complianceProblem('ACTION_DENIED',requestId);
     if (!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_manual_requirement_baselines'").first())
@@ -213,8 +256,9 @@ export async function handleComplianceJobs(
     const operationId=await fingerprint([workspace,auth.userId,'SET_BASELINE',brand,context,key]);
     const digest=await fingerprint([expected,brand,context,revisionIds,approval,reason]);
     const reconcile=async()=>{
-      const event=await env.DB.prepare(`SELECT id,version,fingerprint FROM compliance_manual_baseline_events
-        WHERE workspace_id=? AND actor_id=? AND operation_key=? AND brand_id=? AND context_key=? AND ${currentMembership}`)
+      const event=await env.DB.prepare(`SELECT e.id,e.version,e.fingerprint FROM compliance_manual_baseline_events e
+        JOIN compliance_manual_requirement_baselines b ON b.workspace_id=e.workspace_id AND b.id=e.id AND b.sealed=1
+        WHERE e.workspace_id=? AND e.actor_id=? AND e.operation_key=? AND e.brand_id=? AND e.context_key=? AND ${currentMembership}`)
         .bind(workspace,auth.userId,key,brand,context,...who).first<{id:string;version:number;fingerprint:string}>();
       if(!event)return null;
       return event.fingerprint===digest?respond({baseline_id:event.id,version:event.version,configured:true,revision_ids:revisionIds}):complianceProblem('IDEMPOTENCY_KEY_REUSED',requestId);
@@ -227,7 +271,7 @@ export async function handleComplianceJobs(
       if(revisionIds.length){
         const revisions=await env.DB.prepare(`SELECT count(*) AS count FROM form_revisions r JOIN form_definitions d
           ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id
-          WHERE r.workspace_id=? AND r.status='PUBLISHED' AND d.brand_id=? AND d.status='ACTIVE' AND r.id IN (${revisionIds.map(()=>'?').join(',')})`)
+          WHERE r.workspace_id=? AND r.status='PUBLISHED' AND d.published_revision_id=r.id AND d.brand_id=? AND d.status='ACTIVE' AND r.id IN (${revisionIds.map(()=>'?').join(',')})`)
           .bind(workspace,brand,...revisionIds).first<number>('count');
         if(revisions!==revisionIds.length)return complianceProblem('INVALID_FIELD',requestId);
       }
@@ -240,13 +284,32 @@ export async function handleComplianceJobs(
           SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE ${currentMembership}`)
           .bind(id,workspace,brand,context,version,auth.userId,key,digest,reason,approval,now,...who)];
       for(const [index,revision] of revisionIds.entries())writes.push(env.DB.prepare(`INSERT INTO compliance_manual_baseline_forms(workspace_id,baseline_id,occurrence_key,revision_id)
-        VALUES(?,?,?,?)`).bind(workspace,id,`mandatory:${index+1}`,revision));
+        SELECT ?,?,?,r.id FROM form_revisions r JOIN form_definitions d
+          ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id
+        WHERE r.workspace_id=? AND r.id=? AND r.status='PUBLISHED'
+          AND d.published_revision_id=r.id AND d.brand_id=? AND d.status='ACTIVE'`)
+        .bind(workspace,id,`mandatory:${index+1}`,workspace,revision,brand));
       // The D1 batch is atomic: create an unsealed version, its approval event
-      // and all revision rows, then seal as the final statement. Empty sets are
-      // valid because the approval event exists and the sealed bit is explicit.
-      writes.push(env.DB.prepare(`UPDATE compliance_manual_requirement_baselines SET sealed=1 WHERE workspace_id=? AND id=? AND sealed=0`)
+      // and all revision rows, then seal only if every selected revision still
+      // satisfies the published/current/active eligibility at commit time.
+      writes.push(env.DB.prepare(`UPDATE compliance_manual_requirement_baselines SET sealed=1
+        WHERE workspace_id=? AND id=? AND sealed=0
+          AND (SELECT count(*) FROM compliance_manual_baseline_forms b
+            JOIN form_revisions r ON r.workspace_id=b.workspace_id AND r.id=b.revision_id
+            JOIN form_definitions d ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id
+            WHERE b.workspace_id=? AND b.baseline_id=? AND r.status='PUBLISHED'
+              AND d.published_revision_id=r.id AND d.brand_id=? AND d.status='ACTIVE')=?`)
+        .bind(workspace,id,workspace,id,brand,revisionIds.length));
+      // Abort the entire D1 batch if commit-time sealing did not succeed so no
+      // unsealed baseline, partial form rows, or approval event can commit.
+      writes.push(env.DB.prepare(`INSERT INTO compliance_manual_baseline_events
+        (id,workspace_id,brand_id,context_key,version,actor_id,operation_key,fingerprint,reason,approval_reference,occurred_at)
+        SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+        WHERE NOT EXISTS(SELECT 1 FROM compliance_manual_requirement_baselines WHERE workspace_id=? AND id=? AND sealed=1)`)
         .bind(workspace,id));
-      await env.DB.batch(writes);
+      const results=await env.DB.batch(writes);
+      const sealed=results[results.length-2].meta.changes;
+      if(sealed!==1)return complianceProblem('INVALID_FIELD',requestId);
       return await reconcile()??complianceProblem('OPERATION_UNCONFIRMED',requestId);
     } catch(error) {try{return await reconcile()??complianceProblem(complianceStorageProblem(error),requestId);}catch{return complianceProblem('OPERATION_UNCONFIRMED',requestId);}}
   }
@@ -467,10 +530,13 @@ export async function handleComplianceJobs(
       const autofillFields = applicable.filter(f => f.type === 'READONLY_AUTOFILL' && f.autofill_source);
       const trustedAutofill: Record<string, string> = {};
       if (autofillFields.length > 0) {
+        const hasEffectiveDetail = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
         const jobRecord = await env.DB.prepare(`
-          SELECT j.id AS job_id, j.title AS job_title, j.customer_name, j.site_address,
+          SELECT j.id AS job_id, ${hasEffectiveDetail ? 'COALESCE(d.title,j.title)' : 'j.title'} AS job_title,
+                 j.customer_name, ${hasEffectiveDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address,
                  w.name AS business_name, u.display_name AS tech_name, u.email AS tech_email
           FROM compliance_jobs j
+          ${hasEffectiveDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
           JOIN workspaces w ON w.id = j.workspace_id
           LEFT JOIN users u ON u.id = j.assignee_id
           WHERE j.workspace_id = ? AND j.id = ?
@@ -567,25 +633,44 @@ export async function handleComplianceJobs(
 
   if (request.method === 'GET') {
     const hasSnapshot=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_job_site_snapshot_create'").first();
+    const hasEffectiveDetail=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
+    const hasArchiveSchema=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_archive_state'").first());
+    const archivedParameter=new URL(request.url).searchParams.get('include_archived');
+    if(archivedParameter!==null&&archivedParameter!=='1')return complianceProblem('INVALID_FIELD',requestId);
+    const includeArchived=archivedParameter==='1';
+    const archiveColumns=hasArchiveSchema
+      ?`(SELECT a.archived_at FROM job_archive_state a WHERE a.workspace_id=compliance_jobs.workspace_id AND a.job_id=compliance_jobs.id) AS archived_at,
+        (SELECT a.archive_version FROM job_archive_state a WHERE a.workspace_id=compliance_jobs.workspace_id AND a.job_id=compliance_jobs.id) AS archive_version`
+      :'NULL AS archived_at,0 AS archive_version';
+    const archiveFilter=!id&&hasArchiveSchema&&!includeArchived
+      ?`AND NOT EXISTS(SELECT 1 FROM job_archive_state a WHERE a.workspace_id=compliance_jobs.workspace_id
+        AND a.job_id=compliance_jobs.id AND a.archived_at IS NOT NULL)`
+      :'';
     const hasVisits=await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='compliance_visit_events_no_update'").first();
     const scheduled=hasVisits?`EXISTS(SELECT 1 FROM compliance_visit_events v WHERE v.workspace_id=compliance_jobs.workspace_id AND v.job_id=compliance_jobs.id
       AND v.status='SCHEDULED' AND NOT EXISTS(SELECT 1 FROM compliance_visit_events later WHERE later.workspace_id=v.workspace_id AND later.visit_id=v.visit_id AND later.version>v.version))`:'NULL';
     const hasManualSchema=await hasColumn(env.DB,'compliance_jobs','workflow_kind');
     const manualColumns=hasManualSchema?",workflow_kind,brand_id,manual_context,manual_baseline_id,manual_baseline_version":"";
+    const effectiveTitle=hasEffectiveDetail
+      ?`(SELECT d.title FROM job_effective_detail d WHERE d.primary_workspace_id=compliance_jobs.workspace_id AND d.job_id=compliance_jobs.id)`
+      :'compliance_jobs.title';
+    const effectiveSite=hasEffectiveDetail
+      ?`(SELECT d.site_address FROM job_effective_detail d WHERE d.primary_workspace_id=compliance_jobs.workspace_id AND d.job_id=compliance_jobs.id)`
+      :'compliance_jobs.site_address';
     const hasTechnicianProfiles=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
     const technicianLabel=hasTechnicianProfiles
       ?`coalesce((SELECT p.display_name FROM workspace_technician_profiles p WHERE p.workspace_id=compliance_jobs.workspace_id
         AND p.user_id=compliance_jobs.assignee_id AND p.active=1),
         (SELECT display_name FROM users WHERE users.id=compliance_jobs.assignee_id))`
       :`(SELECT display_name FROM users WHERE users.id=compliance_jobs.assignee_id)`;
-    const jobs = await env.DB.prepare(`SELECT id,workspace_id,job_type_id,policy_id${manualColumns},title,status,version,assignee_id,
-      ${hasSnapshot?'customer_name,site_address':'NULL AS customer_name,NULL AS site_address'},
+    const jobs = await env.DB.prepare(`SELECT id,workspace_id,job_type_id,policy_id${manualColumns},${effectiveTitle} AS title,status,version,${archiveColumns},assignee_id,
+      ${hasSnapshot?`customer_name,${effectiveSite} AS site_address`:'NULL AS customer_name,NULL AS site_address'},
       EXISTS(SELECT 1 FROM compliance_answers a WHERE a.workspace_id=compliance_jobs.workspace_id AND a.job_id=compliance_jobs.id) AS started,
       ${scheduled} AS scheduled,
       ${technicianLabel} AS technician,
       (SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id=compliance_jobs.workspace_id) AS photo_cap,
       (SELECT count(DISTINCT storage_key) FROM compliance_evidence WHERE workspace_id=compliance_jobs.workspace_id AND job_id=compliance_jobs.id) AS photo_count
-      FROM compliance_jobs WHERE workspace_id=? AND (? IS NULL OR id=?)
+      FROM compliance_jobs WHERE workspace_id=? AND (? IS NULL OR id=?) ${archiveFilter}
       AND (?<>'technician' OR assignee_id=?) AND ${currentMembership} AND id>?
       ORDER BY id LIMIT 101`).bind(workspace,id??null,id??null,member.role,auth.userId,...who,id?'':new URL(request.url).searchParams.get('after')??'').all<Job>();
     if (!id) return respond({jobs:jobs.results.slice(0,100),after:jobs.results.length>100?jobs.results[99].id:null});

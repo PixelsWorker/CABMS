@@ -32,7 +32,7 @@ export async function revokeSigningSessionsForLogout(actorId:string,getToken:()=
 }
 
 export type Membership={workspace_id:string;role:string;name:string};
-export type Job={started?:number;scheduled?:number|null;id:string;workspace_id:string;title:string;status:string;version:number;workflow_kind?:'TYPED'|'MANUAL';brand_id?:string|null;manual_context?:string|null;manual_baseline_id?:string|null;manual_baseline_version?:number|null;job_type_id?:string|null;policy_id:string|null;assignee_id:string|null;technician:string|null;photo_cap:number|null;photo_count:number;customer_id?:string|null;customer_name?:string|null;site_address?:string|null};
+export type Job={started?:number;scheduled?:number|null;id:string;workspace_id:string;title:string;status:string;version:number;archived_at?:string|null;archive_version?:number;workflow_kind?:'TYPED'|'MANUAL';brand_id?:string|null;manual_context?:string|null;manual_baseline_id?:string|null;manual_baseline_version?:number|null;job_type_id?:string|null;policy_id:string|null;assignee_id:string|null;technician:string|null;photo_cap:number|null;photo_count:number;customer_id?:string|null;customer_name?:string|null;site_address?:string|null};
 export type ManualJobCreateInput={workflow_kind:'MANUAL';brand_id:string;customer_id:string;customer_name:string;title:string;site_address:string;assignee_id:string|null};
 export type ManualJobReceipt={job_id:string;operation_id:string;status:'DRAFT'|'OPEN';version:number};
 export type ManualDraftSaveReceipt=ManualJobReceipt & {skipped_baseline_revision_ids:string[]};
@@ -44,6 +44,13 @@ export type Requirement={occurrence_key:string;revision_id:string;title:string;o
 type VisitEvent=Pick<Visit,'visit_id'|'version'|'status'|'reason'|'starts_at'|'technician'|'duration_minutes'> & {actor:string;occurred_at:string};
 export type BillingCustomer={brand_id:string;customer_id:string|null;customer_name:string|null;version:number;state:'UNLINKED'|'LINKED'|'CONFLICT';frozen:number};
 export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];billing_customer?:BillingCustomer;job:Job;requirements:Requirement[];manual_baseline_revision_ids?:string[]};
+export type JobOperationalData={
+ primary_workspace_id:string;job_id:string;owner_workspace_id:string;title:string;site_address:string;detail_version:number;
+ archived_at:string|null;archive_version:number;
+ notes:{item_id:string;body:string;actor_id:string;occurred_at:string}[];
+};
+export type ManualTechnicianDeclaration={id:string;version:number;third_party_name:string;organization:string|null;declaration:string;actor_id:string;occurred_at:string};
+export type ManualTechnicianDeclarationInput=Pick<ManualTechnicianDeclaration,'id'|'third_party_name'|'organization'|'declaration'>;
 export type Blocker={code:string;occurrence_key?:string;field?:string;evidence_id?:string};
 type Problem={code?:string;detail?:string;request_id?:string;blockers?:Blocker[]};
 export class JobError extends Error {
@@ -73,6 +80,7 @@ export function jobsClient(token:()=>Promise<string>){
  }
  const path=(w:string,j?:string)=>part(w)+'/compliance-jobs'+(j?'/'+part(j):'');
  const form=(w:string,j:string,s:string)=>path(w,j)+'/forms/'+part(s);
+ const operational=(job:Job)=>part(job.workspace_id)+'/primary-workspaces/'+part(job.workspace_id)+'/compliance-jobs/'+part(job.id)+'/operational';
  async function mutation<T=unknown>(url:string,method:string,data:unknown,key:string,lookup:string,headers:Record<string,string>={},verifyTarget?:()=>Promise<void>,isCurrent:()=>boolean=()=>true):Promise<T>{
   const ensureCurrent=()=>{if(!isCurrent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'The workflow selection changed during visit recovery. Reopen the same work order to check its visit receipt.'});};
   const write=()=>request<T>(url,method,data,{'Idempotency-Key':key,...headers},isCurrent);
@@ -138,11 +146,31 @@ export function jobsClient(token:()=>Promise<string>){
     const url=path(job.workspace_id,job.id)+'?operation='+action;
     return mutation(url,'POST',input,key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job,undefined,isCurrent),isCurrent);
   },
+  operationalData:(job:Job,isCurrent:()=>boolean=()=>true)=>
+   request<JobOperationalData>(operational(job),'GET',undefined,{},isCurrent),
+  updateOperationalDetail:(job:Job,version:number,input:{title:string;site_address:string},key:string,isCurrent:()=>boolean=()=>true)=>{
+   const url=operational(job)+'/detail';
+   return mutation<JobOperationalData>(url,'PUT',input,key,operational(job),{'If-Match':'"'+version+'"'},verifyJobTarget(job,undefined,isCurrent),isCurrent);
+  },
+  addJobNote:(job:Job,body:string,key:string,isCurrent:()=>boolean=()=>true)=>{
+   const url=operational(job)+'/notes';
+   return mutation<JobOperationalData>(url,'POST',{body},key,operational(job),{},verifyJobTarget(job,undefined,isCurrent),isCurrent);
+  },
+  archiveJob:(job:Job,action:'ARCHIVE'|'RESTORE',version:number,key:string,isCurrent:()=>boolean=()=>true)=>{
+   const url=operational(job)+'/archive';
+   return mutation<JobOperationalData>(url,'POST',{action},key,url,{'If-Match':'"'+version+'"'},verifyJobTarget(job,undefined,isCurrent),isCurrent);
+  },
   openManual:(job:Job,key:string,isCurrent:()=>boolean=()=>true)=>{
    if(job.workflow_kind!=='MANUAL')return Promise.reject(new TypeError('Only a manual draft can be opened for scheduling.'));
    const url=path(job.workspace_id,job.id)+'?operation=OPEN';
    return mutation<ManualJobReceipt>(url,'POST',{},key,url,{'If-Match':'"'+job.version+'"'},verifyJobTarget(job,undefined,isCurrent),isCurrent);
   },
+  listManualDeclarations:(w:string,j:string,isCurrent:()=>boolean=()=>true)=>
+   request<{declarations:ManualTechnicianDeclaration[]}>(path(w,j)+'?view=manual-declarations','GET',undefined,{},isCurrent),
+  addManualDeclaration:(w:string,j:string,input:ManualTechnicianDeclarationInput,isCurrent:()=>boolean=()=>true)=>
+   request<ManualTechnicianDeclaration>(path(w,j)+'?view=manual-declarations','POST',input,{},isCurrent),
+  reviseManualDeclaration:(w:string,j:string,input:ManualTechnicianDeclarationInput,expectedVersion:number,isCurrent:()=>boolean=()=>true)=>
+   request<ManualTechnicianDeclaration>(path(w,j)+'?view=manual-declarations','PUT',input,{'If-Match':'"'+expectedVersion+'"'},isCurrent),
   manualBaseline:(job:Job)=>request<{configured:boolean;revision_ids:string[]}>(path(job.workspace_id)+'?view=manual-baseline&brand_id='+part(job.brand_id??'')+'&context_key='+part(job.manual_context??'GENERAL')+'&baseline_id='+part(job.manual_baseline_id??'')+'&version='+part(String(job.manual_baseline_version??''))),
   formOptions:(job:Job)=>request<{id:string;title:string;version:string;display_version:string}[]>(path(job.workspace_id,job.id)+'?view=form-options'),
   technicians:(w:string)=>request<{id:string;display_name?:string|null}[]>(path(w)+'?view=technicians'),
@@ -154,8 +182,8 @@ export function jobsClient(token:()=>Promise<string>){
     request<{customer:{id:string;name:string}}>(part(w)+'/customers','POST',{name,email,brand_affiliations:[brand]},{'Idempotency-Key':key}),
   setBillingCustomer:(job:Job,customer_id:string,reason:string,version:number)=>
     request<BillingCustomer>(path(job.workspace_id,job.id)+'/billing-customer','PUT',{customer_id,reason},{'If-Match':'"'+version+'"'}),
-  async list(w:string){let after:string|null=null;const rows:Job[]=[];
-   do{const page:{jobs:Job[];after:string|null}=await request(path(w)+(after?'?after='+part(after):''));rows.push(...page.jobs);after=page.after;}while(after);
+  async list(w:string,includeArchived=false){let after:string|null=null;const rows:Job[]=[];
+   do{const query=new URLSearchParams();if(includeArchived)query.set('include_archived','1');if(after)query.set('after',after);const page:{jobs:Job[];after:string|null}=await request(path(w)+(query.size?'?'+query.toString():''));rows.push(...page.jobs);after=page.after;}while(after);
    return rows;
   },
   detail:(w:string,j:string,isCurrent:()=>boolean=()=>true)=>request<Detail>(path(w,j),'GET',undefined,{},isCurrent),

@@ -258,8 +258,8 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   await flush();
 
   assert.match(container.querySelector('[data-testid="manual-workflow-schedule-job-context"]')?.textContent ?? '', new RegExp(jobId));
-  assert.equal(container.querySelector('[data-testid="calendar-view-month"]')?.closest('[hidden]')?.hasAttribute('hidden'), true,
-    'custom month view remains retained but hidden from the primary calendar');
+  assert.equal(container.querySelector('[data-testid="calendar-view-month"]')?.closest('[hidden]'), null,
+    'native month view remains available in the primary calendar');
   const visibleAppointmentDate = container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]');
   assert.ok(visibleAppointmentDate && visibleAppointmentDate.closest('[hidden]') === null, 'CABMS appointment date filter remains visible');
   assert.equal(visibleAppointmentDate.value, visitDate);

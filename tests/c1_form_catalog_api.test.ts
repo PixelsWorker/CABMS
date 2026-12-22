@@ -152,6 +152,8 @@ test('custom form draft reloads and requires authorized review and publication',
  assert.equal((await req(`form-definitions/${ids.id}`,owner,'DELETE')).status,400,'published definitions cannot be deleted');
  const list = await req('form-definitions?published=1',staff); assert.equal(list.status,200); const published = await list.json() as any[];
  assert.ok(published.some(f => f.id === ids.id && f.published_revision_id === ids.revision_id));
+ assert.ok(published.filter(f => f.id === 'form-ooc').every(f => f.published_revision_id === 'rev-ooc-b'));
+ assert.equal(published.filter(f => f.id === 'form-ooc').some(f => f.published_revision_id === 'rev-ooc-a'), false,'published-only list excludes historical PUBLISHED revisions');
  const newJobType = await req('job-types',staff,'POST',{name:'Inverter Inspection',code:'inverter_check',brandId:'solarcell',isDirectToInvoice:false,formsRequired:[],formRules:[{form_revision_id:ids.revision_id,required:true}]});
  assert.equal(newJobType.status,201);
  const jobTypeIds = await newJobType.json() as {id:string;policyId:string};

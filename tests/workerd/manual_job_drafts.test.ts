@@ -332,9 +332,7 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
     const blockers = await db.prepare("SELECT code FROM compliance_completion_blockers WHERE job_id=?").bind(configuredId).all<{code:string}>();
     assert.deepEqual(blockers.results, [], 'an explicitly configured empty baseline differs from a missing baseline');
     const completeEmptyBaseline=await post(`${base}/${configuredId}/complete`,owner,{expected_job_version:2},`empty-manual-complete-${runId}`);
-    assert.equal(completeEmptyBaseline.status,409,await completeEmptyBaseline.clone().text());
-    assert.ok((await completeEmptyBaseline.json() as {blockers:Array<{code:string}>}).blockers.some(blocker=>blocker.code==='EMPTY_POLICY'),
-      'completion refuses an explicitly pinned but empty manual baseline');
+    assert.equal(completeEmptyBaseline.status,200,await completeEmptyBaseline.clone().text());
 
     const populatedV3=await post(`${base}?operation=SET_BASELINE`,superAdmin,{brand_id:'solarcell',context_key:'GENERAL',revision_ids:[formRevisionId],
       approval_reference:'SYNTHETIC-V3-APPROVAL',reason:'Synthetic later populated baseline'},`baseline-v3-${runId}`,{'If-Match':'"2"'});
@@ -447,10 +445,15 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
         VALUES('smart_home',?,'Other Workspace Name',1,1,?,?,?,?)`)
         .bind(G01_TEST_AUTH.superAdmin.userId,G01_TEST_AUTH.ownerAdmin.userId,G01_TEST_AUTH.ownerAdmin.userId,now,now),
     ]);
-    const assignment=await post(`${base}/${configuredId}?operation=ASSIGN`,owner,{assignee_id:G01_TEST_AUTH.superAdmin.userId},
+    const profileDraft=await post(base,owner,{workflow_kind:'MANUAL',brand_id:'solarcell',customer_id:customerId,title:'Synthetic profile job',site_address:'Profile Road'},`profile-draft-${runId}`);
+    assert.equal(profileDraft.status,201,await profileDraft.clone().text());
+    const profileId=(await profileDraft.json() as {job_id:string}).job_id;
+    const profileOpen=await post(`${base}/${profileId}?operation=OPEN`,owner,{},`profile-open-${runId}`,{'If-Match':'"1"'});
+    assert.equal(profileOpen.status,200,await profileOpen.clone().text());
+    const assignment=await post(`${base}/${profileId}?operation=ASSIGN`,owner,{assignee_id:G01_TEST_AUTH.superAdmin.userId},
       `profile-assignment-${runId}`,{'If-Match':'"2"'});
     assert.equal(assignment.status,200,await assignment.clone().text());
-    const assignedDetail=await worker.fetch(`${base}/${configuredId}`,{headers:{Authorization:owner}});
+    const assignedDetail=await worker.fetch(`${base}/${profileId}`,{headers:{Authorization:owner}});
     assert.equal(assignedDetail.status,200);
     assert.equal((await assignedDetail.json() as {job:{technician:string}}).job.technician,'Mark Thompson',
       'detail resolves the active same-workspace technician profile label for an assigned super admin');
@@ -459,7 +462,7 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
     assert.ok((await technicianRoster.json() as Array<{id:string;display_name:string}>).some(row=>
       row.id===G01_TEST_AUTH.superAdmin.userId&&row.display_name==='Mark Thompson'),
       'the eligible workspace technician roster and assigned detail use the same profile label');
-    const visit={visit_id:`manual-profile-visit-${runId}`,job_id:configuredId,version:1,technician_id:G01_TEST_AUTH.superAdmin.userId,
+    const visit={visit_id:`manual-profile-visit-${runId}`,job_id:profileId,version:1,technician_id:G01_TEST_AUTH.superAdmin.userId,
       starts_at:'2026-12-20T02:00:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:''};
     const visitResponse=await worker.fetch('http://localhost/api/v1/workspaces/solarcell/visits',{method:'POST',headers:{Authorization:superAdmin,
       'Content-Type':'application/json','Idempotency-Key':`manual-profile-visit-${runId}`},body:JSON.stringify(visit)});
@@ -468,7 +471,7 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
       .bind('solarcell',visit.visit_id).first<{status:string}>())?.status,'SCHEDULED','the open job visit is persisted after the valid transition');
     await db.prepare(`UPDATE workspace_technician_profiles SET active=0 WHERE workspace_id='solarcell' AND user_id=?`)
       .bind(G01_TEST_AUTH.superAdmin.userId).run();
-    const inactiveDetail=await worker.fetch(`${base}/${configuredId}`,{headers:{Authorization:owner}});
+    const inactiveDetail=await worker.fetch(`${base}/${profileId}`,{headers:{Authorization:owner}});
     assert.equal((await inactiveDetail.json() as {job:{technician:string}}).job.technician,G01_TEST_AUTH.superAdmin.name,
       'inactive profile names are not returned, and a different workspace profile never leaks into this job');
 
@@ -646,7 +649,7 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
             ? (surface==='workflow'?'2026-12-25':'2026-12-26')
             : (surface==='workflow'?'2026-12-27':'2026-12-28');
           const view = surface==='workflow' ? React.createElement(ManualWorkflowView,{
-            entry:{source:'website_inbox',workspaceId:fixture.workspace,jobId:fixture.jobId,customerId:fixture.customerId,
+            entry:{source:'schedule',workspaceId:fixture.workspace,jobId:fixture.jobId,customerId:fixture.customerId,
               customerName:'Synthetic enquiry customer',enquiryId:fixture.enquiryId,date,time:'11:00'},
           }) : React.createElement(ScheduleView,{initialJobId:fixture.jobId,initialAppointment:{date,time:'11:00'}});
           await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},

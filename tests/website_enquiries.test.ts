@@ -62,6 +62,7 @@ async function seedActivePublishedJobType(
     VALUES ('${revisionId}', '${workspaceId}', '${formId}', '1.0', 'DRAFT', '${G01_TEST_AUTH.officeStaff.userId}', '${now}', '${now}');
     UPDATE form_revisions SET status = 'REVIEW' WHERE id = '${revisionId}' AND status = 'DRAFT';
     UPDATE form_revisions SET status = 'PUBLISHED', approved_by = '${G01_TEST_AUTH.ownerAdmin.userId}', approved_at = '${now}' WHERE id = '${revisionId}' AND status = 'REVIEW';
+    UPDATE form_definitions SET published_revision_id = '${revisionId}' WHERE id = '${formId}' AND workspace_id = '${workspaceId}' AND status = 'ACTIVE';
     INSERT OR IGNORE INTO job_types (id, workspace_id, brand_id, code, name, status, created_at, updated_at)
     VALUES ('${jobTypeId}', '${workspaceId}', '${workspaceId}', '${code}', '${name}', 'ACTIVE', '${now}', '${now}');
     INSERT OR IGNORE INTO job_type_compliance_policies (id, job_type_id, version, status, created_by, created_at, updated_at)

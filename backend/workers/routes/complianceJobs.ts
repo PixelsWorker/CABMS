@@ -270,7 +270,7 @@ export async function handleComplianceJobs(
       if(revisionIds.length){
         const revisions=await env.DB.prepare(`SELECT count(*) AS count FROM form_revisions r JOIN form_definitions d
           ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id
-          WHERE r.workspace_id=? AND r.status='PUBLISHED' AND d.brand_id=? AND d.status='ACTIVE' AND r.id IN (${revisionIds.map(()=>'?').join(',')})`)
+          WHERE r.workspace_id=? AND r.status='PUBLISHED' AND d.published_revision_id=r.id AND d.brand_id=? AND d.status='ACTIVE' AND r.id IN (${revisionIds.map(()=>'?').join(',')})`)
           .bind(workspace,brand,...revisionIds).first<number>('count');
         if(revisions!==revisionIds.length)return complianceProblem('INVALID_FIELD',requestId);
       }

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { test } from 'node:test';
+import { PDFArray, PDFDocument, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
 import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import type { D1Database } from '../../backend/db/d1.ts';
 import type { Env } from '../../backend/types.ts';
@@ -12,6 +13,18 @@ import { createFirebaseFixture } from '../support/firebaseTokens.ts';
 import { G01_TEST_AUTH, installG01TestAuthFixtures } from '../support/g01SyntheticFixtures.ts';
 
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
+
+async function decodedPdfPageStreams(bytes: Uint8Array): Promise<string[]> {
+  const pdf = await PDFDocument.load(bytes);
+  return pdf.getPages().map(page => {
+    const contents = page.node.Contents();
+    const streams = contents instanceof PDFArray
+      ? contents.asArray().map(reference => pdf.context.lookup(reference))
+      : contents ? [contents] : [];
+    return streams.map(stream => stream instanceof PDFRawStream
+      ? Buffer.from(decodePDFRawStream(stream).decode()).toString('latin1') : '').join('\n');
+  });
+}
 
 test('disposable Worker/D1/R2 acceptance: publish business forms and seven policies, complete signed jobs, generate and download private synthetic PDFs', { timeout: 180000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'cabms-document-acceptance-'));
@@ -116,7 +129,12 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
     };
     const legacyForms = new Map<string, { id:string; revision:string; code:string }>();
     for (const workspace of workspaces) for (const code of legacyCodes[workspace]) {
-      const fields = code === 'ELECTRICAL'
+      const fields = code === 'JSA'
+        ? Array.from({ length: 64 }, (_, index) => ({
+          key: `custom_${String(index).padStart(2, '0')}`, label: `Custom field ${String(index).padStart(2, '0')}`,
+          type: 'TEXT', required: true,
+        }))
+        : code === 'ELECTRICAL'
         ? [{ key: 'test_result', label: 'Electrical test result', type: 'PASS_FAIL', required: true }, { key: 'measured_voltage', label: 'Measured voltage (V)', type: 'NUMBER', required: true }]
         : code === 'SMOKE_ALARM'
           ? [{ key: 'alarm_test', label: 'Alarm test result', type: 'PASS_FAIL', required: true }, { key: 'inspection_date', label: 'Inspection date', type: 'DATE', required: true }]
@@ -127,6 +145,7 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
       }), 201, `create legacy ${code} form for ${workspace}`);
       const detail = must(await call(workspace, `form-definitions/${created.id}`), 200, `read legacy ${code} form`);
       const revision = detail.revisions.find((item: any) => item.id === created.revision_id);
+      if (code === 'JSA') assert.equal(revision.sections[0].fields.length, 64, `${workspace} JSA fixture publishes all 64 displayable fields`);
       must(await call(workspace, `form-definitions/${created.id}/revisions/${revision.id}/review`, 'POST', { expected_updated_at: revision.updated_at }), 200, `review legacy ${code} form`);
       must(await call(workspace, `form-definitions/${created.id}/revisions/${revision.id}/approve`, 'POST', {}), 200, `publish legacy ${code} form`);
       legacyForms.set(`${workspace}:${code}`, { id: created.id, revision: created.revision_id, code });
@@ -181,6 +200,7 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
       assert.equal(detail.requirements.length, expectedRevisions.length); assert.deepEqual(detail.requirements.map((item: any) => item.revision_id).sort(), [...expectedRevisions].sort());
       for (const req of detail.requirements) {
         const form = spec.id === 'jt-solar-service' ? solarForm : [...legacyForms.values()].find(item => item.revision === req.revision_id)!;
+        if (form.code === 'JSA') assert.equal(req.fields.length, 64, `${workspace} job pins all 64 JSA fields`);
         must(await call(workspace, `form-definitions/${form.id}/revisions/${form.revision}/signer-grants`, 'POST', { user_id: G01_TEST_AUTH.superAdmin.userId }), 201, `grant signer for ${spec.id}`);
         const answersByKey: Record<string, unknown> = {};
         for (const field of req.fields) {
@@ -198,13 +218,15 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
           expected_job_version: beforeSign.job.version, answer_version: 1, intent_version: 'cabms-form-attestation-v1', evidence_by_field: {},
         }, { 'Idempotency-Key': `acceptance-sign-${index}-${randomUUID()}` }), 200, `authorized sign ${spec.id} ${req.occurrence_key}`);
       }
-      const occurrence = detail.requirements[0].occurrence_key;
       const signedDetail = must(await call(workspace, `compliance-jobs/${job.job_id}`), 200, `read signed ${spec.id}`);
       assert.equal(signedDetail.requirements.filter((item: any) => typeof item.signed_digest === 'string' && item.signed_digest.length === 64).length, detail.requirements.length);
       const completed = must(await call(workspace, `compliance-jobs/${job.job_id}/complete`, 'POST', { expected_job_version: signedDetail.job.version }, { 'Idempotency-Key': `acceptance-complete-${index}-${randomUUID()}` }), 200, `complete ${spec.id}`);
       assert.equal(completed.status, 'COMPLETED');
+      const jsaRevision = legacyForms.get(`${workspace}:JSA`)!.revision;
+      const jsaRequirement = detail.requirements.find((item: any) => item.revision_id === jsaRevision);
+      assert.ok(jsaRequirement, `${spec.id} has a pinned JSA occurrence for the synthetic JSA output`);
       const entries = jobsByWorkspace.get(workspace) ?? [];
-      entries.push({ id: job.job_id, occurrence, revision: detail.requirements[0].revision_id, signoffs: detail.requirements.length }); jobsByWorkspace.set(workspace, entries);
+      entries.push({ id: job.job_id, occurrence: jsaRequirement.occurrence_key, revision: jsaRequirement.revision_id, signoffs: detail.requirements.length }); jobsByWorkspace.set(workspace, entries);
     }
 
     for (const workspace of workspaces) {
@@ -240,7 +262,11 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
       const job = jobsByWorkspace.get(workspace)?.[publishedTypes.filter(item => item.workspace === workspace).indexOf(type)];
       const formRevision = job?.revision ?? type.revision;
       assert.ok(formRevision, `${type.id} has a completed occurrence revision for the preview template`);
-      const docType = must(await call(workspace, 'document-types', 'POST', { code: `SYN-${type.id.toUpperCase()}`, title: `Synthetic ${type.name} Output` }), 201, `create ${type.id} document type`);
+      const isJsaReference = ['jt-solar-install', 'jt-automation-hub', 'jt-cctv-enterprise'].includes(type.id);
+      // The existing migration-backed receipt trigger classifies preview document types as JSA;
+      // JSA-001 remains a source/form code and is covered by the renderer normalization test.
+      const documentCode = isJsaReference ? 'JSA' : `SYN-${type.id.toUpperCase()}`;
+      const docType = must(await call(workspace, 'document-types', 'POST', { code: documentCode, title: `Synthetic ${type.name} Output` }), 201, `create ${type.id} document type`);
       must(await call(workspace, `document-types/${docType.id}/review`, 'POST', {}), 200, `review ${type.id} document type`);
       must(await call(workspace, `document-types/${docType.id}/publish`, 'POST', {}), 200, `publish ${type.id} document type`);
       const output = { category: 'Compliance', brand_id: workspace, document_type_id: docType.id,
@@ -257,6 +283,104 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
       templates.set(type.id, revision.id);
     }
 
+    // Join the manual-job draft/save/resume path to the same revision-authorized
+    // sign -> private persisted PDF -> authenticated download acceptance path.
+    // This uses only synthetic fixtures and the published solar-service form/template.
+    const manualRevision = solarForm.revision;
+    const baselineVersion = await db.prepare(`SELECT coalesce(max(version),0) AS n FROM compliance_manual_requirement_baselines
+      WHERE workspace_id='solarcell' AND brand_id='solarcell' AND context_key='GENERAL'`).first<number>('n');
+    must(await call('solarcell', 'compliance-jobs?operation=SET_BASELINE', 'POST', {
+      brand_id: 'solarcell', context_key: 'GENERAL', revision_ids: [manualRevision],
+      approval_reference: 'SYNTHETIC-ACCEPTANCE', reason: 'Synthetic manual PDF journey baseline',
+    }, { 'Idempotency-Key': `manual-pdf-baseline-${randomUUID()}`, 'If-Match': `"${baselineVersion}"` }), 200, 'configure synthetic manual baseline');
+    const manualDraft = must(await call('solarcell', 'compliance-jobs', 'POST', {
+      workflow_kind: 'MANUAL', brand_id: 'solarcell', customer_id: customerIds.get('solarcell'),
+      title: 'Synthetic manual PDF journey', site_address: '1 Synthetic Manual Road',
+    }, { 'Idempotency-Key': `manual-pdf-create-${randomUUID()}` }), 201, 'create manual draft');
+    const manualJobId = manualDraft.job_id;
+    const manualPath = `compliance-jobs/${manualJobId}`;
+    must(await call('solarcell', `${manualPath}?operation=OPEN`, 'POST', {},
+      { 'Idempotency-Key': `manual-pdf-open-${randomUUID()}`, 'If-Match': '"1"' }), 200, 'open manual draft');
+    const declarationsPath = `${manualPath}?view=manual-declarations`;
+    const emptyDeclarations = must(await call('solarcell', declarationsPath), 200, 'read empty declarations through Worker route');
+    assert.deepEqual(emptyDeclarations.declarations, []);
+    const declarationInput = { id: 'manual-third-party-demo', third_party_name: 'Synthetic third-party technician',
+      organization: 'Synthetic demo contractor', declaration: 'Synthetic manual declaration for disposable acceptance.' };
+    const addedDeclaration = must(await call('solarcell', declarationsPath, 'POST', declarationInput),
+      201, 'create manual declaration through Worker/D1 route');
+    assert.equal(addedDeclaration.version, 1);
+    const declarationHistory = must(await call('solarcell', declarationsPath), 200, 'read persisted declaration history through Worker route');
+    assert.equal(declarationHistory.declarations.length, 1);
+    assert.equal(declarationHistory.declarations[0].third_party_name, declarationInput.third_party_name);
+    const revisedDeclaration = must(await call('solarcell', declarationsPath, 'PUT',
+      { ...declarationInput, declaration: 'Synthetic revised declaration for disposable acceptance.' },
+      { 'If-Match': '"1"' }), 200, 'revise declaration through Worker/D1 route');
+    assert.equal(revisedDeclaration.version, 2);
+    const revisedHistory = must(await call('solarcell', declarationsPath), 200, 'verify append-only declaration revisions through Worker route');
+    assert.deepEqual(revisedHistory.declarations.map((item: any) => item.version), [1, 2]);
+    const resumedManual = must(await call('solarcell', manualPath), 200, 'resume manual job after save');
+    const manualRequirement = resumedManual.requirements.find((row: any) => row.revision_id === manualRevision);
+    assert.ok(manualRequirement, 'resumed manual job retains its pinned form revision');
+    const manualAnswers: Record<string, unknown> = {};
+    for (const field of manualRequirement.fields) {
+      if (field.type === 'PASS_FAIL') manualAnswers[field.key] = 'PASS';
+      else if (field.type === 'NUMBER') manualAnswers[field.key] = 230;
+      else if (field.type === 'DATE') manualAnswers[field.key] = '2026-12-14';
+      else if (field.type === 'TEXT') manualAnswers[field.key] = `Synthetic manual ${field.label}`;
+    }
+    const savedManual = must(await call('solarcell', manualPath, 'PATCH', {
+      occurrence_key: manualRequirement.occurrence_key, expected_answer_version: 0, answers: manualAnswers,
+    }, { 'Idempotency-Key': `manual-pdf-save-${randomUUID()}`, 'If-Match': `"${resumedManual.job.version}"` }), 200, 'save manual form answers');
+    assert.equal(savedManual.answer_version, 1);
+    const beforeGrantManual = must(await call('solarcell', manualPath), 200, 'resume saved manual answers before grant');
+    const deniedManualSign = await call('solarcell', `${manualPath}/forms/${encodeURIComponent(manualRequirement.occurrence_key)}/sign`, 'POST', {
+      expected_job_version: beforeGrantManual.job.version, answer_version: 1,
+      intent_version: 'cabms-form-attestation-v1', evidence_by_field: {},
+    }, { 'Idempotency-Key': `manual-pdf-denied-sign-${randomUUID()}` }, officeToken);
+    assert.equal(deniedManualSign.status, 403, `signing before the exact revision grant is denied: ${JSON.stringify(deniedManualSign.json)}`);
+    await must(await call('solarcell', `form-definitions/${solarForm.id}/revisions/${manualRevision}/signer-grants`, 'POST',
+      { user_id: G01_TEST_AUTH.superAdmin.userId }), 201, 'authorize signer for exact manual form revision');
+    const beforeManualSign = must(await call('solarcell', manualPath), 200, 'resume saved manual answers after grant');
+    const manualSigned = await call('solarcell', `${manualPath}/forms/${encodeURIComponent(manualRequirement.occurrence_key)}/sign`, 'POST', {
+      expected_job_version: beforeManualSign.job.version, answer_version: 1,
+      intent_version: 'cabms-form-attestation-v1', evidence_by_field: {},
+    }, { 'Idempotency-Key': `manual-pdf-sign-${randomUUID()}` });
+    assert.equal(manualSigned.status, 200, `sign authorized manual revision: ${JSON.stringify(manualSigned.json)}`);
+    const signedManualDetail = must(await call('solarcell', manualPath), 200, 'read signed manual job');
+    const manualSignoff = await db.prepare(`SELECT snapshot_json FROM compliance_signoffs
+      WHERE workspace_id='solarcell' AND job_id=? AND occurrence_key=? AND answer_version=1`)
+      .bind(manualJobId, manualRequirement.occurrence_key).first<{ snapshot_json: string }>();
+    assert.ok(manualSignoff, 'manual signoff snapshot is persisted in D1');
+    const persistedManualAnswers = JSON.parse(manualSignoff.snapshot_json).answers as Record<string, unknown>;
+    assert.deepEqual(persistedManualAnswers, manualAnswers,
+      'persisted signed manual snapshot contains the exact saved answers');
+    must(await call('solarcell', `${manualPath}/complete`, 'POST', { expected_job_version: signedManualDetail.job.version },
+      { 'Idempotency-Key': `manual-pdf-complete-${randomUUID()}` }), 200, 'complete signed manual job');
+    const manualPreview = must(await call('solarcell', 'documents/previews', 'POST', {
+      job_id: manualJobId, occurrence_key: manualRequirement.occurrence_key, answer_version: 1,
+      template_revision_id: templates.get('jt-solar-service'), idempotency_key: `manual-private-preview-${randomUUID()}`,
+    }), 201, 'persist manual signed synthetic PDF');
+    assert.equal(manualPreview.status, 'PREVIEW_ONLY');
+    assert.equal('storage_key' in manualPreview, false);
+    const manualReceipt = await db.prepare(`SELECT private_object_key,content_sha256,byte_length,state FROM synthetic_document_preview_receipts
+      WHERE workspace_id='solarcell' AND preview_id=?`).bind(manualPreview.receipt_id)
+      .first<{private_object_key:string;content_sha256:string;byte_length:number;state:string}>();
+    assert.ok(manualReceipt); assert.equal(manualReceipt.state, 'READY_FOR_TEST_DELIVERY');
+    const manualObject = await env.PRIVATE_EVIDENCE!.get(manualReceipt.private_object_key);
+    assert.ok(manualObject, 'manual PDF is persisted in private R2 storage');
+    const manualBytes = new Uint8Array(await manualObject.arrayBuffer());
+    assert.equal(createHash('sha256').update(manualBytes).digest('hex'), manualReceipt.content_sha256);
+    const manualDownload = await worker.fetch(`http://localhost${manualPreview.content_path}`, { headers: { Authorization: superToken } });
+    assert.equal(manualDownload.status, 200);
+    assert.equal(manualDownload.headers.get('Content-Type'), 'application/pdf');
+    assert.deepEqual(new Uint8Array(await manualDownload.arrayBuffer()), manualBytes,
+      'manual-job download returns the exact private persisted demo PDF bytes');
+    const manualPdfPages = await decodedPdfPageStreams(manualBytes);
+    const manualWatermark = Buffer.from('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE', 'ascii').toString('hex').toUpperCase();
+    assert.ok(manualPdfPages.length > 0, 'manual PDF has actual pages');
+    assert.ok(manualPdfPages.every(pageText => pageText.includes(manualWatermark)),
+      'every actual downloaded manual PDF page contains its NOT FOR ISSUE watermark');
+
     const receipts: Array<{workspace:string;receiptId:string;sha:string;length:number;filename:string}> = [];
     for (const workspace of workspaces) {
       const options = must(await call(workspace, 'documents/previews/options'), 200, `list ${workspace} preview options`);
@@ -264,7 +388,7 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
       const workspaceTypes = publishedTypes.filter(type => type.workspace === workspace);
       assert.equal(options.template_revisions.length, workspaceTypes.length);
       const workspaceJobs = jobsByWorkspace.get(workspace)!;
-      assert.equal(options.completed_signoffs.length, workspaceJobs.reduce((sum, job) => sum + job.signoffs, 0), `${workspace} presents every completed signed form occurrence`);
+      assert.equal(options.completed_signoffs.length, workspaceJobs.reduce((sum, job) => sum + job.signoffs, 0) + (workspace === 'solarcell' ? 1 : 0), `${workspace} presents every completed signed form occurrence, including the joined manual job`);
       for (const [index, type] of workspaceTypes.entries()) {
         const job = workspaceJobs[index];
         assert.ok(job, `${type.id} has a completed synthetic job`);
@@ -287,6 +411,36 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
         assert.match(download.headers.get('Content-Disposition') ?? '', /filename=\"synthetic-preview\.pdf\"/);
         const downloaded = new Uint8Array(await download.arrayBuffer());
         assert.deepEqual(downloaded, storedBytes, 'authenticated download returns the same private R2 bytes verified from storage');
+        if (type.id === 'jt-solar-install' || type.id === 'jt-automation-hub' || type.id === 'jt-cctv-enterprise') {
+          const signoffRow = await db.prepare(`SELECT snapshot_json FROM compliance_signoffs WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=1`)
+            .bind(workspace, job.id, job.occurrence).first<{ snapshot_json: string }>();
+          assert.ok(signoffRow);
+          const signedAnswers = JSON.parse(signoffRow.snapshot_json).answers as Record<string, unknown>;
+          assert.equal(Object.keys(signedAnswers).length, 64,
+            'D1 signed snapshot contains all custom answer fields before PDF render');
+          for (let fieldIndex = 0; fieldIndex < 64; fieldIndex++) {
+            const expectedValue = `Synthetic Custom field ${String(fieldIndex).padStart(2, '0')}`;
+            assert.ok(Object.values(signedAnswers).includes(expectedValue), `D1 signed snapshot contains ${expectedValue}`);
+          }
+          const pdfPages = await decodedPdfPageStreams(downloaded);
+          const pdfText = pdfPages.join('\n');
+          for (const heading of [
+            '1. Job and site details', '2. Personnel and competency', '3. Risk assessment matrix',
+            '4. Task, hazards and controls', '5. PPE and equipment', '6. Isolation, permits and high-risk work',
+            '7. Emergency preparedness', '8. Worker declarations', '9. Document control',
+          ]) assert.ok(pdfText.includes(Buffer.from(heading, 'ascii').toString('hex').toUpperCase()), `synthetic JSA PDF renders ${heading}`);
+          const watermark = Buffer.from('DRAFT - SYNTHETIC DATA - NOT FOR ISSUE', 'ascii').toString('hex').toUpperCase();
+          assert.ok(pdfPages.length > 1, 'the JSA demo PDF spans multiple actual PDF pages');
+          assert.ok(pdfPages.every(pageText => pageText.includes(watermark)), 'every actual JSA PDF page contains its NOT FOR ISSUE watermark');
+          for (let fieldIndex = 0; fieldIndex < 64; fieldIndex++) {
+            const suffix = String(fieldIndex).padStart(2, '0');
+            const fieldLabel = Buffer.from(`Custom field ${suffix}`, 'ascii').toString('hex').toUpperCase();
+            const fieldValue = Buffer.from(`Synthetic Custom field ${suffix}`, 'ascii').toString('hex').toUpperCase();
+            assert.equal(pdfText.split(fieldLabel).length - 1, 2,
+              `migration-backed JSA field ${suffix} appears once as a label and once inside its single generated answer`);
+            assert.equal(pdfText.split(fieldValue).length - 1, 1, `migration-backed JSA answer ${suffix} appears once`);
+          }
+        }
         if (workspace !== 'solarcell') {
           const foreign = await call(workspace, `documents/previews/${preview.receipt_id}/content`, 'GET', undefined, {}, officeToken);
           assert.equal(foreign.status, 403, 'receipt content is isolated from a different workspace member');
@@ -295,9 +449,9 @@ test('disposable Worker/D1/R2 acceptance: publish business forms and seven polic
       }
     }
     assert.equal(receipts.length, 7);
-    assert.equal((await db.prepare('SELECT count(*) AS n FROM synthetic_document_preview_receipts WHERE state=\'READY_FOR_TEST_DELIVERY\'').first<number>('n')), 7);
-    assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_jobs WHERE status=\'COMPLETED\'').first<number>('n')), 7);
-    assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_signoffs WHERE length(digest)=64').first<number>('n')), 16);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM synthetic_document_preview_receipts WHERE state=\'READY_FOR_TEST_DELIVERY\'').first<number>('n')), 8);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_jobs WHERE status=\'COMPLETED\'').first<number>('n')), 8);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM compliance_signoffs WHERE length(digest)=64').first<number>('n')), 17);
   } finally {
     await harness.close();
   }

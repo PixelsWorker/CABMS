@@ -51,12 +51,33 @@ function getQuoteTokenFromLocation(): string | null {
   return params.has('quote_token') ? (params.get('quote_token') ?? '') : null;
 }
 
+export function isCurrentLinkedJobTarget(target: {workspace_id:string;record_id:string;actor_id:string}|null, actorId:string|undefined, workspaceId:string|undefined, memberships:readonly {workspace_id:string}[]): boolean {
+  return !!target && !!actorId && target.actor_id===actorId && !!workspaceId && target.workspace_id===workspaceId && memberships.some(m=>m.workspace_id===target.workspace_id);
+}
+
+export function chooseInitialJob(explicit:{id:string;workspace_id:string}|null, document:{id:string;workspace_id:string}|undefined, calendar:{id:string;workspace_id:string}|undefined, workspaceId:string|undefined):{id:string;workspace_id:string}|undefined {
+  if(explicit?.workspace_id===workspaceId)return explicit ?? undefined;
+  if(document?.workspace_id===workspaceId)return document;
+  if(calendar?.workspace_id===workspaceId)return calendar;
+  return undefined;
+}
+export function resolveJobNavigationTarget(resumeReady:boolean,target:{kind:'customer'|'job';workspace_id:string;record_id:string;actor_id:string}|null,actorId:string|undefined,workspaceId:string|undefined,memberships:readonly {workspace_id:string}[],document:{id:string;workspace_id:string}|undefined,calendar:{id:string;workspace_id:string}|undefined){
+  if(resumeReady)return undefined;
+  const valid=isCurrentLinkedJobTarget(target,actorId,workspaceId,memberships);
+  return chooseInitialJob(target?.kind==='job'&&valid?{id:target.record_id,workspace_id:target.workspace_id}:null,document,calendar,workspaceId);
+}
+export function clearAdoptedLinkedJobTarget<T extends {kind:'customer'|'job';nonce:string}|null>(current:T, adoptedNonce:string):T|null {
+  return current?.kind==='job' && current.nonce===adoptedNonce ? null : current;
+}
+
 config.autoAddCss = false;
 
 export const AppContent: React.FC = () => {
   const session = useG01Session();
   const [calendarJob,setCalendarJob]=React.useState<{id:string;workspace_id:string}>();
   const [documentJob,setDocumentJob]=React.useState<{id:string;workspace_id:string;title:string}>();
+  const [linkedRecord,setLinkedRecord]=React.useState<{kind:'customer'|'job';workspace_id:string;record_id:string;actor_id:string;nonce:string}|null>(null);
+  const [deferredJobLink,setDeferredJobLink]=React.useState<{kind:'customer'|'job';workspace_id:string;record_id:string;actor_id:string;nonce:string}|null>(null);
   const [manualWorkflowEntry,setManualWorkflowEntry]=React.useState<ManualWorkflowEntryContext | null>(null);
   const defaultBusinessScope = React.useCallback(():BusinessScope => {
     const memberships = session?.profile?.memberships ?? [];
@@ -71,6 +92,8 @@ export const AppContent: React.FC = () => {
       prevUserIdRef.current = nextId;
       setCalendarJob(undefined);
       setDocumentJob(undefined);
+      setLinkedRecord(null);
+      setDeferredJobLink(null);
       setManualWorkflowEntry(null);
       setBusinessScope(defaultBusinessScope());
     }
@@ -120,6 +143,7 @@ export const AppContent: React.FC = () => {
     }
   },[session,setActiveBrandId,activeBrandId]);
   const returnFromManualWorkflow = React.useCallback((entry:ManualWorkflowEntryContext) => {
+    setLinkedRecord(null);
     if (entry.source === 'schedule') {
       setManualWorkflowEntry({...entry,source:'schedule'});
       setActiveTab('schedule');
@@ -141,6 +165,36 @@ export const AppContent: React.FC = () => {
       if (membership) setActiveBrandId(membership.workspace_id as typeof activeBrandId);
     }
   }, [resume.status, resumeWorkspace, session?.profile, setActiveBrandId, setActiveTab]);
+  React.useEffect(() => {
+    if (!deferredJobLink) return;
+    const stillAuthorized = !!session?.profile && isCurrentLinkedJobTarget(
+      deferredJobLink,
+      session.profile.user.id,
+      session.workspaceId ?? undefined,
+      session.profile.memberships,
+    );
+    if (resume.status === 'ready' || !stillAuthorized) {
+      if (!stillAuthorized) setDeferredJobLink(null);
+      return;
+    }
+    setLinkedRecord(deferredJobLink);
+    setDeferredJobLink(null);
+    setActiveTab('jobs');
+  }, [resume.status, deferredJobLink, session?.profile, session?.workspaceId, setActiveTab]);
+  React.useEffect(() => {
+    if (!linkedRecord) return;
+  const valid = isCurrentLinkedJobTarget(linkedRecord, session?.profile?.user.id, session?.workspaceId ?? undefined, session?.profile?.memberships ?? []);
+    if (!valid) setLinkedRecord(null);
+  }, [linkedRecord, session?.profile, session?.workspaceId]);
+  React.useEffect(() => {
+    if(linkedRecord?.kind==='job'&&activeTab!=='jobs')setLinkedRecord(null);
+    if(linkedRecord?.kind==='customer'&&activeTab!=='customers')setLinkedRecord(null);
+  },[activeTab,linkedRecord?.kind]);
+  React.useEffect(() => {
+    if(!deferredJobLink)return;
+    const valid=isCurrentLinkedJobTarget(deferredJobLink,session?.profile?.user.id,session?.workspaceId ?? undefined,session?.profile?.memberships ?? []);
+    if(!valid)setDeferredJobLink(null);
+  },[deferredJobLink,session?.profile,session?.workspaceId]);
   const identityScopeKey = JSON.stringify([session?.profile?.user.id ?? null, session?.workspaceId ?? null]);
   const operational = !!session?.profile;
   const isLiveOperationalTab = operational && ['dashboard','manual_workflow','jobs','compliance','schedule','templates','super_admin_setup','customers','quotes','communications','website_inbox'].includes(visibleTab);
@@ -196,15 +250,15 @@ export const AppContent: React.FC = () => {
         <main id="cabms-main-content" tabIndex={-1} className="cabms-main flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
           {!permitted && <AccessDeniedView resourceName={destination?.label || 'Unknown destination'} requiredRoleDescription="An authorized signed-in persona for this application area" />}
           {permitted && visibleTab === 'manual_workflow' && <ManualWorkflowView entry={manualWorkflowEntry} businessScope={businessScope} onBack={returnFromManualWorkflow} onScheduleComplete={visit=>{const entry=manualWorkflowEntry??{source:'schedule' as const,workspaceId:visit.workspace_id};returnFromManualWorkflow({...entry,source:'schedule',workspaceId:visit.workspace_id,savedVisitId:visit.visit_id});}} />}
-          {session && permitted && (visibleTab==='dashboard'||visibleTab==='jobs'||visibleTab==='compliance') && <AuthenticatedCompliance screen={visibleTab} onStartManualWorkflow={handleJobWorkflow} initialJob={visibleTab==='jobs'&&documentJob?.workspace_id===activeBrandId?documentJob:visibleTab==='jobs'&&calendarJob?.workspace_id===activeBrandId?calendarJob:undefined} onOpenDocuments={job=>{setDocumentJob(job);setActiveBrandId(job.workspace_id as typeof activeBrandId);setActiveTab('synthetic_documents');}}/>}
+          {session && permitted && (visibleTab==='dashboard'||visibleTab==='jobs'||visibleTab==='compliance') && <AuthenticatedCompliance screen={visibleTab} onStartManualWorkflow={handleJobWorkflow} initialJob={visibleTab==='jobs' ? resolveJobNavigationTarget(resume.status==='ready',linkedRecord,session.profile?.user.id,session.workspaceId ?? undefined,session.profile?.memberships ?? [],documentJob,calendarJob) : undefined} initialJobNonce={visibleTab==='jobs'&&linkedRecord?.kind==='job'?linkedRecord.nonce:undefined} onInitialJobAdopted={nonce=>setLinkedRecord(current=>{const next=clearAdoptedLinkedJobTarget(current,nonce);if(current?.kind==='job'&&current.nonce===nonce){setDocumentJob(undefined);setCalendarJob(undefined);}return next;})} onOpenDocuments={job=>{setLinkedRecord(null);setDocumentJob(job);setActiveBrandId(job.workspace_id as typeof activeBrandId);setActiveTab('synthetic_documents');}}/>}
           {!session && permitted && visibleTab === 'dashboard' && <DashboardView />}
           {!session && permitted && visibleTab === 'jobs' && <JobsView />}
-          {permitted && visibleTab === 'schedule' && <ScheduleView businessScope={businessScope} initialVisitId={manualWorkflowEntry?.source==='schedule'?manualWorkflowEntry.savedVisitId:undefined} initialAppointment={manualWorkflowEntry?.source==='schedule'&&manualWorkflowEntry.date&&manualWorkflowEntry.time?{date:manualWorkflowEntry.date,time:manualWorkflowEntry.time}:undefined} onStartManualWorkflow={handleScheduleWorkflow} onJob={job=>{setCalendarJob(job);setActiveTab('jobs');}} />}
+          {permitted && visibleTab === 'schedule' && <ScheduleView businessScope={businessScope} initialVisitId={manualWorkflowEntry?.source==='schedule'?manualWorkflowEntry.savedVisitId:undefined} initialAppointment={manualWorkflowEntry?.source==='schedule'&&manualWorkflowEntry.date&&manualWorkflowEntry.time?{date:manualWorkflowEntry.date,time:manualWorkflowEntry.time}:undefined} onStartManualWorkflow={handleScheduleWorkflow} onJob={job=>{setLinkedRecord(null);setDeferredJobLink(null);setDocumentJob(undefined);setCalendarJob(job);setActiveTab('jobs');}} />}
           {!session && permitted && visibleTab === 'compliance' && <ComplianceFormsView />}
-          {permitted && visibleTab === 'customers' && <CustomersView key={identityScopeKey} />}
+          {permitted && visibleTab === 'customers' && <CustomersView key={identityScopeKey} recordTarget={linkedRecord?.kind==='customer'?linkedRecord:null} />}
           {permitted && visibleTab === 'quotes' && <QuotesAcceptanceView key={identityScopeKey} />}
           {permitted && visibleTab === 'communications' && <CommunicationsView />}
-          {permitted && visibleTab === 'website_inbox' && (session ? <EnquiriesView key={identityScopeKey} onStartManualWorkflow={handleEnquiryWorkflow} /> : <WebsiteInboxView />)}
+          {permitted && visibleTab === 'website_inbox' && (session ? <EnquiriesView key={identityScopeKey} onStartManualWorkflow={handleEnquiryWorkflow} onLinkedRecord={target=>{const actor=session.profile?.user.id;if(!actor||target.workspace_id!==session.workspaceId||!session.profile?.memberships.some(m=>m.workspace_id===target.workspace_id))return;const next={...target,actor_id:actor,nonce:crypto.randomUUID()};setLinkedRecord(null);if(target.kind==='job'){setDocumentJob(undefined);setCalendarJob(undefined);}if(target.kind==='job'&&resume.status==='ready'){setDeferredJobLink(next);return;}setDeferredJobLink(null);setLinkedRecord(next);setActiveTab(target.kind==='customer'?'customers':'jobs');}} /> : <WebsiteInboxView />)}
           {permitted && visibleTab === 'templates' && <TemplatesSettingsView businessScope={businessScope} workflowReturn={templateWorkflowReturn} onWorkflowReturn={() => { setTemplateWorkflowReturn(false); setActiveTab('manual_workflow'); }} />}
           {session && permitted && visibleTab === 'synthetic_documents' && <SyntheticDocumentPreviewsView
             workspaceId={activeBrandId} role={session.profile?.memberships.find(m => m.workspace_id === activeBrandId)?.role}

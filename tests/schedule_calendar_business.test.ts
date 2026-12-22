@@ -662,6 +662,57 @@ test('authenticated dashboard shows active-work cards only while retaining compl
   await act(async () => root.unmount());
 });
 
+test('All Businesses dashboard shows authorized owning-business jobs once and filters by business', async t => {
+  const { dom, cleanup } = setupDom();
+  t.after(cleanup);
+  const memberships = [
+    { workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' },
+    { workspace_id: 'smart_home', name: 'Smart Home', role: 'owner_admin' },
+    { workspace_id: 'cctv', name: 'CCTV', role: 'owner_admin' },
+  ];
+  const solarJob = {
+    id: 'job-solar-1', workspace_id: 'solarcell', title: 'Solar Job', status: 'OPEN', version: 1,
+    policy_id: null, assignee_id: null, technician: null, photo_cap: null, photo_count: 0,
+  };
+  const cctvJob = {
+    id: 'job-cctv-1', workspace_id: 'cctv', title: 'CCTV Job', status: 'OPEN', version: 1,
+    policy_id: null, assignee_id: null, technician: null, photo_cap: null, photo_count: 0,
+  };
+  const calls: string[] = [];
+  const api: any = {
+    list: async (workspace: string) => {
+      calls.push(workspace);
+      if (workspace === 'solarcell') return [solarJob];
+      if (workspace === 'cctv') return [cctvJob, solarJob];
+      return [];
+    },
+  };
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+  const flush = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+  await act(async () => {
+    root.render(React.createElement(ComplianceWork as any, {
+      actorId: 'owner-1', api, activeWorkspace: 'solarcell', onWorkspace: () => {}, memberships,
+      screen: 'dashboard', onJobs: () => {}, onForm: () => {}, onLogin: async () => {},
+    }));
+  });
+  await flush();
+  const panel = container.querySelector('[data-testid="operational-jobs-panel"]')!;
+  assert.match(panel.textContent || '', /All Businesses Operational Jobs/);
+  assert.equal(Array.from(panel.querySelectorAll('button')).filter(button => button.textContent?.includes('Solar Job')).length, 1);
+  assert.equal(Array.from(panel.querySelectorAll('button')).filter(button => button.textContent?.includes('CCTV Job')).length, 1);
+  assert.doesNotMatch(panel.textContent || '', /Cross-company work orders/);
+  assert.deepEqual(calls.slice(0, 3).sort(), ['cctv', 'smart_home', 'solarcell']);
+
+  const business = container.querySelector<HTMLSelectElement>('select[aria-label="Business"]')!;
+  await act(async () => { triggerReactChange(business, 'cctv'); });
+  await flush();
+  const filteredPanel = container.querySelector('[data-testid="operational-jobs-panel"]')!;
+  assert.match(filteredPanel.textContent || '', /CCTV Job/);
+  assert.doesNotMatch(filteredPanel.textContent || '', /Solar Job/);
+  await act(async () => root.unmount());
+});
+
 test('JobsView (Simulated) separates Active business (theme/destination) from Filter jobs by business (display only)', async t => {
   const { dom, cleanup } = setupDom();
   t.after(cleanup);

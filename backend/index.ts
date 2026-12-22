@@ -35,6 +35,7 @@ import { handleComplianceSigningSessions } from './workers/routes/complianceSign
 import { handleFormOperation } from './workers/routes/formOperation.ts';
 import { handleEvidence } from './workers/routes/evidence.ts';
 import { handleComplianceJobs, handleJobBillingCustomer } from './workers/routes/complianceJobs.ts';
+import { handleJobOperationalData } from './workers/routes/jobOperationalData.ts';
 import { handleDocumentTypes } from './workers/routes/documentTypes.ts';
 import { handleSyntheticDocumentPreviews } from './workers/routes/syntheticDocumentPreviews.ts';
 import { handleCustomerDocumentDelivery } from './workers/routes/customerDocumentDelivery.ts';
@@ -83,7 +84,7 @@ export function createWorker(
         status: 204,
         headers: {
           'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-Match, Idempotency-Key, X-Answer-Version, X-Request-Id, X-CABMS-Signing-Session',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, If-Match, Idempotency-Key, X-Answer-Version, X-File-Name, X-Request-Id, X-CABMS-Signing-Session',
           'Access-Control-Expose-Headers': 'ETag, X-Request-Id, X-Preview-Status',
         },
       }), env, request.headers.get('Origin'));
@@ -344,10 +345,17 @@ export function createWorker(
       }
 
       // Website Enquiries (Public Intake & Authenticated Management)
+      const operationalData = /^\/api\/v1\/workspaces\/([^/]+)\/primary-workspaces\/([^/]+)\/compliance-jobs\/([^/]+)\/operational(?:\/(detail|notes|archive))?$/.exec(pathname);
+      if (operationalData) {
+        return addCors(await handleJobOperationalData(request,env,operationalData[1],operationalData[2],operationalData[3],
+          operationalData[4],operationalData[5],operationalData[6],requestId,authentication),env);
+      }
+
+      // Website Enquiries (Public Intake & Authenticated Management)
       if (pathname === '/api/v1/public/enquiries') {
         return addCors(await handlePublicEnquiryIntake(request, env, requestId), env);
       }
-      const websiteEnquiriesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/website-enquiries(?:\/([^/]+)(?:\/(convert|dismiss|check-acknowledgement))?)?$/.exec(pathname);
+      const websiteEnquiriesMatch = /^\/api\/v1\/workspaces\/([^/]+)\/website-enquiries(?:\/([^/]+)(?:\/(convert|dismiss|check-acknowledgement|archive|restore|lifecycle-audit))?)?$/.exec(pathname);
       if (websiteEnquiriesMatch) {
         return addCors(await handleEnquiries(request, env, websiteEnquiriesMatch[1], websiteEnquiriesMatch[2], websiteEnquiriesMatch[3], requestId, authentication), env);
       }

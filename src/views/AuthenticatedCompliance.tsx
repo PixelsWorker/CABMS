@@ -7,7 +7,7 @@ import {clearComplianceResume,complianceResumeFailureMessage,inspectComplianceRe
 import {ComplianceWork} from './ComplianceWork.tsx';
 import type { ManualWorkflowCustomerSelection } from '../components/ManualWorkflowCustomerSearch.tsx';
 
-export function AuthenticatedCompliance({screen,initialJob,initialCustomer,onCustomerSelectionConsumed,onOpenDocuments,onStartManualWorkflow}:{initialJob?:{id:string;workspace_id:string};initialCustomer?:ManualWorkflowCustomerSelection;onCustomerSelectionConsumed?:()=>void;screen:'dashboard'|'jobs'|'compliance';onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;onStartManualWorkflow?:(context:{workspaceId:string})=>void}){
+export function AuthenticatedCompliance({screen,initialJob,initialJobNonce,onInitialJobAdopted,initialCustomer,onCustomerSelectionConsumed,onOpenDocuments,onStartManualWorkflow}:{initialJob?:{id:string;workspace_id:string};initialJobNonce?:string;onInitialJobAdopted?:(nonce:string)=>void;initialCustomer?:ManualWorkflowCustomerSelection;onCustomerSelectionConsumed?:()=>void;screen:'dashboard'|'jobs'|'compliance';onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;onStartManualWorkflow?:(context:{workspaceId:string})=>void}){
  const session=useG01Session()!;
  const {setActiveTab,setActiveBrandId,activeBrandId}=useCabms();
  const api=useMemo(()=>jobsClient(session.token),[session.token]);
@@ -32,7 +32,7 @@ export function AuthenticatedCompliance({screen,initialJob,initialCustomer,onCus
  },[resumeTarget?.workspaceId,session.workspaceId,session.selectWorkspace]);
  const resumeJob=resumeTarget?{id:resumeTarget.jobId,workspace_id:resumeTarget.workspaceId}:initialJob;
  const safeInitialCustomer=screen==='jobs'&&initialCustomer?.workspaceId===activeBrandId?initialCustomer:undefined;
- return <ComplianceWork invoiceApi={invoiceApi} initialJob={resumeJob} initialCustomer={safeInitialCustomer} onCustomerSelectionConsumed={onCustomerSelectionConsumed} onOpenDocuments={onOpenDocuments} actorId={actorId} key={actorId+'-'+session.profile!.memberships.map(m=>m.workspace_id+m.role).join()} api={api}
+ return <ComplianceWork invoiceApi={invoiceApi} initialJob={resumeJob} initialJobNonce={resumeTarget?undefined:initialJobNonce} onInitialJobAdopted={onInitialJobAdopted} initialCustomer={safeInitialCustomer} onCustomerSelectionConsumed={onCustomerSelectionConsumed} onOpenDocuments={onOpenDocuments} actorId={actorId} key={actorId+'-'+session.profile!.memberships.map(m=>m.workspace_id+m.role).join()} api={api}
  initialOccurrenceKey={resumeTarget?.occurrenceKey}
  resumeNotice={resume.status==='cannot_resume'?complianceResumeFailureMessage(resume.reason):undefined}
  onResumeResolved={resumeResolved}

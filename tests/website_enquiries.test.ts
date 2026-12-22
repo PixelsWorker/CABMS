@@ -1,4 +1,4 @@
-import { test, mock } from 'node:test';
+﻿import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -633,6 +633,80 @@ test('enquiry writes roll back when their transition audit cannot be stored', as
   assert.ok(await db.prepare("SELECT id FROM website_enquiry_audit_events WHERE enquiry_id = ? AND event_type = 'ENQUIRY_DISMISSED'").bind(id).first());
 });
 
+test('enquiry lifecycle archive and restore are idempotent, audited, tenant scoped, and hidden by default', async t => {
+ const db=await setupEnquiriesDb(); t.after(()=>db.getSqliteHandle().close());
+ const fixture=await createFirebaseFixture(), actor=G01_TEST_AUTH.officeStaff, token=await fixture.token(actor.uid,actor.email), authentication=createAuthenticationService(fixture.transport);
+ const env:EnquiriesEnv={DB:db,ENVIRONMENT:'test',FIREBASE_PROJECT_ID:'cabms-test'};
+ const intake=await handlePublicEnquiryIntake(new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'life-cycle-1'},body:JSON.stringify({workspace_id:'solarcell',customer_name:'Lifecycle fixture',email:'lifecycle@example.invalid',phone:'0412345678',service_requested:'Synthetic lifecycle'})}),env,'life-intake');
+ const {enquiry}=await intake.json() as {enquiry:{id:string}}; const id=enquiry.id;
+ const dismiss=await handleEnquiries(new Request('http://localhost/dismiss',{method:'POST',headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',id,'dismiss','life-dismiss',authentication); assert.equal(dismiss.status,200);
+ const action=(a:'archive'|'restore',ws='solarcell')=>handleEnquiries(new Request(`http://localhost/api/v1/workspaces/${ws}/enquiries/${id}/${a}`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}),env,ws,id,a,`life-${a}-${Math.random()}`,authentication);
+ const spamIntake=await handlePublicEnquiryIntake(new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'life-cycle-spam'},body:JSON.stringify({workspace_id:'solarcell',customer_name:'Spam lifecycle fixture',email:'lifecycle-spam@example.invalid',phone:'0412345679',service_requested:'Synthetic lifecycle spam'})}),env,'life-spam-intake');
+ const {enquiry:spam}=await spamIntake.json() as {enquiry:{id:string}};await db.prepare("UPDATE website_enquiries SET status='SPAM_BLOCKED' WHERE id=?").bind(spam.id).run();
+ const spamArchive=()=>handleEnquiries(new Request(`http://localhost/${spam.id}/archive`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',spam.id,'archive','life-spam-archive',authentication);
+ assert.equal((await spamArchive()).status,200,'terminal spam enquiries can be archived');
+ const unauth=await handleEnquiries(new Request(`http://localhost/${id}/archive`,{method:'POST'}),env,'solarcell',id,'archive','life-unauth',authentication);assert.equal(unauth.status,401);
+ const tech=G01_TEST_AUTH.technician,techToken=await fixture.token(tech.uid,tech.email);const denied=await handleEnquiries(new Request(`http://localhost/${id}/archive`,{method:'POST',headers:{Authorization:`Bearer ${techToken}`}}),env,'solarcell',id,'archive','life-tech',authentication);assert.equal(denied.status,403);
+ await db.exec("CREATE TRIGGER reject_lifecycle_audit BEFORE INSERT ON website_enquiry_lifecycle_events BEGIN SELECT RAISE(ABORT,'lifecycle audit failure'); END");
+ await assert.rejects(()=>action('archive'),/lifecycle audit failure/);
+ assert.equal(await db.prepare('SELECT archived_at FROM website_enquiry_lifecycle_state WHERE enquiry_id=?').bind(id).first('archived_at'),null,'audit failure rolls back state insert');
+ await db.exec('DROP TRIGGER reject_lifecycle_audit');
+ await db.exec("CREATE TRIGGER ignore_lifecycle_audit BEFORE INSERT ON website_enquiry_lifecycle_events BEGIN SELECT RAISE(IGNORE); END");
+ await assert.rejects(()=>action('archive'),/CHECK constraint failed/);
+ assert.equal(await db.prepare('SELECT archived_at FROM website_enquiry_lifecycle_state WHERE enquiry_id=?').bind(id).first('archived_at'),null,'ignored audit insert rolls back lifecycle state');
+ await db.exec('DROP TRIGGER ignore_lifecycle_audit');
+ const concurrentArchive=await Promise.all([action('archive'),action('archive')]);assert.ok(concurrentArchive.every(r=>r.status===200||r.status===409));
+ const archived=await action('archive');assert.equal(archived.status,200);assert.ok((await archived.json() as any).enquiry.archived_at);
+ assert.equal((await action('archive')).status,200); assert.equal(await db.prepare('SELECT COUNT(*) n FROM website_enquiry_lifecycle_events WHERE enquiry_id=?').bind(id).first('n'),1);
+ const hidden=await handleEnquiries(new Request('http://localhost/list',{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',undefined,undefined,'life-list',authentication); assert.equal((await hidden.json() as any).enquiries.some((e:any)=>e.id===id),false);
+ const included=await handleEnquiries(new Request('http://localhost/list?archived=only',{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',undefined,undefined,'life-only',authentication); assert.equal((await included.json() as any).enquiries.some((e:any)=>e.id===id),true);
+ const byStatus=await handleEnquiries(new Request('http://localhost/list?status=DISMISSED&archived=include',{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',undefined,undefined,'life-status',authentication);const statusBody=await byStatus.json() as any;assert.ok(statusBody.enquiries.some((e:any)=>e.id===id));assert.equal(statusBody.counts.total,2,'counts include archived and spam fixtures');assert.equal(statusBody.counts.archived,2);
+ assert.equal((await action('archive','cctv')).status,403);
+ const concurrentRestore=await Promise.all([action('restore'),action('restore')]);assert.ok(concurrentRestore.every(r=>r.status===200||r.status===409));
+ assert.equal((await action('restore')).status,200);
+ assert.equal(await db.prepare('SELECT COUNT(*) n FROM website_enquiry_lifecycle_events WHERE enquiry_id=?').bind(id).first('n'),2);
+ const audit=await handleEnquiries(new Request(`http://localhost/${id}/lifecycle-audit?limit=2`,{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',id,'lifecycle-audit','life-audit',authentication);const auditBody=await audit.json() as {events:Array<Record<string,unknown>>;next_cursor:string|null};assert.equal(auditBody.events.length,2);assert.ok(auditBody.next_cursor);assert.ok(auditBody.events[0]!.actor_user_id);assert.equal(JSON.stringify(auditBody).includes('lifecycle@example.invalid'),false);
+ const wrongScope=await handleEnquiries(new Request(`http://localhost/${id}/lifecycle-audit?cursor=${encodeURIComponent(auditBody.next_cursor!)}&limit=2`,{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',spam.id,'lifecycle-audit','life-audit-wrong-scope',authentication);assert.equal(wrongScope.status,422);
+ const page2=await handleEnquiries(new Request(`http://localhost/${id}/lifecycle-audit?cursor=${encodeURIComponent(auditBody.next_cursor!)}&limit=2`,{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',id,'lifecycle-audit','life-audit-page2',authentication);const page2Body=await page2.json() as {events:Array<Record<string,unknown>>;next_cursor:string|null};assert.equal(page2Body.events.length,2);assert.equal(new Set([...auditBody.events,...page2Body.events].map(e=>e.id)).size,4,'strict source/id cursor ordering does not skip or duplicate tied events');
+ const eventId=String(auditBody.events[0]!.id);
+ const tie=await db.prepare('SELECT id,created_at,actor_user_id,request_id FROM website_enquiry_lifecycle_events WHERE enquiry_id=? ORDER BY created_at,id LIMIT 1').bind(id).first<any>();assert.ok(tie);
+ await db.prepare(`INSERT INTO website_enquiry_audit_events(id,workspace_id,enquiry_id,event_type,actor_user_id,request_id,details_json,created_at) VALUES(?,?,?,'ACK_EMAIL_DISPATCHED',?,?, '{}',?)`).bind(tie.id,'solarcell',id,tie.actor_user_id,tie.request_id,tie.created_at).run();
+ let cursor:string|null=null;const traversed:Array<{id:string;event_type:string}>=[];do{const q=new URLSearchParams({limit:'1'});if(cursor)q.set('cursor',cursor);const page=await handleEnquiries(new Request(`http://localhost/${id}/lifecycle-audit?${q}`,{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',id,'lifecycle-audit',`life-tie-${traversed.length}`,authentication);const body=await page.json() as {events:Array<{id:string;event_type:string}>;next_cursor:string|null};assert.equal(page.status,200);traversed.push(...body.events);cursor=body.next_cursor;}while(cursor);
+ assert.equal(traversed.length,6);assert.equal(traversed.filter(e=>e.id===tie.id).length,2,'same ID and timestamp from separate audit sources both appear');assert.equal(new Set(traversed.map(e=>e.event_type)).size,5,'limit-one traversal returns every colliding event once');
+ await assert.rejects(()=>db.prepare('UPDATE website_enquiry_lifecycle_events SET request_id=? WHERE id=?').bind('mutated',eventId).run(),/WEBSITE_ENQUIRY_LIFECYCLE_EVENT_IMMUTABLE/);
+ await assert.rejects(()=>db.prepare('DELETE FROM website_enquiry_lifecycle_events WHERE id=?').bind(eventId).run(),/WEBSITE_ENQUIRY_LIFECYCLE_EVENT_IMMUTABLE/);
+ await assert.rejects(()=>db.prepare('DELETE FROM website_enquiries WHERE id=?').bind(id).run(),/WEBSITE_ENQUIRY_LIFECYCLE_EVENT_IMMUTABLE/,'foreign-key cascade cannot erase lifecycle audit history');
+ const preserved=await db.prepare('SELECT status,matched_customer_id,converted_job_id FROM website_enquiries WHERE id=?').bind(id).first<any>();assert.equal(preserved.status,'DISMISSED');assert.equal(preserved.matched_customer_id,null);assert.equal(preserved.converted_job_id,null);
+ await db.exec('DROP TRIGGER IF EXISTS workspace_membership_user_admin_update_guard; DROP TRIGGER IF EXISTS workspace_membership_user_admin_delete_guard; DROP TRIGGER IF EXISTS workspace_membership_delete_guard;');
+ const racedDatabase=new Proxy(db,{get(target,key){if(key==='batch')return async(statements:any[])=>{if(statements.some(s=>s.query.includes('INSERT INTO website_enquiry_lifecycle_state')))await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id=? AND user_id=?").bind('solarcell',actor.userId).run();return db.batch(statements);};const value=(target as any)[key];return typeof value==='function'?value.bind(target):value;}}) as typeof db;
+ await db.prepare('DELETE FROM website_enquiry_lifecycle_state WHERE workspace_id=? AND enquiry_id=?').bind('solarcell',id).run();
+ const racedEnv={...env,DB:racedDatabase};let revocationBatchCalls=0;const firstRaceDb=new Proxy(db,{get(target,key){if(key==='batch')return async(statements:any[])=>{if(statements.some(s=>s.query.includes('INSERT INTO website_enquiry_lifecycle_state'))){revocationBatchCalls++;assert.equal(await db.prepare('UPDATE workspace_memberships SET role=\'technician\' WHERE workspace_id=? AND user_id=?').bind('solarcell',actor.userId).run().then(r=>r.meta.changes),1);}return db.batch(statements);};const value=(target as any)[key];return typeof value==='function'?value.bind(target):value;}}) as typeof db;
+ const revocationRace=await handleEnquiries(new Request(`http://localhost/${id}/archive`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}),{...racedEnv,DB:firstRaceDb},'solarcell',id,'archive','life-revoked-race',authentication);assert.equal(revocationRace.status,409);assert.equal(revocationBatchCalls,1);assert.equal(await db.prepare('SELECT COUNT(*) n FROM website_enquiry_lifecycle_events WHERE enquiry_id=?').bind(id).first('n'),2,'revoked role before initial state batch creates no event');assert.equal(await db.prepare('SELECT COUNT(*) n FROM website_enquiry_lifecycle_state WHERE enquiry_id=?').bind(id).first('n'),0,'revoked role prevents initial state insert');
+ await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id=? AND user_id=?").bind('solarcell',actor.userId).run();
+ const establishArchive=await handleEnquiries(new Request(`http://localhost/${id}/archive`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',id,'archive','life-establish-archived',authentication);assert.equal(establishArchive.status,200);assert.equal(await db.prepare('SELECT COUNT(*) n FROM website_enquiry_lifecycle_events WHERE enquiry_id=?').bind(id).first('n'),3);
+ const updateRaceDb=new Proxy(db,{get(target,key){if(key==='batch')return async(statements:any[])=>{if(statements.some(s=>s.query.includes('INSERT INTO website_enquiry_lifecycle_state')))await db.prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id=? AND user_id=?").bind('solarcell',actor.userId).run();return db.batch(statements);};const value=(target as any)[key];return typeof value==='function'?value.bind(target):value;}}) as typeof db;
+ const updateRace=await handleEnquiries(new Request(`http://localhost/${id}/restore`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}),{...env,DB:updateRaceDb},'solarcell',id,'restore','life-revoked-update',authentication);assert.equal(updateRace.status,409);assert.equal(await db.prepare('SELECT COUNT(*) n FROM website_enquiry_lifecycle_events WHERE enquiry_id=?').bind(id).first('n'),3,'revoked role before existing-state update creates no unaudited transition');
+ await db.prepare("UPDATE workspace_memberships SET role='office_staff' WHERE workspace_id=? AND user_id=?").bind('solarcell',actor.userId).run();
+ await db.exec('DROP TABLE website_enquiry_lifecycle_events; DROP TABLE website_enquiry_lifecycle_state;');
+ const unavailable=await handleEnquiries(new Request('http://localhost/list',{headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',undefined,undefined,'life-storage-missing',authentication);assert.equal(unavailable.status,503,'missing lifecycle schema fails closed');
+});
+
+test('enquiry list does not disclose a nonzero archived count when membership is revoked before summary', async t => {
+ const db=await setupEnquiriesDb(); t.after(()=>db.getSqliteHandle().close());
+ const fixture=await createFirebaseFixture(),actor=G01_TEST_AUTH.officeStaff,token=await fixture.token(actor.uid,actor.email),authentication=createAuthenticationService(fixture.transport);
+ const env:EnquiriesEnv={DB:db,ENVIRONMENT:'test',FIREBASE_PROJECT_ID:'cabms-test'};
+ const intake=await handlePublicEnquiryIntake(new Request('http://localhost/api/v1/public/enquiries',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'archive-count-revocation'},body:JSON.stringify({workspace_id:'solarcell',customer_name:'Revocation archive count fixture',email:'archive-count@example.invalid',phone:'0412345680',service_requested:'Synthetic lifecycle'})}),env,'archive-count-intake');
+ const {enquiry}=await intake.json() as {enquiry:{id:string}};const id=enquiry.id;
+ assert.equal((await handleEnquiries(new Request(`http://localhost/${id}/dismiss`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',id,'dismiss','archive-count-dismiss',authentication)).status,200);
+ assert.equal((await handleEnquiries(new Request(`http://localhost/${id}/archive`,{method:'POST',headers:{Authorization:`Bearer ${token}`}}),env,'solarcell',id,'archive','archive-count-archive',authentication)).status,200);
+ const before=await db.prepare('SELECT COUNT(*) n FROM website_enquiry_lifecycle_state WHERE workspace_id=? AND archived_at IS NOT NULL').bind('solarcell').first<number>('n');assert.ok(before!==null && before>=1,'synthetic fixture starts with archived records');
+ await db.exec('DROP TRIGGER IF EXISTS workspace_membership_user_admin_update_guard');
+ let revoked=false;const raceDb=new Proxy(db,{get(target,key){if(key==='prepare')return (sql:string)=>{if(!revoked&&sql.includes('SELECT COUNT(*) FROM website_enquiry_lifecycle_state')){revoked=true;db.getSqliteHandle().prepare("UPDATE workspace_memberships SET role='technician' WHERE workspace_id=? AND user_id=?").run('solarcell',actor.userId);}return db.prepare(sql);};const value=(target as any)[key];return typeof value==='function'?value.bind(target):value;}}) as typeof db;
+ const response=await handleEnquiries(new Request('http://localhost/api/v1/workspaces/solarcell/website-enquiries',{headers:{Authorization:`Bearer ${token}`}}),{...env,DB:raceDb},'solarcell',undefined,undefined,'archive-count-revoked-list',authentication);
+ assert.equal(revoked,true,'revocation occurs at the archived summary query after row authorization');assert.equal(response.status,200);
+ const body=await response.json() as {counts:{archived:number}};assert.equal(body.counts.archived,0,'revoked membership cannot observe the workspace archived total');
+});
+
 test('authenticated enquiries: RBAC, workspace isolation, atomic conversion, and dismiss', async t => {
   const db = await setupEnquiriesDb();
   t.after(() => db.getSqliteHandle().close());
@@ -917,7 +991,6 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   const requestedUrls: string[] = [];
   const startJobContexts: EnquiryManualWorkflowContext[] = [];
   let loseNextConvertResponse = false;
-  let creationOptionsGate: Promise<void> | undefined;
   let customerLookupGate: Promise<void> | undefined;
   mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init);
@@ -934,9 +1007,6 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     }
     const cjMatch = /^\/api\/v1\/workspaces\/([^/]+)\/compliance-jobs(?:\/([^/]+))?$/.exec(url.pathname);
     if (cjMatch) {
-      if (url.searchParams.get('view') === 'creation-options') {
-        await creationOptionsGate;
-      }
       return handleComplianceJobs(req, env, cjMatch[1], cjMatch[2], `req_${crypto.randomUUID().slice(0, 6)}`, authService);
     }
     const custMatch = /^\/api\/v1\/workspaces\/([^/]+)\/customers(?:\/([^/]+))?$/.exec(url.pathname);
@@ -1030,11 +1100,13 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   });
   const savedEnquiry = db.getSqliteHandle().prepare("SELECT id FROM website_enquiries WHERE customer_name = 'Jordan Lee'").get() as { id: string };
   await waitForReact(() => assert.match(container.textContent!, new RegExp(`Convert Enquiry ${savedEnquiry.id}`)));
+  assert.doesNotMatch(container.textContent!, /Use Job Template|Create New Job|Job type/);
+  assert.match(container.textContent!, /Convert & Start Job/);
   assert.equal(startJobContexts.length, 0, 'an unconverted enquiry is not handed off as a job');
   assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 0,
     'opening conversion does not create a job before confirmation');
   await act(async () => {
-    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Cancel'))?.click();
+    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Cancel')?.click();
   });
 
   // Save & Start Job saves first and opens the same atomic conversion flow without creating a second job.
@@ -1044,149 +1116,56 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
     setVal(inputs[2], '0412345000');
     setVal(inputs[3], 'Roof inspection');
   });
-  await act(async () => {
-    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Save & Start Job'))?.click();
-  });
-  await waitForReact(() => assert.match(container.textContent!, /Convert Enquiry/));
-  assert.match(container.textContent!, /Use Job Template/);
-  assert.match(container.textContent!, /Create New Job/);
-  assert.equal(container.querySelector('[aria-label="Job type"]'), null);
-  const startFlowEnquiry = db.getSqliteHandle().prepare("SELECT id FROM website_enquiries WHERE customer_name = 'Start Flow Customer'").get() as { id: string };
-  assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 0,
-    'Save & Start does not create a job until atomic conversion is confirmed');
-  await act(async () => {
-    Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Cancel'))?.click();
-  });
-  assert.equal(startJobContexts.length, 0);
-
-  // 1a. When only unmapped published job types exist (no ready job types), modal warns and disables Confirm Conversion
-  await db.exec("UPDATE job_types SET status = 'ARCHIVED' WHERE workspace_id = 'solarcell' AND id = 'jt-solar-service'");
-  const confirmButton = () => Array.from(container.querySelectorAll('button')).find(b => /Confirm Conversion|Convert & Start Job/.test(b.textContent ?? ''))!;
-  let releaseCreationOptions!: () => void;
-  creationOptionsGate = new Promise<void>(resolve => { releaseCreationOptions = resolve; });
-  try {
-    await act(async () => {
-      const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
-      btn.click();
-    });
-    await act(async () => {
-      Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Use Job Template')!.click();
-    });
-    assert.match(container.textContent!, /Loading active published job types/);
-    assert.equal(confirmButton().disabled, true);
-  } finally {
-    await act(async () => {
-      releaseCreationOptions();
-      creationOptionsGate = undefined;
-    });
-  }
-  await waitForReact(() => assert.match(container.textContent!, /Published job types exist in this workspace, but none have complete mandatory form mappings yet/i));
-  assert.ok(
-    requestedUrls.includes('GET /api/v1/workspaces/solarcell/compliance-jobs?view=creation-options'),
-    'EnquiriesView loads real creation-options endpoint'
-  );
-  assert.match(container.textContent!, /Published job types exist in this workspace, but none have complete mandatory form mappings yet/i);
-  assert.equal(
-    confirmButton().disabled,
-    true
-  );
-
-  // 1b. When NO active published job types exist at all, modal shows empty feedback and disables Confirm Conversion
-  await act(async () => {
-    const cancelBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Cancel'))!;
-    cancelBtn.click();
-  });
-  await db.exec("UPDATE job_types SET status = 'ARCHIVED' WHERE workspace_id = 'solarcell'");
-  await act(async () => {
-    const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert to Job'))!;
-    btn.click();
-  });
-  await waitForReact(() => assert.match(container.textContent!, /No active published job types are available in this workspace/i));
-  const disabledConfirmBtn = confirmButton();
-  assert.equal(disabledConfirmBtn.disabled, true);
-
-  // 2. Close modal, seed a real persisted active published job type, and reopen
-  await act(async () => {
-    const cancelBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Cancel'))!;
-    cancelBtn.click();
-  });
-
-  const persistedJtId = await seedActivePublishedJobType(db, {
-    workspaceId: 'solarcell',
-    jobTypeId: 'jt_ui_persisted',
-    name: 'Persisted Solar Inspection',
-  });
-
+  const confirmButton = () => Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Convert & Start Job')!;
   let releaseCustomerLookup!: () => void;
   const previousCustomerLookups = requestedUrls.filter(url => url.endsWith('/customers')).length;
   customerLookupGate = new Promise(resolve => { releaseCustomerLookup = resolve; });
   try {
     await act(async () => {
-      const btn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!;
-      btn.click();
+      Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Save & Start Job'))?.click();
     });
-    await act(async () => {
-      Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Use Job Template')!.click();
-    });
+    await waitForReact(() => assert.match(container.textContent!, /Convert Enquiry/));
+    assert.doesNotMatch(container.textContent!, /Use Job Template|Create New Job|Job type/);
+    const startFlowEnquiry = db.getSqliteHandle().prepare("SELECT id FROM website_enquiries WHERE customer_name = 'Start Flow Customer'").get() as { id: string };
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 0,
+      'Save & Start does not create a job until atomic conversion is confirmed');
     const addressInput = container.querySelector<HTMLInputElement>('input[aria-label="Conversion site address"]')!;
     assert.ok(addressInput, 'a missing site address is requested before conversion');
-    assert.equal(confirmButton().disabled, true);
     await act(async () => { setVal(addressInput, '17 Fixture Street'); });
     await waitForReact(() => {
       assert.equal(requestedUrls.filter(url => url.endsWith('/customers')).length, previousCustomerLookups + 1);
-      assert.equal(confirmButton().disabled, false, 'new-customer conversion must not wait for the optional directory lookup');
+      assert.equal(confirmButton().disabled, false, 'manual conversion does not wait for the optional customer directory lookup');
     });
+    assert.equal(requestedUrls.some(url => url.includes('/compliance-jobs?view=creation-options')), false,
+      'manual conversion never loads job templates');
+    await act(async () => {
+      loseNextConvertResponse = true;
+      confirmButton().click();
+    });
+    await waitForReact(() => assert.match(container.textContent!, /CONVERTED_TO_JOB/));
+    assert.equal(startJobContexts.length, 1, 'Save & Start hands the manual draft to the workflow after reconciling a lost response');
+    const startJobContext = startJobContexts.at(-1)!;
+    const firstManualJob = await db.prepare("SELECT workflow_kind,status,job_type_id FROM compliance_jobs WHERE workspace_id='solarcell' AND id=?")
+      .bind(startJobContext.jobId).first<{workflow_kind:string;status:string;job_type_id:string|null}>();
+    assert.deepEqual({ ...firstManualJob }, { workflow_kind: 'MANUAL', status: 'DRAFT', job_type_id: null });
+    assert.equal(startJobContext.jobTypeId, undefined);
+    assert.equal(startJobContext.enquiryId, startFlowEnquiry.id);
+    assert.ok(requestedUrls.filter(url => url === 'GET /api/v1/workspaces/solarcell/website-enquiries').length >= 2,
+      'the uncertain conversion result is reconciled by refetching workspace enquiries');
   } finally {
     await act(async () => { releaseCustomerLookup(); });
   }
-
-  const jobTypeSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Job type"]')!;
-  assert.ok(jobTypeSelect);
-  assert.equal(jobTypeSelect.value, persistedJtId);
-  assert.equal(
-    Array.from(jobTypeSelect.options).some(opt => opt.value === 'JT-001'),
-    false,
-    'demo CabmsContext jobTypes must not appear'
-  );
-
-  await act(async () => {
-    const confirmBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('Convert & Start Job'))!;
-    assert.equal(confirmBtn.disabled, false);
-    loseNextConvertResponse = true;
-    confirmBtn.click();
-  });
-
-  await waitForReact(() => assert.match(container.textContent!, /CONVERTED_TO_JOB/));
-  const uiJob = await db
-    .prepare("SELECT id, job_type_id, status FROM compliance_jobs WHERE workspace_id = 'solarcell' AND job_type_id = ?")
-    .bind(persistedJtId)
-    .first<{ id: string; job_type_id: string; status: string }>();
-  assert.ok(uiJob);
-  assert.equal(uiJob.status, 'OPEN');
-  const startJobContext = startJobContexts.at(-1);
-  assert.ok(startJobContext);
-  assert.equal(startJobContext?.workspaceId, 'solarcell');
-  assert.ok(typeof startJobContext?.enquiryId === 'string');
-  assert.equal(startJobContext?.jobId, uiJob.id);
-  assert.ok(typeof startJobContext?.customerId === 'string' && startJobContext.customerId.length > 0);
-  assert.equal(startJobContext?.jobTypeId, persistedJtId);
-  assert.equal(await db.prepare("SELECT count(*) AS n FROM compliance_jobs WHERE workspace_id='solarcell'").first<{n:number}>().then(row=>row?.n), 1,
-    'the workflow handoff references the single atomically-created job');
-  assert.ok(requestedUrls.filter(url => url === 'GET /api/v1/workspaces/solarcell/website-enquiries').length >= 2,
-    'the uncertain conversion result is reconciled by refetching workspace enquiries');
 
   const remainingEnquiry = await db.prepare("SELECT id FROM website_enquiries WHERE status='PENDING_REVIEW' AND workspace_id='solarcell'").first<string>('id');
   assert.ok(remainingEnquiry);
   await act(async () => {
     Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Start Job')!.click();
   });
-  await act(async () => {
-    Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Create New Job')!.click();
-  });
+  assert.doesNotMatch(container.textContent!, /Use Job Template|Create New Job|Job type/);
   assert.equal(container.querySelector('[aria-label="Job type"]'), null);
   const manualAddress = container.querySelector<HTMLInputElement>('[aria-label="Conversion site address"]');
   if (manualAddress) await act(async () => setVal(manualAddress, '18 Fixture Street'));
-  const manualSubmit = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Start Manual Job')!;
+  const manualSubmit = Array.from(container.querySelectorAll('button')).find(b => b.textContent === 'Convert & Start Job')!;
   assert.equal(manualSubmit.disabled, false);
   const priorRequests = requestedUrls.filter(url => url.startsWith('POST') && url.endsWith('/convert')).length;
   await act(async () => { manualSubmit.click(); manualSubmit.click(); });
@@ -1196,6 +1175,7 @@ test('EnquiriesView UI: enforces technician RBAC and supports create & convert',
   assert.equal(manualContext.jobTypeId, undefined);
   assert.equal(manualContext.enquiryId, remainingEnquiry);
   assert.equal(await db.prepare("SELECT workflow_kind FROM compliance_jobs WHERE id=?").bind(manualContext.jobId).first('workflow_kind'), 'MANUAL');
+  assert.equal(await db.prepare("SELECT status FROM compliance_jobs WHERE id=?").bind(manualContext.jobId).first('status'), 'DRAFT');
   const processed = Array.from(container.querySelectorAll('button')).filter(button => button.textContent?.trim() === 'Continue Job');
   assert.equal(processed.length, 2);
   const manualContinue = processed.find(button => button.closest('.cabms-card-subtle')?.textContent?.includes(manualContext.jobId!));

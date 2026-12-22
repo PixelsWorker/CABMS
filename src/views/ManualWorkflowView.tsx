@@ -11,10 +11,11 @@ import type { BrandId, Persona } from '../types/cabms.ts';
 import type { ManualWorkflowCustomerSelection } from '../components/ManualWorkflowCustomerSearch.tsx';
 import type { BusinessScope } from '../components/BusinessScopeSelector.tsx';
 import { WorkflowHelpTooltip } from '../components/WorkflowHelpTooltip.tsx';
+import { ManualTechnicianDeclarations,type ManualTechnicianDeclarationsProps } from '../components/ManualTechnicianDeclarations.tsx';
 import { JobInvoicePanel } from './JobInvoicePanel.tsx';
 import { generateUuid } from '../utils/uuid.ts';
 
-type WorkOrderSelection = { id: string; workspace_id: string; title?: string; status?: string; version?: number };
+type WorkOrderSelection = { id: string; workspace_id: string; title?: string; status?: string; version?: number; workflow_kind?: 'TYPED'|'MANUAL' };
 type SavedVisitSelection = { visit_id: string; job_id: string; workspace_id: string };
 type WorkflowState = {
   scope: string;
@@ -51,7 +52,7 @@ function emptyWorkflow(scope: string): WorkflowState {
 export function manualWorkflowOrderAfterVisit(visit: SavedVisitSelection, current: WorkOrderSelection | null): WorkOrderSelection {
   const sameOrder = current?.id === visit.job_id && current.workspace_id === visit.workspace_id;
   return { id: visit.job_id, workspace_id: visit.workspace_id,
-    ...(sameOrder ? { title: current.title, status: current.status } : {}) };
+    ...(sameOrder ? { title: current.title, status: current.status, workflow_kind: current.workflow_kind } : {}) };
 }
 
 export function mergeManualWorkflowOrderSelection(
@@ -67,6 +68,7 @@ export function mergeManualWorkflowOrderSelection(
   if (incoming.title !== undefined) merged.title = incoming.title;
   if (incoming.status !== undefined) merged.status = incoming.status;
   if (incoming.version !== undefined) merged.version = incoming.version;
+  if (incoming.workflow_kind !== undefined) merged.workflow_kind = incoming.workflow_kind;
   return merged;
 }
 
@@ -87,7 +89,7 @@ const workflowSteps = [
   ['manual-compliance-section', 'Compliance Forms'], ['manual-documents-section', 'Documents'],
 ] as const;
 
-export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|null;businessScope?:BusinessScope;onBack?:(entry:ManualWorkflowEntryContext)=>void;onScheduleComplete?:(visit:SavedVisitSelection)=>void}> = ({entry,businessScope='all',onBack,onScheduleComplete}) => {
+export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|null;businessScope?:BusinessScope;onBack?:(entry:ManualWorkflowEntryContext)=>void;onScheduleComplete?:(visit:SavedVisitSelection)=>void;scheduleComponent?:typeof ScheduleView;complianceComponent?:typeof ComplianceWork;technicianDeclarationsComponent?:React.ComponentType<ManualTechnicianDeclarationsProps>;onWorkflowStateForTest?:(state:Readonly<WorkflowState>)=>void}> = ({entry,businessScope='all',onBack,onScheduleComplete,scheduleComponent:ScheduleComponent=ScheduleView,complianceComponent:ComplianceComponent=ComplianceWork,technicianDeclarationsComponent:TechnicianDeclarationsComponent=ManualTechnicianDeclarations,onWorkflowStateForTest}) => {
   const { setActiveBrandId } = useCabms();
   const session = useG01Session();
   const workspaceId = session?.workspaceId ?? '';
@@ -99,6 +101,8 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
   const [workflow, setWorkflow] = useState<WorkflowState>(() => emptyWorkflow(''));
   const [activeStep, setActiveStep] = useState<string>(workflowSteps[0][0]);
   const appliedEntryKey = React.useRef('');
+  const scheduleOriginJob = React.useRef<{workspace_id:string;id:string}|null>(null);
+  const scheduleContextAvailable = React.useRef(false);
   const jobsApi = useMemo(() => session ? jobsClient(session.token) : null, [session?.token]);
   const invoiceApi = useMemo(() => session ? invoicesClient(session.token) : null, [session?.token]);
 
@@ -121,6 +125,9 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
     const key=JSON.stringify([actorId,scope,entry.source,entry.enquiryId,entry.jobId,entry.customerId,entry.date,entry.time,entry.savedVisitId]);
     if (appliedEntryKey.current===key) return;
     appliedEntryKey.current=key;
+    scheduleContextAvailable.current = entry.source === 'schedule' && !!entry.date && !!entry.time;
+    scheduleOriginJob.current = scheduleContextAvailable.current && entry.jobId
+      ? { workspace_id: entry.workspaceId, id: entry.jobId } : null;
     const customer=entry.customerId&&entry.customerName
       ? {id:entry.customerId,name:entry.customerName,workspaceId:entry.workspaceId}
       : null;
@@ -140,9 +147,15 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
   const selectWorkOrder = useCallback((job: WorkOrderSelection | null) => {
     const currentWorkOrder = workflow.scope === scope ? workflow.workOrder : null;
     const orderChanged = !!job && (!currentWorkOrder || currentWorkOrder.id !== job.id || currentWorkOrder.workspace_id !== job.workspace_id);
-    updateWorkflow({ workOrder: mergeManualWorkflowOrderSelection(currentWorkOrder, job), ...(orderChanged ? { visit: null, appointment: null, appointmentAttempt: null } : {}) });
+    if (scheduleContextAvailable.current && !scheduleOriginJob.current && job) scheduleOriginJob.current = {workspace_id:job.workspace_id,id:job.id};
+    else if (!job || orderChanged) scheduleOriginJob.current = null;
+    if (!job || orderChanged && currentWorkOrder) scheduleContextAvailable.current = false;
+    updateWorkflow({ workOrder: mergeManualWorkflowOrderSelection(currentWorkOrder, job), ...(!job || orderChanged ? { visit: null, appointment: null, appointmentAttempt: null } : {}) });
   }, [scope, updateWorkflow, workflow]);
   const saveWorkOrder = useCallback((job: WorkOrderSelection & { appointment?: { date: string; time: string } }) => {
+    if (scheduleContextAvailable.current && !scheduleOriginJob.current) scheduleOriginJob.current = {workspace_id:job.workspace_id,id:job.id};
+    else if (scheduleOriginJob.current && (scheduleOriginJob.current.id !== job.id || scheduleOriginJob.current.workspace_id !== job.workspace_id)) scheduleOriginJob.current = null;
+    scheduleContextAvailable.current = false;
     const appointment=job.appointment??null;
     const pending=appointment?{identity:`${scope}|${job.workspace_id}|${job.id}|${appointment.date}|${appointment.time}`,workspaceId:workspaceId,actorId,role:role??'',jobId:job.id,date:appointment.date,time:appointment.time,visitId:generateUuid(),key:generateUuid(),openKey:generateUuid()}:null;
     updateWorkflow({ workOrder: { ...job, status: 'DRAFT' }, appointment, appointmentAttempt: pending });
@@ -158,6 +171,17 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
   }, [scope, updateWorkflow, workflow, entry, onScheduleComplete]);
   const clearCustomer = useCallback(() => updateWorkflow({ customer: null }), [updateWorkflow]);
   const current = authorized && workflow.scope === scope ? workflow : emptyWorkflow(scope);
+  onWorkflowStateForTest?.(current);
+  const declarationJob = current.workOrder?.workflow_kind === 'MANUAL' ? current.workOrder : null;
+  const declarationWorkspaceId = declarationJob?.workspace_id ?? '';
+  const declarationJobId = declarationJob?.id ?? '';
+  const declarationContextIsCurrent = useCallback(() =>
+    !!authorized && !!session?.profile && session.workspaceId === declarationWorkspaceId &&
+    session.profile.user.id === actorId && isManualWorkflowRole(role) && workflow.scope === scope &&
+    workflow.workOrder?.id === declarationJobId && workflow.workOrder?.workspace_id === declarationWorkspaceId,
+  [authorized,session?.profile,session?.workspaceId,declarationWorkspaceId,declarationJobId,actorId,role,workflow.scope,scope,workflow.workOrder?.id,workflow.workOrder?.workspace_id]);
+  const scheduleAppointment = entry?.source === 'schedule' && scheduleOriginJob.current?.id === current.workOrder?.id && scheduleOriginJob.current?.workspace_id === current.workOrder?.workspace_id && entry.date && entry.time
+    ? { date: entry.date, time: entry.time } : undefined;
   const initialJob = current.workOrder ? { id: current.workOrder.id, workspace_id: current.workOrder.workspace_id } : undefined;
   const documentJob = current.workOrder?.title ? { id: current.workOrder.id, workspace_id: current.workOrder.workspace_id, title: current.workOrder.title } : undefined;
   const backToOrigin = () => {
@@ -228,16 +252,17 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
             <option key={item.workspace_id} value={item.workspace_id}>{item.name}</option>)}
         </select>
       </label> : <p className="text-sm font-semibold text-(--cabms-text-secondary)">Owning business: {membership.name}</p>}
-      <ComplianceWork actorId={actorId} api={jobsApi} invoiceApi={invoiceApi} memberships={session.profile.memberships} screen="jobs" workflowEmbedded
+      <ComplianceComponent actorId={actorId} api={jobsApi} invoiceApi={invoiceApi} memberships={session.profile.memberships} screen="jobs" workflowEmbedded
         activeWorkspace={workspaceId} initialCustomer={current.customer ?? undefined} onCustomerSelectionRejected={clearCustomer}
         initialJob={initialJob} onWorkOrderSelected={selectWorkOrder} onWorkOrderCreated={saveWorkOrder}
         onJobs={() => undefined} onLogin={session.login} />
-      {current.workOrder && <ScheduleView embedded initialJobId={current.workOrder.id} workOrderVersion={current.workOrder.version} initialAppointment={current.visit?undefined:(current.appointment ?? (entry?.date&&entry?.time?{date:entry.date,time:entry.time}:undefined))} autoSaveAttempt={current.appointmentAttempt?.workspaceId===workspaceId&&current.appointmentAttempt?.actorId===actorId&&current.appointmentAttempt?.role===role&&current.appointmentAttempt?.jobId===current.workOrder.id?current.appointmentAttempt:undefined} onJob={job => selectWorkOrder(job)} onVisitSaved={saveVisit} />}
+      {current.workOrder && <ScheduleComponent embedded initialJobId={current.workOrder.id} workOrderVersion={current.workOrder.version} initialAppointment={current.visit?undefined:(current.appointment ?? scheduleAppointment)} autoSaveAttempt={current.appointmentAttempt?.workspaceId===workspaceId&&current.appointmentAttempt?.actorId===actorId&&current.appointmentAttempt?.role===role&&current.appointmentAttempt?.jobId===current.workOrder.id?current.appointmentAttempt:undefined} onJob={job => selectWorkOrder(job)} onVisitSaved={saveVisit} />}
+      {declarationJob && <TechnicianDeclarationsComponent key={JSON.stringify([declarationWorkspaceId,declarationJobId])} workspaceId={declarationWorkspaceId} jobId={declarationJobId} api={jobsApi} isCurrent={declarationContextIsCurrent} readOnly={declarationJob.status !== 'OPEN'} />}
     </section>
 
     <section id="manual-compliance-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-compliance-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-compliance-title" className="text-xl font-bold">3. Compliance Forms</h2><WorkflowHelpTooltip label="Compliance forms">Required forms stay attached to the current work order. Add only applicable published forms, then complete required occurrences, attach evidence and sign when authorized.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Complete the applicable forms for this work order.</p></header>
-      <ComplianceWork actorId={actorId} api={jobsApi} invoiceApi={invoiceApi} memberships={session.profile.memberships} screen="compliance" workflowEmbedded
+      <ComplianceComponent actorId={actorId} api={jobsApi} invoiceApi={invoiceApi} memberships={session.profile.memberships} screen="compliance" workflowEmbedded
         activeWorkspace={workspaceId} initialJob={initialJob} onWorkOrderSelected={selectWorkOrder}
         onJobs={() => undefined} onLogin={session.login} />
     </section>

@@ -1,0 +1,5 @@
+﻿-- Compliance document issuance uses the established synthetic preview receipt
+-- lifecycle from 0035, with the retention and trigger rules from 0041/0042.
+-- Signed source pinning is already represented by the completed signoff's
+-- revision-bound snapshot and the receipt's occurrence/answer/template fields.
+-- No additional schema is required here; do not recreate the receipt table.

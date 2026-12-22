@@ -48,15 +48,9 @@ export interface PersistentEnquiry {
   acknowledgement_operation_state?: PersistentEnquiry['acknowledgement_status'] | 'QUEUED' | 'CLAIMED' | null;
   acknowledgement_message_id: string | null;
   acknowledgement_error: string | null;
+  archived_at?: string | null;
   created_at: string;
   updated_at: string;
-}
-
-interface CreationJobTypeOption {
-  id: string;
-  name: string;
-  current_policy_version_id: string;
-  missing_mandatory_forms: string[];
 }
 
 interface EnquiriesListResponse {
@@ -65,6 +59,7 @@ interface EnquiriesListResponse {
     pending: number;
     converted: number;
     dismissed: number;
+    archived: number;
     total: number;
   };
 }
@@ -125,23 +120,32 @@ export type EnquiryManualWorkflowContext = {
 
 type EnquiriesViewProps = {
   onStartManualWorkflow?: (context: EnquiryManualWorkflowContext) => void;
+  onLinkedRecord?: (target: { kind: 'customer'|'job'; workspace_id: string; record_id: string }) => void;
 };
 
-export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkflow }) => {
+export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkflow, onLinkedRecord }) => {
   const session = useG01Session();
   const { persona, setActiveTab } = useCabms();
 
   const [enquirySnapshot, setEnquirySnapshot] = useState<{
     scopeKey: string;
+    archivedMode: 'exclude'|'include'|'only';
     enquiries: PersistentEnquiry[];
     counts: EnquiriesListResponse['counts'];
-  }>({ scopeKey: '', enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, total: 0 } });
+  }>({ scopeKey: '', archivedMode: 'exclude', enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, archived: 0, total: 0 } });
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | PersistentEnquiry['status']>('ALL');
+  const [processedPage, setProcessedPage] = useState(0);
+  const [archivedMode, setArchivedMode] = useState<'exclude'|'include'|'only'>('exclude');
+  const [lifecycleBusyId, setLifecycleBusyId] = useState<string | null>(null);
+  const [auditTarget, setAuditTarget] = useState<string | null>(null);
+  const [auditEvents, setAuditEvents] = useState<Array<{id:string;event_type:string;actor_user_id?:string;request_id:string;created_at:string;details:Record<string,unknown>|null}>>([]);
+  const [auditNextCursor, setAuditNextCursor] = useState<string|null>(null);
+  const auditGeneration = useRef(0);
 
   // Manual intake form state
   const [customerName, setCustomerName] = useState('');
@@ -153,17 +157,12 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string>(() => `enq_${crypto.randomUUID()}`);
 
   // Conversion modal state
-  const [conversionKind, setConversionKind] = useState<'TYPED' | 'MANUAL' | null>(null);
   const mutationInFlight = useRef<{scope: string} | null>(null);
   const [convertTarget, setConvertTarget] = useState<PersistentEnquiry | null>(null);
   const [convertTargetScopeKey, setConvertTargetScopeKey] = useState('');
   const [customerMode, setCustomerMode] = useState<'matched' | 'existing' | 'new'>('new');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
-  const [selectedJobTypeId, setSelectedJobTypeId] = useState('');
   const [conversionSiteAddress, setConversionSiteAddress] = useState('');
-  const [jobTypeOptions, setJobTypeOptions] = useState<CreationJobTypeOption[]>([]);
-  const [jobTypesLoading, setJobTypesLoading] = useState(false);
-  const [jobTypesError, setJobTypesError] = useState('');
   const [workspaceCustomers, setWorkspaceCustomers] = useState<Array<{ id: string; name: string; email: string }>>([]);
   const [conversionOutcomeUncertain, setConversionOutcomeUncertain] = useState(false);
 
@@ -174,7 +173,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   const userId = session?.profile?.user.id;
   const workspaceName = session?.profile?.memberships.find(m => m.workspace_id === workspaceId)?.name ?? workspaceId;
   const scopeRef = useRef({key: '', revision: 0, mounted: false});
-  const scopeKey = JSON.stringify([workspaceId, userId]);
+  const currentMembership = session?.profile?.memberships.find(m => m.workspace_id === workspaceId);
+  const scopeKey = JSON.stringify([workspaceId, userId, currentMembership?.role ?? null]);
   if (scopeRef.current.key !== scopeKey) {
     scopeRef.current.key = scopeKey;
     scopeRef.current.revision++;
@@ -183,19 +183,20 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     scopeRef.current.mounted = true;
     return () => { scopeRef.current.mounted = false; scopeRef.current.revision++; };
   }, []);
+  useEffect(() => { setProcessedPage(0); }, [searchQuery, statusFilter, scopeKey, enquirySnapshot.enquiries]);
+  useEffect(() => { auditGeneration.current++; setAuditTarget(null); setAuditEvents([]); setAuditNextCursor(null); setLifecycleBusyId(null); }, [scopeKey]);
   const captureScope = () => {
     const revision = scopeRef.current.revision;
     return () => scopeRef.current.mounted && scopeRef.current.revision === revision;
   };
   // Never render a previous identity's private rows during the render before
   // the next effect starts its workspace-scoped request.
-  const scopeMatchesSnapshot = enquirySnapshot.scopeKey === scopeKey;
+  const scopeMatchesSnapshot = enquirySnapshot.scopeKey === scopeKey && enquirySnapshot.archivedMode === archivedMode;
   const enquiries = scopeMatchesSnapshot ? enquirySnapshot.enquiries : [];
-  const counts = scopeMatchesSnapshot ? enquirySnapshot.counts : { pending: 0, converted: 0, dismissed: 0, total: 0 };
+  const counts = scopeMatchesSnapshot ? enquirySnapshot.counts : { pending: 0, converted: 0, dismissed: 0, archived: 0, total: 0 };
 
-  const isTechnician =
-    persona === 'technician' ||
-    session?.profile?.memberships.find(m => m.workspace_id === workspaceId)?.role === 'technician';
+  const hasOfficeAccess = !!session && !!currentMembership && ['super_admin','owner_admin','office_staff'].includes(currentMembership.role);
+  const isTechnician = !hasOfficeAccess || persona === 'technician';
 
   const loadEnquiries = useCallback(async () => {
     if (!session || !workspaceId || isTechnician) return;
@@ -207,11 +208,11 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     try {
       const token = await session.token();
       const data = await enquiryApiRequest<EnquiriesListResponse>(
-        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries`,
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries${archivedMode === 'exclude' ? '' : `?archived=${archivedMode}`}`,
         token
       );
       if (generation.current !== reqId || !currentScope()) return;
-      setEnquirySnapshot({ scopeKey: requestScopeKey, enquiries: data.enquiries, counts: data.counts });
+      setEnquirySnapshot({ scopeKey: requestScopeKey, archivedMode, enquiries: data.enquiries, counts: data.counts });
       if (userId) {
         publishEnquiryCount({ workspace: workspaceId, userId, count: data.counts.pending });
       }
@@ -223,50 +224,48 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
         setLoading(false);
       }
     }
-  }, [session, workspaceId, userId, isTechnician, scopeKey]);
+  }, [session, workspaceId, userId, isTechnician, scopeKey, archivedMode]);
 
-  const loadConversionOptions = useCallback(async (targetEnquiry: PersistentEnquiry, loadTemplates = true) => {
+  const mutateLifecycle = async (enquiry: PersistentEnquiry, action: 'archive'|'restore') => {
+    if (!session || !workspaceId || lifecycleBusyId) return;
+    if (!window.confirm(`${action === 'archive' ? 'Archive' : 'Restore'} enquiry ${enquiry.id}?`)) return;
+    const current = captureScope(); setLifecycleBusyId(enquiry.id); setError('');
+    try {
+      const token = await session.token(); if (!current()) return;
+      await enquiryApiRequest(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiry.id)}/${action}`, token, {method:'POST'});
+      if (!current()) return;
+      setStatusMessage(`Enquiry ${enquiry.id} ${action === 'archive' ? 'archived' : 'restored'}.`);
+      await loadEnquiries(); if (current() && userId) invalidateOtherTabs(workspaceId);
+    } catch (err) { if (current()) setError(err instanceof Error ? err.message : `Unable to ${action} enquiry.`); }
+    finally { if (current()) setLifecycleBusyId(null); }
+  };
+  const loadLifecycleAudit = async (enquiryId: string, cursor?: string) => {
+    if (!session || !workspaceId) return;
+    if (!hasOfficeAccess || !session || !workspaceId) return;
+    const requestId = cursor ? auditGeneration.current : ++auditGeneration.current; const current = captureScope(); setAuditTarget(enquiryId); if(!cursor){setAuditEvents([]);setAuditNextCursor(null);} setError('');
+    try { const token = await session.token(); const query=cursor?`?cursor=${encodeURIComponent(cursor)}`:''; const result = await enquiryApiRequest<{events: typeof auditEvents;next_cursor:string|null}>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiryId)}/lifecycle-audit${query}`,token); if(current() && auditGeneration.current === requestId){setAuditEvents(existing=>cursor?[...existing,...result.events]:result.events);setAuditNextCursor(result.next_cursor);} }
+    catch(err){if(current() && auditGeneration.current === requestId)setError(err instanceof Error?err.message:'Unable to load lifecycle audit.');}
+  };
+
+  const loadCustomerOptions = useCallback(async (targetEnquiry: PersistentEnquiry) => {
     if (!session || !workspaceId || isTechnician) return;
     const reqId = ++creationReqGen.current;
     const currentScope = captureScope();
-    setJobTypesLoading(true);
-    setJobTypesError('');
-    setJobTypeOptions([]);
-    setSelectedJobTypeId('');
     try {
       const token = await session.token();
-      const options = loadTemplates ? await enquiryApiRequest<CreationJobTypeOption[]>(
-        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/compliance-jobs?view=creation-options`,
+      if (creationReqGen.current !== reqId || !currentScope()) return;
+      const custRes = await enquiryApiRequest<{ customers: Array<{ id: string; name: string; email: string }> }>(
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers`,
         token
-      ) : [];
-      if (creationReqGen.current !== reqId || !currentScope()) return;
-      const list = Array.isArray(options) ? options : [];
-      setJobTypeOptions(list);
-      const firstReady = list.find(jt => !jt.missing_mandatory_forms?.length);
-      setSelectedJobTypeId(firstReady?.id ?? '');
-      setJobTypesLoading(false);
-
-      try {
-        const custRes = await enquiryApiRequest<{ customers: Array<{ id: string; name: string; email: string }> }>(
-          `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers`,
-          token
-        );
-        if (creationReqGen.current === reqId && currentScope() && Array.isArray(custRes.customers)) {
-          setWorkspaceCustomers(custRes.customers);
-          if (!targetEnquiry.matched_customer_id && custRes.customers.length > 0) {
-            setSelectedCustomerId(prev => prev || custRes.customers[0].id);
-          }
+      );
+      if (creationReqGen.current === reqId && currentScope() && Array.isArray(custRes.customers)) {
+        setWorkspaceCustomers(custRes.customers);
+        if (!targetEnquiry.matched_customer_id && custRes.customers.length > 0) {
+          setSelectedCustomerId(prev => prev || custRes.customers[0].id);
         }
-      } catch {
-        // Manual Customer ID entry remains available when customers list is unavailable
       }
-    } catch (err) {
-      if (creationReqGen.current !== reqId || !currentScope()) return;
-      setJobTypesError(err instanceof Error ? err.message : 'Unable to load active published job types.');
-    } finally {
-      if (creationReqGen.current === reqId && currentScope()) {
-        setJobTypesLoading(false);
-      }
+    } catch {
+      // Manual Customer ID entry remains available when customers list is unavailable.
     }
   }, [session, workspaceId, isTechnician]);
 
@@ -279,17 +278,13 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
 
   useEffect(() => {
     creationReqGen.current++;
-    setEnquirySnapshot({ scopeKey, enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, total: 0 } });
+    setEnquirySnapshot({ scopeKey, archivedMode, enquiries: [], counts: { pending: 0, converted: 0, dismissed: 0, archived: 0, total: 0 } });
     setBusy(false);
     setError('');
     setStatusMessage('');
     setConvertTarget(null);
     setStartWorkflowAfterConversion(false);
     setConversionOutcomeUncertain(false);
-    setJobTypeOptions([]);
-    setJobTypesLoading(false);
-    setJobTypesError('');
-    setSelectedJobTypeId('');
     setSelectedCustomerId('');
     setWorkspaceCustomers([]);
     return () => {
@@ -330,6 +325,11 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
       customerName: enquiry.customer_name, email: enquiry.email, phone: enquiry.phone,
       siteAddress: enquiry.site_address, serviceRequested: enquiry.service_requested, notes: enquiry.notes,
     });
+  };
+
+  const openLinkedRecord = (enquiry: PersistentEnquiry, kind: 'customer'|'job') => {
+    const record_id = kind === 'customer' ? enquiry.matched_customer_id : enquiry.converted_job_id;
+    if (record_id && onLinkedRecord) onLinkedRecord({kind, workspace_id: enquiry.workspace_id, record_id});
   };
 
   const handleCreate = async (e: React.FormEvent, shouldStartJob = false) => {
@@ -428,6 +428,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
 
   const handleDismiss = async (enquiryId: string) => {
     if (!workspaceId || busy) return;
+    if (!window.confirm(`Cancel pending enquiry ${enquiryId}? It will be marked dismissed.`)) return;
     const current = captureScope();
     setBusy(true);
     setError('');
@@ -462,8 +463,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     setCustomerMode(enq.matched_customer_id ? 'matched' : 'new');
     setSelectedCustomerId(enq.matched_customer_id ?? '');
     setWorkspaceCustomers([]);
-    setConversionKind(startWorkflow ? null : 'TYPED');
-    if (!startWorkflow) void loadConversionOptions(enq);
+    void loadCustomerOptions(enq);
   };
 
   const handoffConvertedEnquiry = (enquiry: PersistentEnquiry, jobId: string, customerId: string) => {
@@ -519,15 +519,10 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   };
 
   const handleConvert = async () => {
-    if (!workspaceId || !convertTarget || convertTargetScopeKey !== scopeKey || busy || !conversionKind || mutationInFlight.current?.scope === scopeKey) return;
+    if (!workspaceId || !convertTarget || convertTargetScopeKey !== scopeKey || busy || mutationInFlight.current?.scope === scopeKey) return;
     const current = captureScope();
     if (!conversionSiteAddress.trim() || conversionSiteAddress.trim().length > 500) {
       setError('Enter a site address of at most 500 characters before conversion.');
-      return;
-    }
-    const chosenJobType = jobTypeOptions.find(jt => jt.id === selectedJobTypeId);
-    if (conversionKind === 'TYPED' && (!chosenJobType || chosenJobType.missing_mandatory_forms?.length)) {
-      setError('Select an active published job type before converting this enquiry.');
       return;
     }
     const customerIdForRequest =
@@ -557,7 +552,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
           body: {
             customer_mode: customerMode,
             ...(customerMode !== 'new' && customerIdForRequest ? { customer_id: customerIdForRequest } : {}),
-            ...(conversionKind === 'MANUAL' ? { workflow_kind: 'MANUAL' } : { job_type_id: chosenJobType?.id }),
+            workflow_kind: 'MANUAL',
             ...(!convertTarget.site_address?.trim() ? { site_address: conversionSiteAddress.trim() } : {}),
           },
         }
@@ -607,14 +602,13 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   });
   const pendingEnquiries = filteredEnquiries.filter(e => e.status === 'PENDING_REVIEW');
   const processedEnquiries = filteredEnquiries.filter(e => e.status !== 'PENDING_REVIEW');
-  const readyJobTypes = jobTypeOptions.filter(jt => !jt.missing_mandatory_forms?.length);
-  const selectedJobType = jobTypeOptions.find(jt => jt.id === selectedJobTypeId);
+  const processedPageCount = Math.ceil(processedEnquiries.length / 5);
+  const safeProcessedPage = Math.min(processedPage, Math.max(0, processedPageCount - 1));
+  const visibleProcessedEnquiries = processedEnquiries.slice(safeProcessedPage * 5, safeProcessedPage * 5 + 5);
   const conversionCustomerInvalid = customerMode === 'existing' && !selectedCustomerId.trim();
   const canSubmitConversion =
     !busy &&
     Boolean(conversionSiteAddress.trim()) && conversionSiteAddress.trim().length <= 500 &&
-    (conversionKind === 'MANUAL' || (conversionKind === 'TYPED' && !jobTypesLoading && !jobTypesError &&
-      Boolean(selectedJobType) && !selectedJobType?.missing_mandatory_forms?.length)) &&
     !conversionCustomerInvalid;
 
   return (
@@ -672,6 +666,11 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
               <option value="CONVERTED_TO_JOB">Converted to job</option>
               <option value="DISMISSED">Dismissed</option>
               <option value="SPAM_BLOCKED">Spam blocked</option>
+            </select>
+          </label>
+          <label htmlFor="enquiries-archive-filter" className="flex flex-col gap-1 text-xs font-semibold text-(--cabms-text-secondary)">Archived enquiries
+            <select id="enquiries-archive-filter" value={archivedMode} onChange={e => setArchivedMode(e.target.value as typeof archivedMode)} className="cabms-input rounded px-3 py-2 text-xs text-(--cabms-text-primary)">
+              <option value="exclude">Hide archived</option><option value="include">Show all</option><option value="only">Archived only</option>
             </select>
           </label>
           <p className="text-xs text-(--cabms-text-secondary) sm:col-span-2" role="status">Showing {filteredEnquiries.length} of {counts.total} enquiries in this workspace.</p>
@@ -809,8 +808,9 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                   </div>
                   <div className="text-xs">
                     {enq.matched_customer_id ? (
-                      <span className="bg-sky-950/80 border border-sky-800 text-sky-300 px-2.5 py-1 rounded">
+                      <span className="inline-flex items-center gap-2 bg-sky-950/80 border border-sky-800 text-sky-300 px-2.5 py-1 rounded">
                         Matched Customer: {enq.matched_customer_id}
+                        {onLinkedRecord && <button type="button" onClick={() => openLinkedRecord(enq,'customer')} className="underline font-semibold">Open Customer</button>}
                       </span>
                     ) : (
                       <span className="cabms-card-subtle text-(--cabms-text-secondary) px-2.5 py-1 rounded">
@@ -848,7 +848,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                     onClick={() => void handleDismiss(enq.id)}
                     className="px-3 py-1.5 cabms-surface-subtle border cabms-border text-(--cabms-text-secondary) text-xs font-semibold rounded cursor-pointer disabled:opacity-50"
                   >
-                    Dismiss Lead
+                    Cancel Pending Enquiry
                   </button>
                   <button
                     type="button"
@@ -891,7 +891,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
             </button>
           </div>
           <div className="space-y-1.5 text-xs">
-            {processedEnquiries.map(enq => (
+            {visibleProcessedEnquiries.map(enq => (
               <div key={enq.id} className="cabms-card-subtle p-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="font-mono font-bold">{enq.id}</span> • {enq.customer_name}
@@ -901,6 +901,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                   <div className="mt-1">{acknowledgement(enq)}</div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {enq.matched_customer_id && onLinkedRecord && <button type="button" onClick={() => openLinkedRecord(enq,'customer')} className="cabms-button-secondary min-h-10 rounded px-3 text-xs font-semibold">Open Customer</button>}
+                  {enq.status === 'CONVERTED_TO_JOB' && enq.converted_job_id && onLinkedRecord && <button type="button" onClick={() => openLinkedRecord(enq,'job')} className="cabms-button-secondary min-h-10 rounded px-3 text-xs font-semibold">Open Job</button>}
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded border cabms-border">{enq.status}</span>
                   {enq.status === 'CONVERTED_TO_JOB' && enq.converted_job_id && onStartManualWorkflow && (
                     <button type="button" disabled={busy} onClick={() => continueLinkedJob(enq)}
@@ -908,12 +910,20 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                       Continue Job
                     </button>
                   )}
+                  <button type="button" disabled={lifecycleBusyId===enq.id} onClick={()=>void mutateLifecycle(enq,enq.archived_at?'restore':'archive')} className="cabms-button-secondary min-h-10 rounded px-3 text-xs font-semibold disabled:opacity-50">{lifecycleBusyId===enq.id?'Saving…':enq.archived_at?'Restore':'Archive'}</button>
+                  <button type="button" onClick={()=>void loadLifecycleAudit(enq.id)} className="cabms-button-secondary min-h-10 rounded px-3 text-xs font-semibold">Lifecycle Audit</button>
                 </div>
               </div>
             ))}
           </div>
+          <div className="flex flex-wrap items-center justify-end gap-3 text-xs">
+            <button type="button" disabled={safeProcessedPage === 0} onClick={() => setProcessedPage(page => Math.max(0, page - 1))} className="cabms-button-secondary rounded px-3 py-1.5 disabled:opacity-50">Previous</button>
+            <span aria-live="polite">Page {processedPageCount ? safeProcessedPage + 1 : 0} of {processedPageCount}</span>
+            <button type="button" disabled={safeProcessedPage >= processedPageCount - 1} onClick={() => setProcessedPage(page => Math.min(processedPageCount - 1, page + 1))} className="cabms-button-secondary rounded px-3 py-1.5 disabled:opacity-50">Next</button>
+          </div>
         </div>
       )}
+      {auditTarget && <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4"><div className="cabms-card max-w-xl w-full p-5 space-y-3"><div className="flex justify-between"><h2 className="font-bold">Lifecycle audit · {auditTarget}</h2><button type="button" onClick={()=>setAuditTarget(null)}>Close</button></div>{auditEvents.length===0?<p role="status">No lifecycle events found.</p>:auditEvents.map(event=><div key={event.id} className="cabms-card-subtle p-2 text-xs"><strong>{event.event_type}</strong> · {event.created_at}<div>Actor: {event.actor_user_id || 'Unavailable'}</div>{event.details&&<pre className="whitespace-pre-wrap">{JSON.stringify(event.details,null,2)}</pre>}<div>Request {event.request_id}</div></div>)}{auditNextCursor&&<button type="button" onClick={()=>void loadLifecycleAudit(auditTarget,auditNextCursor)} className="cabms-button-secondary rounded px-3 py-2 text-xs">Load more audit events</button>}</div></div>}
 
       {/* Conversion Modal */}
       {convertTarget && convertTargetScopeKey === scopeKey && (
@@ -933,16 +943,8 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
               </button>
             </div>
 
-            {startWorkflowAfterConversion && <fieldset className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <legend className="mb-2 text-sm font-bold">How should this job start?</legend>
-              {(['TYPED', 'MANUAL'] as const).map(kind => <button key={kind} type="button"
-                aria-pressed={conversionKind === kind} disabled={busy || conversionOutcomeUncertain}
-                className="cabms-button-secondary min-h-10 px-3 py-2 text-sm"
-                onClick={() => { setConversionKind(kind); setError(''); void loadConversionOptions(convertTarget, kind === 'TYPED'); }}>
-                {kind === 'TYPED' ? 'Use Job Template' : 'Create New Job'}
-              </button>)}
-            </fieldset>}
-            {conversionKind && <div className="space-y-2 text-xs">
+            {startWorkflowAfterConversion && <p className="text-xs text-(--cabms-text-secondary)">This creates a draft job. Select its compliance forms manually before opening it.</p>}
+            <div className="space-y-2 text-xs">
               {!convertTarget.site_address?.trim() && <label className="block font-bold text-(--cabms-text-secondary)">
                 Site address required
                 <input aria-label="Conversion site address" value={conversionSiteAddress} maxLength={500}
@@ -989,56 +991,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                 </div>
               )}
 
-              {conversionKind === 'TYPED' && <>
-              <label className="block font-bold text-(--cabms-text-secondary) pt-2">Job Type</label>
-              {jobTypesLoading ? (
-                <p role="status" className="text-(--cabms-text-secondary)">
-                  Loading active published job types…
-                </p>
-              ) : jobTypesError ? (
-                <div role="alert" className="p-2.5 rounded bg-red-950/60 border border-red-800 text-red-200 space-y-1.5">
-                  <p>{jobTypesError}</p>
-                  <button
-                    type="button"
-                    onClick={() => void loadConversionOptions(convertTarget)}
-                    className="underline font-semibold cursor-pointer"
-                  >
-                    Retry loading job types
-                  </button>
-                </div>
-              ) : jobTypeOptions.length === 0 ? (
-                <div role="status" className="p-2.5 rounded bg-amber-950/60 border border-amber-700 text-amber-200">
-                  No active published job types are available in this workspace. Publish a job type and compliance policy before converting enquiries to jobs.
-                </div>
-              ) : (
-                <>
-                  <select
-                    aria-label="Job type"
-                    value={selectedJobTypeId}
-                    onChange={e => setSelectedJobTypeId(e.target.value)}
-                    className="w-full cabms-input rounded p-2 text-xs text-(--cabms-text-primary)"
-                  >
-                    <option value="">Select an active published job type…</option>
-                    {jobTypeOptions.map(jt => (
-                      <option
-                        key={jt.id}
-                        value={jt.id}
-                        disabled={Boolean(jt.missing_mandatory_forms?.length)}
-                      >
-                        {jt.name}
-                        {jt.missing_mandatory_forms?.length ? ' — missing mandatory form mappings' : ''}
-                      </option>
-                    ))}
-                  </select>
-                  {readyJobTypes.length === 0 && (
-                    <div role="status" className="p-2.5 rounded bg-amber-950/60 border border-amber-700 text-amber-200">
-                      Published job types exist in this workspace, but none have complete mandatory form mappings yet ({jobTypeOptions.map(jt => `${jt.name}: ${jt.missing_mandatory_forms.join(', ')}`).join('; ')}).
-                    </div>
-                  )}
-                </>
-              )}
-              </>}
-            </div>}
+            </div>
 
             <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-800 text-xs">
               <button
@@ -1054,7 +1007,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
                 onClick={() => void handleConvert()}
                 className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded cursor-pointer disabled:opacity-50"
               >
-                {conversionKind === 'MANUAL' ? 'Start Manual Job' : startWorkflowAfterConversion ? 'Convert & Start Job' : 'Confirm Conversion'}
+                {startWorkflowAfterConversion ? 'Convert & Start Job' : 'Start Manual Job'}
               </button>
               {conversionOutcomeUncertain && <button type="button" disabled={busy}
                 onClick={() => void checkConversionOutcome(convertTarget.id)}

@@ -76,10 +76,11 @@ function mapApiCustomer(row: ApiCustomerRecord): CustomerRecord {
 const ALL_BRANDS: BrandId[] = ['solarcell', 'smart_home', 'cctv'];
 
 export const CustomersView: React.FC<{
+  recordTarget?: { workspace_id: string; record_id: string; actor_id: string; nonce: string } | null;
   onCustomerSelected?: (customer: { id: string; name: string; workspaceId: string; billingAddress?: string } | null) => void;
   selectedCustomerId?: string | null;
   manualWorkflow?: boolean;
-}> = ({onCustomerSelected,selectedCustomerId,manualWorkflow = false}) => {
+}> = ({onCustomerSelected,selectedCustomerId,manualWorkflow = false,recordTarget = null}) => {
   // Hooks called unconditionally at top (G00-008)
   const {
     persona,
@@ -102,11 +103,41 @@ export const CustomersView: React.FC<{
   const defaultAffiliations = supportedAffiliations.length ? supportedAffiliations : [activeBrandId];
   const sessionRole = session?.profile?.memberships.find(m => m.workspace_id === workspaceId)?.role;
   const isPersistentMode = Boolean(session && workspaceId && session.profile && sessionRole && sessionRole !== 'technician');
+  const authorizedRecordTarget = recordTarget && session?.profile && recordTarget.workspace_id === workspaceId &&
+    recordTarget.actor_id === session.profile.user.id &&
+    session.profile.memberships.some(m => m.workspace_id === recordTarget.workspace_id) ? recordTarget : null;
 
   const [apiCustomers, setApiCustomers] = useState<CustomerRecord[] | null>(null);
   const [apiLoading, setApiLoading] = useState(false);
   const [apiBusy, setApiBusy] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [linkedCustomer, setLinkedCustomer] = useState<CustomerRecord | null>(null);
+  const authorizedLinkedCustomer = authorizedRecordTarget && linkedCustomer?.id === authorizedRecordTarget.record_id ? linkedCustomer : null;
+  const [linkedCustomerState, setLinkedCustomerState] = useState<'idle'|'loading'|'error'>('idle');
+  const [linkedCustomerError, setLinkedCustomerError] = useState('');
+  const linkGeneration = useRef(0);
+  const loadLinkedCustomer = useCallback(() => {
+    const generation = ++linkGeneration.current;
+    let active = true;
+    const isCurrent = () => active && generation === linkGeneration.current;
+    setLinkedCustomer(null);
+    if (!authorizedRecordTarget) { setLinkedCustomerState(recordTarget ? 'error' : 'idle'); setLinkedCustomerError(recordTarget ? 'This customer is unavailable or you do not have access.' : ''); return () => { active = false; }; }
+    if (!session) {
+      setLinkedCustomerState('error'); setLinkedCustomerError('This customer is unavailable or you do not have access.'); return () => { active = false; };
+    }
+    setLinkedCustomerState('loading'); setLinkedCustomerError('');
+    const target = authorizedRecordTarget;
+    void session.token().then(token => fetch(buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(target.workspace_id)}/customers/${encodeURIComponent(target.record_id)}`), {headers:{Authorization:`Bearer ${token}`,Accept:'application/json'}, signal:AbortSignal.timeout(10000)})).then(async response => {
+      if (!response.ok) throw new Error('inaccessible');
+      const data = await response.json() as {customer: ApiCustomerRecord};
+      if (isCurrent() && data.customer.id === target.record_id && data.customer.workspace_id === target.workspace_id) { setLinkedCustomer(mapApiCustomer(data.customer)); setLinkedCustomerState('idle'); }
+      else if (isCurrent()) throw new Error('inaccessible');
+    }).catch(() => { if (isCurrent()) { setLinkedCustomerError('This customer is unavailable or you do not have access.'); setLinkedCustomerState('error'); } });
+    return () => { active = false; };
+  }, [authorizedRecordTarget, recordTarget, workspaceId, session]);
+  useEffect(() => {
+    const cleanup = loadLinkedCustomer(); return () => { cleanup?.(); linkGeneration.current++; };
+  }, [loadLinkedCustomer]);
   const [localEdits, setLocalEdits] = useState<Record<string, Partial<Customer>>>({});
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -609,6 +640,20 @@ export const CustomersView: React.FC<{
             </button>
           </div>
         </div>
+
+      {recordTarget && <section className="cabms-card p-5 space-y-3" aria-live="polite" data-testid="linked-customer-target">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-bold">Linked customer</h2>
+          {linkedCustomerState === 'error' && <button type="button" onClick={() => void loadLinkedCustomer()} className="cabms-button-secondary rounded px-3 py-2 text-xs">Retry</button>}
+        </div>
+        {linkedCustomerState === 'loading' && <p className="text-sm">Loading customer…</p>}
+        {linkedCustomerState === 'error' && <p role="alert" className="text-sm text-red-300">{linkedCustomerError}</p>}
+        {authorizedLinkedCustomer && <div className="space-y-1 text-sm" data-testid="linked-customer-record">
+          <p className="font-semibold">{authorizedLinkedCustomer.name}</p>
+          <p>{authorizedLinkedCustomer.contactPerson}</p><p>{authorizedLinkedCustomer.email}</p><p>{authorizedLinkedCustomer.phone}</p><p>{authorizedLinkedCustomer.billingAddress}</p>
+          <p className="font-mono text-xs">{recordTarget.record_id}</p>
+        </div>}
+      </section>}
 
         {/* MYOB Shared Connection Info Bar (G00-035) */}
         {!manualWorkflow && <div className="mt-4 pt-4 border-t border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">

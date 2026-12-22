@@ -37,6 +37,7 @@ export interface Env {
   GOOGLE_GMAIL_WORKSPACES_JSON?: string;
   GOOGLE_GMAIL_OAUTH_REFRESH_TOKEN?: string;
   GOOGLE_GMAIL_DELIVERY_SCHEMA_READY?: string;
+  GOOGLE_GMAIL_SENDER_EMAIL?: string;
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
 }
 

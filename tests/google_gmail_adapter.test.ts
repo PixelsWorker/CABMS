@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dispatchViaGoogleGmail, encodeGmailRawMessage, gmailLiveSendingEnabled, GmailProviderError } from '../backend/services/googleGmailAdapter.ts';
+import { approvedGmailSender, dispatchViaGoogleGmail, encodeGmailRawMessage, gmailLiveSendingEnabled, GmailProviderError } from '../backend/services/googleGmailAdapter.ts';
 
 const scope = 'https://www.googleapis.com/auth/gmail.send';
 const configured = {
@@ -105,4 +105,39 @@ test('Gmail adapter preserves upstreamStatus, rejects missing/malformed scope, a
   assert.equal(sendRedirect.status, 'UNCERTAIN');
   assert.equal(sendRedirect.errorCode, 'GMAIL_SEND_UNCERTAIN');
   assert.equal(sendRedirect.upstreamStatus, 302);
+});
+
+test('Gmail sender gate allows configured DEV sender only in development and fails closed otherwise', async () => {
+  const devSender = 'chinedigitaldeveloper@gmail.com';
+  const transport: typeof fetch = async (input) => {
+    if (String(input) === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'synthetic-access', scope });
+    return Response.json({ id: 'synthetic-dev-id' });
+  };
+
+  assert.equal(approvedGmailSender({ ENVIRONMENT: 'production', GOOGLE_GMAIL_SENDER_EMAIL: devSender }), 'admin@solarcell.au');
+  assert.equal(approvedGmailSender({ ENVIRONMENT: 'staging', GOOGLE_GMAIL_SENDER_EMAIL: devSender }), 'admin@solarcell.au');
+  assert.equal(approvedGmailSender({ GOOGLE_GMAIL_SENDER_EMAIL: devSender }), 'admin@solarcell.au');
+  assert.equal(approvedGmailSender({ ENVIRONMENT: 'development' }), null);
+  assert.equal(approvedGmailSender({ ENVIRONMENT: 'development', GOOGLE_GMAIL_SENDER_EMAIL: 'not-an-email' }), null);
+  assert.equal(approvedGmailSender({ ENVIRONMENT: 'development', GOOGLE_GMAIL_SENDER_EMAIL: devSender }), devSender);
+
+  assert.equal(gmailLiveSendingEnabled({ ...configured, ENVIRONMENT: 'development' } as never, 'solarcell'), false);
+  assert.equal(gmailLiveSendingEnabled({ ...configured, ENVIRONMENT: 'development', GOOGLE_GMAIL_SENDER_EMAIL: 'bad' } as never, 'solarcell'), false);
+  assert.equal(gmailLiveSendingEnabled({ ...configured, ENVIRONMENT: 'development', GOOGLE_GMAIL_SENDER_EMAIL: devSender } as never, 'solarcell'), true);
+
+  const devOk = await dispatchViaGoogleGmail(
+    { DB: {} as never, ...configured, ENVIRONMENT: 'development', GOOGLE_GMAIL_SENDER_EMAIL: devSender },
+    'solarcell',
+    { ...message, fromEmail: devSender },
+    transport,
+  );
+  assert.equal(devOk.status, 'SENT');
+
+  const prodReject = await dispatchViaGoogleGmail(
+    { DB: {} as never, ...configured, ENVIRONMENT: 'production', GOOGLE_GMAIL_SENDER_EMAIL: devSender },
+    'solarcell',
+    { ...message, fromEmail: devSender },
+    transport,
+  );
+  assert.equal(prodReject.errorCode, 'GMAIL_SENDER_MISMATCH');
 });

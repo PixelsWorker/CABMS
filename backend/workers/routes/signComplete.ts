@@ -141,9 +141,11 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     const trustedAutofill: Record<string, string> = {};
     if (autofillFields.length > 0) {
       const jobRecord = await env.DB.prepare(`
-        SELECT j.id AS job_id, j.title AS job_title, j.customer_name, j.site_address,
+        SELECT j.id AS job_id, COALESCE(d.title,j.title) AS job_title,
+               j.customer_name, COALESCE(d.site_address,j.site_address) AS site_address,
                w.name AS business_name, u.display_name AS tech_name, u.email AS tech_email
         FROM compliance_jobs j
+        LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id
         JOIN workspaces w ON w.id = j.workspace_id
         LEFT JOIN users u ON u.id = j.assignee_id
         WHERE j.workspace_id = ? AND j.id = ?

@@ -90,4 +90,3 @@ test('mounted ComplianceWork adopts a newly nonce-tagged target even when the sa
  try{await act(async()=>root.render(React.createElement(ComplianceWork,props('nonce-1'))));assert.ok(adopted.includes('nonce-1'),'initial target is adopted');await act(async()=>root.render(React.createElement(ComplianceWork,props('nonce-2'))));assert.ok(adopted.includes('nonce-2'),'new nonce is adopted although selected job identity is unchanged');}
  finally{await act(async()=>root.unmount());dom.window.close();for(const[k,d]of saved){if(d)Object.defineProperty(globalThis,k,d);else Reflect.deleteProperty(globalThis,k);}}
 });
-

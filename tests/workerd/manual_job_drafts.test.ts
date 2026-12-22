@@ -215,6 +215,18 @@ test('manual jobs preserve typed behavior, seal pinned baselines, require exact 
       .bind(blockedOpenOp,manualId).run(),/BASELINE_REQUIRED/,'the database rejects OPEN when configuration is absent, independent of route validation');
     await db.prepare('INSERT INTO compliance_receipts(operation_id) VALUES(?)').bind(blockedOpenOp).run();
 
+    await db.prepare(`CREATE TRIGGER baseline_revision_race BEFORE INSERT ON compliance_manual_baseline_forms
+      WHEN NEW.revision_id='${formRevisionId}' BEGIN
+        UPDATE form_revisions SET status='DRAFT' WHERE id=NEW.revision_id;
+      END`).run();
+    const racedBaseline = await post(`${base}?operation=SET_BASELINE`, superAdmin, { brand_id: 'solarcell', context_key: 'GENERAL', revision_ids: [formRevisionId],
+      approval_reference: 'SYNTHETIC-RACE', reason: 'Synthetic commit-time revision race' }, `baseline-race-${runId}`, { 'If-Match': '"0"' });
+    assert.ok([400,500].includes(racedBaseline.status), `commit-time race must be rejected; ${await racedBaseline.clone().text()}`);
+    assert.equal(await db.prepare("SELECT count(*) FROM compliance_manual_requirement_baselines WHERE workspace_id='solarcell' AND brand_id='solarcell' AND context_key='GENERAL'").first<number>('count(*)'), 0,
+      'a rejected commit-time race rolls back baseline and event writes');
+    await db.exec('DROP TRIGGER baseline_revision_race');
+    assert.equal((await db.prepare('SELECT status FROM form_revisions WHERE id=?').bind(formRevisionId).first<{status:string}>())?.status, 'PUBLISHED',
+      'immutable published form revision remains PUBLISHED after rolled-back race');
     const baseline = await post(`${base}?operation=SET_BASELINE`, superAdmin, { brand_id: 'solarcell', context_key: 'GENERAL', revision_ids: [formRevisionId],
       approval_reference: 'SYNTHETIC-APPROVAL', reason: 'Synthetic populated baseline' }, `baseline-${runId}`, { 'If-Match': '"0"' });
     assert.equal(baseline.status, 200, await baseline.clone().text());

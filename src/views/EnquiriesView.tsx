@@ -145,7 +145,9 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   const [auditTarget, setAuditTarget] = useState<string | null>(null);
   const [auditEvents, setAuditEvents] = useState<Array<{id:string;event_type:string;actor_user_id?:string;request_id:string;created_at:string;details:Record<string,unknown>|null}>>([]);
   const [auditNextCursor, setAuditNextCursor] = useState<string|null>(null);
+  const [auditLoadingCursor, setAuditLoadingCursor] = useState<string|null>(null);
   const auditGeneration = useRef(0);
+  const auditCursorRequest = useRef<string|null>(null);
 
   // Manual intake form state
   const [customerName, setCustomerName] = useState('');
@@ -184,7 +186,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     return () => { scopeRef.current.mounted = false; scopeRef.current.revision++; };
   }, []);
   useEffect(() => { setProcessedPage(0); }, [searchQuery, statusFilter, scopeKey, enquirySnapshot.enquiries]);
-  useEffect(() => { auditGeneration.current++; setAuditTarget(null); setAuditEvents([]); setAuditNextCursor(null); setLifecycleBusyId(null); }, [scopeKey]);
+  useEffect(() => { auditGeneration.current++; auditCursorRequest.current=null; setAuditLoadingCursor(null); setAuditTarget(null); setAuditEvents([]); setAuditNextCursor(null); setLifecycleBusyId(null); }, [scopeKey]);
   const captureScope = () => {
     const revision = scopeRef.current.revision;
     return () => scopeRef.current.mounted && scopeRef.current.revision === revision;
@@ -240,11 +242,13 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     finally { if (current()) setLifecycleBusyId(null); }
   };
   const loadLifecycleAudit = async (enquiryId: string, cursor?: string) => {
-    if (!session || !workspaceId) return;
-    if (!hasOfficeAccess || !session || !workspaceId) return;
-    const requestId = cursor ? auditGeneration.current : ++auditGeneration.current; const current = captureScope(); setAuditTarget(enquiryId); if(!cursor){setAuditEvents([]);setAuditNextCursor(null);} setError('');
+    if (!session || !workspaceId || !hasOfficeAccess) return;
+    if (cursor && auditCursorRequest.current === cursor) return;
+    if (cursor) { auditCursorRequest.current = cursor; setAuditLoadingCursor(cursor); }
+    const requestId = ++auditGeneration.current; const current = captureScope(); setAuditTarget(enquiryId); if(!cursor){setAuditEvents([]);setAuditNextCursor(null);} setError('');
     try { const token = await session.token(); const query=cursor?`?cursor=${encodeURIComponent(cursor)}`:''; const result = await enquiryApiRequest<{events: typeof auditEvents;next_cursor:string|null}>(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiryId)}/lifecycle-audit${query}`,token); if(current() && auditGeneration.current === requestId){setAuditEvents(existing=>cursor?[...existing,...result.events]:result.events);setAuditNextCursor(result.next_cursor);} }
     catch(err){if(current() && auditGeneration.current === requestId)setError(err instanceof Error?err.message:'Unable to load lifecycle audit.');}
+    finally { if(cursor && auditCursorRequest.current===cursor){auditCursorRequest.current=null;setAuditLoadingCursor(null);} }
   };
 
   const loadCustomerOptions = useCallback(async (targetEnquiry: PersistentEnquiry) => {
@@ -923,7 +927,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
           </div>
         </div>
       )}
-      {auditTarget && <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4"><div className="cabms-card max-w-xl w-full p-5 space-y-3"><div className="flex justify-between"><h2 className="font-bold">Lifecycle audit · {auditTarget}</h2><button type="button" onClick={()=>setAuditTarget(null)}>Close</button></div>{auditEvents.length===0?<p role="status">No lifecycle events found.</p>:auditEvents.map(event=><div key={event.id} className="cabms-card-subtle p-2 text-xs"><strong>{event.event_type}</strong> · {event.created_at}<div>Actor: {event.actor_user_id || 'Unavailable'}</div>{event.details&&<pre className="whitespace-pre-wrap">{JSON.stringify(event.details,null,2)}</pre>}<div>Request {event.request_id}</div></div>)}{auditNextCursor&&<button type="button" onClick={()=>void loadLifecycleAudit(auditTarget,auditNextCursor)} className="cabms-button-secondary rounded px-3 py-2 text-xs">Load more audit events</button>}</div></div>}
+      {auditTarget && <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4"><div className="cabms-card max-w-xl w-full p-5 space-y-3"><div className="flex justify-between"><h2 className="font-bold">Lifecycle audit · {auditTarget}</h2><button type="button" onClick={()=>setAuditTarget(null)}>Close</button></div>{auditEvents.length===0?<p role="status">No lifecycle events found.</p>:auditEvents.map(event=><div key={event.id} className="cabms-card-subtle p-2 text-xs"><strong>{event.event_type}</strong> · {event.created_at}<div>Actor: {event.actor_user_id || 'Unavailable'}</div>{event.details&&<pre className="whitespace-pre-wrap">{JSON.stringify(event.details,null,2)}</pre>}<div>Request {event.request_id}</div></div>)}{auditNextCursor&&<button type="button" disabled={auditLoadingCursor===auditNextCursor} onClick={()=>void loadLifecycleAudit(auditTarget,auditNextCursor)} className="cabms-button-secondary rounded px-3 py-2 text-xs disabled:opacity-50">{auditLoadingCursor===auditNextCursor?'Loading…':'Load more audit events'}</button>}</div></div>}
 
       {/* Conversion Modal */}
       {convertTarget && convertTargetScopeKey === scopeKey && (

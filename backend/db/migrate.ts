@@ -50,8 +50,8 @@ export const G01_MIGRATION_MANIFEST = [
   ['0043_manual_job_workflow.sql', 'dbff48a2755d6850be12032afdb14f3e0232c3c244d47d839cf8fa6fb0530dd5'],
   ['0044_asymmetric_pair_bootstrap_roles.sql', 'c617846fabda1502c3ce06093e778c37d6089b3692f23bd34fc2d68316d64df6'],
   ['0045_website_enquiry_lifecycle.sql', '07c3e30ebd876694f9b6cbfd889babb99ccbda5d60d868907b0ed8dd17c2372b'],
-  ['0047_job_operational_data.sql', 'e356bd67b4ddf1d226a51ca4b5fcf56cf84151ed73b6e7ed68b53bf1210bedaf'],
-  ['0048_job_technician_attestations.sql', 'b86560de06e76416e729e3c331b1de8aa8f67fedebd2762a2921e2e2982d3d74'],
+  ['0047_job_operational_data.sql', '7ebf8ad1d8389b7396b26eb2f58a2881b4899a6746d72e7d9af6e003e38e16b4'],
+  ['0048_job_technician_attestations.sql', '975eaddd281aebf5bfd8f97af651e9e984e22b018f1b91d11f398f2a32f3dd85'],
   ['0049_compliance_document_issuance.sql', '1d8e3f8c831df5b4dded8dbf4ea21fa72ff44de4e5e779a171456b67607cfcd5'],
   ['0050_signer_grant_audit.sql', 'a96f6b66c38dd4af000ab30a091ff68d34a44739cdf2c8b9568a86f02c9aec87'],
 ] as const;

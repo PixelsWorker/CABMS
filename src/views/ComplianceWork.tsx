@@ -85,11 +85,13 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
   setDetail(null);setSlot('');select(initialJob);if(initialJobNonce)onInitialJobAdopted?.(initialJobNonce);
  },[initialJob?.id,initialJob?.workspace_id,initialJobNonce]);
  useEffect(()=>{
-  if(business!=='all'&&selected&&activeWorkspace&&selected.workspace_id!==activeWorkspace){
+  const embeddedMismatch=workflowEmbedded&&!!activeWorkspace&&selected?.workspace_id!==activeWorkspace;
+  const filteredMismatch=business!=='all'&&!!activeWorkspace&&selected?.workspace_id!==activeWorkspace;
+  if((embeddedMismatch||filteredMismatch)&&selected){
    if(initialJob?.id===selected.id&&initialJob.workspace_id===selected.workspace_id)return;
    select(null);setDetail(null);setSlot('');
   }
- },[activeWorkspace,selected]);
+ },[activeWorkspace,selected,business,workflowEmbedded,initialJob]);
  const list=screen==='dashboard'||!selected;
  const scope=[...new Set(memberships.map(m=>m.workspace_id))].join(',');
  // Keep list/detail responses tied to the identity and workspace context that
@@ -730,7 +732,11 @@ function JobOperationalPanel({job,api,disabled,run,isCurrentActor,refreshList}:{
   if(!current()||saving)return;
   setSaving(true);
   try{
-   if(await run(operation,success)&&current()){afterSuccess();await load();afterReload?.();}
+   const succeeded=await run(operation,success);
+   if(!current())return;
+   if(succeeded)afterSuccess();
+   await load();
+   if(succeeded)afterReload?.();
   }finally{if(current())setSaving(false);}
  };
  const archiveEligible=job.status==='CANCELLED'||job.status==='COMPLETED';

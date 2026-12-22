@@ -404,12 +404,13 @@ export async function createSyntheticDocumentLifecycle(
       document_type_id: string; document_type_code: string; document_title: string }>();
   if (!revision) throw new PdfPreviewError('REVISION_UNAVAILABLE');
 
-  const signoff = await env.DB.prepare(`SELECT s.digest, s.snapshot_json, q.revision_id,
-      j.customer_name, j.site_address, j.brand_id, ws.trading_name,
+  const signoffQuery = (withOperationalDetail:boolean) => `SELECT s.digest, s.snapshot_json, q.revision_id,
+      j.customer_name, ${withOperationalDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address, j.brand_id, ws.trading_name,
       CASE WHEN j.assignee_id IS NOT NULL AND m.user_id IS NOT NULL AND u.disabled=0
         THEN u.display_name ELSE NULL END AS assigned_technician
     FROM compliance_signoffs s
     JOIN compliance_jobs j ON j.workspace_id=s.workspace_id AND j.id=s.job_id AND j.status='COMPLETED'
+    ${withOperationalDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
     JOIN compliance_requirements q ON q.workspace_id=s.workspace_id AND q.job_id=s.job_id AND q.occurrence_key=s.occurrence_key
     LEFT JOIN workspace_settings ws ON ws.workspace_id=j.workspace_id
     LEFT JOIN workspace_memberships m ON m.workspace_id=j.workspace_id AND m.user_id=j.assignee_id
@@ -419,10 +420,21 @@ export async function createSyntheticDocumentLifecycle(
       AND NOT EXISTS (SELECT 1 FROM compliance_decisions d WHERE d.workspace_id=s.workspace_id AND d.job_id=s.job_id
         AND d.occurrence_key=s.occurrence_key AND d.kind='WITHDRAW')
       AND NOT EXISTS (SELECT 1 FROM compliance_signoffs newer WHERE newer.workspace_id=s.workspace_id AND newer.job_id=s.job_id
-        AND newer.occurrence_key=s.occurrence_key AND newer.answer_version>s.answer_version)`)
-    .bind(input.workspace_id, input.job_id, input.occurrence_key, input.answer_version)
-    .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
-      brand_id: string | null; trading_name: string | null; assigned_technician: string | null }>();
+        AND newer.occurrence_key=s.occurrence_key AND newer.answer_version>s.answer_version)`;
+  let signoff: { digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
+    brand_id: string | null; trading_name: string | null; assigned_technician: string | null } | null;
+  try {
+    signoff = await env.DB.prepare(signoffQuery(true))
+      .bind(input.workspace_id, input.job_id, input.occurrence_key, input.answer_version)
+      .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
+        brand_id: string | null; trading_name: string | null; assigned_technician: string | null }>();
+  } catch (error) {
+    if (!/no such (table|view).*job_effective_detail/i.test(String(error))) throw error;
+    signoff = await env.DB.prepare(signoffQuery(false))
+      .bind(input.workspace_id, input.job_id, input.occurrence_key, input.answer_version)
+      .first<{ digest: string; snapshot_json: string; revision_id: string; customer_name: string; site_address: string;
+        brand_id: string | null; trading_name: string | null; assigned_technician: string | null }>();
+  }
   if (!signoff || !await verifiedSignoffSnapshot(signoff, input, signoff.revision_id)) throw new PdfPreviewError('SIGNOFF_REQUIRED');
   if (!revision.linked_form_revision_id || revision.linked_form_revision_id !== signoff.revision_id) {
     throw new PdfPreviewError('REVISION_UNAVAILABLE');
@@ -440,11 +452,28 @@ export async function createSyntheticDocumentLifecycle(
     || typeof signedSnapshot.signed_at !== 'string' || !signedSnapshot.signed_at) {
     throw new PdfPreviewError('SIGNOFF_REQUIRED');
   }
+  let autofillFields: {results:Array<{field_key:string;autofill_source:string|null}>} = {results:[]};
+  try {
+    autofillFields = await env.DB.prepare(`SELECT f.field_key,f.autofill_source
+      FROM form_sections s JOIN form_fields f ON f.section_id=s.id
+      WHERE f.workspace_id=? AND s.revision_id=? AND f.field_type='READONLY_AUTOFILL'
+      ORDER BY s.display_order,s.id,f.display_order,f.id LIMIT 65`)
+      .bind(input.workspace_id, signoff.revision_id).all<{field_key:string;autofill_source:string|null}>();
+  } catch (error) {
+    if (!/no such column.*autofill_source/i.test(String(error))) throw error;
+  }
+  const snapshotAnswers = savedAnswers as Record<string, unknown>;
+  const snapshotValue = (sourceName: string) => {
+    const field = autofillFields.results.find(f => f.autofill_source === sourceName);
+    const value = field ? snapshotAnswers[field.field_key] : undefined;
+    return typeof value === 'string' && value.trim() ? value : null;
+  };
   const source = {
     workspace_id: input.workspace_id, job_id: input.job_id, occurrence_key: input.occurrence_key,
     answer_version: input.answer_version, signoff_digest: signoff.digest,
-    job_identity: { customer_name: signoff.customer_name, site_address: signoff.site_address,
-      brand_id: signoff.brand_id, assigned_technician: signoff.assigned_technician },
+    job_identity: { customer_name: snapshotValue('customer.name') ?? signoff.customer_name,
+      site_address: snapshotValue('site.address') ?? signoff.site_address,
+      brand_id: signoff.brand_id, assigned_technician: snapshotValue('technician.name') ?? signoff.assigned_technician },
     issuer_profile: { trading_name: signoff.trading_name },
     template_revision_id: revision.id, template_version: revision.version,
     template_content: revision.content, document_type_id: revision.document_type_id,

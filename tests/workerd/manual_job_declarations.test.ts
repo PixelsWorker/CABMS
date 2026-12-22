@@ -154,4 +154,3 @@ test('0048 declaration write rechecks technician assignment after preflight', as
     assert.equal(await db.prepare('SELECT count(*) AS n FROM compliance_job_manual_declarations').first('n'),0);
   } finally { (db as any).getSqliteHandle().close(); }
 });
-

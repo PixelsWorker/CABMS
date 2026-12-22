@@ -283,13 +283,25 @@ export async function handleComplianceJobs(
           SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE ${currentMembership}`)
           .bind(id,workspace,brand,context,version,auth.userId,key,digest,reason,approval,now,...who)];
       for(const [index,revision] of revisionIds.entries())writes.push(env.DB.prepare(`INSERT INTO compliance_manual_baseline_forms(workspace_id,baseline_id,occurrence_key,revision_id)
-        VALUES(?,?,?,?)`).bind(workspace,id,`mandatory:${index+1}`,revision));
+        SELECT ?,?,?,r.id FROM form_revisions r JOIN form_definitions d
+          ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id
+        WHERE r.workspace_id=? AND r.id=? AND r.status='PUBLISHED'
+          AND d.published_revision_id=r.id AND d.brand_id=? AND d.status='ACTIVE'`)
+        .bind(workspace,id,`mandatory:${index+1}`,workspace,revision,brand));
       // The D1 batch is atomic: create an unsealed version, its approval event
-      // and all revision rows, then seal as the final statement. Empty sets are
-      // valid because the approval event exists and the sealed bit is explicit.
-      writes.push(env.DB.prepare(`UPDATE compliance_manual_requirement_baselines SET sealed=1 WHERE workspace_id=? AND id=? AND sealed=0`)
-        .bind(workspace,id));
-      await env.DB.batch(writes);
+      // and all revision rows, then seal only if every selected revision still
+      // satisfies the published/current/active eligibility at commit time.
+      writes.push(env.DB.prepare(`UPDATE compliance_manual_requirement_baselines SET sealed=1
+        WHERE workspace_id=? AND id=? AND sealed=0
+          AND (SELECT count(*) FROM compliance_manual_baseline_forms b
+            JOIN form_revisions r ON r.workspace_id=b.workspace_id AND r.id=b.revision_id
+            JOIN form_definitions d ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id
+            WHERE b.workspace_id=? AND b.baseline_id=? AND r.status='PUBLISHED'
+              AND d.published_revision_id=r.id AND d.brand_id=? AND d.status='ACTIVE')=?`)
+        .bind(workspace,id,workspace,id,brand,revisionIds.length));
+      const results=await env.DB.batch(writes);
+      const sealed=results[results.length-1].meta.changes;
+      if(sealed!==1)return complianceProblem('INVALID_FIELD',requestId);
       return await reconcile()??complianceProblem('OPERATION_UNCONFIRMED',requestId);
     } catch(error) {try{return await reconcile()??complianceProblem(complianceStorageProblem(error),requestId);}catch{return complianceProblem('OPERATION_UNCONFIRMED',requestId);}}
   }

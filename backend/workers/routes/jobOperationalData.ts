@@ -156,8 +156,8 @@ export async function handleJobOperationalData(
   const idempotency = validKey(idem) ? idem : null;
   if (idem !== null && !idempotency) return problem('INVALID_FIELD');
   const receipt = async (key: string): Promise<EventReceipt | null> => env.DB.prepare(`SELECT op_id,fingerprint,owner_version
-    FROM job_data_events WHERE owner_id=? AND actor_id=? AND idem=? AND ${ownerAccess} AND ${currentMembership}`)
-    .bind(actingWorkspace,auth.userId,key,...ownerAccessBindings()).first<EventReceipt>();
+    FROM job_data_events WHERE primary_id=? AND job_id=? AND owner_id=? AND actor_id=? AND idem=? AND ${ownerAccess} AND ${currentMembership}`)
+    .bind(primaryWorkspace,jobId,actingWorkspace,auth.userId,key,...ownerAccessBindings()).first<EventReceipt>();
   const sameReceipt = async (key: string, digest: string) => {
     const saved = await receipt(key);
     if (!saved) return null;
@@ -165,8 +165,8 @@ export async function handleJobOperationalData(
     return saved.fingerprint === digest ? reply(await respondData(),requestId) : problem('IDEMPOTENCY_KEY_REUSED');
   };
   const archiveReceipt = async (key: string) => env.DB.prepare(`SELECT op_id,fingerprint,version
-    FROM job_archive_events WHERE workspace_id=? AND actor_id=? AND idem=? AND ${currentMembership}`)
-    .bind(primaryWorkspace,auth.userId,key,...who).first<{op_id:string;fingerprint:string;version:number}>();
+    FROM job_archive_events WHERE workspace_id=? AND job_id=? AND actor_id=? AND idem=? AND ${currentMembership}`)
+    .bind(primaryWorkspace,jobId,auth.userId,key,...who).first<{op_id:string;fingerprint:string;version:number}>();
   const sameArchiveReceipt = async (key:string,digest:string) => {
     const saved=await archiveReceipt(key);
     if(!saved)return null;
@@ -175,12 +175,12 @@ export async function handleJobOperationalData(
   if(request.method==='GET'&&idempotency&&section==='archive'){
     const saved=await archiveReceipt(idempotency);
     if(!saved)return problem('RESOURCE_NOT_FOUND');
-    return reply({operation_id:saved.op_id,version:saved.version},requestId);
+    return reply(await respondData(),requestId);
   }
   if (request.method === 'GET' && idempotency && action !== 'content') {
     const saved = await receipt(idempotency);
     if (!saved || saved.owner_version !== scope.owner_version) return problem('RESOURCE_NOT_FOUND');
-    return reply({operation_id:saved.op_id},requestId);
+    return reply(await respondData(),requestId);
   }
   const insert = async (
     kind: 'DETAIL'|'NOTE'|'TECHNICIAN'|'STAGE'|'FINALIZE'|'REMOVE',

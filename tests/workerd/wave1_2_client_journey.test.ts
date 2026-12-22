@@ -318,7 +318,7 @@ test('integrated client journey: website enquiry -> customer -> job -> quote -> 
       assignee_id: G01_TEST_AUTH.technician.userId,
     }, { 'Idempotency-Key': randomUUID(), 'If-Match': '"1"' })).status, 200);
     // Admin grants signer permission via API route (no raw SQL)
-    assert.equal((await call(adminToken, `/api/v1/workspaces/solarcell/form-definitions/${formId}/revisions/${revId}/signer-grants`, 'POST', {
+    assert.equal((await call(superToken, `/api/v1/workspaces/solarcell/form-definitions/${formId}/revisions/${revId}/signer-grants`, 'POST', {
       user_id: G01_TEST_AUTH.technician.userId,
     })).status, 201);
 

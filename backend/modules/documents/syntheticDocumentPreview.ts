@@ -541,10 +541,10 @@ export async function createSyntheticDocumentLifecycle(
       template_revision_id: revision.id, template_version: revision.version,
       occurrence_key: input.occurrence_key, answer_version: input.answer_version, snapshot_digest: signoff.digest,
       answer_fields: answerFields, signer_id: signedSnapshot.signer, signed_at: signedSnapshot.signed_at,
-      customer_name: printableSignedAnswer(signoff.customer_name), site_address: printableSignedAnswer(signoff.site_address),
+      customer_name: printableSignedAnswer(source.job_identity.customer_name), site_address: printableSignedAnswer(source.job_identity.site_address),
       trading_name: signoff.trading_name ? printableSignedAnswer(signoff.trading_name) : undefined,
-      brand_id: signoff.brand_id ? printableSignedAnswer(signoff.brand_id) : undefined,
-      assigned_technician: signoff.assigned_technician ? printableSignedAnswer(signoff.assigned_technician) : undefined,
+      brand_id: source.job_identity.brand_id ? printableSignedAnswer(source.job_identity.brand_id) : undefined,
+      assigned_technician: source.job_identity.assigned_technician ? printableSignedAnswer(source.job_identity.assigned_technician) : undefined,
     }, env.ASSETS);
     const contentDigest = await sha256(bytes);
     candidateBytes = bytes;

@@ -256,8 +256,9 @@ export async function handleComplianceJobs(
     const operationId=await fingerprint([workspace,auth.userId,'SET_BASELINE',brand,context,key]);
     const digest=await fingerprint([expected,brand,context,revisionIds,approval,reason]);
     const reconcile=async()=>{
-      const event=await env.DB.prepare(`SELECT id,version,fingerprint FROM compliance_manual_baseline_events
-        WHERE workspace_id=? AND actor_id=? AND operation_key=? AND brand_id=? AND context_key=? AND ${currentMembership}`)
+      const event=await env.DB.prepare(`SELECT e.id,e.version,e.fingerprint FROM compliance_manual_baseline_events e
+        JOIN compliance_manual_requirement_baselines b ON b.workspace_id=e.workspace_id AND b.id=e.id AND b.sealed=1
+        WHERE e.workspace_id=? AND e.actor_id=? AND e.operation_key=? AND e.brand_id=? AND e.context_key=? AND ${currentMembership}`)
         .bind(workspace,auth.userId,key,brand,context,...who).first<{id:string;version:number;fingerprint:string}>();
       if(!event)return null;
       return event.fingerprint===digest?respond({baseline_id:event.id,version:event.version,configured:true,revision_ids:revisionIds}):complianceProblem('IDEMPOTENCY_KEY_REUSED',requestId);
@@ -299,8 +300,15 @@ export async function handleComplianceJobs(
             WHERE b.workspace_id=? AND b.baseline_id=? AND r.status='PUBLISHED'
               AND d.published_revision_id=r.id AND d.brand_id=? AND d.status='ACTIVE')=?`)
         .bind(workspace,id,workspace,id,brand,revisionIds.length));
+      // Abort the entire D1 batch if commit-time sealing did not succeed so no
+      // unsealed baseline, partial form rows, or approval event can commit.
+      writes.push(env.DB.prepare(`INSERT INTO compliance_manual_baseline_events
+        (id,workspace_id,brand_id,context_key,version,actor_id,operation_key,fingerprint,reason,approval_reference,occurred_at)
+        SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL
+        WHERE NOT EXISTS(SELECT 1 FROM compliance_manual_requirement_baselines WHERE workspace_id=? AND id=? AND sealed=1)`)
+        .bind(workspace,id));
       const results=await env.DB.batch(writes);
-      const sealed=results[results.length-1].meta.changes;
+      const sealed=results[results.length-2].meta.changes;
       if(sealed!==1)return complianceProblem('INVALID_FIELD',requestId);
       return await reconcile()??complianceProblem('OPERATION_UNCONFIRMED',requestId);
     } catch(error) {try{return await reconcile()??complianceProblem(complianceStorageProblem(error),requestId);}catch{return complianceProblem('OPERATION_UNCONFIRMED',requestId);}}
@@ -522,10 +530,13 @@ export async function handleComplianceJobs(
       const autofillFields = applicable.filter(f => f.type === 'READONLY_AUTOFILL' && f.autofill_source);
       const trustedAutofill: Record<string, string> = {};
       if (autofillFields.length > 0) {
+        const hasEffectiveDetail = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
         const jobRecord = await env.DB.prepare(`
-          SELECT j.id AS job_id, j.title AS job_title, j.customer_name, j.site_address,
+          SELECT j.id AS job_id, ${hasEffectiveDetail ? 'COALESCE(d.title,j.title)' : 'j.title'} AS job_title,
+                 j.customer_name, ${hasEffectiveDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address,
                  w.name AS business_name, u.display_name AS tech_name, u.email AS tech_email
           FROM compliance_jobs j
+          ${hasEffectiveDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
           JOIN workspaces w ON w.id = j.workspace_id
           LEFT JOIN users u ON u.id = j.assignee_id
           WHERE j.workspace_id = ? AND j.id = ?

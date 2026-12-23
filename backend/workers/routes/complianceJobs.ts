@@ -531,14 +531,18 @@ export async function handleComplianceJobs(
       const trustedAutofill: Record<string, string> = {};
       if (autofillFields.length > 0) {
         const hasEffectiveDetail = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
+        const hasTechProfiles = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
         const jobRecord = await env.DB.prepare(`
           SELECT j.id AS job_id, ${hasEffectiveDetail ? 'COALESCE(d.title,j.title)' : 'j.title'} AS job_title,
                  j.customer_name, ${hasEffectiveDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address,
-                 w.name AS business_name, u.display_name AS tech_name, u.email AS tech_email
+                 w.name AS business_name,
+                 ${hasTechProfiles ? "COALESCE(NULLIF(TRIM(tp.display_name), ''), NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.email), ''))" : "COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.email), ''))"} AS tech_name,
+                 u.email AS tech_email
           FROM compliance_jobs j
           ${hasEffectiveDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
           JOIN workspaces w ON w.id = j.workspace_id
           LEFT JOIN users u ON u.id = j.assignee_id
+          ${hasTechProfiles ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id = j.workspace_id AND tp.user_id = j.assignee_id AND tp.active = 1' : ''}
           WHERE j.workspace_id = ? AND j.id = ?
         `).bind(workspace, id).first<{
           job_id: string;

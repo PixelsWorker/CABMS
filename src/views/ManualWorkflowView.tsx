@@ -11,12 +11,14 @@ import type { BrandId, Persona } from '../types/cabms.ts';
 import type { ManualWorkflowCustomerSelection } from '../components/ManualWorkflowCustomerSearch.tsx';
 import type { BusinessScope } from '../components/BusinessScopeSelector.tsx';
 import { WorkflowHelpTooltip } from '../components/WorkflowHelpTooltip.tsx';
+import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import { ManualTechnicianDeclarations,type ManualTechnicianDeclarationsProps } from '../components/ManualTechnicianDeclarations.tsx';
 import { JobInvoicePanel } from './JobInvoicePanel.tsx';
 import { generateUuid } from '../utils/uuid.ts';
 
 type WorkOrderSelection = { id: string; workspace_id: string; title?: string; status?: string; version?: number; workflow_kind?: 'TYPED'|'MANUAL' };
 type SavedVisitSelection = { visit_id: string; job_id: string; workspace_id: string };
+type PendingManualBack = { scope: string; entryKey: string; entry: ManualWorkflowEntryContext; onBack: (entry: ManualWorkflowEntryContext) => void };
 type WorkflowState = {
   scope: string;
   customer: ManualWorkflowCustomerSelection | null;
@@ -44,6 +46,14 @@ export type ManualWorkflowEntryContext = {
   time?: string;
   savedVisitId?: string;
 };
+
+export function manualWorkflowBackConfirmationIsCurrent(
+  pending: Pick<PendingManualBack, 'scope' | 'entryKey'> | null,
+  scope: string,
+  entryKey: string,
+): boolean {
+  return !!pending && pending.scope === scope && pending.entryKey === entryKey;
+}
 
 function emptyWorkflow(scope: string): WorkflowState {
   return { scope, customer: null, jobTypeId: null, workOrder: null, visit: null, appointment: null, appointmentAttempt: null };
@@ -98,15 +108,18 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
   const role = membership?.role;
   const authorized = !!session?.profile && !!workspaceId && !!actorId && isManualWorkflowRole(role);
   const scope = JSON.stringify([actorId, workspaceId, role ?? null]);
+  const entryKey = JSON.stringify(entry ?? null);
   const [workflow, setWorkflow] = useState<WorkflowState>(() => emptyWorkflow(''));
   const [activeStep, setActiveStep] = useState<string>(workflowSteps[0][0]);
+  const [pendingBack, setPendingBack] = useState<PendingManualBack | null>(null);
   const appliedEntryKey = React.useRef('');
   const scheduleOriginJob = React.useRef<{workspace_id:string;id:string}|null>(null);
   const scheduleContextAvailable = React.useRef(false);
   const jobsApi = useMemo(() => session ? jobsClient(session.token) : null, [session?.token]);
   const invoiceApi = useMemo(() => session ? invoicesClient(session.token) : null, [session?.token]);
 
-  useEffect(() => { setWorkflow(emptyWorkflow(scope)); appliedEntryKey.current=''; }, [scope]);
+  useEffect(() => { setWorkflow(emptyWorkflow(scope)); appliedEntryKey.current=''; setPendingBack(null); }, [scope]);
+  useEffect(() => { setPendingBack(null); }, [entryKey]);
   useEffect(() => {
     if (!authorized || session?.loading || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver(entries => {
@@ -186,8 +199,7 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
   const documentJob = current.workOrder?.title ? { id: current.workOrder.id, workspace_id: current.workOrder.workspace_id, title: current.workOrder.title } : undefined;
   const backToOrigin = () => {
     if (!entry || !onBack) return;
-    if (typeof window !== 'undefined' && !window.confirm('Return to the previous screen? Any unsaved section input may be lost.')) return;
-    onBack(entry);
+    setPendingBack({ scope, entryKey, entry, onBack });
   };
   const jumpToStep = (id: string) => {
     setActiveStep(id);
@@ -276,5 +288,13 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
         ? <JobInvoicePanel workspaceId={workspaceId} jobId={current.workOrder.id} api={invoiceApi} canManage={role === 'owner_admin' || role === 'super_admin'} offline={typeof navigator !== 'undefined' && !navigator.onLine} />
         : <p role="note" className="cabms-card p-4">Invoice actions are available only after this work order is completed and any invoice policy checks pass.</p>}
     </section>
+    <AccessibleConfirmDialog open={manualWorkflowBackConfirmationIsCurrent(pendingBack, scope, entryKey) && pendingBack?.onBack === onBack} title="Return to the previous screen?"
+      description="Any unsaved section input may be lost."
+      confirmLabel="Return" confirmTone="danger" onCancel={() => setPendingBack(null)}
+      onConfirm={() => {
+        const confirmation = pendingBack;
+        setPendingBack(null);
+        if (confirmation && manualWorkflowBackConfirmationIsCurrent(confirmation, scope, entryKey) && confirmation.onBack === onBack) confirmation.onBack(confirmation.entry);
+      }} />
   </div>;
 };

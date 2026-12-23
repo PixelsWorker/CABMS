@@ -70,7 +70,17 @@ export async function handleVisits(request:Request,env:Env,workspace:string,requ
    return reply({status:'available',events});
   }catch(error){
    if(error instanceof CalendarProviderError&&['DISABLED','NOT_CONFIGURED','WORKSPACE_CALENDAR_MISSING'].includes(error.code))return reply({status:'disabled',events:[]});
-   return reply({status:'error',events:[]});
+   const diagnostic = error instanceof CalendarProviderError
+    ? { error_code: error.code, failure_kind: error.failureKind ?? null, provider_status: error.providerStatus ?? null }
+    : { error_code: 'INTERNAL_ERROR', failure_kind: null, provider_status: null };
+   // The diagnostic is deliberately restricted to allowlisted classifications; never log raw provider errors or payloads.
+   console.warn(JSON.stringify({
+    event: 'CALENDAR_LIVE_READ_FAILED',
+    request_id: requestId,
+    workspace_id: workspace,
+    ...diagnostic,
+   }));
+   return reply({status:'error',events:[],...diagnostic});
   }
  }
  const key=request.headers.get('Idempotency-Key');

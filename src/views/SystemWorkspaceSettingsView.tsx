@@ -100,7 +100,7 @@ export const SystemWorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ 
           </>}
           {session?.profile && session.workspaceId && ['owner_admin', 'super_admin'].includes(activeRole) && <>
             <PhotoUploadLimitSettings session={session} isActive={isActive} />
-            <WorkspaceUserManagement session={session} />
+            <WorkspaceUserManagement key={`${session.profile.user.id}:${session.workspaceId}`} session={session} />
           </>}
         </div>
         {session && isSuperAdmin ? (
@@ -234,6 +234,13 @@ function PhotoUploadLimitSettings({ session, isActive }: { session: PhotoLimitSe
 
 function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<typeof useG01Session>> }) {
   const workspaceId = session.workspaceId;
+  const actorId = session.profile?.user.id ?? '';
+  const sessionRef = useRef(session);
+  const mountedRef = useRef(false);
+  sessionRef.current = session;
+  const isCurrentScope = () => mountedRef.current
+    && sessionRef.current.workspaceId === workspaceId
+    && sessionRef.current.profile?.user.id === actorId;
   const actorRole = session.profile?.memberships.find(item => item.workspace_id === workspaceId)?.role;
   const [members, setMembers] = useState<Array<Record<string, unknown>>>([]);
   const [requests, setRequests] = useState<Array<Record<string, unknown>>>([]);
@@ -244,10 +251,16 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [profileNames, setProfileNames] = useState<Record<string, string>>({});
+  const [editingTechnicianProfiles, setEditingTechnicianProfiles] = useState<Record<string, boolean>>({});
   const [memberSearch, setMemberSearch] = useState('');
   const [memberRoleFilter, setMemberRoleFilter] = useState('all');
   const [memberStatusFilter, setMemberStatusFilter] = useState('all');
   const settings = useSettingsResource('settings');
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const roleLabel = (role: unknown) => ({
     super_admin: 'Super Admin', owner_admin: 'Owner Admin', office_staff: 'Office Staff', technician: 'Technician',
@@ -266,7 +279,9 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
   });
 
   const call = async (path: string, method = 'GET', body?: Record<string, unknown>) => {
+    if (!isCurrentScope()) throw new Error('Workspace changed; reload user management before retrying.');
     const token = await session.token();
+    if (!isCurrentScope()) throw new Error('Workspace changed; reload user management before retrying.');
     const response = await fetch(path, {
       method,
       headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
@@ -277,7 +292,7 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
     return data as Record<string, unknown>;
   };
   const reload = async () => {
-    if (!workspaceId) return;
+    if (!workspaceId || !isCurrentScope()) return;
     setBusy(true);
     setMessage('');
     try {
@@ -286,14 +301,15 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
         call(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/user-management/pending`),
         call(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/user-management/audit`),
       ]);
+      if (!isCurrentScope()) return;
       const nextMembers = Array.isArray(memberData.members) ? memberData.members as Array<Record<string, unknown>> : [];
       setMembers(nextMembers);
       setRoleEdits(Object.fromEntries(nextMembers.map(member => [String(member.user_id), String(member.role)])));
       setRequests(Array.isArray(pendingData.requests) ? pendingData.requests as Array<Record<string, unknown>> : []);
       setAuditEvents(Array.isArray(auditData.events) ? auditData.events as Array<Record<string, unknown>> : []);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'Could not load workspace users.');
-    } finally { setBusy(false); }
+      if (isCurrentScope()) setMessage(error instanceof Error ? error.message : 'Could not load workspace users.');
+    } finally { if (isCurrentScope()) setBusy(false); }
   };
   useEffect(() => { void reload(); }, [workspaceId]);
 
@@ -356,6 +372,7 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
         'POST', { operation, expected_version: version, ...(revoke ? {} : { display_name: displayName }) });
       setMessage(revoke ? 'Workspace technician profile revoked; the account role and signing permissions were not changed.'
         : 'Workspace technician profile saved; the account role and signing permissions were not changed.');
+      if (!revoke) setEditingTechnicianProfiles(previous => ({ ...previous, [userId]: false }));
       await reload();
     } catch (error) { setMessage(error instanceof Error ? error.message : 'The technician profile was not saved.'); }
     finally { setBusy(false); }
@@ -431,8 +448,21 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
             <td className="p-3"><div className="flex min-w-64 flex-wrap items-center gap-2">
         {actorRole === 'super_admin' && !Number(member.disabled) && member.membership_status === 'ACTIVE' && <div className="flex flex-wrap items-center gap-2">
           {Number(member.technician_profile_active) === 1
-            ? <><span className="text-xs">Technician profile: {String(member.technician_display_name || '')}</span>
-                <button type="button" disabled={busy} onClick={() => void saveTechnicianProfile(member, true)} className="rounded border px-2 py-1 text-xs">Revoke profile</button></>
+            ? <div className="flex min-w-0 flex-wrap items-center gap-2" data-testid={`technician-profile-${String(member.user_id)}`}>
+                {editingTechnicianProfiles[String(member.user_id)] ? <>
+                  <label className="min-w-0 flex-1 text-xs">Technician display name <input aria-label={`Technician profile name for ${String(member.email)}`}
+                    value={profileNames[String(member.user_id)] ?? String(member.technician_display_name || '')}
+                    onChange={event => setProfileNames(previous => ({ ...previous, [String(member.user_id)]: event.target.value }))}
+                    className="ml-1 w-full max-w-64 rounded border bg-transparent px-2 py-1" /></label>
+                  <button type="button" aria-label={`Save technician profile for ${String(member.email)}`} disabled={busy || !(profileNames[String(member.user_id)] ?? String(member.technician_display_name || '')).trim()}
+                    onClick={() => void saveTechnicianProfile(member)} className="rounded border px-2 py-1 text-xs">Save profile</button>
+                  <button type="button" disabled={busy} onClick={() => { setProfileNames(previous => ({ ...previous, [String(member.user_id)]: String(member.technician_display_name || '') })); setEditingTechnicianProfiles(previous => ({ ...previous, [String(member.user_id)]: false })); }} className="rounded border px-2 py-1 text-xs">Cancel</button>
+                </> : <>
+                  <span className="min-w-0 break-words text-xs">Technician profile: {String(member.technician_display_name || '')}</span>
+                  <button type="button" disabled={busy} onClick={() => { setProfileNames(previous => ({ ...previous, [String(member.user_id)]: String(member.technician_display_name || '') })); setEditingTechnicianProfiles(previous => ({ ...previous, [String(member.user_id)]: true })); }} className="rounded border px-2 py-1 text-xs">Edit profile</button>
+                  <button type="button" disabled={busy} onClick={() => void saveTechnicianProfile(member, true)} className="rounded border px-2 py-1 text-xs">Revoke profile</button>
+                </>}
+              </div>
             : <><label className="text-xs">Profile label <input aria-label={`Technician profile label for ${String(member.email)}`}
                   value={profileNames[String(member.user_id)] ?? String(member.display_name || '')}
                   onChange={event => setProfileNames(previous => ({ ...previous, [String(member.user_id)]: event.target.value }))}

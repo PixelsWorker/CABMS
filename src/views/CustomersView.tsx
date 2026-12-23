@@ -168,6 +168,7 @@ export const CustomersView: React.FC<{
   const [editAddress, setEditAddress] = useState('');
   const [editBrands, setEditBrands] = useState<BrandId[]>([]);
   const [editNotes, setEditNotes] = useState('');
+  const [editError, setEditError] = useState<string | null>(null);
 
   // Duplicate Resolution Dialog State (G00-009, G00-010)
   const [duplicateWarning, setDuplicateWarning] = useState<{
@@ -310,7 +311,7 @@ export const CustomersView: React.FC<{
             billing_address: newCustAddress.trim(),
             brand_affiliations: safeBrands,
             notes: newCustNotes.trim() || undefined,
-            simulated_outcome: simOutcome,
+            simulated_outcome: isPersistentMode ? 'SUCCESS' : simOutcome,
             force_distinct: forceDistinct,
           };
           const storageKey=`cabms:customer-create:${workspaceId}:${session.profile!.user.id}`;
@@ -422,6 +423,7 @@ export const CustomersView: React.FC<{
 
   const openEditModal = (customer: Customer) => {
     setEditingCustomer(customer);
+    setEditError(null);
     setEditName(customer.name);
     setEditContact(customer.contactPerson);
     setEditEmail(customer.email);
@@ -440,7 +442,7 @@ export const CustomersView: React.FC<{
     if (isPersistentMode && session) {
       void (async () => {
         setApiBusy(true);
-        setApiError(null);
+        setEditError(null);
         try {
           const token = await session.token();
           const res = await fetch(
@@ -471,7 +473,7 @@ export const CustomersView: React.FC<{
           setEditingCustomer(null);
           await loadCustomersFromApi();
         } catch (err) {
-          setApiError(err instanceof Error ? err.message : 'Failed to update customer');
+          setEditError(err instanceof Error ? err.message : 'Failed to update customer');
         } finally {
           setApiBusy(false);
         }
@@ -940,8 +942,8 @@ export const CustomersView: React.FC<{
                 </div>
               </div>
 
-              {/* Simulation Outcome Selector */}
-              <div className="cabms-card-subtle p-3 space-y-2">
+              {/* Keep fault injection in local preview/developer mode only. */}
+              {!isPersistentMode && <div className="cabms-card-subtle p-3 space-y-2" aria-label="Preview-only write-through test outcome">
                 <label className="text-(--cabms-text-secondary) block font-semibold text-[11px]">
                   Write-Through Test Outcome (Sandbox Resilience)
                 </label>
@@ -980,7 +982,7 @@ export const CustomersView: React.FC<{
                     Uncertain
                   </button>
                 </div>
-              </div>
+              </div>}
 
               <div className="flex items-center justify-end space-x-2 pt-3 border-t border-slate-800">
                 <button
@@ -1011,6 +1013,7 @@ export const CustomersView: React.FC<{
               <FontAwesomeIcon icon={faPenToSquare} className="w-5 h-5 text-sky-400" />
               <span>Edit Customer & Brand Affiliations</span>
             </h3>
+            {editError && <p role="alert" aria-label="Customer edit error" className="rounded border border-red-500/50 bg-red-500/10 p-3 text-sm text-(--cabms-text-primary)">{editError}</p>}
 
             {isPersistentMode && session && editingCustomer.version !== undefined && (
               <MyobCustomerSync workspace={workspaceId} key={`${workspaceId}:${editingCustomer.id}`}

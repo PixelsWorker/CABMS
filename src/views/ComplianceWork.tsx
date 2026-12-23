@@ -14,6 +14,7 @@ import {clearComplianceResume,saveComplianceResume} from '../services/compliance
 import type { ManualWorkflowCustomerSelection } from '../components/ManualWorkflowCustomerSearch.tsx';
 import {technicianDisplayLabel} from '../utils/technicianDisplayLabel.ts';
 import { WorkflowHelpTooltip } from '../components/WorkflowHelpTooltip.tsx';
+import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import {useFormCatalog} from '../hooks/useFormCatalog.ts';
 import {JobFormSelector,type FormCatalogItem} from '../components/JobFormSelector.tsx';
 import {FontAwesomeIcon} from '@fortawesome/react-fontawesome';
@@ -218,8 +219,8 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
   {workflowEmbedded&&selected&&<p className="cw-sub" role="status">Current work order: {visibleDetail?.job.title??jobs.find(job=>job.id===selected.id&&job.workspace_id===selected.workspace_id)?.title??'Loading work order...'}</p>}
  </section>}
  {screen==='dashboard'&&<><h1 className="cabms-sr-only">Operations dashboard</h1><div className="grid grid-cols-1 sm:grid-cols-3 gap-4">{dashboardStatusKeys.map(status=><div className="cabms-card relative p-5" key={status}><button data-testid={`dashboard-status-card-${status.toLowerCase()}`} className="w-full pr-10 text-left" aria-pressed={filter===status} onClick={()=>setFilter(status)}><span>{statusLabel[status]} jobs</span><strong className="block text-2xl font-black">{contextListLoading||visibleListError?'...':contextJobs.filter(j=>hasStatus(j,status)).length}</strong></button>{status==='OPEN'&&<div className="absolute right-3 top-3"><WorkflowHelpTooltip label="Open jobs count overlap">Scheduled and In Progress jobs are included in Open. A job can appear in multiple counts, so do not add these figures together.</WorkflowHelpTooltip></div>}</div>)}</div></>}
- {screen!=='compliance'&&<div className="cw-toolbar"><label>Business<select aria-label="Business" title="Filter jobs by business" value={business} onChange={e=>{setBusinessContext(activeWorkspace??'');setBusiness(e.target.value);back();}}><option value="all">All authorized businesses</option>{memberships.map(m=><option key={m.workspace_id} value={m.workspace_id}>{brands[m.workspace_id]??m.name}</option>)}</select></label>
- <label>Status<select aria-label="Status" value={filter} onChange={e=>setFilter(e.target.value)}>{Object.entries(statusLabel).map(([v,label])=><option value={v} key={v}>{label}</option>)}<option value="all">All statuses</option></select></label>
+ {screen!=='compliance'&&<div className="cw-toolbar"><label>Business<select className="w-full" aria-label="Business" title="Filter jobs by business" value={business} onChange={e=>{setBusinessContext(activeWorkspace??'');setBusiness(e.target.value);back();}}><option value="all">All authorized businesses</option>{memberships.map(m=><option key={m.workspace_id} value={m.workspace_id}>{brands[m.workspace_id]??m.name}</option>)}</select></label>
+ <label>Status<select className="w-full" aria-label="Status" value={filter} onChange={e=>setFilter(e.target.value)}>{Object.entries(statusLabel).map(([v,label])=><option value={v} key={v}>{label}</option>)}<option value="all">All statuses</option></select></label>
  <label className="cw-check"><input type="checkbox" aria-label="Show archived jobs" checked={showArchived} onChange={e=>setShowArchived(e.target.checked)}/>Show archived jobs</label></div>}
  {contextListLoading&&<p role="status">Loading jobs and compliance records…</p>}
  {visibleListError&&<div role="alert" className="cw-alert">{visibleListError} <button onClick={()=>reload(n=>n+1)}>Retry load</button></div>}
@@ -687,7 +688,7 @@ function JobManagement({job,api,disabled,run}:{job:Job;api:JobsClient;disabled:b
   }).catch(e=>{if(live)setError(describe(e));});
   return ()=>{live=false;};
  },[api,expanded,job.workspace_id,job.id,loadAttempt]);
- return <section className="cabms-card cw-panel"><button aria-expanded={expanded} onClick={()=>expand(!expanded)}>Manage job</button>
+ return <section className="cabms-card cw-panel" aria-label="Job actions"><h2>Job actions</h2><button aria-expanded={expanded} onClick={()=>expand(!expanded)}>Manage job</button>
  {expanded&&<fieldset disabled={disabled}><legend>Job actions</legend>
  {error&&<div role="alert" className="space-y-2"><p>{error}</p>{!ready&&<button type="button" onClick={()=>setLoadAttempt(n=>n+1)}>Retry loading staff and forms</button>}</div>}{!ready&&!error&&<p role="status">Loading available staff and forms...</p>}
  <label className="cw-field">Assigned technician<select value={assignee} disabled={manualDraft} onChange={e=>assign(e.target.value)}><option value="">Unassigned</option>{staff.map(t=><option key={t.id} value={t.id}>{technicianDisplayLabel(t.display_name)}</option>)}</select></label>
@@ -709,7 +710,7 @@ function JobOperationalPanel({job,api,disabled,run,isCurrentActor,refreshList}:{
 }){
  const [data,setData]=useState<JobOperationalData|null>(null),[loading,setLoading]=useState(true),[error,setError]=useState('');
  const [title,setTitle]=useState(job.title),[siteAddress,setSiteAddress]=useState(job.site_address??'');
- const [note,setNote]=useState(''),[saving,setSaving]=useState(false);
+ const [note,setNote]=useState(''),[saving,setSaving]=useState(false),[archiveConfirmationOpen,setArchiveConfirmationOpen]=useState(false);
  const mounted=useRef(false),requestGeneration=useRef(0),detailKey=useRef(''),noteKey=useRef(''),archiveKey=useRef<{action:string;key:string}|null>(null);
  const current=()=>mounted.current&&(!isCurrentActor||isCurrentActor());
  const load=async()=>{
@@ -743,17 +744,29 @@ function JobOperationalPanel({job,api,disabled,run,isCurrentActor,refreshList}:{
  const archiveAction=data?.archived_at?'RESTORE':'ARCHIVE';
  const changeArchiveState=()=>{
   if(!data||!archiveEligible||saving)return;
-  if(archiveAction==='ARCHIVE'&&!window.confirm('Archive this closed job? Its forms, evidence and audit history will be preserved.'))return;
+  if(archiveAction==='ARCHIVE'){setArchiveConfirmationOpen(true);return;}
+  void applyArchiveState();
+ };
+ const applyArchiveState=async()=>{
+  if(!data||!archiveEligible||saving)return;
   if(!archiveKey.current||archiveKey.current.action!==archiveAction)archiveKey.current={action:archiveAction,key:generateUuid()};
-  void save(()=>api.archiveJob(job,archiveAction,data.archive_version,archiveKey.current!.key,current),
+  await save(()=>api.archiveJob(job,archiveAction,data.archive_version,archiveKey.current!.key,current),
    archiveAction==='ARCHIVE'?'Job archived.':'Job restored.',()=>{archiveKey.current=null;},refreshList);
  };
  return <section className="cabms-card cw-panel" aria-label="Job operational information">
   <h2>Work-order details &amp; job notes</h2>
+  {(job.status==='COMPLETED'||job.status==='CANCELLED')&&<p role="status" className="rounded border border-(--cabms-border) bg-(--cabms-surface-subtle) p-3 font-semibold">This {job.status==='COMPLETED'?'completed':'cancelled'} work order is closed. Its compliance history is preserved; editing work-order details and notes is disabled.</p>}
   <p role="note">These records belong to owning business {job.workspace_id}. Editing display details does not rewrite saved form answers, signatures or their job-creation snapshot.</p>
   {loading&&!data&&<p role="status">Loading work-order details…</p>}
-  {error&&<p className="cw-alert" role="alert">{error}</p>}
+  {error&&<div className="cw-alert" role="alert"><p>{error}</p><button type="button" onClick={()=>void load()} disabled={loading||saving}>Retry loading work-order details</button></div>}
   {data&&<>
+   <section aria-label="Job archive" className="rounded border border-(--cabms-border) bg-(--cabms-surface-subtle) p-3">
+    <div className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><h3>Job archive actions</h3>
+     <p className="text-sm">{archiveEligible?'Archiving hides this closed job from the default list but preserves its compliance history.':'Only cancelled or completed jobs can be archived.'}</p></div>
+     <button type="button" className="shrink-0 rounded border px-3 py-2 font-semibold" disabled={!archiveEligible||saving} onClick={changeArchiveState}>
+      {data.archived_at?'Restore job':'Archive job'}
+     </button></div>
+   </section>
    <form className="space-y-3" onSubmit={event=>{
     event.preventDefault();
     if(!title.trim()||!siteAddress.trim())return;
@@ -785,13 +798,10 @@ function JobOperationalPanel({job,api,disabled,run,isCurrentActor,refreshList}:{
     <h3>Private compliance photo evidence</h3>
     <p>Photos stay with their applicable compliance form. Open a form above to add, preview or review verified job evidence.</p>
    </section>
-   <section aria-label="Job archive">
-    <h3>Job archive</h3>
-    <p>{archiveEligible?'Archiving hides this closed job from the default list but preserves its compliance history.':'Only cancelled or completed jobs can be archived.'}</p>
-    <button type="button" disabled={!archiveEligible||saving} onClick={changeArchiveState}>
-     {data.archived_at?'Restore job':'Archive job'}
-    </button>
-   </section>
+   <AccessibleConfirmDialog open={archiveConfirmationOpen} title="Archive this closed work order?"
+    description="Its forms, evidence and audit history will be preserved. Archiving hides it from the default work-order list."
+    confirmLabel="Archive work order" confirmTone="danger" busy={saving}
+    onCancel={()=>setArchiveConfirmationOpen(false)} onConfirm={async()=>{setArchiveConfirmationOpen(false);await applyArchiveState();}} />
   </>}
  </section>;
 }

@@ -160,12 +160,16 @@ test('registered Worker route uses real local auth, membership, role boundaries 
 
   const providerCalls: string[] = [];
   const scope = 'https://www.googleapis.com/auth/calendar.events.owned';
+  let providerMode: 'ok' | 'oauth_invalid' | 'scope_rejected' | 'provider_403' = 'ok';
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     providerCalls.push(`${init?.method ?? 'GET'} ${url.split('?')[0]}`);
     if (url === 'https://oauth2.googleapis.com/token') {
+      if (providerMode === 'oauth_invalid') return Response.json({ scope }, { status: 200 });
+      if (providerMode === 'scope_rejected') return Response.json({ access_token: 'synthetic-access-token', scope: 'https://www.googleapis.com/auth/calendar.readonly' });
       return Response.json({ access_token: 'synthetic-access-token', scope });
     }
+    if (providerMode === 'provider_403') return Response.json({ error: 'private provider response body must not escape' }, { status: 403 });
     return Response.json({ items: [{
       id: 'synthetic-event', summary: 'Calendar display fixture',
       start: { date: '2026-12-01' }, end: { date: '2026-12-02' },
@@ -196,5 +200,37 @@ test('registered Worker route uses real local auth, membership, role boundaries 
     'POST https://oauth2.googleapis.com/token',
     'GET https://www.googleapis.com/calendar/v3/calendars/solarcell-calendar.synthetic.invalid/events',
   ]);
+
+  const warningLogs: string[] = [];
+  t.mock.method(console, 'warn', (message?: unknown) => { warningLogs.push(String(message)); });
+  for (const [mode, expected] of [
+    ['oauth_invalid', { status: 'error', events: [], error_code: 'OAUTH_FAILED', failure_kind: 'invalid_response', provider_status: 200 }],
+    ['scope_rejected', { status: 'error', events: [], error_code: 'OAUTH_FAILED', failure_kind: 'permission', provider_status: 200 }],
+    ['provider_403', { status: 'error', events: [], error_code: 'PROVIDER_FAILED', failure_kind: 'provider_response', provider_status: 403 }],
+  ] as const) {
+    providerMode = mode;
+    const diagnosticResponse = await display('solarcell', staffToken);
+    assert.equal(diagnosticResponse.status, 200);
+    const body = await diagnosticResponse.json();
+    assert.deepEqual(body, expected);
+    assert.equal(JSON.stringify(body).includes('private provider response body'), false);
+  }
+  assert.equal(warningLogs.length, 3);
+  for (const line of warningLogs) {
+    assert.match(line, /CALENDAR_LIVE_READ_FAILED/);
+    assert.equal(line.includes('synthetic-secret'), false);
+    assert.equal(line.includes('synthetic-refresh'), false);
+    assert.equal(line.includes('private provider response body'), false);
+  }
+  providerMode = 'ok';
+  const originalPrepare = readEnv.DB.prepare.bind(readEnv.DB);
+  readEnv.DB.prepare = ((sql: string) => {
+    if (sql.includes('SELECT DISTINCT v.visit_id')) throw new Error('private database diagnostic must not escape');
+    return originalPrepare(sql);
+  }) as typeof readEnv.DB.prepare;
+  const internalFailure = await display('solarcell', staffToken);
+  assert.deepEqual(await internalFailure.json(), { status: 'error', events: [], error_code: 'INTERNAL_ERROR', failure_kind: null, provider_status: null });
+  assert.equal(warningLogs.length, 4);
+  assert.equal(warningLogs[3].includes('private database diagnostic'), false);
 
 });

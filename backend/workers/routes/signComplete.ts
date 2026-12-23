@@ -141,14 +141,18 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     const trustedAutofill: Record<string, string> = {};
     if (autofillFields.length > 0) {
       const hasEffectiveDetail = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
+      const hasTechProfiles = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
       const jobRecord = await env.DB.prepare(`
         SELECT j.id AS job_id, ${hasEffectiveDetail ? 'COALESCE(d.title,j.title)' : 'j.title'} AS job_title,
                j.customer_name, ${hasEffectiveDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address,
-               w.name AS business_name, u.display_name AS tech_name, u.email AS tech_email
+               w.name AS business_name,
+               ${hasTechProfiles ? "COALESCE(NULLIF(TRIM(tp.display_name), ''), NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.email), ''))" : "COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.email), ''))"} AS tech_name,
+               u.email AS tech_email
         FROM compliance_jobs j
         ${hasEffectiveDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
         JOIN workspaces w ON w.id = j.workspace_id
         LEFT JOIN users u ON u.id = j.assignee_id
+        ${hasTechProfiles ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id = j.workspace_id AND tp.user_id = j.assignee_id AND tp.active = 1' : ''}
         WHERE j.workspace_id = ? AND j.id = ?
       `).bind(workspace, job).first<{
         job_id: string;
@@ -207,8 +211,23 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     for(const f of applicable)if(failedAnswer(f,effectiveAnswers[f.key]))blockers.push({code:'FAILED_ANSWER',field:f.key,occurrence_key:slot});
     if(blockers.length)return blocked(blockers);
     const signedAt=await env.DB.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS utc").first<string>('utc');
+    const hasTechProfilesForSign=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
+    const resolvedNames=await env.DB.prepare(`
+      SELECT
+        (SELECT ${hasTechProfilesForSign ? "COALESCE(NULLIF(TRIM(tp.display_name),''), NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))" : "COALESCE(NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))"}
+         FROM users u
+         ${hasTechProfilesForSign ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=? AND tp.user_id=u.id AND tp.active=1' : ''}
+         WHERE u.id=?) AS signer_name,
+        (SELECT ${hasTechProfilesForSign ? "COALESCE(NULLIF(TRIM(tp.display_name),''), NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))" : "COALESCE(NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))"}
+         FROM compliance_jobs j
+         LEFT JOIN users u ON u.id=j.assignee_id
+         ${hasTechProfilesForSign ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=j.workspace_id AND tp.user_id=j.assignee_id AND tp.active=1' : ''}
+         WHERE j.workspace_id=? AND j.id=?) AS technician_name
+    `).bind(...(hasTechProfilesForSign ? [workspace,auth.userId,workspace,job] : [auth.userId,workspace,job])).first<{signer_name:string|null;technician_name:string|null}>();
     const snapshot={schema_version:1,workspace_id:workspace,job_id:job,occurrence_key:slot,policy_id:state.policy_id,form_revision_id:form,
-      job_version:state.version,answer_version:row.version,answers:effectiveAnswers,evidence,evidence_by_field:links,signer:auth.userId,provider_subject:auth.providerSubjectId,
+      job_version:state.version,answer_version:row.version,answers:effectiveAnswers,evidence,evidence_by_field:links,signer:auth.userId,
+      signer_name:resolvedNames?.signer_name??null,technician_name:resolvedNames?.technician_name??null,
+      provider_subject:auth.providerSubjectId,
       auth_time:identity.authTime,intent_version:revision,intent,signed_at:signedAt};
     writes.push(env.DB.prepare('INSERT INTO compliance_signoffs VALUES(?,?,?,?,?,?,?)').bind(...scope,slot,row.version,canonical(snapshot),await hash(snapshot),op));
     if(signingSession){

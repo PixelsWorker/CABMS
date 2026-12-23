@@ -131,3 +131,9 @@ test('UIUX responsive, keyboard, and accessible-control matrix across three work
     else process.env.VITE_CABMS_DEMO = previousDemoFlag;
   }
 });
+
+test('Jobs Business and Status selects fit their filter columns at narrow widths', async () => {
+  const source = await import('node:fs/promises').then(fs => fs.readFile(new URL('../src/views/ComplianceWork.tsx', import.meta.url), 'utf8'));
+  assert.match(source, /<label>Business<select className="w-full"/, 'Business select should stay within its responsive filter column');
+  assert.match(source, /<label>Status<select className="w-full"/, 'Status select should stay within its responsive filter column');
+});

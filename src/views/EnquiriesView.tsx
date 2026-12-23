@@ -26,6 +26,7 @@ import {
 import { useG01Session } from '../context/G01Session.tsx';
 import { useCabms } from '../context/CabmsContext.tsx';
 import { AccessDeniedView } from '../components/AccessDeniedView.tsx';
+import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import { buildApiUrl } from '../services/g01Client.ts';
 import { publishEnquiryCount, invalidateOtherTabs } from '../services/enquiryCount.ts';
 
@@ -142,6 +143,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
   const [processedPage, setProcessedPage] = useState(0);
   const [archivedMode, setArchivedMode] = useState<'exclude'|'include'|'only'>('exclude');
   const [lifecycleBusyId, setLifecycleBusyId] = useState<string | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState<{kind:'archive'|'restore'|'dismiss';enquiryId:string}|null>(null);
   const [auditTarget, setAuditTarget] = useState<string | null>(null);
   const [auditEvents, setAuditEvents] = useState<Array<{id:string;event_type:string;actor_user_id?:string;request_id:string;created_at:string;details:Record<string,unknown>|null}>>([]);
   const [auditNextCursor, setAuditNextCursor] = useState<string|null>(null);
@@ -186,7 +188,7 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
     return () => { scopeRef.current.mounted = false; scopeRef.current.revision++; };
   }, []);
   useEffect(() => { setProcessedPage(0); }, [searchQuery, statusFilter, scopeKey, enquirySnapshot.enquiries]);
-  useEffect(() => { auditGeneration.current++; auditCursorRequest.current=null; setAuditLoadingCursor(null); setAuditTarget(null); setAuditEvents([]); setAuditNextCursor(null); setLifecycleBusyId(null); }, [scopeKey]);
+  useEffect(() => { auditGeneration.current++; auditCursorRequest.current=null; setAuditLoadingCursor(null); setAuditTarget(null); setAuditEvents([]); setAuditNextCursor(null); setLifecycleBusyId(null); setPendingConfirmation(null); }, [scopeKey]);
   const captureScope = () => {
     const revision = scopeRef.current.revision;
     return () => scopeRef.current.mounted && scopeRef.current.revision === revision;
@@ -230,13 +232,16 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
 
   const mutateLifecycle = async (enquiry: PersistentEnquiry, action: 'archive'|'restore') => {
     if (!session || !workspaceId || lifecycleBusyId) return;
-    if (!window.confirm(`${action === 'archive' ? 'Archive' : 'Restore'} enquiry ${enquiry.id}?`)) return;
-    const current = captureScope(); setLifecycleBusyId(enquiry.id); setError('');
+    setPendingConfirmation({kind:action,enquiryId:enquiry.id});
+  };
+  const executeLifecycle = async (enquiryId: string, action: 'archive'|'restore') => {
+    if (!session || !workspaceId || lifecycleBusyId) return;
+    const current = captureScope(); setLifecycleBusyId(enquiryId); setError('');
     try {
       const token = await session.token(); if (!current()) return;
-      await enquiryApiRequest(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiry.id)}/${action}`, token, {method:'POST'});
+      await enquiryApiRequest(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/website-enquiries/${encodeURIComponent(enquiryId)}/${action}`, token, {method:'POST'});
       if (!current()) return;
-      setStatusMessage(`Enquiry ${enquiry.id} ${action === 'archive' ? 'archived' : 'restored'}.`);
+      setStatusMessage(`Enquiry ${enquiryId} ${action === 'archive' ? 'archived' : 'restored'}.`);
       await loadEnquiries(); if (current() && userId) invalidateOtherTabs(workspaceId);
     } catch (err) { if (current()) setError(err instanceof Error ? err.message : `Unable to ${action} enquiry.`); }
     finally { if (current()) setLifecycleBusyId(null); }
@@ -432,7 +437,10 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
 
   const handleDismiss = async (enquiryId: string) => {
     if (!workspaceId || busy) return;
-    if (!window.confirm(`Cancel pending enquiry ${enquiryId}? It will be marked dismissed.`)) return;
+    setPendingConfirmation({kind:'dismiss',enquiryId});
+  };
+  const executeDismiss = async (enquiryId: string) => {
+    if (!workspaceId || busy) return;
     const current = captureScope();
     setBusy(true);
     setError('');
@@ -1022,6 +1030,23 @@ export const EnquiriesView: React.FC<EnquiriesViewProps> = ({ onStartManualWorkf
           </div>
         </div>
       )}
+      <AccessibleConfirmDialog
+        open={pendingConfirmation !== null}
+        title={pendingConfirmation?.kind === 'dismiss' ? 'Cancel pending enquiry?' : `${pendingConfirmation?.kind === 'archive' ? 'Archive' : 'Restore'} enquiry?`}
+        description={pendingConfirmation?.kind === 'dismiss'
+          ? `Cancel pending enquiry ${pendingConfirmation.enquiryId}? It will be marked dismissed.`
+          : `${pendingConfirmation?.kind === 'archive' ? 'Archive' : 'Restore'} enquiry ${pendingConfirmation?.enquiryId}?`}
+        confirmLabel={pendingConfirmation?.kind === 'dismiss' ? 'Cancel enquiry' : pendingConfirmation?.kind === 'archive' ? 'Archive enquiry' : 'Restore enquiry'}
+        confirmTone={pendingConfirmation?.kind === 'archive' || pendingConfirmation?.kind === 'dismiss' ? 'danger' : 'primary'}
+        onCancel={() => setPendingConfirmation(null)}
+        onConfirm={async () => {
+          const confirmation = pendingConfirmation;
+          setPendingConfirmation(null);
+          if (!confirmation) return;
+          if (confirmation.kind === 'dismiss') await executeDismiss(confirmation.enquiryId);
+          else await executeLifecycle(confirmation.enquiryId, confirmation.kind);
+        }}
+      />
     </div>
   );
 };

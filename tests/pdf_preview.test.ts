@@ -389,3 +389,64 @@ test('synthetic document preview fails closed for production, mismatched workspa
   assert.equal(fake.objects.size, 0, 'rejected requests never write private objects');
   assert.equal(fixture.writes, 0, 'rejected requests never create issue or delivery records');
 });
+
+test('synthetic compliance PDF renders pinned signer_name and assigned_technician, and marks missing historical signer_name', async () => {
+  const withNames = await renderSyntheticComplianceDocumentPreview({
+    document_code: 'JSA',
+    document_title: 'JSA Risk Assessment',
+    workspace_id: 'solarcell',
+    job_id: 'synthetic-job-mark',
+    retention_policy: '5_YEARS',
+    template_content_lines: ['Synthetic JSA'],
+    template_revision_id: 'rev-1',
+    template_version: 'v1',
+    occurrence_key: 'mandatory:1',
+    answer_version: 1,
+    snapshot_digest: 'b'.repeat(64),
+    signer_id: 'usr_local_admin_solarcell',
+    signer_name: 'Alice Signer',
+    assigned_technician: 'Mark Thompson',
+    signed_at: '2026-12-23T00:00:00.000Z',
+  });
+  const textWithNames = await decodedPdfText(withNames);
+  assert.ok(textWithNames.includes('Alice Signer'), 'renders pinned Alice Signer display name');
+  assert.ok(textWithNames.includes('Mark Thompson'), 'renders pinned Mark Thompson technician name');
+  assert.ok(textWithNames.includes('usr_local_admin_solarcell'), 'retains signer user ID for audit');
+
+  const nonAscii = await renderSyntheticComplianceDocumentPreview({
+    document_code: 'JSA',
+    document_title: 'JSA Risk Assessment',
+    workspace_id: 'solarcell',
+    job_id: 'synthetic-job-unicode',
+    retention_policy: '5_YEARS',
+    template_content_lines: ['Synthetic JSA'],
+    template_revision_id: 'rev-1',
+    template_version: 'v1',
+    occurrence_key: 'mandatory:1',
+    answer_version: 1,
+    snapshot_digest: 'd'.repeat(64),
+    signer_id: 'usr_unicode',
+    signer_name: 'Jörg — 東京',
+    assigned_technician: 'Mark 🚀 Thompson',
+    signed_at: '2026-12-23T00:00:00.000Z',
+  });
+  assert.ok(nonAscii.byteLength > 0, 'non-ASCII signer and technician names render safely without throwing');
+
+  const historical = await renderSyntheticComplianceDocumentPreview({
+    document_code: 'JSA',
+    document_title: 'JSA Risk Assessment',
+    workspace_id: 'solarcell',
+    job_id: 'synthetic-job-legacy',
+    retention_policy: '5_YEARS',
+    template_content_lines: ['Synthetic JSA'],
+    template_revision_id: 'rev-1',
+    template_version: 'v1',
+    occurrence_key: 'mandatory:1',
+    answer_version: 1,
+    snapshot_digest: 'c'.repeat(64),
+    signer_id: 'usr_legacy',
+    signed_at: '2026-12-20T00:00:00.000Z',
+  });
+  const textHistorical = await decodedPdfText(historical);
+  assert.ok(textHistorical.includes('[HISTORICAL SIGNER NAME NOT RECORDED]'), 'explicitly marks missing historical signer name');
+});

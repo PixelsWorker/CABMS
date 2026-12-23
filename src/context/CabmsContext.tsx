@@ -424,6 +424,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     initialDemoPreset === 'light_neutral' || initialDemoPreset === 'dark_neutral' ? 'neutral' : 'company'
   );
   const [visualPreset, setVisualPresetState] = useState<VisualPreset>(initialDemoPreset);
+  const [resolvedPresetIdentity, setResolvedPresetIdentity] = useState<string | null>(null);
 
   const setBrandingMode = (mode: BrandingMode) => {
     setBrandingModeState(mode);
@@ -512,6 +513,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const presetSyncGenRef = React.useRef(0);
   const latestWorkspaceRef = React.useRef<string | null>(activeBrandId);
   latestWorkspaceRef.current = activeBrandId;
+  const presetIdentity = session?.profile ? JSON.stringify([session.profile.user.id, activeBrandId]) : null;
 
   const prevIdentityRef = React.useRef<string | null>(session?.profile?.user.id ?? null);
   useEffect(() => {
@@ -526,19 +528,30 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [session?.profile?.user.id]);
 
   useEffect(() => {
-    if (!session?.profile || !activeBrandId) return;
+    if (!session?.profile || !activeBrandId || session.loading) return;
     const gen = ++presetSyncGenRef.current;
     const targetWorkspace = activeBrandId;
+    const targetIdentity = JSON.stringify([session.profile.user.id, targetWorkspace]);
     const controller = new AbortController();
+    const resolveWithWorkspaceDefault = () => {
+      if (!controller.signal.aborted && gen === presetSyncGenRef.current && latestWorkspaceRef.current === targetWorkspace) {
+        const fallback = brands[targetWorkspace]?.preferredPreset;
+        const workspacePreset = fallback === 'dark_neutral' || fallback === 'dark_company' || fallback === 'light_neutral' || fallback === 'light_company' || fallback === 'high_visibility_dark'
+          ? fallback : 'light_company';
+        setVisualPreset(workspacePreset, false);
+        setResolvedPresetIdentity(targetIdentity);
+      }
+    };
     (async () => {
       try {
         let token: string | undefined;
         try {
           token = await session.token?.();
         } catch {
+          resolveWithWorkspaceDefault();
           return;
         }
-        if (!token) return;
+        if (!token) { resolveWithWorkspaceDefault(); return; }
         if (controller.signal.aborted || gen !== presetSyncGenRef.current || latestWorkspaceRef.current !== targetWorkspace) return;
         const res = await fetch(`/api/v1/workspaces/${encodeURIComponent(targetWorkspace)}/settings`, {
           credentials: 'include',
@@ -546,26 +559,30 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           signal: controller.signal,
         });
         if (controller.signal.aborted || gen !== presetSyncGenRef.current || latestWorkspaceRef.current !== targetWorkspace) return;
-        const data: { preferred_preset?: VisualPreset } | null = res.ok ? await res.json() : null;
+        if (!res.ok) { resolveWithWorkspaceDefault(); return; }
+        const data: { preferred_preset?: VisualPreset } | null = await res.json().catch(() => null);
         if (controller.signal.aborted || gen !== presetSyncGenRef.current || latestWorkspaceRef.current !== targetWorkspace) return;
         const p = data?.preferred_preset;
         if (p === 'dark_neutral' || p === 'dark_company' || p === 'light_neutral' || p === 'light_company' || p === 'high_visibility_dark') {
           setVisualPreset(p, false);
-        }
+          setResolvedPresetIdentity(targetIdentity);
+        } else resolveWithWorkspaceDefault();
       } catch {
-        // Ignore abort/network errors on preset sync
+        // Keep the existing workspace default after a failed preference read.
+        resolveWithWorkspaceDefault();
       }
     })();
     return () => controller.abort();
-  }, [session?.profile, activeBrandId]);
+  }, [session?.profile, session?.loading, session?.token, activeBrandId]);
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
-      document.documentElement.setAttribute('data-appearance', appearance);
+      const authenticatedAppearancePending = Boolean(session && (!session.profile || session.loading || resolvedPresetIdentity !== presetIdentity));
+      document.documentElement.setAttribute('data-appearance', authenticatedAppearancePending ? 'default_dark' : appearance);
       document.documentElement.setAttribute('data-branding', brandingMode);
       document.documentElement.setAttribute('data-company-panel', activeBrandId);
     }
-  }, [appearance, brandingMode, activeBrandId]);
+  }, [appearance, brandingMode, activeBrandId, session?.profile, session?.loading, resolvedPresetIdentity, presetIdentity]);
 
   // Clock
   const [demoClock, setDemoClock] = useState<string>(INITIAL_DEMO_CLOCK);

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
@@ -7,7 +8,8 @@ import { renderToString } from 'react-dom/server';
 import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { CabmsProvider } from '../src/context/CabmsContext.tsx';
 import { CORE_DESTINATIONS, canAccessDestination } from '../src/components/Navigation.tsx';
-import { ManualWorkflowView, manualWorkflowInvoiceAvailable, manualWorkflowOrderAfterVisit, mergeManualWorkflowOrderSelection } from '../src/views/ManualWorkflowView.tsx';
+import { ManualWorkflowView, manualWorkflowBackConfirmationIsCurrent, manualWorkflowInvoiceAvailable, manualWorkflowOrderAfterVisit, mergeManualWorkflowOrderSelection } from '../src/views/ManualWorkflowView.tsx';
+import { ComplianceWork } from '../src/views/ComplianceWork.tsx';
 import { workOrderSelectionReportKey } from '../src/views/ComplianceWork.tsx';
 
 test('verified status transitions re-report the same order and only completion unlocks the invoice panel', () => {
@@ -54,6 +56,123 @@ test('partial same-order schedule callback preserves metadata while ID or worksp
     'a new workflow scope starts without metadata from a prior scope');
 });
 
+test('manual workflow back confirmation is invalidated by actor/workspace scope or entry replacement', () => {
+  const pending = { scope: '["owner-a","solarcell","owner_admin"]', entryKey: '{"source":"jobs","workspaceId":"solarcell","jobId":"job-a"}' };
+  assert.equal(manualWorkflowBackConfirmationIsCurrent(pending, pending.scope, pending.entryKey), true,
+    'the exact originating entry remains confirmable');
+  assert.equal(manualWorkflowBackConfirmationIsCurrent(pending, '["owner-b","solarcell","owner_admin"]', pending.entryKey), false,
+    'an actor switch invalidates pending navigation');
+  assert.equal(manualWorkflowBackConfirmationIsCurrent(pending, '["owner-a","cctv","owner_admin"]', pending.entryKey), false,
+    'a workspace switch invalidates pending navigation');
+  assert.equal(manualWorkflowBackConfirmationIsCurrent(pending, pending.scope, '{"source":"jobs","workspaceId":"solarcell","jobId":"job-b"}'), false,
+    'a replacement entry cannot receive the previous confirmation');
+  assert.equal(manualWorkflowBackConfirmationIsCurrent(null, pending.scope, pending.entryKey), false);
+});
+
+test('open workflow back confirmation closes on entry/workspace replacement and cannot invoke stale navigation', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost:3000' });
+  const keys = ['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) Object.defineProperty(globalThis, key, { configurable: true, writable: true,
+    value: key === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[key] });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({});
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  let activeEntry = { source: 'jobs' as const, workspaceId: 'solarcell', jobId: 'job-a' };
+  let activeSession: Session = {
+    profile: { user: { id: 'same-user', email: 'same@example.invalid', display_name: 'Same User' }, memberships: [
+      { workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }, { workspace_id: 'cctv', name: 'CCTV', role: 'office_staff' },
+    ] },
+    workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'fixture', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '',
+  };
+  let originalBacks = 0, replacementBacks = 0, workspaceBacks = 0;
+  const DummyCompliance = (() => React.createElement('div')) as typeof ComplianceWork;
+  const DummySchedule = (() => React.createElement('div')) as typeof import('../src/views/ScheduleView.tsx').ScheduleView;
+  const render = async () => act(async () => {
+    root.render(React.createElement(SessionContext.Provider, { value: activeSession }, React.createElement(CabmsProvider, null,
+      React.createElement(ManualWorkflowView, { entry: activeEntry, onBack: activeEntry.jobId === 'job-a' ? () => { originalBacks++; }
+        : activeEntry.jobId === 'job-b' ? () => { replacementBacks++; } : () => { workspaceBacks++; },
+        complianceComponent: DummyCompliance, scheduleComponent: DummySchedule }))));
+    await new Promise(resolve => setTimeout(resolve, 15));
+  });
+  const returnButton = () => Array.from(dom.window.document.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Return');
+  t.after(async () => {
+    await act(async () => root.unmount()); globalThis.fetch = originalFetch; dom.window.close();
+    for (const key of keys) { const descriptor = previous.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
+  });
+  await render();
+  const backToJobs = () => Array.from(dom.window.document.querySelectorAll('button')).find(button => button.textContent?.trim() === 'Back to Jobs & Operations')!;
+  await act(async () => backToJobs().click());
+  assert.ok(returnButton(), 'back action opens its confirmation');
+  activeEntry = { source: 'jobs', workspaceId: 'solarcell', jobId: 'job-b' };
+  await render();
+  assert.equal(returnButton(), undefined, 'replacement entry closes the old confirmation');
+  assert.equal(originalBacks, 0, 'the old callback did not run');
+
+  await act(async () => backToJobs().click());
+  assert.ok(returnButton());
+  activeSession = { ...activeSession, workspaceId: 'cctv' };
+  activeEntry = { source: 'jobs', workspaceId: 'cctv', jobId: 'job-c' };
+  await render();
+  assert.equal(returnButton(), undefined, 'workspace change closes the old confirmation');
+  assert.equal(replacementBacks, 0, 'the replaced Solarcell entry did not navigate');
+  await act(async () => backToJobs().click());
+  const confirm = returnButton();
+  assert.ok(confirm);
+  await act(async () => confirm.click());
+  assert.equal(workspaceBacks, 1, 'only an explicitly reopened current confirmation may navigate');
+  assert.equal(originalBacks + replacementBacks, 0);
+});
+
+test('archive confirmation cancel sends no mutation and confirm archives exactly once', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost:3000' });
+  const keys = ['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) Object.defineProperty(globalThis, key, { configurable: true, writable: true,
+    value: key === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[key] });
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const job = { id: 'archive-job', workspace_id: 'solarcell', title: 'Closed synthetic job', status: 'COMPLETED', version: 2,
+    policy_id: null, assignee_id: null, technician: null, photo_cap: null, photo_count: 0 };
+  let archiveState: string | null = null;
+  const archiveCalls: Array<{ action: string; version: number }> = [];
+  const operational = () => ({ primary_workspace_id: 'solarcell', job_id: job.id, owner_workspace_id: 'solarcell',
+    title: job.title, site_address: 'Synthetic site', detail_version: 1, archived_at: archiveState, archive_version: archiveCalls.length, notes: [] });
+  const api: any = {
+    list: async () => [],
+    detail: async () => ({ job, requirements: [], history: [], visit_history: [] }),
+    operationalData: async () => operational(),
+    archiveJob: async (_job: unknown, action: string, version: number) => {
+      archiveCalls.push({ action, version });
+      archiveState = action === 'ARCHIVE' ? '2026-12-23T00:00:00.000Z' : null;
+      return operational();
+    },
+  };
+  t.after(async () => { await act(async () => root.unmount()); dom.window.close();
+    for (const key of keys) { const descriptor = previous.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); } });
+  await act(async () => {
+    root.render(React.createElement(ComplianceWork, { actorId: 'archive-actor', initialJob: { workspace_id: 'solarcell', id: job.id },
+      api, memberships: [{ workspace_id: 'solarcell', role: 'owner_admin', name: 'Solarcell' }], screen: 'compliance',
+      onJobs: () => {}, onLogin: async () => {}, activeWorkspace: 'solarcell', isCurrentActor: () => true } as any));
+    await new Promise(resolve => setTimeout(resolve, 30));
+  });
+  const button = (label: string) => Array.from(dom.window.document.querySelectorAll('button')).find(item => item.textContent?.trim() === label);
+  const archive = button('Archive job');
+  assert.ok(archive, 'closed work order exposes archive action');
+  await act(async () => { archive.click(); });
+  assert.ok(dom.window.document.querySelector('[role="alertdialog"]'), 'archive action asks for confirmation');
+  const cancel = button('Cancel');
+  assert.ok(cancel);
+  await act(async () => { cancel.click(); });
+  assert.equal(dom.window.document.querySelector('[role="alertdialog"]'), null);
+  assert.equal(archiveCalls.length, 0, 'cancel leaves the closed job unchanged');
+
+  await act(async () => { button('Archive job')!.click(); });
+  const confirm = button('Archive work order');
+  assert.ok(confirm);
+  await act(async () => { confirm.click(); await new Promise(resolve => setTimeout(resolve, 30)); });
+  assert.deepEqual(archiveCalls, [{ action: 'ARCHIVE', version: 0 }], 'confirm submits exactly one archive mutation at the loaded version');
+});
+
 test('manual workflow is office/admin-only and keeps section routes behind existing access policy', () => {
   const destination = CORE_DESTINATIONS.find(item => item.id === 'manual_workflow');
   assert.ok(destination);
@@ -66,6 +185,13 @@ test('manual workflow is office/admin-only and keeps section routes behind exist
   assert.equal(canAccessDestination('office_staff', 'templates'), false);
   assert.equal(canAccessDestination('office_staff', 'synthetic_documents'), false);
   assert.equal(canAccessDestination('owner_admin', 'synthetic_documents'), true);
+});
+
+test('closed work orders expose an explicit status notice and accessible archive confirmation', () => {
+  const source = fs.readFileSync(new URL('../src/views/ComplianceWork.tsx', import.meta.url), 'utf8');
+  assert.match(source, /role="status"[^>]*>This \{job\.status==='COMPLETED'\?'completed':'cancelled'\} work order is closed/);
+  assert.match(source, /<AccessibleConfirmDialog open=\{archiveConfirmationOpen\}/);
+  assert.match(source, /confirmLabel="Archive work order"/);
 });
 
 test('manual workflow embeds authenticated customer, form, job, schedule, compliance and document controls in one page', () => {

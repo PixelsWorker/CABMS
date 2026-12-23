@@ -7,6 +7,7 @@ import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import { CabmsProvider, useCabms } from '../src/context/CabmsContext.tsx';
 import { SessionContext, type Session } from '../src/context/G01Session.tsx';
+import { WorkflowHelpTooltip } from '../src/components/WorkflowHelpTooltip.tsx';
 
 const root = path.resolve(import.meta.dirname, '..');
 
@@ -55,6 +56,28 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
   it('TemplatesSettingsView.tsx wraps job-type badges for mobile 390x844', () => {
     const tpl = fs.readFileSync(path.join(root, 'src/views/TemplatesSettingsView.tsx'), 'utf8');
     assert.match(tpl, /flex flex-wrap items-center gap-2/);
+  });
+
+  it('help tooltip closes on scroll and viewport resize so it cannot remain at stale coordinates', async () => {
+    const dom = setupDom();
+    const reactRoot = createRoot(dom.window.document.getElementById('root')!);
+    try {
+      await act(async () => { reactRoot.render(React.createElement(WorkflowHelpTooltip, { label: 'Viewport help', children: 'Helpful guidance' })); });
+      const details = dom.window.document.querySelector('details');
+      const summary = dom.window.document.querySelector('summary');
+      assert.ok(details && summary);
+      await act(async () => { summary.click(); });
+      assert.equal(details.open, true);
+      await act(async () => { dom.window.dispatchEvent(new dom.window.Event('resize')); });
+      assert.equal(details.open, false, 'resizing closes the disclosure instead of leaving it at stale viewport coordinates');
+      await act(async () => { summary.click(); });
+      assert.equal(details.open, true);
+      await act(async () => { dom.window.dispatchEvent(new dom.window.Event('scroll', { bubbles: true })); });
+      assert.equal(details.open, false, 'scrolling closes the disclosure so it cannot drift away from its anchor');
+    } finally {
+      await act(async () => reactRoot.unmount());
+      dom.window.close();
+    }
   });
 
   it('Behavioral: initial default is light_company -> data-appearance=high_visibility_light, data-branding=company, and resetDemo restores it', async () => {
@@ -144,6 +167,7 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
         await new Promise(r => setTimeout(r, 0));
       });
       assert.equal(ctxRef.visualPreset, 'light_company');
+      assert.equal(ctxRef.appearance, 'high_visibility_light');
 
       await act(async () => {
         reactRoot.render(React.createElement(SessionContext.Provider, { value: makeSession('cctv') }, React.createElement(CabmsProvider, null, React.createElement(Probe))));
@@ -159,6 +183,95 @@ describe('Layer 3: UI/UX Theme Restoration & Sync', () => {
       await act(async () => { reactRoot.unmount(); });
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('keeps authenticated first paint dark until current workspace theme loads, then applies saved light branding', async () => {
+    const dom = setupDom();
+    const originalFetch = globalThis.fetch;
+    let resolveSettings!: (response: Response) => void;
+    let fetchStarted = false;
+    let settingsSignal: AbortSignal | undefined;
+    globalThis.fetch = ((input: unknown, init?: RequestInit) => {
+      if (!String(input).includes('/api/v1/workspaces/solarcell/settings')) return Promise.resolve(new Response('{}', { status: 200 }));
+      return new Promise<Response>(resolve => { fetchStarted = true; settingsSignal = init?.signal as AbortSignal; resolveSettings = resolve; });
+    }) as any;
+    let ctxRef: any;
+    const session: Session = {
+      profile: { user: { id: 'theme-user', email: 'theme@example.invalid', display_name: 'Theme User' },
+        memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' }] },
+      workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'theme-token',
+      login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '',
+    };
+    const reactRoot = createRoot(dom.window.document.getElementById('root')!);
+    try {
+      await act(async () => { reactRoot.render(React.createElement(SessionContext.Provider, { value: session },
+        React.createElement(CabmsProvider, null, React.createElement(() => { ctxRef = useCabms(); return null; })))); });
+      assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'), 'default_dark', 'avoid using a prior/user-unverified light preset while loading');
+      assert.equal(fetchStarted, true, 'current workspace settings request has started');
+      await act(async () => {
+        resolveSettings(new Response(JSON.stringify({ preferred_preset: 'light_company' }), { status: 200 }));
+        // Let the fetch continuation, response JSON parse, and queued React state update settle.
+        await new Promise(resolve => setTimeout(resolve, 25));
+      });
+      assert.equal(settingsSignal?.aborted, false, 'current preference request was not superseded');
+      assert.equal(ctxRef.visualPreset, 'light_company');
+      assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'), 'high_visibility_light');
+      assert.equal(dom.window.document.documentElement.getAttribute('data-branding'), 'company');
+    } finally {
+      await act(async () => { reactRoot.unmount(); });
+      globalThis.fetch = originalFetch;
+      dom.window.close();
+    }
+  });
+
+  it('failed, missing, and invalid workspace preferences resolve to the current workspace fallback, never the prior preset', async () => {
+    const dom = setupDom();
+    const originalFetch = globalThis.fetch;
+    let cctvPreference: 'missing'|'invalid' = 'missing';
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/workspaces/solarcell/settings')) return Response.json({ preferred_preset: 'dark_neutral' });
+      if (url.includes('/workspaces/smart_home/settings')) return Response.json({ code: 'UNAVAILABLE' }, { status: 503 });
+      if (url.includes('/workspaces/cctv/settings')) return cctvPreference === 'invalid'
+        ? Response.json({ preferred_preset: 'not_a_preset' }) : Response.json({});
+      return Response.json({ preferred_preset: 'not_a_preset' });
+    }) as any;
+    const memberships = [
+      { workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' },
+      { workspace_id: 'smart_home', name: 'Smart Home', role: 'owner_admin' },
+      { workspace_id: 'cctv', name: 'CCTV', role: 'owner_admin' },
+    ];
+    const makeSession = (workspaceId: 'solarcell'|'smart_home'|'cctv'): Session => ({
+      profile: { user: { id: 'fallback-user', email: 'fallback@example.invalid', display_name: 'Fallback User' }, memberships },
+      workspaceId, selectWorkspace: () => {}, token: async () => 'fallback-token', login: async () => {}, logout: async () => {},
+      invalidate: () => {}, loading: false, error: '',
+    });
+    let ctxRef: any;
+    const reactRoot = createRoot(dom.window.document.getElementById('root')!);
+    const render = async (workspaceId: 'solarcell'|'smart_home'|'cctv') => act(async () => {
+      reactRoot.render(React.createElement(SessionContext.Provider, { value: makeSession(workspaceId) },
+        React.createElement(CabmsProvider, null, React.createElement(() => { ctxRef = useCabms(); return null; }))));
+      await new Promise(resolve => setTimeout(resolve, 25));
+    });
+    try {
+      await render('solarcell');
+      assert.equal(ctxRef.visualPreset, 'dark_neutral');
+      await render('smart_home');
+      assert.equal(ctxRef.visualPreset, 'light_company', 'non-OK response resolves to Smart Home fallback instead of Solarcell dark preset');
+      await render('solarcell');
+      assert.equal(ctxRef.visualPreset, 'dark_neutral');
+      await render('cctv');
+      assert.equal(ctxRef.visualPreset, 'light_company', 'missing preset resolves to CCTV fallback instead of prior dark preset');
+      await render('solarcell');
+      assert.equal(ctxRef.visualPreset, 'dark_neutral');
+      cctvPreference = 'invalid';
+      await render('cctv');
+      assert.equal(ctxRef.visualPreset, 'light_company', 'reachable invalid CCTV preset resolves to active workspace fallback instead of prior dark preset');
+    } finally {
+      await act(async () => reactRoot.unmount());
+      globalThis.fetch = originalFetch;
+      dom.window.close();
     }
   });
 

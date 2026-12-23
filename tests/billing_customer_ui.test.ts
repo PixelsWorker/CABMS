@@ -114,6 +114,7 @@ test('Manual Workflow customer creation limits affiliations to authorized member
     const form = dom.window.document.querySelector('form');
     assert.ok(form);
     assert.match(form.textContent ?? '', /Brand Affiliations/, 'workflow create exposes affiliation controls');
+    assert.doesNotMatch(form.textContent ?? '', /Write-Through Test Outcome/, 'authenticated customer screens do not expose synthetic fault injection');
     const allBusinesses = form.querySelector<HTMLInputElement>('input[aria-label="All Businesses"]');
     assert.ok(allBusinesses?.checked, 'All Businesses selects the full authorized membership set');
     const affiliationLabels = Array.from(form.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
@@ -130,6 +131,7 @@ test('Manual Workflow customer creation limits affiliations to authorized member
     assert.equal(submitted.length, 1);
     assert.equal(submitted[0]?.url, '/api/v1/workspaces/solarcell/customers');
     assert.deepEqual(submitted[0]?.payload.brand_affiliations, ['solarcell'], 'saved payload stays within the authenticated membership set');
+    assert.equal(submitted[0]?.payload.simulated_outcome, 'SUCCESS', 'authenticated requests cannot select synthetic failure or uncertainty outcomes');
     assert.deepEqual(selection, { id: newCustomer.id, name: newCustomer.name, workspaceId: 'solarcell' },
       'the persisted customer callback retains the workspace identity for manual work-order handoff');
 
@@ -139,6 +141,7 @@ test('Manual Workflow customer creation limits affiliations to authorized member
     await act(async () => { standardCreate.click(); });
     assert.match(dom.window.document.querySelector('form')?.textContent ?? '', /Brand Affiliations/,
       'the standard customer module keeps its existing create-time affiliation controls');
+    assert.doesNotMatch(dom.window.document.querySelector('form')?.textContent ?? '', /Write-Through Test Outcome/);
     assert.equal(submitted.length, 1, 'rendering standard mode does not repeat the prior create request');
   } finally {
     await act(async () => root.unmount());
@@ -150,4 +153,10 @@ test('Manual Workflow customer creation limits affiliations to authorized member
       else Reflect.deleteProperty(globalThis, name);
     }
   }
+});
+
+test('customer edit conflict is shown in the open editor without discarding unsaved values', async () => {
+  const source = await import('node:fs/promises').then(fs => fs.readFile(new URL('../src/views/CustomersView.tsx', import.meta.url), 'utf8'));
+  assert.match(source, /aria-label="Customer edit error"/, 'the edit dialog should expose a dedicated inline error region');
+  assert.match(source, /setEditError\(/, 'edit failures should be held separately from global page errors');
 });

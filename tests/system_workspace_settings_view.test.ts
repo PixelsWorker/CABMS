@@ -17,6 +17,17 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
   const technicianProfileEvents: Array<{ path: string; body: Record<string, unknown> }> = [];
   const settingsValue: Record<string, unknown> = { default_technician_user_id: null, version: 1 };
   let profileEnabled = false;
+  let deferredMemberWorkspace: string | null = null;
+  let resolveDeferredMembers: (() => void) | null = null;
+  let deferNextToken = false;
+  let resolveDeferredToken: (() => void) | null = null;
+  const getToken = async () => {
+    if (deferNextToken) {
+      deferNextToken = false;
+      return new Promise<string>(resolve => { resolveDeferredToken = () => resolve('fixture-token'); });
+    }
+    return 'fixture-token';
+  };
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost:3000' });
   const keys = ['window', 'document', 'navigator', 'HTMLElement', 'HTMLInputElement', 'IS_REACT_ACT_ENVIRONMENT'];
   const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -65,10 +76,24 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
         }, { headers: { ETag: `"${photoSettings.version}"` } });
       }
       if (url.pathname.endsWith('/provider-settings/audit')) return Response.json({ events: [] });
-      if (url.pathname.endsWith('/user-management') && request.method === 'GET') return Response.json({ members: [
-        { user_id:'target_staff',email:'staff@example.invalid',display_name:'Fixture Staff',role:'office_staff',membership_status:'ACTIVE',disabled:0 },
-        { user_id:'target_super_admin',email:'admin@example.invalid',display_name:'Fixture Admin',role:'super_admin',membership_status:'ACTIVE',disabled:0,technician_eligible:profileEnabled?1:0,technician_profile_active:profileEnabled?1:0,technician_profile_version:profileEnabled?1:0,technician_display_name:profileEnabled?'Mark Thompson':null },
-      ] });
+      if (url.pathname.endsWith('/user-management') && request.method === 'GET') {
+        const requestedWorkspace = url.pathname.split('/')[4];
+        const members = requestedWorkspace === 'smart_home'
+          ? [
+              { user_id:'target_staff',email:'smart-home@example.invalid',display_name:'Smart Home User',role:'office_staff',membership_status:'ACTIVE',disabled:0 },
+              { user_id:'target_super_admin',email:'admin@example.invalid',display_name:'Fixture Admin',role:'super_admin',membership_status:'ACTIVE',disabled:0,
+                technician_eligible:profileEnabled?1:0,technician_profile_active:profileEnabled?1:0,technician_profile_version:profileEnabled?1:0,
+                technician_display_name:profileEnabled?'Smart Home Profile':null },
+            ]
+          : [
+              { user_id:'target_staff',email:'staff@example.invalid',display_name:'Fixture Staff',role:'office_staff',membership_status:'ACTIVE',disabled:0 },
+              { user_id:'target_super_admin',email:'admin@example.invalid',display_name:'Fixture Admin',role:'super_admin',membership_status:'ACTIVE',disabled:0,technician_eligible:profileEnabled?1:0,technician_profile_active:profileEnabled?1:0,technician_profile_version:profileEnabled?1:0,technician_display_name:profileEnabled?'Mark Thompson':null },
+            ];
+        if (deferredMemberWorkspace === requestedWorkspace) return new Promise<Response>(resolve => {
+          resolveDeferredMembers = () => resolve(Response.json({ members }));
+        });
+        return Response.json({ members });
+      }
       if (url.pathname.endsWith('/user-management/pending')) return Response.json({ requests: [] });
       if (url.pathname.endsWith('/user-management/audit')) return Response.json({ events: [] });
       if (/\/user-management\/members\/target_staff$/.test(url.pathname) && request.method === 'POST') {
@@ -112,12 +137,12 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
     if (url.pathname.endsWith('/provider-settings/audit')) return Response.json({ events: [] });
     return Response.json({ code: 'NOT_CONFIGURED' }, { status: 404 });
   });
-  const session: Session = {
+  let session: Session = {
     profile: {
       user: { id: 'user-system-settings', email: 'fixture@example.invalid', display_name: 'Fixture Admin' },
-      memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role }],
+      memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role }, { workspace_id: 'smart_home', name: 'Smart Home', role }],
     },
-    workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'fixture-token',
+    workspaceId: 'solarcell', selectWorkspace: () => {}, token: getToken,
     login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '',
   };
   const container = dom.window.document.getElementById('root')!;
@@ -126,10 +151,18 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
     root.render(React.createElement(SessionContext.Provider, { value: session },
       React.createElement(CabmsProvider, null, React.createElement(SystemWorkspaceSettingsView))));
   });
+  const switchWorkspace = async (nextWorkspace: 'solarcell'|'smart_home') => {
+    session = { ...session, workspaceId: nextWorkspace };
+    await render();
+  };
   const settle = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 15)); });
   return {
-    dom, container, render, settle,
+    dom, container, render, settle, switchWorkspace,
     accountEvents, technicianProfileEvents, settingsValue,
+    deferMemberWorkspace: (workspace: string) => { deferredMemberWorkspace = workspace; },
+    resolveDeferredMembers: () => { resolveDeferredMembers?.(); resolveDeferredMembers = null; },
+    deferNextToken: () => { deferNextToken = true; },
+    resolveDeferredToken: () => { resolveDeferredToken?.(); resolveDeferredToken = null; },
     close: async () => {
       await act(async () => root.unmount());
       resetApiFetchHandler(); resetApiBase();
@@ -145,12 +178,20 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
 }
 
 const clickText = async (container: HTMLElement, name: string) => {
-  const button = Array.from(container.querySelectorAll('button')).find(item => {
-    const text = item.textContent?.trim() || '';
-    return text === name || text.startsWith(name);
-  });
+  const buttons = Array.from(container.querySelectorAll('button'));
+  const button = buttons.find(item => item.textContent?.trim() === name)
+    ?? buttons.find(item => (item.textContent?.trim() || '').startsWith(name));
   assert.ok(button, `Expected button: ${name}`);
   await act(async () => { button.click(); });
+};
+
+const changeInput = async (dom: JSDOM, input: HTMLInputElement, value: string) => {
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+  await act(async () => {
+    const key = Object.keys(input).find(item => item.startsWith('__reactProps$'));
+    const props = key ? (input as any)[key] as {onChange?:(event:{target:{value:string}})=>void} : undefined;
+    props?.onChange?.({target:{value}});
+  });
 };
 
 test('Super Admin can opt in one workspace technician profile and select it as the saved default', async () => {
@@ -173,6 +214,22 @@ test('Super Admin can opt in one workspace technician profile and select it as t
     assert.equal(mounted.technicianProfileEvents[0].body.operation,'CREATE');
     assert.equal(mounted.technicianProfileEvents[0].body.display_name,'Mark Thompson');
 
+    await clickText(mounted.container, 'Edit profile');
+    const activeName = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.ok(activeName, 'active profile exposes an editable technician display name');
+    const activeSetter = Object.getOwnPropertyDescriptor(mounted.dom.window.HTMLInputElement.prototype, 'value')?.set;
+    activeSetter?.call(activeName, 'Mark T. Thompson');
+    await act(async () => {
+      const key = Object.keys(activeName).find(item => item.startsWith('__reactProps$'));
+      const props = key ? (activeName as any)[key] as {onChange?:(event:{target:{value:string}})=>void} : undefined;
+      props?.onChange?.({target:{value:'Mark T. Thompson'}});
+    });
+    await clickText(mounted.container, 'Save profile'); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents.length,2);
+    assert.equal(mounted.technicianProfileEvents[1].body.operation,'UPDATE');
+    assert.equal(mounted.technicianProfileEvents[1].body.expected_version,1);
+    assert.equal(mounted.technicianProfileEvents[1].body.display_name,'Mark T. Thompson');
+
     const select = mounted.container.querySelector<HTMLSelectElement>('select[aria-label="Default assigned technician"]');
     assert.ok(select);
     assert.ok(Array.from(select.options).some(option => option.value==='target_super_admin' && option.textContent==='Mark Thompson'));
@@ -186,6 +243,110 @@ test('Super Admin can opt in one workspace technician profile and select it as t
     await clickText(mounted.container,'Save default'); await mounted.settle();
     assert.equal(mounted.settingsValue.default_technician_user_id,'target_super_admin');
     assert.match(mounted.container.textContent || '',/does not change.*signing/i);
+  } finally { await mounted.close(); }
+});
+
+test('technician profile draft and rows are isolated across workspace switches', async () => {
+  const mounted = mountSettings('super_admin');
+  try {
+    await mounted.render(); await mounted.settle();
+    const label = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile label for admin@example.invalid"]');
+    assert.ok(label);
+    await changeInput(mounted.dom, label, 'Mark Thompson');
+    const enable = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Enable technician profile for admin@example.invalid"]');
+    assert.ok(enable);
+    await act(async () => { enable.click(); }); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents[0].body.display_name, 'Mark Thompson');
+
+    await clickText(mounted.container, 'Edit profile');
+    const draft = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.ok(draft);
+    await changeInput(mounted.dom, draft, 'Workspace A unsaved draft');
+    await mounted.switchWorkspace('smart_home'); await mounted.settle();
+    assert.equal(mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]'), null,
+      'switching workspace closes the prior workspace editor');
+    assert.equal(mounted.container.textContent?.includes('Workspace A unsaved draft'), false,
+      'a draft from the prior workspace is not rendered in the new workspace');
+    assert.ok(mounted.container.textContent?.includes('Technician profile: Smart Home Profile'),
+      'the same technician user ID is loaded with its distinct Smart Home profile');
+    await clickText(mounted.container, 'Edit profile');
+    const smartHomeName = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.equal(smartHomeName?.value, 'Smart Home Profile', 'Solarcell’s dirty draft is not carried onto the same user ID in Smart Home');
+    await changeInput(mounted.dom, smartHomeName!, 'Smart Home Saved');
+    await clickText(mounted.container, 'Save profile'); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents[1].path.includes('/workspaces/smart_home/'), true,
+      'the update is sent only to Smart Home');
+    assert.equal(mounted.technicianProfileEvents[1].body.display_name, 'Smart Home Saved');
+    await mounted.switchWorkspace('solarcell'); await mounted.settle();
+    assert.equal(mounted.container.textContent?.includes('Workspace A unsaved draft'), false,
+      'switching back does not resurrect the stale draft');
+    assert.ok(mounted.container.textContent?.includes('Technician profile: Mark Thompson'),
+      'Solarcell reloads its persisted technician profile');
+  } finally { await mounted.close(); }
+});
+
+test('late user-management rows from a prior workspace cannot replace the current workspace list', async () => {
+  const mounted = mountSettings('super_admin');
+  try {
+    mounted.deferMemberWorkspace('solarcell');
+    await mounted.render(); await mounted.settle();
+    assert.equal(mounted.container.textContent?.includes('Fixture Staff'), false, 'deferred Solarcell response has not arrived');
+    await mounted.switchWorkspace('smart_home'); await mounted.settle();
+    assert.equal(mounted.container.textContent?.includes('Smart Home User'), true);
+    mounted.resolveDeferredMembers(); await mounted.settle();
+    assert.equal(mounted.container.textContent?.includes('Smart Home User'), true, 'current workspace members remain rendered');
+    assert.equal(mounted.container.textContent?.includes('Fixture Staff'), false, 'stale prior-workspace rows are discarded');
+  } finally { mounted.resolveDeferredMembers(); await mounted.close(); }
+});
+
+test('workspace switch during deferred token retrieval prevents a stale technician-profile mutation', async () => {
+  const mounted = mountSettings('super_admin');
+  try {
+    await mounted.render(); await mounted.settle();
+    const label = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile label for admin@example.invalid"]');
+    assert.ok(label);
+    await changeInput(mounted.dom, label, 'Mark Thompson');
+    const enable = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Enable technician profile for admin@example.invalid"]');
+    assert.ok(enable);
+    await act(async () => { enable.click(); }); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents.length, 1);
+
+    await clickText(mounted.container, 'Edit profile');
+    const draft = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.ok(draft);
+    await changeInput(mounted.dom, draft, 'Stale workspace update');
+    mounted.deferNextToken();
+    await clickText(mounted.container, 'Save profile');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await mounted.switchWorkspace('smart_home'); await mounted.settle();
+    mounted.resolveDeferredToken(); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents.length, 1, 'the old workspace update was stopped before POST');
+    assert.equal(mounted.container.textContent?.includes('Smart Home User'), true);
+    assert.equal(mounted.container.textContent?.includes('Stale workspace update'), false);
+  } finally { mounted.resolveDeferredToken(); await mounted.close(); }
+});
+
+test('cancel technician-profile edit discards the draft without sending a mutation', async () => {
+  const mounted = mountSettings('super_admin');
+  try {
+    await mounted.render(); await mounted.settle();
+    const label = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile label for admin@example.invalid"]');
+    assert.ok(label);
+    await changeInput(mounted.dom, label, 'Mark Thompson');
+    const enable = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Enable technician profile for admin@example.invalid"]');
+    assert.ok(enable);
+    await act(async () => { enable.click(); }); await mounted.settle();
+    await clickText(mounted.container, 'Edit profile');
+    const draft = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.ok(draft);
+    await changeInput(mounted.dom, draft, 'Unsaved Profile Draft');
+    await clickText(mounted.container, 'Cancel');
+    assert.equal(mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]'), null);
+    assert.equal(mounted.container.textContent?.includes('Unsaved Profile Draft'), false);
+    assert.equal(mounted.technicianProfileEvents.length, 1, 'cancel does not send an UPDATE');
+    await clickText(mounted.container, 'Edit profile');
+    const reopened = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.equal(reopened?.value, 'Mark Thompson', 'reopening starts from the saved profile, not the cancelled draft');
   } finally { await mounted.close(); }
 });
 

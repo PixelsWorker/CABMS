@@ -11,12 +11,14 @@ import type { BrandId, Persona } from '../types/cabms.ts';
 import type { ManualWorkflowCustomerSelection } from '../components/ManualWorkflowCustomerSearch.tsx';
 import type { BusinessScope } from '../components/BusinessScopeSelector.tsx';
 import { WorkflowHelpTooltip } from '../components/WorkflowHelpTooltip.tsx';
+import { AccessibleConfirmDialog } from '../components/AccessibleConfirmDialog.tsx';
 import { ManualTechnicianDeclarations,type ManualTechnicianDeclarationsProps } from '../components/ManualTechnicianDeclarations.tsx';
 import { JobInvoicePanel } from './JobInvoicePanel.tsx';
 import { generateUuid } from '../utils/uuid.ts';
 
 type WorkOrderSelection = { id: string; workspace_id: string; title?: string; status?: string; version?: number; workflow_kind?: 'TYPED'|'MANUAL' };
 type SavedVisitSelection = { visit_id: string; job_id: string; workspace_id: string };
+type PendingManualBack = { scope: string; entryKey: string; entry: ManualWorkflowEntryContext; onBack: (entry: ManualWorkflowEntryContext) => void };
 type WorkflowState = {
   scope: string;
   customer: ManualWorkflowCustomerSelection | null;
@@ -44,6 +46,14 @@ export type ManualWorkflowEntryContext = {
   time?: string;
   savedVisitId?: string;
 };
+
+export function manualWorkflowBackConfirmationIsCurrent(
+  pending: Pick<PendingManualBack, 'scope' | 'entryKey'> | null,
+  scope: string,
+  entryKey: string,
+): boolean {
+  return !!pending && pending.scope === scope && pending.entryKey === entryKey;
+}
 
 function emptyWorkflow(scope: string): WorkflowState {
   return { scope, customer: null, jobTypeId: null, workOrder: null, visit: null, appointment: null, appointmentAttempt: null };
@@ -98,15 +108,18 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
   const role = membership?.role;
   const authorized = !!session?.profile && !!workspaceId && !!actorId && isManualWorkflowRole(role);
   const scope = JSON.stringify([actorId, workspaceId, role ?? null]);
+  const entryKey = JSON.stringify(entry ?? null);
   const [workflow, setWorkflow] = useState<WorkflowState>(() => emptyWorkflow(''));
   const [activeStep, setActiveStep] = useState<string>(workflowSteps[0][0]);
+  const [pendingBack, setPendingBack] = useState<PendingManualBack | null>(null);
   const appliedEntryKey = React.useRef('');
   const scheduleOriginJob = React.useRef<{workspace_id:string;id:string}|null>(null);
   const scheduleContextAvailable = React.useRef(false);
   const jobsApi = useMemo(() => session ? jobsClient(session.token) : null, [session?.token]);
   const invoiceApi = useMemo(() => session ? invoicesClient(session.token) : null, [session?.token]);
 
-  useEffect(() => { setWorkflow(emptyWorkflow(scope)); appliedEntryKey.current=''; }, [scope]);
+  useEffect(() => { setWorkflow(emptyWorkflow(scope)); appliedEntryKey.current=''; setPendingBack(null); }, [scope]);
+  useEffect(() => { setPendingBack(null); }, [entryKey]);
   useEffect(() => {
     if (!authorized || session?.loading || typeof IntersectionObserver === 'undefined') return;
     const observer = new IntersectionObserver(entries => {
@@ -186,8 +199,7 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
   const documentJob = current.workOrder?.title ? { id: current.workOrder.id, workspace_id: current.workOrder.workspace_id, title: current.workOrder.title } : undefined;
   const backToOrigin = () => {
     if (!entry || !onBack) return;
-    if (typeof window !== 'undefined' && !window.confirm('Return to the previous screen? Any unsaved section input may be lost.')) return;
-    onBack(entry);
+    setPendingBack({ scope, entryKey, entry, onBack });
   };
   const jumpToStep = (id: string) => {
     setActiveStep(id);
@@ -230,20 +242,20 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
       <ol className="flex min-w-max items-center gap-2">
         {workflowSteps.map(([id, label], index) => <li key={id} className="flex shrink-0 items-center gap-2">
           <a href={`#${id}`} onClick={event => { event.preventDefault(); jumpToStep(id); }} aria-current={activeStep === id ? 'step' : undefined}
-            className={`flex min-h-10 items-center gap-2 rounded-full px-3 py-2 text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 ${activeStep === id ? 'cabms-tab-active text-(--cabms-text-primary)' : 'text-(--cabms-text-secondary) hover:bg-(--cabms-surface-raised)'}`}>
+            className={`flex min-h-10 items-center gap-2 rounded-full px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 ${activeStep === id ? 'cabms-tab-active text-(--cabms-text-primary)' : 'text-(--cabms-text-secondary) hover:bg-(--cabms-surface-raised)'}`}>
             <span className="flex h-6 w-6 items-center justify-center rounded-full border text-xs" aria-hidden="true">{index + 1}</span>{label}
           </a>
           {index < workflowSteps.length - 1 && <span className="h-px w-4 bg-(--cabms-border)" aria-hidden="true" />}
         </li>)}
       </ol>
     </nav>
-    <section id="manual-customer-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-customer-title">
+    <section id="manual-customer-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-customer-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-customer-title" className="text-xl font-bold">1. Customer</h2><WorkflowHelpTooltip label="Customer">Select an existing customer or add a new customer record in the selected business.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Search for an existing customer or add one for this business.</p></header>
       <CustomersView manualWorkflow onCustomerSelected={selectCustomer} selectedCustomerId={current.customer?.id} />
       {current.customer && <p role="status">Customer selected for this workflow: {current.customer.name}</p>}
     </section>
 
-    <section id="manual-work-order-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-work-order-title">
+    <section id="manual-work-order-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-work-order-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-work-order-title" className="text-xl font-bold">2. Work Order &amp; Appointment</h2><WorkflowHelpTooltip label="Work order and appointment">Choose one authorized owning business, then create the customer-linked manual work order. Appointment scheduling is available only for this saved work order and remains subject to its technician and approved requirements baseline.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Create the work order in one business, then set an appointment for that same work order.</p></header>
       {businessScope === 'all' ? <label className="block max-w-sm text-sm font-semibold text-(--cabms-text-secondary)">Owning business
         <select aria-label="Owning business for Complete Job Workflow" className="cabms-input min-h-10 w-full" value={workspaceId}
@@ -260,14 +272,14 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
       {declarationJob && <TechnicianDeclarationsComponent key={JSON.stringify([declarationWorkspaceId,declarationJobId])} workspaceId={declarationWorkspaceId} jobId={declarationJobId} api={jobsApi} isCurrent={declarationContextIsCurrent} readOnly={declarationJob.status !== 'OPEN'} />}
     </section>
 
-    <section id="manual-compliance-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-compliance-title">
+    <section id="manual-compliance-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-compliance-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-compliance-title" className="text-xl font-bold">3. Compliance Forms</h2><WorkflowHelpTooltip label="Compliance forms">Required forms stay attached to the current work order. Add only applicable published forms, then complete required occurrences, attach evidence and sign when authorized.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Complete the applicable forms for this work order.</p></header>
       <ComplianceComponent actorId={actorId} api={jobsApi} invoiceApi={invoiceApi} memberships={session.profile.memberships} screen="compliance" workflowEmbedded
         activeWorkspace={workspaceId} initialJob={initialJob} onWorkOrderSelected={selectWorkOrder}
         onJobs={() => undefined} onLogin={session.login} />
     </section>
 
-    <section id="manual-documents-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-documents-title">
+    <section id="manual-documents-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-documents-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-documents-title" className="text-xl font-bold">4. Documents</h2><WorkflowHelpTooltip label="Available documents">Choose an approved template for this business when generating a private preview. Preview output is synthetic, not a legal certificate or customer document.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Review applicable watermarked previews for this work order. Invoicing remains subject to its existing eligibility gates.</p></header>
       {(role === 'owner_admin' || role === 'super_admin')
         ? <SyntheticDocumentPreviewsView workspaceId={workspaceId} role={role} token={session.token} initialJob={documentJob} embedded />
@@ -276,5 +288,13 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
         ? <JobInvoicePanel workspaceId={workspaceId} jobId={current.workOrder.id} api={invoiceApi} canManage={role === 'owner_admin' || role === 'super_admin'} offline={typeof navigator !== 'undefined' && !navigator.onLine} />
         : <p role="note" className="cabms-card p-4">Invoice actions are available only after this work order is completed and any invoice policy checks pass.</p>}
     </section>
+    <AccessibleConfirmDialog open={manualWorkflowBackConfirmationIsCurrent(pendingBack, scope, entryKey) && pendingBack?.onBack === onBack} title="Return to the previous screen?"
+      description="Any unsaved section input may be lost."
+      confirmLabel="Return" confirmTone="danger" onCancel={() => setPendingBack(null)}
+      onConfirm={() => {
+        const confirmation = pendingBack;
+        setPendingBack(null);
+        if (confirmation && manualWorkflowBackConfirmationIsCurrent(confirmation, scope, entryKey) && confirmation.onBack === onBack) confirmation.onBack(confirmation.entry);
+      }} />
   </div>;
 };

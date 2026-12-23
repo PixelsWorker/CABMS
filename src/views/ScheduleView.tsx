@@ -656,8 +656,10 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
   return {from,to};
  },[calendarView,anchor,day,days]);
  const googleScopeKey=`${session.profile?.user.id??''}|${workspace}|${googleRange.from}|${googleRange.to}`;
- const [googleState,setGoogleState]=useState<{key:string;status:'idle'|'loading'|'available'|'disabled'|'error';events:GoogleCalendarReadEvent[]}>({key:googleScopeKey,status:'idle',events:[]});
- const currentGoogleState=googleState.key===googleScopeKey?googleState:{key:googleScopeKey,status:currentCalendarConfig.liveEnabled&&dispatch?'loading':'idle',events:[]};
+ const [googleTick,setGoogleTick]=useState(0);
+ const googleInFlight=useRef<string|null>(null);
+ const [googleState,setGoogleState]=useState<{key:string;status:'idle'|'loading'|'available'|'disabled'|'error';events:GoogleCalendarReadEvent[];lastUpdated:string|null}>({key:googleScopeKey,status:'idle',events:[],lastUpdated:null});
+ const currentGoogleState=googleState.key===googleScopeKey?googleState:{key:googleScopeKey,status:currentCalendarConfig.liveEnabled&&dispatch?'loading':'idle',events:[],lastUpdated:null};
  const appliedAppointment=useRef('');
  const autoAppointmentAttempt=useRef('');
  const openOperationKeys=useRef(new Map<string,string>());
@@ -708,20 +710,29 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  },[workspace,session.token]);
  useEffect(()=>{
   if(!dispatch||currentCalendarConfig.loading||!currentCalendarConfig.liveEnabled||!['solarcell','smart_home','cctv'].includes(workspace)){
-   setGoogleState({key:googleScopeKey,status:currentCalendarConfig.loading?'idle':'disabled',events:[]});
+   setGoogleState({key:googleScopeKey,status:currentCalendarConfig.loading?'idle':'disabled',events:[],lastUpdated:null});
    return;
   }
+  if(googleInFlight.current===googleScopeKey)return;
   let live=true;
-  setGoogleState({key:googleScopeKey,status:'loading',events:[]});
+  googleInFlight.current=googleScopeKey;
+  setGoogleState(prev=>({key:googleScopeKey,status:'loading',events:prev.key===googleScopeKey?prev.events:[],lastUpdated:prev.key===googleScopeKey?prev.lastUpdated:null}));
   readGoogleCalendar(workspace,googleRange.from,googleRange.to,session.token).then(result=>{
    if(!live)return;
-   setGoogleState({key:googleScopeKey,status:result.status,events:result.events});
+   setGoogleState(prev=>({key:googleScopeKey,status:result.status,events:result.status==='available'?result.events:(prev.key===googleScopeKey?prev.events:[]),lastUpdated:result.status==='available'?new Date().toLocaleTimeString('en-AU',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):(prev.key===googleScopeKey?prev.lastUpdated:null)}));
   }).catch(()=>{
    if(!live)return;
-   setGoogleState({key:googleScopeKey,status:'error',events:[]});
-  });
+   setGoogleState(prev=>({key:googleScopeKey,status:'error',events:prev.key===googleScopeKey?prev.events:[],lastUpdated:prev.key===googleScopeKey?prev.lastUpdated:null}));
+  }).finally(()=>{if(googleInFlight.current===googleScopeKey)googleInFlight.current=null;});
   return()=>{live=false;};
- },[dispatch,currentCalendarConfig.loading,currentCalendarConfig.liveEnabled,workspace,googleRange.from,googleRange.to,googleScopeKey,session.token,tick]);
+ },[dispatch,currentCalendarConfig.loading,currentCalendarConfig.liveEnabled,workspace,googleRange.from,googleRange.to,googleScopeKey,session.token,tick,googleTick]);
+ useEffect(()=>{
+  if(!dispatch||!currentCalendarConfig.liveEnabled||!['solarcell','smart_home','cctv'].includes(workspace))return;
+  const id=setInterval(()=>{if(typeof document==='undefined'||document.visibilityState==='visible')setGoogleTick(n=>n+1);},45000);
+  const onVisible=()=>{if(document.visibilityState==='visible')setGoogleTick(n=>n+1);};
+  if(typeof document!=='undefined')document.addEventListener('visibilitychange',onVisible);
+  return()=>{clearInterval(id);if(typeof document!=='undefined')document.removeEventListener('visibilitychange',onVisible);};
+ },[dispatch,currentCalendarConfig.liveEnabled,workspace]);
  useEffect(()=>{
   if(!initialVisitId)return;
   const visit=visits.find(item=>item.visit_id===initialVisitId);
@@ -882,11 +893,17 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  {!currentCalendarConfig.loading&&currentCalendarConfig.error&&<div className="cabms-card p-4 space-y-2"><p role="alert" className="text-(--cabms-text-secondary) text-xs">{currentCalendarConfig.error} Appointment synchronization: not verified by this view.</p>{currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">Open in Google Calendar</a>:null}</div>}
  {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&currentCalendarConfig.mapped&&<div className="flex flex-wrap items-center justify-between gap-2 py-2">
   <p role="status" className="text-xs text-(--cabms-text-secondary)">{currentGoogleState.status==='loading'?'Loading Google Calendar events…':currentGoogleState.status==='available'?`Google Calendar: ${currentGoogleState.events.length} event${currentGoogleState.events.length===1?'':'s'} loaded (${googleRange.from} to ${googleRange.to}, Australia/Brisbane).`:currentGoogleState.status==='error'?'Google Calendar events are currently unavailable. Internal CABMS scheduling remains available.':'Google Calendar live read is disabled.'}</p>
-  {currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 cabms-surface-subtle border cabms-border px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"><FontAwesomeIcon icon={faArrowUpRightFromSquare} className="w-3 h-3"/> Open in Google Calendar</a>:null}
+ </div>}
+ {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&currentCalendarConfig.mapped&&currentCalendarConfig.embedUrl&&<div className="space-y-2">
+  <iframe title={`Google Calendar (${workspace})`} src={currentCalendarConfig.embedUrl} className="w-full h-[520px] rounded-lg border cabms-border bg-white" loading="lazy"/>
+  <div className="flex flex-wrap items-center justify-between gap-2">
+   <p className="text-xs text-(--cabms-text-secondary)">Private embedding depends on browser Google sign-in and calendar sharing. Use Open in Google Calendar for full native viewing.</p>
+   {currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 cabms-surface-subtle border cabms-border px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"><FontAwesomeIcon icon={faArrowUpRightFromSquare} className="w-3 h-3"/> Open in Google Calendar</a>:null}
+  </div>
  </div>}
  {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&(!currentCalendarConfig.mapped||!currentCalendarConfig.embedUrl)&&<div className="cabms-card p-4 space-y-2"><p role="note" className="text-(--cabms-text-secondary) text-xs">Google Calendar display is not configured for this business.</p>{currentCalendarConfig.calendarUrl?<a href={currentCalendarConfig.calendarUrl} target="_blank" rel="noopener noreferrer" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer">Open in Google Calendar</a>:null}</div>}
- {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&<p className="text-xs text-(--cabms-text-secondary)">Provider: {currentCalendarConfig.provider??'unavailable'} · Calendar display mapping: {currentCalendarConfig.mapped?'configured':'not configured'} · Sync enabled: {currentCalendarConfig.syncEnabled?'yes':'no'} · Live enabled: {currentCalendarConfig.liveEnabled?'yes':'no'} · Writes enabled: {currentCalendarConfig.writesEnabled?'yes':'no'}. Appointment synchronization: not verified by this view.</p>}
- <div>{calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED')||currentGoogleState.events.some(ev=>googleEventOverlapsBusinessDay(ev,d));return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);setNewJobDate(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-11 rounded border text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}>{Number(d.slice(8,10))}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);setNewJobDate(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
+ {!currentCalendarConfig.loading&&!currentCalendarConfig.error&&<div className="flex flex-wrap items-center justify-between gap-2 text-xs text-(--cabms-text-secondary)"><p>Provider: {currentCalendarConfig.provider??'unavailable'} · Calendar display mapping: {currentCalendarConfig.mapped?'configured':'not configured'} · Sync enabled: {currentCalendarConfig.syncEnabled?'yes':'no'} · Live enabled: {currentCalendarConfig.liveEnabled?'yes':'no'} · Writes enabled: {currentCalendarConfig.writesEnabled?'yes':'no'}. Appointment synchronization: not verified by this view.{currentGoogleState.lastUpdated?` · Last updated: ${currentGoogleState.lastUpdated}`:''}</p>{dispatch&&currentCalendarConfig.liveEnabled&&<button type="button" className="cabms-surface-subtle border cabms-border px-2.5 py-1 rounded text-xs font-semibold cursor-pointer" onClick={()=>setGoogleTick(n=>n+1)}>{currentGoogleState.status==='loading'?'Refreshing...':currentGoogleState.status==='error'?'Retry Google Calendar':'Refresh Google Calendar'}</button>}</div>}
+ <div>{calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const dayGoogleEvents=currentGoogleState.events.filter(ev=>googleEventOverlapsBusinessDay(ev,d));const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED')||dayGoogleEvents.length>0;return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);setNewJobDate(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-14 rounded border p-1 text-left text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}><span className="block text-center">{Number(d.slice(8,10))}</span>{dayGoogleEvents.slice(0,2).map(ev=><span key={ev.id} className="mt-0.5 hidden sm:block truncate rounded bg-(--cabms-surface) px-1 text-[10px] font-normal leading-tight text-(--cabms-text-secondary)">{googleEventTimeLabel(ev,d)} {ev.title}</span>)}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);setNewJobDate(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
  </div>
  <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-2"><h2 className="text-sm font-bold uppercase tracking-wider"><FontAwesomeIcon icon={faCalendarDays}/> CABMS Visits</h2>
  <label className="cw-field">Appointment date <input className="cabms-input" data-testid="cabms-appointment-date-filter" aria-label="Filter CABMS appointments by date" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const value=e.target.value;if(isValidCalendarDate(value)){setDateError('');setDay(value);setAnchor(value);setNewJobDate(value);}else setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');}}/></label>

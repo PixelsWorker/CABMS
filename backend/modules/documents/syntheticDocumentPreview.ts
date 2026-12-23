@@ -110,7 +110,7 @@ function complianceFamily(normalized: string): string {
 }
 
 function complianceTemplateSections(documentCode: string, workspaceId: string, jobId: string, retentionPolicy: string,
-  contentLines: string[], answerFields: PreviewAnswerField[], identity: { signerId: string; signedAt: string;
+  contentLines: string[], answerFields: PreviewAnswerField[], identity: { signerId: string; signerName?: string; signedAt: string;
     customerName: string; siteAddress: string; tradingName: string; brandId: string; assignedTechnician: string;
     snapshotDigest: string; templateRevisionId: string; templateVersion: string; occurrenceKey: string; answerVersion: number }): PreviewSection[] {
   const normalized = documentCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -228,6 +228,7 @@ function complianceTemplateSections(documentCode: string, workspaceId: string, j
         'Published template revision text (unexpanded preview text):', ...contentLines,
         'Snapshot digest (SHA-256):', identity.snapshotDigest,
       ], table: { columns: ['Field', 'Recorded value'], rows: [
+        ['Signer', identity.signerName ?? '[HISTORICAL SIGNER NAME NOT RECORDED]'],
         ['Signer user ID', identity.signerId], ['Signed at', identity.signedAt],
         ['Template revision', identity.templateRevisionId], ['Template version', identity.templateVersion],
         ['Occurrence', identity.occurrenceKey], ['Answer version', String(identity.answerVersion)],
@@ -238,6 +239,7 @@ function complianceTemplateSections(documentCode: string, workspaceId: string, j
     ...shared,
     ...specializedSections,
     { heading: 'Signed record identity and integrity', table: { columns: ['Field', 'Verified value'], rows: [
+      ['Signer', identity.signerName ?? '[HISTORICAL SIGNER NAME NOT RECORDED]'],
       ['Signer user ID', identity.signerId], ['Signed at', identity.signedAt], ['Snapshot digest', '[See pinned record details below]'],
     ] } },
     { heading: 'Published template revision text (unexpanded)', lines: contentLines.length ? contentLines : ['No revision text'] },
@@ -258,6 +260,7 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
   snapshot_digest: string;
   answer_fields?: PreviewAnswerField[];
   signer_id?: string;
+  signer_name?: string;
   signed_at?: string;
   customer_name?: string;
   site_address?: string;
@@ -287,13 +290,14 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
     }
   }
   const isJsa = normalized === 'JSA' || normalized === 'JSA001' || normalized.includes('JSARISKASSESSMENT');
+  const safePdfDisplay = (v?: string) => v ? v.replaceAll('\u2014', '-').replace(/[^\x20-\x7e]/g, '?') : undefined;
   const sections = complianceTemplateSections(input.document_code, input.workspace_id, input.job_id,
     input.retention_policy, pdfTemplateLines, input.answer_fields ?? [],
-    { signerId: input.signer_id ?? '[SIGNED USER ID UNAVAILABLE]', signedAt: input.signed_at ?? '[SIGNED TIME UNAVAILABLE]',
+    { signerId: input.signer_id ?? '[SIGNED USER ID UNAVAILABLE]', signerName: safePdfDisplay(input.signer_name), signedAt: input.signed_at ?? '[SIGNED TIME UNAVAILABLE]',
       customerName: input.customer_name ?? '[NOT RECORDED ON JOB]', siteAddress: input.site_address ?? '[NOT RECORDED ON JOB]',
       tradingName: input.trading_name ?? '[NOT RECORDED IN WORKSPACE PROFILE]',
       brandId: input.brand_id ?? '[NOT VERIFIED ON JOB]',
-      assignedTechnician: input.assigned_technician ?? '[NO VERIFIED INTERNAL TECHNICIAN ASSIGNMENT]',
+      assignedTechnician: safePdfDisplay(input.assigned_technician) ?? '[NO VERIFIED INTERNAL TECHNICIAN ASSIGNMENT]',
       snapshotDigest: input.snapshot_digest, templateRevisionId: input.template_revision_id,
       templateVersion: input.template_version, occurrenceKey: input.occurrence_key, answerVersion: input.answer_version });
   return renderSyntheticPdfPreview({
@@ -473,7 +477,9 @@ export async function createSyntheticDocumentLifecycle(
     answer_version: input.answer_version, signoff_digest: signoff.digest,
     job_identity: { customer_name: snapshotValue('customer.name') ?? signoff.customer_name,
       site_address: snapshotValue('site.address') ?? signoff.site_address,
-      brand_id: signoff.brand_id, assigned_technician: snapshotValue('technician.name') ?? signoff.assigned_technician },
+      brand_id: signoff.brand_id,
+      assigned_technician: (typeof signedSnapshot.technician_name === 'string' && signedSnapshot.technician_name.trim() ? signedSnapshot.technician_name.trim() : null)
+        ?? snapshotValue('technician.name') ?? signoff.assigned_technician },
     issuer_profile: { trading_name: signoff.trading_name },
     template_revision_id: revision.id, template_version: revision.version,
     template_content: revision.content, document_type_id: revision.document_type_id,
@@ -540,11 +546,14 @@ export async function createSyntheticDocumentLifecycle(
       retention_policy: retention.policy, template_content_lines: pdfContentLines,
       template_revision_id: revision.id, template_version: revision.version,
       occurrence_key: input.occurrence_key, answer_version: input.answer_version, snapshot_digest: signoff.digest,
-      answer_fields: answerFields, signer_id: signedSnapshot.signer, signed_at: signedSnapshot.signed_at,
+      answer_fields: answerFields, signer_id: signedSnapshot.signer,
+      signer_name: typeof signedSnapshot.signer_name === 'string' && signedSnapshot.signer_name.trim() ? printableSignedAnswer(signedSnapshot.signer_name) : undefined,
+      signed_at: signedSnapshot.signed_at,
       customer_name: printableSignedAnswer(source.job_identity.customer_name), site_address: printableSignedAnswer(source.job_identity.site_address),
       trading_name: signoff.trading_name ? printableSignedAnswer(signoff.trading_name) : undefined,
       brand_id: source.job_identity.brand_id ? printableSignedAnswer(source.job_identity.brand_id) : undefined,
-      assigned_technician: source.job_identity.assigned_technician ? printableSignedAnswer(source.job_identity.assigned_technician) : undefined,
+      assigned_technician: (typeof signedSnapshot.technician_name === 'string' && signedSnapshot.technician_name.trim() ? printableSignedAnswer(signedSnapshot.technician_name) : undefined)
+        ?? (source.job_identity.assigned_technician ? printableSignedAnswer(source.job_identity.assigned_technician) : undefined),
     }, env.ASSETS);
     const contentDigest = await sha256(bytes);
     candidateBytes = bytes;

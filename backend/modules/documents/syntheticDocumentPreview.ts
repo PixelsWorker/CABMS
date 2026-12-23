@@ -290,13 +290,14 @@ export async function renderSyntheticComplianceDocumentPreview(input: {
     }
   }
   const isJsa = normalized === 'JSA' || normalized === 'JSA001' || normalized.includes('JSARISKASSESSMENT');
+  const safePdfDisplay = (v?: string) => v ? v.replaceAll('\u2014', '-').replace(/[^\x20-\x7e]/g, '?') : undefined;
   const sections = complianceTemplateSections(input.document_code, input.workspace_id, input.job_id,
     input.retention_policy, pdfTemplateLines, input.answer_fields ?? [],
-    { signerId: input.signer_id ?? '[SIGNED USER ID UNAVAILABLE]', signerName: input.signer_name, signedAt: input.signed_at ?? '[SIGNED TIME UNAVAILABLE]',
+    { signerId: input.signer_id ?? '[SIGNED USER ID UNAVAILABLE]', signerName: safePdfDisplay(input.signer_name), signedAt: input.signed_at ?? '[SIGNED TIME UNAVAILABLE]',
       customerName: input.customer_name ?? '[NOT RECORDED ON JOB]', siteAddress: input.site_address ?? '[NOT RECORDED ON JOB]',
       tradingName: input.trading_name ?? '[NOT RECORDED IN WORKSPACE PROFILE]',
       brandId: input.brand_id ?? '[NOT VERIFIED ON JOB]',
-      assignedTechnician: input.assigned_technician ?? '[NO VERIFIED INTERNAL TECHNICIAN ASSIGNMENT]',
+      assignedTechnician: safePdfDisplay(input.assigned_technician) ?? '[NO VERIFIED INTERNAL TECHNICIAN ASSIGNMENT]',
       snapshotDigest: input.snapshot_digest, templateRevisionId: input.template_revision_id,
       templateVersion: input.template_version, occurrenceKey: input.occurrence_key, answerVersion: input.answer_version });
   return renderSyntheticPdfPreview({

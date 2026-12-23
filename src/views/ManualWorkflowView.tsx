@@ -242,20 +242,20 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
       <ol className="flex min-w-max items-center gap-2">
         {workflowSteps.map(([id, label], index) => <li key={id} className="flex shrink-0 items-center gap-2">
           <a href={`#${id}`} onClick={event => { event.preventDefault(); jumpToStep(id); }} aria-current={activeStep === id ? 'step' : undefined}
-            className={`flex min-h-10 items-center gap-2 rounded-full px-3 py-2 text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 ${activeStep === id ? 'cabms-tab-active text-(--cabms-text-primary)' : 'text-(--cabms-text-secondary) hover:bg-(--cabms-surface-raised)'}`}>
+            className={`flex min-h-10 items-center gap-2 rounded-full px-3 py-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 ${activeStep === id ? 'cabms-tab-active text-(--cabms-text-primary)' : 'text-(--cabms-text-secondary) hover:bg-(--cabms-surface-raised)'}`}>
             <span className="flex h-6 w-6 items-center justify-center rounded-full border text-xs" aria-hidden="true">{index + 1}</span>{label}
           </a>
           {index < workflowSteps.length - 1 && <span className="h-px w-4 bg-(--cabms-border)" aria-hidden="true" />}
         </li>)}
       </ol>
     </nav>
-    <section id="manual-customer-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-customer-title">
+    <section id="manual-customer-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-customer-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-customer-title" className="text-xl font-bold">1. Customer</h2><WorkflowHelpTooltip label="Customer">Select an existing customer or add a new customer record in the selected business.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Search for an existing customer or add one for this business.</p></header>
       <CustomersView manualWorkflow onCustomerSelected={selectCustomer} selectedCustomerId={current.customer?.id} />
       {current.customer && <p role="status">Customer selected for this workflow: {current.customer.name}</p>}
     </section>
 
-    <section id="manual-work-order-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-work-order-title">
+    <section id="manual-work-order-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-work-order-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-work-order-title" className="text-xl font-bold">2. Work Order &amp; Appointment</h2><WorkflowHelpTooltip label="Work order and appointment">Choose one authorized owning business, then create the customer-linked manual work order. Appointment scheduling is available only for this saved work order and remains subject to its technician and approved requirements baseline.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Create the work order in one business, then set an appointment for that same work order.</p></header>
       {businessScope === 'all' ? <label className="block max-w-sm text-sm font-semibold text-(--cabms-text-secondary)">Owning business
         <select aria-label="Owning business for Complete Job Workflow" className="cabms-input min-h-10 w-full" value={workspaceId}
@@ -272,14 +272,14 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
       {declarationJob && <TechnicianDeclarationsComponent key={JSON.stringify([declarationWorkspaceId,declarationJobId])} workspaceId={declarationWorkspaceId} jobId={declarationJobId} api={jobsApi} isCurrent={declarationContextIsCurrent} readOnly={declarationJob.status !== 'OPEN'} />}
     </section>
 
-    <section id="manual-compliance-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-compliance-title">
+    <section id="manual-compliance-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-compliance-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-compliance-title" className="text-xl font-bold">3. Compliance Forms</h2><WorkflowHelpTooltip label="Compliance forms">Required forms stay attached to the current work order. Add only applicable published forms, then complete required occurrences, attach evidence and sign when authorized.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Complete the applicable forms for this work order.</p></header>
       <ComplianceComponent actorId={actorId} api={jobsApi} invoiceApi={invoiceApi} memberships={session.profile.memberships} screen="compliance" workflowEmbedded
         activeWorkspace={workspaceId} initialJob={initialJob} onWorkOrderSelected={selectWorkOrder}
         onJobs={() => undefined} onLogin={session.login} />
     </section>
 
-    <section id="manual-documents-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-documents-title">
+    <section id="manual-documents-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-documents-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-documents-title" className="text-xl font-bold">4. Documents</h2><WorkflowHelpTooltip label="Available documents">Choose an approved template for this business when generating a private preview. Preview output is synthetic, not a legal certificate or customer document.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Review applicable watermarked previews for this work order. Invoicing remains subject to its existing eligibility gates.</p></header>
       {(role === 'owner_admin' || role === 'super_admin')
         ? <SyntheticDocumentPreviewsView workspaceId={workspaceId} role={role} token={session.token} initialJob={documentJob} embedded />

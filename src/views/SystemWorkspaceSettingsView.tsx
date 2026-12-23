@@ -437,7 +437,7 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
         </label>
       </div>
       <div className="overflow-x-auto rounded border">
-        <table className="w-full min-w-[58rem] border-collapse text-left text-sm">
+        <table className="w-full min-w-232 border-collapse text-left text-sm">
           <thead><tr className="border-b bg-(--cabms-surface-raised)"><th scope="col" className="p-3">Name</th><th scope="col" className="p-3">Email</th><th scope="col" className="p-3">Role</th><th scope="col" className="p-3">Account status</th><th scope="col" className="p-3">Membership status</th><th scope="col" className="p-3">Actions</th></tr></thead>
           <tbody>{filteredMembers.map(member => <tr key={String(member.user_id)} className="border-b last:border-0 align-top">
             <td className="p-3">{String(member.display_name || member.email)}</td>
@@ -458,7 +458,7 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
                     onClick={() => void saveTechnicianProfile(member)} className="rounded border px-2 py-1 text-xs">Save profile</button>
                   <button type="button" disabled={busy} onClick={() => { setProfileNames(previous => ({ ...previous, [String(member.user_id)]: String(member.technician_display_name || '') })); setEditingTechnicianProfiles(previous => ({ ...previous, [String(member.user_id)]: false })); }} className="rounded border px-2 py-1 text-xs">Cancel</button>
                 </> : <>
-                  <span className="min-w-0 break-words text-xs">Technician profile: {String(member.technician_display_name || '')}</span>
+                  <span className="min-w-0 wrap-break-word text-xs">Technician profile: {String(member.technician_display_name || '')}</span>
                   <button type="button" disabled={busy} onClick={() => { setProfileNames(previous => ({ ...previous, [String(member.user_id)]: String(member.technician_display_name || '') })); setEditingTechnicianProfiles(previous => ({ ...previous, [String(member.user_id)]: true })); }} className="rounded border px-2 py-1 text-xs">Edit profile</button>
                   <button type="button" disabled={busy} onClick={() => void saveTechnicianProfile(member, true)} className="rounded border px-2 py-1 text-xs">Revoke profile</button>
                 </>}

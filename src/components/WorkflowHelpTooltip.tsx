@@ -39,7 +39,7 @@ export const WorkflowHelpTooltip: React.FC<{ label: string; children: React.Reac
       details.current?.querySelector('summary')?.focus();
     }
   }} onToggle={() => { const nextOpen = details.current?.open ?? false; setOpen(nextOpen); if (nextOpen) placeTooltip(); }}>
-    <summary className="flex h-6 w-6 cursor-pointer list-none items-center justify-center rounded-full text-(--cabms-text-secondary) focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 [&::-webkit-details-marker]:hidden" aria-label={`Help: ${label}`}>
+    <summary className="flex h-6 w-6 cursor-pointer list-none items-center justify-center rounded-full text-(--cabms-text-secondary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 [&::-webkit-details-marker]:hidden" aria-label={`Help: ${label}`}>
       <FontAwesomeIcon icon={faCircleQuestion} className="h-4 w-4" aria-hidden="true" />
     </summary>
     <span ref={tooltip} role="tooltip" style={position ? { left: position.left, top: position.top } : undefined}

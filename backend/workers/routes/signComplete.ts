@@ -193,7 +193,7 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
       if(['PHOTO','FILE','SIGNATURE'].includes(field.type) && Object.hasOwn(answers,field.key)){
         blockers.push({code:'UNVERIFIED_ANSWER',occurrence_key:slot,field:field.key});
       }
-      if(field.type === 'READONLY_AUTOFILL' && (Object.hasOwn(answers,field.key) ? answers[field.key] : undefined) !== trustedAutofill[field.key]){
+      if(field.type === 'READONLY_AUTOFILL' && (Object.hasOwn(answers,field.key) ? answers[field.key] : undefined) !== (Object.hasOwn(trustedAutofill,field.key) ? trustedAutofill[field.key] : undefined)){
         blockers.push({code:'UNVERIFIED_ANSWER',occurrence_key:slot,field:field.key});
       }
     }

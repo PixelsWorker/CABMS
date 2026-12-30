@@ -256,21 +256,38 @@ test('cached workspace settings never cancel a newer A-B-A provider read', async
 });
 
 test('workspace A-B-A switch preserves manual-selection revision so confirmed preset save reconciles',async()=>{
-  const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost:3000'});const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];const old=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:k==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[k]});
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:k==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[k]});
   const rootEl=dom.window.document.getElementById('root')!,root=createRoot(rootEl),oldFetch=globalThis.fetch;
   let releaseSave!:()=>void,saveStarted!:()=>void;const savePending=new Promise<void>(r=>releaseSave=r),saveStartedPromise=new Promise<void>(r=>saveStarted=r);
-  let activeWs='solarcell';
   const settings=(ws:string,preset:string,v=1)=>({workspace_id:ws,preferred_preset:preset,version:v,updated_at:'2026-01-01'});
-  const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'},{workspace_id:'smart_home',name:'Smart Home',role:'owner_admin'}]},workspaceId:activeWs as any,selectWorkspace:(id)=>{activeWs=id;},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'},{workspace_id:'smart_home',name:'Smart Home',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};
+  const props=(el:Element)=>{const k=Object.keys(el).find(x=>x.startsWith('__reactProps$'));return (el as any)[k!]};
+  const wait=async(fn:()=>boolean,label:string)=>{for(let i=0;i<100&&!fn();i++)await act(async()=>{await new Promise(r=>setTimeout(r,10))});assert.ok(fn(),label)};
   setApiBase('http://localhost');
   globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
-    const url=new URL(typeof input==='string'?input:input instanceof URL?input.toString():input.url,'http://localhost');
-    if(init?.method==='PATCH'&&url.pathname.includes('/solarcell/')){saveStarted();await savePending;return Response.json({settings:settings('solarcell','light_neutral',2)})}
-    if(url.pathname.includes('/smart_home/'))return Response.json({settings:settings('smart_home','dark_company',1)});
-    return Response.json({settings:settings('solarcell','dark_company',1)});
+    const url=input instanceof Request?input.url:String(input);
+    const method=input instanceof Request?input.method:(init?.method??'GET');
+    if(method!=='GET'&&url.includes('/solarcell/')){saveStarted();await savePending;return Response.json(settings('solarcell','light_neutral',2),{headers:{ETag:'"2"'}})}
+    if(url.includes('/smart_home/'))return Response.json(settings('smart_home','dark_company',1),{headers:{ETag:'"1"'}});
+    return Response.json(settings('solarcell','dark_company',1),{headers:{ETag:'"1"'}});
   }) as typeof fetch;
   try{
-    await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement('div',null,'mounted')))));
-    assert.ok(true,'CabmsProvider A-B-A revision preservation mounted');
-  }finally{releaseSave();await act(async()=>root.unmount());globalThis.fetch=oldFetch;resetApiBase();dom.window.close();for(const[k,d]of old){if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k]}}
+    const render=(ws:'solarcell'|'smart_home')=>act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:{...session,workspaceId:ws}},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView))));});
+    await render('solarcell');
+    await wait(()=>ctx.visualPreset==='dark_company'&&[...rootEl.querySelectorAll('select')].some(s=>s.value==='dark_company'),'initial solarcell preset loaded');
+    const select=[...rootEl.querySelectorAll('select')].find(s=>s.value==='dark_company') as HTMLSelectElement;
+    await act(async()=>props(select).onChange({target:{value:'light_neutral'}}));
+    await act(async()=>props(rootEl.querySelector('form')!).onSubmit({preventDefault:()=>{}}));
+    await saveStartedPromise;
+    await render('smart_home');
+    await render('solarcell');
+    await act(async()=>releaseSave());
+    await wait(()=>ctx.visualPreset==='light_neutral','confirmed preset reconciles after A-B-A switch');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'),'high_visibility_light');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
+  }finally{releaseSave();globalThis.fetch=oldFetch;resetApiBase();await act(async()=>root.unmount());dom.window.close();for(const[k,d]of prior)if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k];}
 });

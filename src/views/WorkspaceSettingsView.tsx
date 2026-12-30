@@ -390,7 +390,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
       const revision = getVisualPresetRevision();
       const scope = providerScope;
       void resource.save(saved => {
-        if (requestedPreset && saved && 'preferred_preset' in saved &&
+        if (saved && 'preferred_preset' in saved && saved.preferred_preset &&
             providerScopeRef.current.mounted && providerScopeRef.current.scope === scope &&
             getVisualPresetRevision() === revision) setVisualPreset(saved.preferred_preset as VisualPreset);
       });

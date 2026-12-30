@@ -522,7 +522,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const presetScopeRef = React.useRef(presetIdentity);
   if (presetScopeRef.current !== presetIdentity) {
     presetScopeRef.current = presetIdentity;
-    manualPresetRef.current = {identity:null, revision:manualPresetRef.current.revision + 1};
+    manualPresetRef.current = {identity:null, revision:manualPresetRef.current.revision};
     hydratedPresetRef.current = null;
   }
 

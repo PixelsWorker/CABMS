@@ -434,7 +434,7 @@ export const CustomersView: React.FC<{
             created.customer.sync_status === 'SYNCED' ? 'success' : created.customer.sync_status === 'FAILED' ? 'error' : 'warning'
           );
           resetCreateForm();
-          await loadCustomersFromApi();
+          await reloadCustomersForCurrentScope();
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Failed to create customer');
         } finally {
@@ -601,7 +601,7 @@ export const CustomersView: React.FC<{
           window.sessionStorage.removeItem(storageKey);
           const status=result.customer.sync_status;
           showDemoNotification(result.myob_result?.message || `[SANDBOX] Customer sync status: ${status}.`,status==='SYNCED'?'success':status==='FAILED'?'error':'warning');
-          await loadCustomersFromApi();
+          await reloadCustomersForCurrentScope();
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Retry sync failed');
         } finally {
@@ -657,7 +657,7 @@ export const CustomersView: React.FC<{
             'info'
           );
           setReconcileCustomerTarget(null);
-          await loadCustomersFromApi();
+          await reloadCustomersForCurrentScope();
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Reconciliation failed');
         } finally {

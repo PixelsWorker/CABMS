@@ -615,8 +615,8 @@ function FormWork({actorId,r,job,api,run,offline,disabled,refreshTrustedAutofill
   const draftConflict=draftBaseVersion!==r.answer_version;
   const legacyChoicePending=initialDraft.candidates.length>1&&!legacyChoiceDismissed;
   const allocateWorkingDraftKey=()=> 'cabms-form-draft:'+JSON.stringify([actorId,job.workspace_id,job.id,r.occurrence_key,r.answer_version,'working',generateUuid()]);
- useEffect(()=>{
-    try{if(dirty){const key=draftStorageKey??stableDraftKey;window.sessionStorage.setItem(key,JSON.stringify({__cabms_draft:true,base_answer_version:draftBaseVersion,answers:draft}));if(!draftStorageKey)setDraftStorageKey(key);}else if(draftStorageKey===stableDraftKey&&!legacyChoiceDismissed)window.sessionStorage.removeItem(stableDraftKey);setDraftStorageError(false);}
+   useEffect(()=>{
+    try{if(dirty){const key=draftStorageKey??stableDraftKey;window.sessionStorage.setItem(key,JSON.stringify({__cabms_draft:true,base_answer_version:draftBaseVersion,answers:draft}));if(!draftStorageKey)setDraftStorageKey(key);}else if(draftStorageKey&&!legacyChoicePending)window.sessionStorage.removeItem(draftStorageKey);setDraftStorageError(false);}
   catch{setDraftStorageError(true);}
    },[dirty,draft,draftBaseVersion,draftStorageKey,stableDraftKey,legacyChoiceDismissed]);
  const visible=applicableFormAnswers(r.fields,draft).applicable;

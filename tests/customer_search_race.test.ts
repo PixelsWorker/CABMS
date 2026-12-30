@@ -87,3 +87,44 @@ test('a new customer editor saves independently while a prior successful edit re
  };
  await runOrdering('second-patch-first');await runOrdering('refresh-first');
 });
+
+test('pending PATCH triggers current-role directory GET after same-user role change without clobbering replacement editor',async()=>{
+ const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost:3000'});const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];const old=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:k==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[k]});
+ const rootEl=dom.window.document.getElementById('root')!,root=createRoot(rootEl),oldFetch=globalThis.fetch;
+ let releasePatch!:()=>void,patchStarted!:()=>void;const patchPending=new Promise<void>(r=>releasePatch=r),patchStartedPromise=new Promise<void>(r=>patchStarted=r);
+ let listCalls=0,roleNow='owner_admin';
+ const rec=(id:string,name:string,v=1)=>({id,workspace_id:'solarcell',myob_customer_id:'synthetic',name,contact_person:'Person',email:`${id}@example.invalid`,phone:'0400000000',billing_address:'Fixture',brand_affiliations:['solarcell'],sync_status:'SYNCED',is_recoverable_draft:false,notes:null,version:v,created_at:'2026-01-01'});
+ const props=(el:Element)=>{const k=Object.keys(el).find(x=>x.startsWith('__reactProps$'));return (el as any)[k!]};
+ const wait=async(fn:()=>boolean,label:string)=>{for(let i=0;i<100&&!fn();i++)await act(async()=>{await new Promise(r=>setTimeout(r,10))});assert.ok(fn(),label)};
+ const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+ setApiBase('http://localhost');
+ globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const url=new URL(typeof input==='string'?input:input instanceof URL?input.toString():input.url,'http://localhost');
+  if(init?.method==='PATCH'){patchStarted();await patchPending;return Response.json({customer:rec('C-1','Updated Name',2)})}
+  if(url.pathname.endsWith('/customers')){
+   listCalls++;
+   if(listCalls===1)return Response.json({customers:[rec('C-1','Initial Name'),rec('C-2','Second Customer')]});
+   if(listCalls===2)return Response.json({customers:[rec('C-1','Stale New-Role Snapshot'),rec('C-2','Second Customer')]});
+   return Response.json({customers:[rec('C-1','Updated Name',2),rec('C-2','Second Customer')]});
+  }
+  return Response.json({});
+ }) as typeof fetch;
+ try{
+  await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(CustomersView)))));
+  await wait(()=>listCalls===1&&!!rootEl.textContent?.includes('Initial Name'),'initial directory loaded');
+  const row1=[...rootEl.querySelectorAll('tr')].find(r=>r.textContent?.includes('Initial Name'))!,edit1=[...row1.querySelectorAll('button')].find(b=>b.textContent?.includes('Edit'))!;
+  await act(async()=>props(edit1).onClick());
+  await act(async()=>rootEl.querySelector('form')!.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));
+  await patchStartedPromise;
+  roleNow='office_staff';session.profile!.memberships[0].role=roleNow;
+  await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(CustomersView)))));
+  await wait(()=>listCalls===2&&!!rootEl.textContent?.includes('Stale New-Role Snapshot'),'new-role directory GET finished while PATCH pending');
+  const row2=[...rootEl.querySelectorAll('tr')].find(r=>r.textContent?.includes('Second Customer'))!,edit2=[...row2.querySelectorAll('button')].find(b=>b.textContent?.includes('Edit'))!;
+  await act(async()=>props(edit2).onClick());
+  const nameInput=rootEl.querySelector('form input[type="text"]') as HTMLInputElement;
+  await act(async()=>props(nameInput).onChange({target:{value:'Replacement Draft'}}));
+  await act(async()=>releasePatch());
+  await wait(()=>listCalls===3&&!!rootEl.textContent?.includes('Updated Name'),'PATCH completion triggers fresh current-role directory GET');
+  assert.equal((rootEl.querySelector('form input[type="text"]') as HTMLInputElement).value,'Replacement Draft','replacement editor and unsaved input survive');
+ }finally{releasePatch();await act(async()=>root.unmount());globalThis.fetch=oldFetch;resetApiBase();dom.window.close();for(const[k,d]of old){if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k]}}
+});

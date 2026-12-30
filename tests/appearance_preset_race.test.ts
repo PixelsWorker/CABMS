@@ -295,3 +295,42 @@ test('workspace A-B-A switch preserves manual-selection revision so confirmed pr
     assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
   }finally{releaseSave();globalThis.fetch=oldFetch;resetApiBase();await act(async()=>root.unmount());dom.window.close();for(const[k,d]of prior)if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k];}
 });
+
+test('contact-only settings save preserves prior manual toolbar preset selection',async()=>{
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
+  for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:k==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[k]});
+  const rootEl=dom.window.document.getElementById('root')!,root=createRoot(rootEl),oldFetch=globalThis.fetch;
+  let patchBody:Record<string,unknown>|null=null;
+  const settings=(preset:string,v=1,phone='0400000000')=>({workspace_id:'solarcell',preferred_preset:preset,contact_phone:phone,version:v,updated_at:'2026-01-01'});
+  const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};
+  const props=(el:Element)=>{const k=Object.keys(el).find(x=>x.startsWith('__reactProps$'));return (el as any)[k!]};
+  const wait=async(fn:()=>boolean,label:string)=>{for(let i=0;i<100&&!fn();i++)await act(async()=>{await new Promise(r=>setTimeout(r,10))});assert.ok(fn(),label)};
+  setApiBase('http://localhost');
+  globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
+    const url=input instanceof Request?input.url:String(input);
+    const method=input instanceof Request?input.method:(init?.method??'GET');
+    if(method!=='GET'&&url.includes('/solarcell/')){
+      const raw=input instanceof Request?await input.clone().text():String(init?.body??'{}');
+      patchBody=JSON.parse(raw) as Record<string,unknown>;
+      return Response.json(settings('dark_company',2,'0411111111'),{headers:{ETag:'"2"'}});
+    }
+    return Response.json(settings('dark_company',1,'0400000000'),{headers:{ETag:'"1"'}});
+  }) as typeof fetch;
+  try{
+    await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView))));});
+    await wait(()=>ctx.visualPreset==='dark_company'&&[...rootEl.querySelectorAll('input')].some(i=>i.value==='0400000000'),'initial solarcell settings loaded');
+    await act(async()=>ctx.setVisualPreset('light_neutral'));
+    const phoneInput=[...rootEl.querySelectorAll('input')].find(i=>i.value==='0400000000') as HTMLInputElement;
+    await act(async()=>props(phoneInput).onChange({target:{value:'0411111111'}}));
+    await act(async()=>props(rootEl.querySelector('form')!).onSubmit({preventDefault:()=>{}}));
+    await wait(()=>patchBody!==null,'contact-only PATCH submitted');
+    assert.equal((patchBody as any).contact_phone,'0411111111');
+    assert.equal(Object.hasOwn(patchBody!,'preferred_preset'),false,'preferred_preset omitted from contact-only PATCH');
+    assert.equal(ctx.visualPreset,'light_neutral','prior manual toolbar selection preserved after contact-only save');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'),'high_visibility_light');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
+  }finally{globalThis.fetch=oldFetch;resetApiBase();await act(async()=>root.unmount());dom.window.close();for(const[k,d]of prior)if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k];}
+});

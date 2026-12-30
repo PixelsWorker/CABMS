@@ -123,7 +123,7 @@ interface CabmsContextType {
   visualPreset: VisualPreset;
   setVisualPreset: (preset: VisualPreset, syncActiveBrand?: boolean) => void;
   getVisualPresetRevision: () => number;
-  applyHydratedVisualPreset: (preset: VisualPreset) => void;
+  applyHydratedVisualPreset: (preset: VisualPreset, version?: number) => void;
   revokeQuote: (jobId: string, reason?: string) => { success: boolean; message: string };
   refuseQuote: (jobId: string, reason?: string) => { success: boolean; message: string };
   technicians: typeof INITIAL_TECHNICIANS;
@@ -518,7 +518,7 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const presetIdentity = session?.profile ? JSON.stringify([session.profile.user.id, activeBrandId]) : null;
   const manualPresetRef = React.useRef<{identity:string|null; revision:number}>({identity:null, revision:0});
   const presetReadRef = React.useRef<{identity:string|null; status:'pending'|'success'|'failed'}>({identity:null,status:'pending'});
-  const hydratedPresetRef = React.useRef<{identity:string; preset:VisualPreset}|null>(null);
+  const hydratedPresetRef = React.useRef<{identity:string; preset:VisualPreset; version?:number}|null>(null);
   const presetScopeRef = React.useRef(presetIdentity);
   if (presetScopeRef.current !== presetIdentity) {
     presetScopeRef.current = presetIdentity;
@@ -535,10 +535,18 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     setVisualPreset(preset, syncActiveBrand);
   };
-  const applyHydratedVisualPreset = (preset: VisualPreset) => {
+  const applyHydratedVisualPreset = (preset: VisualPreset, version?: number) => {
     if (!presetIdentity || session?.loading || manualPresetRef.current.identity === presetIdentity) return;
     if (!['dark_neutral','dark_company','light_neutral','light_company','high_visibility_dark'].includes(preset)) return;
-    hydratedPresetRef.current = {identity:presetIdentity,preset};
+    const previous = hydratedPresetRef.current?.identity === presetIdentity ? hydratedPresetRef.current : null;
+    const newerServerVersion = Number.isSafeInteger(version) && version! > (previous?.version ?? 0);
+    if (previous && !newerServerVersion) return;
+    hydratedPresetRef.current = {identity:presetIdentity,preset,version:version ?? previous?.version};
+    if (!previous || newerServerVersion) {
+      setVisualPreset(preset);
+      setResolvedPresetIdentity(presetIdentity);
+      return;
+    }
     if (presetReadRef.current.identity === presetIdentity && presetReadRef.current.status === 'failed') {
       setVisualPreset(preset);
       setResolvedPresetIdentity(presetIdentity);
@@ -594,12 +602,20 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
         if (controller.signal.aborted || gen !== presetSyncGenRef.current || latestWorkspaceRef.current !== targetWorkspace) return;
         if (!res.ok) { resolveWithWorkspaceDefault(); return; }
-        const data: { preferred_preset?: VisualPreset } | null = await res.json().catch(() => null);
+        const data: { preferred_preset?: VisualPreset; version?: number } | null = await res.json().catch(() => null);
         if (controller.signal.aborted || gen !== presetSyncGenRef.current || latestWorkspaceRef.current !== targetWorkspace) return;
         const p = data?.preferred_preset;
         if (p === 'dark_neutral' || p === 'dark_company' || p === 'light_neutral' || p === 'light_company' || p === 'high_visibility_dark') {
           presetReadRef.current = {identity:targetIdentity,status:'success'};
-          setVisualPreset(p, false);
+          const hydrated = hydratedPresetRef.current?.identity === targetIdentity ? hydratedPresetRef.current : null;
+          const hasKnownHydratedVersion = Number.isSafeInteger(hydrated?.version);
+          const providerVersionValid = Number.isSafeInteger(data?.version);
+          const providerCannotSupersedeHydrated = hasKnownHydratedVersion
+            && (!providerVersionValid || data!.version! < hydrated!.version!);
+          if (!providerCannotSupersedeHydrated) {
+            hydratedPresetRef.current = {identity:targetIdentity,preset:p as VisualPreset,version:data?.version};
+            setVisualPreset(p, false);
+          }
           setResolvedPresetIdentity(targetIdentity);
         } else resolveWithWorkspaceDefault();
       } catch {

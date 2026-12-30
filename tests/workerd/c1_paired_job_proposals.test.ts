@@ -13,9 +13,12 @@ import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, writeFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createLocalD1Database, type D1Database, type LocalD1Database } from '../../backend/db/d1.ts';
+import { createLocalD1Database, type D1Database, type D1PreparedStatement, type LocalD1Database } from '../../backend/db/d1.ts';
 import { loadVerifiedMigrations } from '../../backend/db/migrate.ts';
 import {loadPreOperationalMigrations,initializePreOperationalDatabase} from '../support/preOperationalMigrations.ts';
+import {handleComplianceJobs} from '../../backend/workers/routes/complianceJobs.ts';
+import type {AuthContext,Env} from '../../backend/types.ts';
+import type {AuthenticationService} from '../../backend/workers/auth.ts';
 
 const guardName = '0014_c1_null_safe_guards.sql';
 const verifiedMigrations = new Map(loadVerifiedMigrations().map(m => [m.name, Buffer.from(m.bytes)]));
@@ -24,6 +27,14 @@ const compliance = verifiedMigrations.get('0015_persistent_job_compliance.sql')!
 const userManagement = verifiedMigrations.get('0037_protected_user_management.sql')!;
 const signingSessions = verifiedMigrations.get('0040_compliance_signing_sessions.sql')!;
 const { createTestHarness } = createRequire(import.meta.url)('wrangler');
+
+async function captureNewJobIds(db:D1Database,journey:()=>Promise<unknown>):Promise<{jobIds:string[];error:unknown}> {
+  const before=new Set((await db.prepare('SELECT id FROM compliance_jobs').all<{id:string}>()).results.map(row=>row.id));
+  let error:unknown=null;
+  try{await journey();}catch(caught){error=caught;}
+  const after=(await db.prepare('SELECT id FROM compliance_jobs').all<{id:string}>()).results.map(row=>row.id);
+  return {jobIds:after.filter(id=>!before.has(id)),error};
+}
 
 function migrationStatements(sql: string): string[] {
   const withoutComments=sql.replace(/^\s*--.*$/gm,'').trim();
@@ -470,17 +481,45 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
       assert.equal(jDet2.requirements[0].photos.length,20);
       assert.equal((await req(base+'/'+f05Job+'/forms/'+encodeURIComponent(slot)+'/sign',{method:'POST',headers:{Authorization:technician,'Content-Type':'application/json','Idempotency-Key':randomUUID()},body:JSON.stringify({expected_job_version:1,answer_version:2,intent_version:'cabms-form-attestation-v1',evidence_by_field:{proof:[jDet2.requirements[0].photos[0].id]}})})).status,200);
     });
-    if(process.env.CABMS_RUN_COMPLIANCE_BROWSER==='1'){
-      await authTest.test('Chrome technician-to-office compliance journey',async()=>browserJourney(url,base,office,technician,superAdmin,db));
-    }
-    // The optional Chrome journey creates one assigned/answered Solar OPEN job,
-    // one Smart Home OPEN job, and one completed Solar job. Keep those explicit
-    // effects separate from the pagination/dashboard fixture's fixed baseline.
-    const chromeTotals=(baseline:{open:number;scheduled:number;in_progress:number},delta:{open:number;scheduled:number;in_progress:number})=>({
-      open:baseline.open+(process.env.CABMS_RUN_COMPLIANCE_BROWSER==='1'?delta.open:0),
-      scheduled:baseline.scheduled+(process.env.CABMS_RUN_COMPLIANCE_BROWSER==='1'?delta.scheduled:0),
-      in_progress:baseline.in_progress+(process.env.CABMS_RUN_COMPLIANCE_BROWSER==='1'?delta.in_progress:0),
+    await authTest.test('interrupted journey captures committed partial job rows',async()=>{
+      let partialJobId='';
+      const captured=await captureNewJobIds(db,async()=>{
+        const response=await req(base,{method:'POST',headers:{Authorization:office,'Content-Type':'application/json','Idempotency-Key':'interrupted-journey-partial-create'},
+          body:JSON.stringify({title:'Interrupted partial journey fixture',job_type_id:'jt-solar-service',expected_policy_id:'pol-solar-service-v1',
+            customer_name:'Interrupted fixture customer',site_address:'1 Interrupted fixture street'})});
+        assert.equal(response.status,201,await response.clone().text());
+        partialJobId=(await response.json() as {job_id:string}).job_id;
+        throw new Error('synthetic journey interruption after committed create');
+      });
+      assert.match(String(captured.error),/synthetic journey interruption/);
+      assert.deepEqual(captured.jobIds,[partialJobId],'tracker captures the row committed before journey abort');
+      const cancelled=await req(base+'/'+partialJobId+'?operation=CANCEL',{method:'POST',headers:{Authorization:office,'Content-Type':'application/json',
+        'Idempotency-Key':'interrupted-journey-partial-cleanup','If-Match':'"1"'},body:'{}'});
+      assert.equal(cancelled.status,200,await cancelled.clone().text());
     });
+    let browserFixtureJobIds:string[]=[];
+    if(process.env.CABMS_RUN_COMPLIANCE_BROWSER==='1'){
+      await authTest.test('Chrome technician-to-office compliance journey',async()=>{
+        const captured=await captureNewJobIds(db,()=>browserJourney(url,base,office,technician,superAdmin,db));
+        browserFixtureJobIds=captured.jobIds;
+        if(captured.error)throw captured.error;
+      });
+    }
+    // Derive optional Chrome effects from every row actually committed by the
+    // journey (even a partial run), independent of fixture naming conventions.
+    const chromeRows=browserFixtureJobIds.length?(await db.prepare(`SELECT j.workspace_id,j.status,j.assignee_id,
+      EXISTS(SELECT 1 FROM compliance_answers a WHERE a.workspace_id=j.workspace_id AND a.job_id=j.id) AS answered,
+      EXISTS(SELECT 1 FROM compliance_visit_events v WHERE v.workspace_id=j.workspace_id AND v.job_id=j.id AND v.status='SCHEDULED'
+        AND NOT EXISTS(SELECT 1 FROM compliance_visit_events later WHERE later.workspace_id=v.workspace_id AND later.visit_id=v.visit_id AND later.version>v.version)) AS scheduled
+      FROM compliance_jobs j WHERE j.id IN (${browserFixtureJobIds.map(()=>'?').join(',')})`).bind(...browserFixtureJobIds).all<{
+        workspace_id:string;status:string;assignee_id:string|null;answered:number;scheduled:number;
+      }>()).results:[];
+    const chromeTotals=(baseline:{open:number;scheduled:number;in_progress:number},visibleWorkspaces:string[],assignedUserId?:string)=>{
+      const rows=chromeRows.filter(row=>visibleWorkspaces.includes(row.workspace_id)&&(!assignedUserId||row.assignee_id===assignedUserId));
+      const open=rows.filter(row=>row.status==='OPEN');
+      return {open:baseline.open+open.length,scheduled:baseline.scheduled+open.filter(row=>row.scheduled).length,
+        in_progress:baseline.in_progress+open.filter(row=>row.answered).length};
+    };
     await authTest.test('the authenticated jobs client follows every workspace-scoped page',async()=>{
       for(let batch=0;batch<3;batch++){
         const statements=Array.from({length:35},(_,i)=>{
@@ -489,7 +528,7 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
             db.prepare("INSERT INTO compliance_operations VALUES(?,'solarcell',?,'CREATE',?,0,?)")
               .bind(id,G01_TEST_AUTH.officeStaff.userId,id,'a'.repeat(64)),
             db.prepare(`INSERT INTO compliance_jobs(id,workspace_id,job_type_id,policy_id,title,customer_name,site_address,operation_id,assignee_id)
-              VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1','Pagination fixture','Synthetic','Fixture site',?,?)`).bind(id,id,id==='pagination-job-000'?G01_TEST_AUTH.technician.userId:null),
+              VALUES(?,'solarcell','jt-solar-service','pol-solar-service-v1','Pagination fixture',?,'Fixture site',?,?)`).bind(id,id==='pagination-job-000'?'Literal%_Needle\u754c\u00e9':'Synthetic',id,id==='pagination-job-000'?G01_TEST_AUTH.technician.userId:null),
           ];
         }).flat();
         await db.batch(statements);
@@ -558,7 +597,7 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
       assert.equal(globalPage.total_count,4);assert.equal(globalPage.page_size,1);assert.equal(globalPage.total_pages,4);
       assert.ok(['open','scheduled','in_progress'].every(key=>Number.isInteger(globalPage.dashboard_totals[key as keyof typeof globalPage.dashboard_totals])),
         'global pagination includes authorization-scoped SQL dashboard totals');
-      assert.deepEqual(globalPage.dashboard_totals,chromeTotals({open:115,scheduled:2,in_progress:3},{open:2,scheduled:0,in_progress:1}),
+      assert.deepEqual(globalPage.dashboard_totals,chromeTotals({open:115,scheduled:2,in_progress:3},['solarcell','cctv','smart_home']),
         'hard-coded global totals include all and only authenticated super-admin-visible jobs');
       assert.ok(globalPage.jobs.every(job=>job.business_name));
       const globalScheduled=await req(globalUrl.replace('status=OPEN','status=SCHEDULED'),{headers:{Authorization:superAdmin}});
@@ -589,7 +628,7 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
       assert.equal(officeGlobal.status,200);
       const officeGlobalPage=await officeGlobal.json() as typeof globalPage;
       assert.equal(officeGlobalPage.total_count,2,'same account uses its office role in Solar and technician role in CCTV');
-      assert.deepEqual(officeGlobalPage.dashboard_totals,chromeTotals({open:113,scheduled:2,in_progress:3},{open:1,scheduled:0,in_progress:1}),
+      assert.deepEqual(officeGlobalPage.dashboard_totals,chromeTotals({open:113,scheduled:2,in_progress:3},['solarcell','cctv']),
         'hard-coded mixed-role totals include Solar office access and assigned CCTV technician access only');
       const officeScheduled=await req(globalUrl.replace('status=OPEN','status=SCHEDULED').replace('page_size=1','page_size=10'),{headers:{Authorization:office}});
       assert.deepEqual((await officeScheduled.json() as {jobs:Array<{id:string}>}).jobs.map(job=>job.id).sort(),
@@ -602,7 +641,7 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
       assert.equal(technicianGlobal.status,200);
       const technicianGlobalPage=await technicianGlobal.json() as typeof globalPage;
       assert.equal(technicianGlobalPage.total_count,1,'technician global count uses that workspace role assignment predicate');
-      assert.deepEqual(technicianGlobalPage.dashboard_totals,chromeTotals({open:4,scheduled:1,in_progress:3},{open:1,scheduled:0,in_progress:1}),
+      assert.deepEqual(technicianGlobalPage.dashboard_totals,chromeTotals({open:4,scheduled:1,in_progress:3},['solarcell'],G01_TEST_AUTH.technician.userId),
         'hard-coded technician totals include only assigned jobs in active memberships');
       const technicianScheduled=await req(globalUrl.replace('status=OPEN','status=SCHEDULED'),{headers:{Authorization:technician}});
       assert.deepEqual((await technicianScheduled.json() as {jobs:Array<{id:string}>}).jobs.map(job=>job.id),['global-pagination-solar-tech']);
@@ -631,7 +670,7 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
       assert.equal(officeAfterSuspend.status,200);
       const suspendedPage=await officeAfterSuspend.json() as typeof globalPage;
       assert.equal(suspendedPage.total_count,1,'inactive CCTV membership is excluded while Solar membership remains active');
-      assert.deepEqual(suspendedPage.dashboard_totals,chromeTotals({open:112,scheduled:1,in_progress:3},{open:1,scheduled:0,in_progress:1}),
+      assert.deepEqual(suspendedPage.dashboard_totals,chromeTotals({open:112,scheduled:1,in_progress:3},['solarcell']),
         'hard-coded totals exclude the suspended CCTV technician membership');
       assert.deepEqual(suspendedPage.jobs.map(job=>job.workspace_id),['solarcell']);
       await db.prepare('DROP TRIGGER compliance_job_site_snapshot_create').run();
@@ -663,6 +702,89 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
         assert.equal(new Set([...firstPage.jobs,...secondPage.jobs].map(job=>job.id)).size,20,'page rows are disjoint and stable');
         assert.deepEqual([...firstPage.jobs,...secondPage.jobs].map(job=>job.id),newestExpected.results.slice(0,20).map(row=>row.id),
           'numbered pages use immutable CREATE receipt time and stable ID tie-break without changing cursor ordering');
+        const search = async (url:string, query:string) => {
+          const parsed=new URL(url,'http://worker.test');parsed.searchParams.set('page','1');parsed.searchParams.set('page_size','100');parsed.searchParams.set('q',query);
+          const response=await req(parsed.pathname+parsed.search,{headers:{Authorization:office}});
+          assert.equal(response.status,200,`${url} q length ${query.length}: ${await response.clone().text()}`);
+          return response.json() as Promise<{jobs:Array<{id:string}>;total_count:number}>;
+        };
+        for(const endpoint of [base,'/api/v1/compliance-jobs']){
+          assert.equal((await search(endpoint,'Pagination fixture')).total_count,105,`${endpoint} normal substring search`);
+          assert.equal((await search(endpoint,'pagination-job-104')).total_count,1,`${endpoint} job ID search`);
+          assert.deepEqual((await search(endpoint,'%_Needle\u754c')).jobs.map(job=>job.id),['pagination-job-000'],`${endpoint} matches literal wildcard characters and multibyte text`);
+          // SQLite lower() performs ASCII-only case folding; non-ASCII characters stay exact.
+          assert.deepEqual((await search(endpoint,'\u00e9')).jobs.map(job=>job.id),['pagination-job-000'],`${endpoint} matches exact non-ASCII text`);
+          assert.equal((await search(endpoint,'\u00c9')).total_count,0,`${endpoint} does not claim unsupported non-ASCII case folding`);
+          assert.deepEqual((await search(endpoint,'%')).jobs.map(job=>job.id),['pagination-job-000'],`${endpoint} percent is literal, not a wildcard`);
+          assert.deepEqual((await search(endpoint,'_')).jobs.map(job=>job.id),['pagination-job-000'],`${endpoint} underscore is literal, not a wildcard`);
+          assert.equal((await search(endpoint,'not a matching fixture')).total_count,0,`${endpoint} valid nonmatching search returns an empty result`);
+          assert.ok((await search(endpoint,'   ')).total_count>100,`${endpoint} whitespace-only search behaves as empty`);
+          assert.equal((await search(endpoint,'a'.repeat(200))).total_count,0,`${endpoint} accepts maximum ASCII search length`);
+          assert.equal((await search(endpoint,'\u754c'.repeat(200))).total_count,0,`${endpoint} accepts maximum multibyte character search length`);
+          const oversized=new URL(endpoint,'http://worker.test');oversized.searchParams.set('page','1');oversized.searchParams.set('q','\u754c'.repeat(201));
+          const rejected=await req(oversized.pathname+oversized.search,{headers:{Authorization:office}});
+          assert.equal(rejected.status,422,`${endpoint} rejects oversized multibyte search`);
+        }
+        const deniedLiteralSearch=await req('/api/v1/compliance-jobs?page=1&page_size=10&q=global-pagination-cctv',{headers:{Authorization:technician}});
+        assert.equal(deniedLiteralSearch.status,200);
+        assert.equal((await deniedLiteralSearch.json() as {jobs:Array<{id:string}>}).jobs.some(job=>job.id==='global-pagination-cctv'),false,
+          'literal search does not reveal an unassigned cross-workspace job to a technician');
+        const capturePageQuery=async(route:string)=>{
+          const captured:Array<{query:string;params:unknown[]}>=[];
+          const wrap=(statement:D1PreparedStatement,sql:string,params:unknown[]=[]):D1PreparedStatement=>new Proxy(statement,{
+            get(target,property){
+              if(property==='bind')return (...values:unknown[])=>{
+                const bound=target.bind(...values);
+                if(sql.includes('WITH page_jobs AS')&&sql.includes('created_receipt AS'))captured.push({query:sql,params:[...values]});
+                return wrap(bound,sql,[...values]);
+              };
+              const value=Reflect.get(target,property,target);
+              return typeof value==='function'?value.bind(target):value;
+            },
+          });
+          const tracedDb=new Proxy(db,{get(target,property){
+            if(property==='prepare')return (query:string)=>wrap(target.prepare(query),query);
+            const value=Reflect.get(target,property,target);
+            return typeof value==='function'?value.bind(target):value;
+          }});
+          const authContext:AuthContext={userId:G01_TEST_AUTH.officeStaff.userId,email:G01_TEST_AUTH.officeStaff.email,
+            displayName:null,providerId:'firebase',providerSubjectId:G01_TEST_AUTH.officeStaff.uid};
+          const authentication={authenticateRequest:async()=>authContext} as unknown as AuthenticationService;
+          const parsed=new URL(route,'http://worker.test');
+          const handlerEnv={...await worker.getEnv(),DB:tracedDb} as Env;
+          const response=await handleComplianceJobs(new Request(parsed),handlerEnv,
+            parsed.pathname==='/api/v1/compliance-jobs'?undefined:'solarcell',undefined,'req_00000000-0000-4000-8000-000000000001',authentication);
+          assert.equal(response.status,200,await response.clone().text());
+          assert.equal(captured.length,1,`${route} captured exactly its bound paginated-row SQL`);
+          return captured[0];
+        };
+        const oldReceipt=`(SELECT receipt.occurred_at FROM compliance_operations created JOIN compliance_receipts receipt ON receipt.operation_id=created.id
+          WHERE created.workspace_id=compliance_jobs.workspace_id AND created.target_id=compliance_jobs.id AND created.action='CREATE'
+          ORDER BY receipt.occurred_at ASC,created.id ASC LIMIT 1)`;
+        for(const [route,label] of [[base+'?page=1&page_size=10','workspace'],['/api/v1/compliance-jobs?page=1&page_size=10','global']] as const){
+          const actual=await capturePageQuery(route);
+          const withoutCtes=actual.query.replace(/^WITH page_jobs AS \([\s\S]*?\),created_receipt AS \([\s\S]*?\)\s*SELECT /,'SELECT ');
+          assert.notEqual(withoutCtes,actual.query,`${label} benchmark derives from the actual handler SQL`);
+          const oldQuery=withoutCtes
+            .replace(/\s+LEFT JOIN created_receipt ON (?:created_receipt\.workspace_id=compliance_jobs\.workspace_id AND )?created_receipt\.target_id=compliance_jobs\.id/,'')
+            .replace('ORDER BY (created_receipt.occurred_at) IS NULL ASC,created_receipt.occurred_at DESC,',`ORDER BY (${oldReceipt}) IS NULL ASC,${oldReceipt} DESC,`);
+          const oldParamsCount=(oldQuery.match(/\?/g)??[]).length;
+          const oldParams=actual.params.slice(-oldParamsCount);
+          assert.equal(oldParams.length,oldParamsCount,`${label} baseline uses the handler's final filter/limit bindings`);
+          const newPlan=(await db.prepare('EXPLAIN QUERY PLAN '+actual.query).bind(...actual.params).all<{detail:string}>()).results.map(row=>row.detail);
+          const oldPlan=(await db.prepare('EXPLAIN QUERY PLAN '+oldQuery).bind(...oldParams).all<{detail:string}>()).results.map(row=>row.detail);
+          const oldCorrelatedCount=oldPlan.filter(detail=>detail.includes('CORRELATED SCALAR SUBQUERY')).length;
+          const newCorrelatedCount=newPlan.filter(detail=>detail.includes('CORRELATED SCALAR SUBQUERY')).length;
+          const oldReceiptScans=oldPlan.filter(detail=>detail==='SCAN created').length;
+          const newReceiptScans=newPlan.filter(detail=>detail==='SCAN created').length;
+          assert.ok(newPlan.some(detail=>detail.includes('MATERIALIZE created_receipt')),`${label} handler plan materializes the filtered receipt aggregate`);
+          assert.ok(oldCorrelatedCount>0,`${label} baseline plan includes correlated receipt/history work`);
+          assert.ok(oldReceiptScans>newReceiptScans,`${label} baseline repeats receipt operation scans (${oldReceiptScans}); optimized plan scans once (${newReceiptScans})`);
+          const timed=async(query:string,params:unknown[])=>{const started=performance.now();for(let iteration=0;iteration<20;iteration++)await db.prepare(query).bind(...params).all();return Math.round((performance.now()-started)*100)/100;};
+          const oldMs=await timed(oldQuery,oldParams),newMs=await timed(actual.query,actual.params);
+          const receiptPlan=(plan:string[])=>plan.filter(detail=>detail==='SCAN created'||detail.includes('receipt')||detail.includes('created_receipt')||detail.includes('GROUP BY'));
+          console.info(`PR80 R05 ${label} actual-handler SQL plan/timing`,JSON.stringify({oldPlan:receiptPlan(oldPlan),newPlan:receiptPlan(newPlan),oldCorrelatedCount,newCorrelatedCount,oldReceiptScans,newReceiptScans,oldMs,newMs,iterations:20}));
+        }
         for(const jobId of ['pagination-job-001','pagination-job-002']){
           const assignment=await req(base+'/'+jobId+'?operation=ASSIGN',{method:'POST',headers:{Authorization:office,'Content-Type':'application/json',
             'Idempotency-Key':'dashboard-assign-'+jobId,'If-Match':'"1"'},body:JSON.stringify({assignee_id:G01_TEST_AUTH.technician.userId})});
@@ -728,7 +850,7 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
         const scheduledBody=await scheduledPage.json() as {jobs:Array<{id:string}>;total_count:number;dashboard_totals:{open:number;scheduled:number;in_progress:number}};
         assert.equal(scheduledBody.total_count,1,'SCHEDULED filters OPEN jobs with a latest scheduled visit');
         assert.deepEqual(scheduledBody.jobs.map(job=>job.id),['pagination-job-000']);
-        assert.deepEqual(scheduledBody.dashboard_totals,chromeTotals({open:110,scheduled:2,in_progress:5},{open:1,scheduled:0,in_progress:1}),
+        assert.deepEqual(scheduledBody.dashboard_totals,chromeTotals({open:110,scheduled:2,in_progress:5},['solarcell']),
           'hard-coded workspace totals include all visible unarchived OPEN jobs and overlapping derived states');
         assert.ok(scheduledBody.dashboard_totals.scheduled>=1&&scheduledBody.dashboard_totals.in_progress>=2,
           'fixture includes scheduled and answered open jobs, including an overlapping job');
@@ -745,14 +867,14 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
         const archivedIncludedBody=await archivedIncluded.json() as {jobs:Array<{id:string}>;total_count:number;dashboard_totals:{open:number;scheduled:number;in_progress:number}};
         assert.equal(archivedIncludedBody.total_count,1);
         assert.deepEqual(archivedIncludedBody.jobs.map(job=>job.id),['pagination-job-002']);
-        assert.deepEqual(archivedIncludedBody.dashboard_totals,chromeTotals({open:111,scheduled:3,in_progress:6},{open:1,scheduled:0,in_progress:1}),
+        assert.deepEqual(archivedIncludedBody.dashboard_totals,chromeTotals({open:111,scheduled:3,in_progress:6},['solarcell']),
           'archived non-OPEN job contributes nothing; only archived OPEN job adds one to each total');
         const workspaceTotalsDefault=await req(base+'?page=1&page_size=1',{headers:{Authorization:office}});
         const workspaceTotalsIncluded=await req(base+'?page=1&page_size=1&include_archived=1',{headers:{Authorization:office}});
         const workspaceTotalsDefaultBody=await workspaceTotalsDefault.json() as {dashboard_totals:{open:number;scheduled:number;in_progress:number}};
         const workspaceTotalsIncludedBody=await workspaceTotalsIncluded.json() as typeof workspaceTotalsDefaultBody;
-        assert.deepEqual(workspaceTotalsDefaultBody.dashboard_totals,chromeTotals({open:110,scheduled:2,in_progress:5},{open:1,scheduled:0,in_progress:1}));
-        assert.deepEqual(workspaceTotalsIncludedBody.dashboard_totals,chromeTotals({open:111,scheduled:3,in_progress:6},{open:1,scheduled:0,in_progress:1}));
+        assert.deepEqual(workspaceTotalsDefaultBody.dashboard_totals,chromeTotals({open:110,scheduled:2,in_progress:5},['solarcell']));
+        assert.deepEqual(workspaceTotalsIncludedBody.dashboard_totals,chromeTotals({open:111,scheduled:3,in_progress:6},['solarcell']));
         for(const key of ['open','scheduled','in_progress'] as const)
           assert.equal(workspaceTotalsIncludedBody.dashboard_totals[key],workspaceTotalsDefaultBody.dashboard_totals[key]+1,
             `include_archived adds the archived OPEN fixture to workspace ${key} count`);
@@ -760,9 +882,9 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
         const globalTotalsIncluded=await req('/api/v1/compliance-jobs?page=1&page_size=1&include_archived=1',{headers:{Authorization:superAdmin}});
         const globalTotalsDefaultBody=await globalTotalsDefault.json() as {dashboard_totals:{open:number;scheduled:number;in_progress:number}};
         const globalTotalsIncludedBody=await globalTotalsIncluded.json() as typeof globalTotalsDefaultBody;
-        assert.deepEqual(globalTotalsDefaultBody.dashboard_totals,chromeTotals({open:113,scheduled:3,in_progress:5},{open:2,scheduled:0,in_progress:1}),
+        assert.deepEqual(globalTotalsDefaultBody.dashboard_totals,chromeTotals({open:113,scheduled:3,in_progress:5},['solarcell','cctv','smart_home']),
           'hard-coded global totals cover the explicit fixtures across all authorized workspaces');
-        assert.deepEqual(globalTotalsIncludedBody.dashboard_totals,chromeTotals({open:114,scheduled:4,in_progress:6},{open:2,scheduled:0,in_progress:1}),
+        assert.deepEqual(globalTotalsIncludedBody.dashboard_totals,chromeTotals({open:114,scheduled:4,in_progress:6},['solarcell','cctv','smart_home']),
           'global include_archived adds the archived OPEN job to all three totals');
         for(const key of ['open','scheduled','in_progress'] as const)
           assert.equal(globalTotalsIncludedBody.dashboard_totals[key],globalTotalsDefaultBody.dashboard_totals[key]+1,

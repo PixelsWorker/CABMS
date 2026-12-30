@@ -86,6 +86,62 @@ test('delayed settings-view hydration does not overwrite an explicit toolbar sel
   }
 });
 
+test('provider GET cannot overwrite settings hydration at v2 or later v3, or malformed provider versions', async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch=globalThis.fetch;
+  let resolveProvider!: (response:Response)=>void;
+  globalThis.fetch=(async(input:RequestInfo|URL)=>String(input).endsWith('/settings')
+    ? new Promise<Response>(resolve=>{resolveProvider=resolve}) : Response.json({})) as typeof fetch;
+  setApiBase('http://localhost');
+  setApiFetchHandler(async request=>new URL(request.url).pathname.endsWith('/settings')
+    ? Response.json({workspace_id:'solarcell',preferred_preset:'dark_company',version:2},{headers:{ETag:'"2"'}})
+    : Response.json({code:'NOT_CONFIGURED'},{status:404}));
+  const session:Session={profile:{user:{id:'versioned-actor',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView)))));
+    assert.ok(resolveProvider,'provider GET is pending while the settings-view GET starts');
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(ctx.visualPreset,'dark_company','settings version 2 hydrates while provider version 1 is pending');
+    await act(async()=>ctx.applyHydratedVisualPreset('light_neutral',3));
+    assert.equal(ctx.visualPreset,'light_neutral','settings version 3 advances hydration while provider version 1 is pending');
+    await act(async()=>resolveProvider(Response.json({preferred_preset:'dark_neutral',version:'malformed'})));
+    assert.equal(ctx.visualPreset,'light_neutral','a provider response without a valid numeric version cannot supersede known settings version 3');
+  } finally {
+    await act(async()=>root.unmount());resetApiFetchHandler();resetApiBase();globalThis.fetch=oldFetch;dom.window.close();
+    for(const [key,descriptor] of prior)if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});
+
+test('delayed valid provider version 1 cannot overwrite settings versions 2 then 3', async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch=globalThis.fetch;let resolveProvider!:(response:Response)=>void;
+  globalThis.fetch=(async(input:RequestInfo|URL)=>String(input).endsWith('/settings')?new Promise<Response>(resolve=>{resolveProvider=resolve}):Response.json({})) as typeof fetch;
+  setApiBase('http://localhost');
+  setApiFetchHandler(async request=>new URL(request.url).pathname.endsWith('/settings')?Response.json({workspace_id:'solarcell',preferred_preset:'dark_company',version:2},{headers:{ETag:'"2"'}}):Response.json({code:'NOT_CONFIGURED'},{status:404}));
+  const session:Session={profile:{user:{id:'versioned-actor-valid',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};const root=createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView)))));
+    assert.ok(resolveProvider,'provider GET is pending');
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(ctx.visualPreset,'dark_company','settings version 2 hydrates first');
+    await act(async()=>ctx.applyHydratedVisualPreset('light_neutral',3));
+    await act(async()=>resolveProvider(Response.json({preferred_preset:'dark_neutral',version:1})));
+    assert.equal(ctx.visualPreset,'light_neutral','valid older provider version 1 cannot replace newer settings version 3');
+  } finally {
+    await act(async()=>root.unmount());resetApiFetchHandler();resetApiBase();globalThis.fetch=oldFetch;dom.window.close();
+    for(const [key,descriptor] of prior)if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});
+
 test('saved presets initialize normally and obsolete workspace or actor responses cannot cross scope', async () => {
   const dom = new JSDOM('<!doctype html><div id="root"></div>', {url:'http://localhost'});
   const keys = ['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
@@ -104,6 +160,11 @@ test('saved presets initialize normally and obsolete workspace or actor response
     await render();
     await act(async()=>pending[0].resolve(Response.json({preferred_preset:'dark_company'})));
     assert.equal(ctx.visualPreset,'dark_company','saved preset initializes without an explicit selection');
+    await act(async()=>ctx.applyHydratedVisualPreset('dark_neutral',2));
+    assert.equal(ctx.visualPreset,'dark_neutral','a genuinely newer settings version refreshes the saved preset');
+    await act(async()=>ctx.setVisualPreset('light_neutral'));
+    await act(async()=>ctx.applyHydratedVisualPreset('dark_company',3));
+    assert.equal(ctx.visualPreset,'light_neutral','a newer server version cannot override a later manual selection');
     session={...session,workspaceId:'smart_home'}; await render();
     assert.match(pending[1].url,/smart_home\/settings$/);
     await act(async()=>ctx.setVisualPreset('light_neutral'));

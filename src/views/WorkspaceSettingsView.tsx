@@ -306,7 +306,7 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   useEffect(() => {
     if (resource.active && resource.rowFreshInScope && resource.row && 'preferred_preset' in resource.row && !seenPresetRows.current.has(resource.row)) {
       seenPresetRows.current.add(resource.row);
-      applyHydratedVisualPreset(resource.row.preferred_preset as VisualPreset);
+      applyHydratedVisualPreset(resource.row.preferred_preset as VisualPreset, resource.row.version);
     }
   }, [resource.row, resource.scopeKey]);
 
@@ -543,6 +543,9 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
       <div className="space-y-6">
         <form onSubmit={handleSave} className="cabms-card p-6 space-y-4">
           {resource.active && <SettingsFeedback resource={resource} />}
+          {resource.active && Object.hasOwn(resource.draft, 'contract_threshold_cents') && resource.row && 'contract_threshold_cents' in resource.row && <p role="status" aria-label="Latest server contract threshold">
+            Latest server contract threshold: {resource.row.contract_threshold_cents == null ? 'Not set' : `${(resource.row.contract_threshold_cents / 100).toFixed(2)} AUD`}
+          </p>}
           <fieldset className="space-y-4" disabled={resource.active && (!canEdit || !resource.row || resource.loading)}>
           {resource.active && <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <label className="text-xs">Trading Name<input id="ws-trading-name" required maxLength={100} className="w-full cabms-card-subtle rounded p-2" value={serverValues?.trading_name || ''} onChange={e => resource.setField('trading_name', e.target.value)} /></label>

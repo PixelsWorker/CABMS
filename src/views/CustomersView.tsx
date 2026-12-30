@@ -479,6 +479,7 @@ export const CustomersView: React.FC<{
   const openEditModal = (customer: Customer) => {
     editGeneration.current++;
     setEditingCustomer(customer);
+    setEditBusy(false);
     setEditError(null);
     setEditName(customer.name);
     setEditContact(customer.contactPerson);

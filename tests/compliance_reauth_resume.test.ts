@@ -12,7 +12,7 @@ const actorId='synthetic-owner';
 const workspaceId='solarcell';
 const jobId='job-resume-fixture';
 const occurrenceKey='form-occurrence-resume-fixture';
-const draftKey='cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey,1]);
+const draftKey='cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey]);
 
 function fixtureDetail():Detail{
   const job:Job={id:jobId,workspace_id:workspaceId,title:'Synthetic resume job',status:'OPEN',version:3,
@@ -23,8 +23,9 @@ function fixtureDetail():Detail{
   return {job,requirements:[requirement],history:[],visit_history:[]};
 }
 
-async function mounted(run:(input:{root:ReturnType<typeof createRoot>;container:HTMLDivElement;window:JSDOM['window'];detail:Detail})=>Promise<void>,options:{api?:any;onLogin?:()=>Promise<void>;onResumeResolved?:()=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;onCustomerSelectionConsumed?:()=>void;onCustomerSelectionRejected?:()=>void;initialCustomer?:{id:string;name:string;workspaceId:string};storedDraft?:Record<string,unknown>;workspaceId?:string;initialJob?:{workspace_id:string;id:string}|null;initialOccurrenceKey?:string|null;resumeNotice?:string;memberships?:any[];screen?:'dashboard'|'jobs'|'compliance'}={}){
+async function mounted(run:(input:{root:ReturnType<typeof createRoot>;container:HTMLDivElement;window:JSDOM['window'];detail:Detail})=>Promise<void>,options:{api?:any;onLogin?:()=>Promise<void>;onResumeResolved?:()=>void;onOpenDocuments?:(job:{id:string;workspace_id:string;title:string})=>void;onCustomerSelectionConsumed?:()=>void;onCustomerSelectionRejected?:()=>void;initialCustomer?:{id:string;name:string;workspaceId:string};storedDraft?:Record<string,unknown>;storedDraftEntries?:Array<[string,string]>;workspaceId?:string;initialJob?:{workspace_id:string;id:string}|null;initialOccurrenceKey?:string|null;resumeNotice?:string;memberships?:any[];screen?:'dashboard'|'jobs'|'compliance';innerWidth?:number}={}){
   const dom=new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>',{url:'http://localhost'});
+  if(options.innerWidth!==undefined)Object.defineProperty(dom.window,'innerWidth',{configurable:true,value:options.innerWidth});
   const names=['window','document','navigator','sessionStorage','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];
   const prior=new Map(names.map(name=>[name,Object.getOwnPropertyDescriptor(globalThis,name)]));
   for(const name of names)Object.defineProperty(globalThis,name,{configurable:true,writable:true,value:name==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[name]});
@@ -32,6 +33,7 @@ async function mounted(run:(input:{root:ReturnType<typeof createRoot>;container:
   const root=createRoot(container);
   const detail=fixtureDetail();
   if(options.storedDraft)dom.window.sessionStorage.setItem(draftKey,JSON.stringify(options.storedDraft));
+  for(const [key,value] of options.storedDraftEntries??[])dom.window.sessionStorage.setItem(key,value);
   const api=options.api??{
     list:async()=>[detail.job],
     detail:async()=>fixtureDetail(),
@@ -225,7 +227,8 @@ test('repeatable answers render accessible responsive rows and save edited rows 
 
     const second=container.querySelector<HTMLInputElement>('#cw-field-items-desktop-1-location');assert.ok(second);
     await act(async()=>{setInputValue(window,second!,'Edited second');await Promise.resolve();});
-    const localDraft=JSON.parse(window.sessionStorage.getItem(draftKey)??'{}') as Record<string,unknown>;
+    const stored=JSON.parse(window.sessionStorage.getItem(draftKey)??'{}') as {answers?:Record<string,unknown>};
+    const localDraft=stored.answers??stored as Record<string,unknown>;
     assert.equal(localDraft.server_site_address,'Stale site from browser','display-only preview does not overwrite stale browser draft data');
     const add=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Add row');assert.ok(add);
     await act(async()=>{add!.click();await Promise.resolve();});
@@ -364,7 +367,7 @@ test('a failed background list request preserves a loaded form and draft while o
   await mounted(async({container,window})=>{
     const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer,'the selected form is mounted before the background request fails');
     await act(async()=>{setInputValue(window,answer!,'Offline draft kept in this tab');await Promise.resolve();});
-    assert.equal(window.sessionStorage.getItem('cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey,1])),JSON.stringify({result:'Offline draft kept in this tab'}));
+    assert.equal(window.sessionStorage.getItem('cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey])),JSON.stringify({__cabms_draft:true,base_answer_version:1,answers:{result:'Offline draft kept in this tab'}}));
     Object.defineProperty(window.navigator,'onLine',{configurable:true,get:()=>false});
     await act(async()=>{window.dispatchEvent(new window.Event('offline'));pendingList.reject(new Error('Failed to fetch'));await Promise.resolve();});
     assert.match(container.textContent??'',/Offline\. Draft answers can be edited/);
@@ -438,7 +441,7 @@ test('post-mutation refresh from a prior actor cannot replace the newly active a
 test('a same-context list refresh failure preserves the mounted directory row',async()=>{
   const rowJob=fixtureDetail().job;
   const api={list:async()=>[rowJob],detail:async()=>fixtureDetail()};
-  await mounted(async({root,container})=>{
+  await mounted(async({root,container,window})=>{
     const row=container.querySelector<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row');assert.ok(row,'the loaded directory row is mounted');
     const failingApi={list:async()=>{throw new Error('same-context refresh failed');},detail:api.detail};
     await act(async()=>root.render(React.createElement(ComplianceWork,{actorId,api:failingApi as any,memberships:[{workspace_id:workspaceId,name:'Solarcell',role:'owner_admin'}],
@@ -451,13 +454,13 @@ test('a same-context list refresh failure preserves the mounted directory row',a
   },{api,initialJob:null,screen:'jobs'});
 });
 
-test('a mutation detail refresh is preserved when an older same-context list succeeds',async()=>{
+test('a post-mutation server page replaces an older pending same-context list response',async()=>{
   const pendingList=deferred<Job[]>();let listCalls=0,detailCalls=0;
   const original=fixtureDetail();original.job.title='Original row title';
   const initialApi={list:async()=>{listCalls++;return [original.job];},detail:async()=>original};
   await mounted(async({root,container,window})=>{
-    const row=container.querySelector<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row');assert.ok(row);
-    const pendingApi={list:async()=>{listCalls++;return pendingList.promise;},detail:async()=>{
+    const row=container.querySelector<HTMLButtonElement>('button.cw-row');assert.ok(row,container.textContent??'');
+    const pendingApi={list:async()=>{listCalls++;if(listCalls===2)return pendingList.promise;const fresh=fixtureDetail().job;fresh.title='Fresh mutation detail';const other=fixtureDetail().job;other.id='other-job-fixture';other.title='Other row from refreshed list';return [fresh,other];},detail:async()=>{
       const call=++detailCalls;
       const detail=fixtureDetail();
       detail.job.title=call===1?'Pre-mutation detail':'Fresh mutation detail';
@@ -473,6 +476,7 @@ test('a mutation detail refresh is preserved when an older same-context list suc
     const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save);
     await act(async()=>{save!.click();await new Promise(resolve=>setTimeout(resolve,0));});
     assert.equal(detailCalls,2,'the mutation-triggered detail refresh has completed');
+    assert.equal(listCalls,3,'the mutation starts a fresh server list request even while an older request is pending');
     assert.match(row!.textContent??'',/Fresh mutation detail/,'the mutation detail refresh updates the selected job row');
     const stale=fixtureDetail().job;stale.title='Stale list response';
     const other=fixtureDetail().job;other.id='other-job-fixture';other.title='Other row from refreshed list';
@@ -480,21 +484,22 @@ test('a mutation detail refresh is preserved when an older same-context list suc
     assert.equal(container.querySelector('aside[aria-label="Job directory"] button.cw-row'),row);
     assert.match(row!.textContent??'',/Fresh mutation detail/);
     assert.doesNotMatch(row!.textContent??'',/Stale list response/,
-      'a list request started before the mutation refresh cannot overwrite its newer row');
+      'a list request started before the mutation refresh cannot overwrite the newer server page');
     assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/Other row from refreshed list/,
       'the mutation override merges with, rather than replaces, other rows from the list response');
   },{api:initialApi,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
 });
 
-test('an initial pending list resolves with the mutation-updated job and settles loading',async()=>{
-  const pendingList=deferred<Job[]>();let detailCalls=0;
-  const api={list:async()=>pendingList.promise,detail:async()=>{
+test('an initial pending list cannot overwrite the post-mutation server page',async()=>{
+  const pendingList=deferred<Job[]>();let listCalls=0,detailCalls=0;
+  const api={list:async()=>++listCalls===1?pendingList.promise:Promise.resolve([{...fixtureDetail().job,title:'Fresh job after mutation'}]),detail:async()=>{
     const detail=fixtureDetail();
     if(++detailCalls>1)detail.job.title='Fresh job after mutation';
     return detail;
   },save:async()=>{}};
   await mounted(async({container,window})=>{
-    assert.match(container.textContent??'',/Loading jobs and compliance records/);
+    assert.match(container.textContent??'',/Loading jobs and compliance records/,
+      'the original pending list still reports its initial loading state');
     const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);
     await act(async()=>{setInputValue(window,answer!,'Edited while the list was pending');await Promise.resolve();});
     const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save);
@@ -506,15 +511,15 @@ test('an initial pending list resolves with the mutation-updated job and settles
     const row=container.querySelector('aside[aria-label="Job directory"] button.cw-row');assert.ok(row);
     assert.match(row!.textContent??'',/Fresh job after mutation/);
     assert.doesNotMatch(row!.textContent??'',/Stale initial list snapshot/);
-    assert.doesNotMatch(container.textContent??'',/Loading jobs and compliance records/,
-      'the sole initial list response is merged and completes the loading state');
-  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+    assert.equal(listCalls,2,'the post-mutation list request is independent of the older initial request');
+    assert.doesNotMatch(container.textContent??'',/Loading jobs and compliance records/);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},screen:'jobs'});
 });
 
-test('an initial pending list rejection after mutation shows retry and clears loading',async()=>{
+test('an initial pending list rejection after mutation cannot hide the newer server refresh',async()=>{
   const pendingList=deferred<Job[]>();let listCalls=0,detailCalls=0;
   const refreshed=fixtureDetail().job;refreshed.title='Fresh job after mutation';
-  const api={list:()=>++listCalls===1?pendingList.promise:Promise.resolve([refreshed]),detail:async()=>{
+  const api={list:()=>{const call=++listCalls;if(call===1)return pendingList.promise;if(call===2)return Promise.reject(new Error('current list failed after mutation'));return Promise.resolve([refreshed]);},detail:async()=>{
     const detail=fixtureDetail();
     if(++detailCalls>1)detail.job.title='Fresh job after mutation';
     return detail;
@@ -527,13 +532,16 @@ test('an initial pending list rejection after mutation shows retry and clears lo
     assert.equal(detailCalls,2);
     pendingList.reject(new Error('initial list failed after mutation'));
     await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
-    assert.match(container.querySelector('[role="alert"]')?.textContent??'',/initial list failed after mutation/);
+    assert.match(container.querySelector('[role="alert"]')?.textContent??'',/current list failed after mutation/);
+    assert.doesNotMatch(container.querySelector('[role="alert"]')?.textContent??'',/initial list failed after mutation/,
+      'the superseded pre-mutation list error cannot replace the current failure');
     assert.ok(Array.from(container.querySelectorAll<HTMLButtonElement>('button')).some(button=>button.textContent?.trim()==='Retry load'));
+    assert.equal(listCalls,2,'the post-mutation request is independent of the older request');
     assert.doesNotMatch(container.textContent??'',/Loading jobs and compliance records/,
       'the failed initial list request must settle instead of leaving a permanent spinner');
     const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Retry load');assert.ok(retry);
     await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,0));});
-    assert.equal(listCalls,2);
+    assert.equal(listCalls,3);
     assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/Fresh job after mutation/);
     assert.doesNotMatch(container.textContent??'',/Loading jobs and compliance records/);
   },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
@@ -785,6 +793,443 @@ test('an older same-context post-mutation refresh cannot overwrite a newer respo
     assert.doesNotMatch(container.textContent??'',/Older same-context response/,
       'a lower request generation cannot overwrite the newer same-context result');
   },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,onResumeResolved});
+});
+
+test('a selected detail refresh is not invalidated by an unrelated list-only archive change',async()=>{
+  const pending=deferred<Detail>();let detailCalls=0;
+  const api={list:async()=>[fixtureDetail().job],detail:async()=>++detailCalls===1?fixtureDetail():pending.promise,save:async()=>{}};
+  await mounted(async({container,window})=>{
+    const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);
+    await act(async()=>{setInputValue(window,answer!,'Updated answer');await Promise.resolve();});
+    const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save);
+    await act(async()=>{save!.click();await Promise.resolve();});
+    assert.equal(detailCalls,2,'post-save detail refresh is pending');
+    assert.equal(detailCalls,2,'post-save detail refresh is pending');
+    const archived=container.querySelector<HTMLInputElement>('input[aria-label="Show archived jobs"]');assert.ok(archived);
+    await act(async()=>{archived!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const fresh=fixtureDetail();fresh.job.title='Fresh selected detail despite list refresh';
+    await act(async()=>{pending.resolve(fresh);await Promise.resolve();});
+    const back=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Back to job');assert.ok(back);
+    await act(async()=>back!.click());
+    assert.match(container.textContent??'',/Fresh selected detail despite list refresh/,
+      'a changed list query must not discard a detail response still authorized for the selected job');
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('a delayed older detail snapshot cannot replace a newer mutation-refreshed list row',async()=>{
+  const delayedDetail=deferred<Detail>();let listCalls=0,detailCalls=0;
+  const newer=fixtureDetail().job;newer.version=5;newer.title='Newest server list row';
+  const fullV5=fixtureDetail();fullV5.job.version=5;fullV5.job.title='Newest server list row';fullV5.requirements[0]!.title='Version five full-detail requirement';
+  const api={list:async()=>++listCalls===1?[fixtureDetail().job]:[newer],detail:async()=>{
+    if(++detailCalls===1)return fixtureDetail();
+    if(detailCalls===2){const older=fixtureDetail();older.job.version=4;older.job.title='Older delayed detail';return delayedDetail.promise;}
+    return fullV5;
+  },save:async()=>{}};
+  await mounted(async({container,window})=>{
+    const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);
+    await act(async()=>{setInputValue(window,answer!,'Mutation answer');await Promise.resolve();});
+    const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save);
+    await act(async()=>{save!.click();await Promise.resolve();});
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(listCalls,2,'mutation starts and completes a fresh server list while detail is still pending');
+    const row=container.querySelector<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row');assert.ok(row);
+    assert.match(row!.textContent??'',/Newest server list row/);
+    const older=fixtureDetail();older.job.version=4;older.job.title='Older delayed detail';
+    await act(async()=>{delayedDetail.resolve(older);await Promise.resolve();});
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,3,'an older full-detail response triggers a full-detail retry at the observed version floor');
+    assert.match(row!.textContent??'',/Newest server list row/,
+      'a lower-version detail response cannot regress the newer list snapshot');
+    assert.doesNotMatch(row!.textContent??'',/Older delayed detail/);
+    const backToJob=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Back to job');assert.ok(backToJob);
+    await act(async()=>backToJob!.click());
+    assert.match(container.textContent??'',/Newest server list row/,
+      'the selected summary keeps the newer server job version');
+    assert.match(container.textContent??'',/Version five full-detail requirement/,
+      'the retry installs a full v5 Detail rather than combining a list projection with older requirements');
+    assert.doesNotMatch(container.textContent??'',/Older delayed detail/);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('a newer server page replaces a mutation detail snapshot when it arrives later',async()=>{
+  const delayedList=deferred<Job[]>(),pendingFullDetail=deferred<Detail>();let listCalls=0,detailCalls=0;
+  const detailVersion=fixtureDetail();detailVersion.job.version=4;detailVersion.job.title='Mutation detail version four';
+  const serverVersion=fixtureDetail().job;serverVersion.version=5;serverVersion.title='Newest server list row';
+  const fullV5=fixtureDetail();fullV5.job.version=5;fullV5.job.title='Newest server list row';fullV5.requirements[0]!.title='Version five full-detail requirement';fullV5.requirements[0]!.answer_version=2;
+  const api={list:async()=>++listCalls===1?[fixtureDetail().job]:delayedList.promise,detail:async()=>{if(++detailCalls===1)return fixtureDetail();if(detailCalls===2)return detailVersion;return pendingFullDetail.promise;},save:async()=>{}};
+  await mounted(async({container,window})=>{
+    const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);
+    await act(async()=>{setInputValue(window,answer!,'Mutation answer');await Promise.resolve();});
+    const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save);
+    await act(async()=>{save!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,2,'the successful mutation detail arrives while the new list response is delayed');
+    const row=container.querySelector<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row');assert.ok(row);
+    assert.match(row!.textContent??'',/Mutation detail version four/);
+    await act(async()=>{delayedList.resolve([serverVersion]);await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(row!.textContent??'',/Newest server list row/,
+      'a higher-version server row supersedes the mutation detail override when it arrives later');
+    assert.doesNotMatch(row!.textContent??'',/Mutation detail version four/);
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,3,'observing the higher list version requests a full current detail');
+    const pendingSave=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');
+    assert.ok(pendingSave?.disabled,'the stale form is frozen while its newer full-detail request is pending');
+    await act(async()=>{pendingFullDetail.resolve(fullV5);await new Promise(resolve=>setTimeout(resolve,0));});
+    const backToJob=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Back to job');assert.ok(backToJob);
+    await act(async()=>backToJob!.click());
+    assert.match(container.textContent??'',/Version five full-detail requirement/);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('a stale detail retry failure preserves the draft, blocks writes, and can retry successfully',async()=>{
+  let listCalls=0,detailCalls=0;
+  const newer=fixtureDetail().job;newer.version=5;newer.title='Current server row';
+  const fullV5=fixtureDetail();fullV5.job.version=5;fullV5.job.title='Current server row';fullV5.requirements[0]!.title='Version five full-detail requirement';fullV5.requirements[0]!.answer_version=2;
+  const api={list:async()=>++listCalls===1?[fixtureDetail().job]:[newer],detail:async()=>{
+    const call=++detailCalls;
+    if(call===1)return fixtureDetail();
+    if(call===2){const stale=fixtureDetail();stale.job.version=4;return stale;}
+    if(call<=4)throw new Error('version-floor retry unavailable');
+    return fullV5;
+  },save:async()=>{}};
+  await mounted(async({container,window})=>{
+    const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);
+    await act(async()=>{setInputValue(window,answer!,'Draft remains during detail retry');await Promise.resolve();});
+    const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save);
+    await act(async()=>{save!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.querySelector('[role="alert"]')?.textContent??'',/latest job detail could not be confirmed/i);
+    const preserved=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(preserved);
+    assert.equal(preserved!.value,'Draft remains during detail retry','reconciliation failure does not discard the edited form draft');
+    const blockedSave=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(blockedSave?.disabled);
+    const retry=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Retry detail');assert.ok(retry);
+    await act(async()=>{retry!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,5,'manual retry requests a full detail again after the bounded retry failed');
+    assert.match(container.textContent??'',/Version five full-detail requirement/);
+    const recovered=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(recovered);
+    assert.equal(recovered!.value,'Draft remains during detail retry');
+    const recoveryReview=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Review and keep draft on version 2'));assert.ok(recoveryReview);
+    await act(async()=>recoveryReview!.click());
+    const enabledSave=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(enabledSave&&!enabledSave.disabled);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('a scope change while the version-floor retry is pending rejects the old full detail',async()=>{
+  const delayedRetry=deferred<Detail>();let solarDetails=0,cctvDetails=0,solarLists=0;
+  const solarOld=fixtureDetail();solarOld.job.version=3;
+  const solarNew=fixtureDetail().job;solarNew.version=5;solarNew.title='New Solarcell server row';
+  const cctv=fixtureDetail();cctv.job.workspace_id='cctv';cctv.job.id='job-cctv-floor';cctv.job.title='Current CCTV full detail';
+  const api={list:async(workspace:string)=>workspace==='cctv'?[cctv.job]:++solarLists===1?[solarOld.job]:[solarNew],detail:async(workspace:string,_id:string)=>{
+    if(workspace==='cctv'){cctvDetails++;return cctv;}
+    if(++solarDetails===1)return solarOld;
+    return delayedRetry.promise;
+  }};
+  const memberships=[{workspace_id:workspaceId,name:'Solarcell',role:'owner_admin'},{workspace_id:'cctv',name:'CCTV',role:'owner_admin'}];
+  await mounted(async({root,container,window})=>{
+    const archived=container.querySelector<HTMLInputElement>('input[aria-label="Show archived jobs"]');assert.ok(archived);
+    await act(async()=>{archived!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(solarDetails,2,'the Solarcell full-detail version-floor retry is pending');
+    await act(async()=>root.render(React.createElement(ComplianceWork,{actorId:'actor-B',initialJob:{workspace_id:'cctv',id:'job-cctv-floor'},initialOccurrenceKey:occurrenceKey,
+      api:api as any,memberships,screen:'jobs',activeWorkspace:'cctv',onJobs:()=>{},onLogin:async()=>{}})));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(cctvDetails,1);assert.match(container.textContent??'',/Current CCTV full detail/);
+    const oldSolar=fixtureDetail();oldSolar.job.version=5;oldSolar.job.title='Late old Solarcell detail';
+    await act(async()=>{delayedRetry.resolve(oldSolar);await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/Current CCTV full detail/);
+    assert.doesNotMatch(container.textContent??'',/Late old Solarcell detail/);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,memberships,screen:'jobs'});
+});
+
+test('a higher list version supersedes an in-flight detail retry without committing the intermediate snapshot',async()=>{
+  const versionFive=deferred<Detail>(),versionSix=deferred<Detail>();let listCalls=0,detailCalls=0;
+  const rowThree=fixtureDetail().job;rowThree.version=3;
+  const rowFive=fixtureDetail().job;rowFive.version=5;rowFive.title='List version five';
+  const rowSix=fixtureDetail().job;rowSix.version=6;rowSix.title='List version six';
+  const fullFive=fixtureDetail();fullFive.job.version=5;fullFive.job.title='Full version five';fullFive.requirements[0]!.title='Intermediate full detail';
+  const fullSix=fixtureDetail();fullSix.job.version=6;fullSix.job.title='Full version six';fullSix.requirements[0]!.title='Latest full detail';
+  const api={list:async()=>{const call=++listCalls;return call===1?[rowThree]:call===2?[rowFive]:[rowSix];},detail:async()=>{
+    const call=++detailCalls;if(call===1)return fixtureDetail();if(call===2)return versionFive.promise;return versionSix.promise;
+  }};
+  await mounted(async({container,window})=>{
+    const archived=container.querySelector<HTMLInputElement>('input[aria-label="Show archived jobs"]');assert.ok(archived);
+    await act(async()=>{archived!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,2,'the version-five full-detail retry is pending');
+    const search=container.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]');assert.ok(search);
+    await act(async()=>{setInputValue(window,search!,'newer');await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(listCalls,3,'the changed server filter obtains the newer list snapshot');
+    assert.equal(detailCalls,3,'the higher list floor supersedes the pending retry with a newer request');
+    await act(async()=>{versionFive.resolve(fullFive);await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.doesNotMatch(container.textContent??'',/Intermediate full detail/,'the now-insufficient response cannot replace the current snapshot');
+    await act(async()=>{versionSix.resolve(fullSix);await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/Latest full detail/);
+    assert.doesNotMatch(container.textContent??'',/Intermediate full detail/);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('selecting a preloaded higher-version row seeds the detail floor before requesting detail',async()=>{
+  const row=fixtureDetail().job;row.version=5;row.title='Preloaded server version five';
+  const oldDetail=fixtureDetail();oldDetail.job.version=3;
+  const currentDetail=fixtureDetail();currentDetail.job.version=5;currentDetail.job.title='Preloaded server version five';currentDetail.requirements[0]!.title='Current selected form';
+  let detailCalls=0;
+  const api={list:async()=>[row],detail:async()=>++detailCalls===1?oldDetail:currentDetail};
+  await mounted(async({container})=>{
+    const jobRow=container.querySelector<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row');assert.ok(jobRow);
+    await act(async()=>{jobRow!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,2,'detail older than the already-loaded row is retried against its seeded floor');
+    assert.match(container.textContent??'',/Current selected form/);
+    assert.doesNotMatch(container.textContent??'',/Saved answer/);
+  },{api,initialJob:null,screen:'jobs',innerWidth:800});
+});
+
+test('a clean answer form adopts the answers in a newer server version',async()=>{
+  const first=fixtureDetail(),newer=fixtureDetail();first.job.version=1;newer.job.version=2;newer.requirements[0]!.answer_version=2;newer.requirements[0]!.answers={result:'Server version two'};
+  let listCalls=0,detailCalls=0;
+  const api={list:async()=>++listCalls===1?[first.job]:[newer.job],detail:async()=>++detailCalls===1?first:newer};
+  await mounted(async({container})=>{
+    const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);assert.equal(answer!.value,'Saved answer');
+    const archived=container.querySelector<HTMLInputElement>('input[aria-label="Show archived jobs"]');assert.ok(archived);
+    await act(async()=>{archived!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,2);
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Server version two',
+      'clean local state must be replaced by the latest full-detail answers');
+    assert.doesNotMatch(container.textContent??'',/Your draft is preserved but cannot be saved/);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('a dirty answer draft is held across a newer server version until explicit review',async()=>{
+  const first=fixtureDetail(),newer=fixtureDetail();first.job.version=1;newer.job.version=2;newer.requirements[0]!.answer_version=2;newer.requirements[0]!.answers={result:'Server version two'};
+  let listCalls=0,detailCalls=0,savedBaseVersion:number|undefined,savedAnswers:Record<string,unknown>|undefined;
+  const api={list:async()=>++listCalls===1?[first.job]:[newer.job],detail:async()=>++detailCalls===1?first:newer,
+    save:async(_job:Job,requirement:Requirement,answers:Record<string,unknown>)=>{savedBaseVersion=requirement.answer_version;savedAnswers=answers;newer.requirements[0]!.answers={...answers};newer.requirements[0]!.answer_version=3;}};
+  await mounted(async({container,window})=>{
+    const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);
+    await act(async()=>{setInputValue(window,answer!,'Local version-one draft');await Promise.resolve();});
+    const archived=container.querySelector<HTMLInputElement>('input[aria-label="Show archived jobs"]');assert.ok(archived);
+    await act(async()=>{archived!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,2);
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Local version-one draft','the dirty draft is preserved');
+    assert.match(container.textContent??'',/changed from version 1 to version 2/);
+    let save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save?.disabled,'a dirty draft cannot overwrite a newer answer version without review');
+    const review=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Review and keep draft on version 2'));assert.ok(review);
+    await act(async()=>review!.click());
+    save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save&&!save.disabled);
+    await act(async()=>{save!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(savedBaseVersion,2,'the explicit review retries against the latest answer version');
+    assert.deepEqual(savedAnswers,{result:'Local version-one draft'});
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Local version-one draft');
+    assert.doesNotMatch(container.textContent??'',/Your draft is preserved but cannot be saved/,
+      'the save response containing the exact draft is adopted as clean instead of creating a false conflict');
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('older legacy drafts are enumerated only for the exact identity and remain selectable with server comparison',async()=>{
+  const current=fixtureDetail();current.requirements[0]!.answer_version=3;current.requirements[0]!.answers={result:'Server version three'};
+  const legacyV1='cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey,1]);
+  const legacyV2='cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey,2]);
+  const otherActor='cabms-form-draft:'+JSON.stringify(['actor-other',workspaceId,jobId,occurrenceKey,1]);
+  await mounted(async({container,window})=>{
+    const picker=container.querySelector('[aria-label="Older answer drafts"]');assert.ok(picker);
+    const choices=Array.from(picker!.querySelectorAll<HTMLButtonElement>('button')).filter(button=>button.textContent?.startsWith('Load draft from version'));
+    assert.deepEqual(choices.map(button=>button.textContent?.trim()),['Load draft from version 3','Load draft from version 2','Load draft from version 1']);
+    assert.match(picker!.textContent??'',/choose which draft to continue/i);
+    const choose=choices.find(button=>button.textContent?.trim()==='Load draft from version 1');assert.ok(choose);
+    await act(async()=>choose!.click());
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Legacy draft version one');
+    assert.match(container.querySelector('[data-testid="latest-server-answers"]')?.textContent??'',/Server version three/,
+      'conflict reconciliation displays the latest authorized server answer for comparison');
+    assert.ok(window.sessionStorage.getItem(legacyV2),'unchosen legacy draft is retained without loss');
+    assert.ok(window.sessionStorage.getItem(otherActor),'another actor’s draft is neither offered nor modified');
+    const stable=JSON.parse(window.sessionStorage.getItem(draftKey)??'null') as {answers?:Record<string,unknown>;base_answer_version?:number};
+    assert.deepEqual(stable.answers,{result:'Stable draft version three'},'selecting another version does not overwrite the pre-existing stable draft contents');
+    assert.equal(stable.base_answer_version,3);
+    assert.equal(window.sessionStorage.getItem(legacyV1),JSON.stringify({__cabms_draft:true,base_answer_version:1,answers:{result:'Legacy draft version one'}}),'the selected legacy key retains its actual base version');
+    const review=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Review and keep draft on version 3'));assert.ok(review);
+    await act(async()=>review!.click());
+    assert.doesNotMatch(container.textContent??'',/choose which draft to continue/i);
+  },{api:{list:async()=>[current.job],detail:async()=>current},initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,
+    storedDraftEntries:[[draftKey,JSON.stringify({result:'Stable draft version three'})],[legacyV1,JSON.stringify({result:'Legacy draft version one'})],[legacyV2,JSON.stringify({result:'Legacy draft version two'})],[otherActor,JSON.stringify({result:'Private other actor draft'})]]});
+});
+
+test('choosing current answers alongside stable and legacy drafts edits into a non-colliding key',async()=>{
+  const current=fixtureDetail();current.requirements[0]!.answer_version=3;current.requirements[0]!.answers={result:'Server version three'};
+  const legacy='cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey,1]);
+  await mounted(async({container,window})=>{
+    const picker=container.querySelector('[aria-label="Older answer drafts"]');assert.ok(picker);
+    const keepCurrent=Array.from(picker!.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Use current saved answers'));assert.ok(keepCurrent);
+    await act(async()=>keepCurrent!.click());
+    const answer=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(answer);
+    await act(async()=>{setInputValue(window,answer!,'Fresh current draft');await Promise.resolve();});
+    const stable=JSON.parse(window.sessionStorage.getItem(draftKey)??'null') as {answers?:Record<string,unknown>};
+    assert.deepEqual(stable.answers,{result:'Stable draft original'},'the existing stable draft is not overwritten');
+    assert.equal(JSON.parse(window.sessionStorage.getItem(legacy)??'null').result,'Legacy draft original','the legacy draft is retained');
+    const workingKeys=Array.from({length:window.sessionStorage.length},(_,index)=>window.sessionStorage.key(index)).filter((key):key is string=>!!key&&key.startsWith('cabms-form-draft:')).filter(key=>{
+      try{const parsed=JSON.parse(key.slice('cabms-form-draft:'.length));return Array.isArray(parsed)&&parsed.length===7&&parsed[5]==='working'&&parsed.slice(0,4).every((part,index)=>part===[actorId,workspaceId,jobId,occurrenceKey][index]);}catch{return false;}
+    });
+    assert.equal(workingKeys.length,1,'new work is stored under a separate exact-scope working key');
+    assert.deepEqual((JSON.parse(window.sessionStorage.getItem(workingKeys[0]!)??'null') as {answers:Record<string,unknown>}).answers,{result:'Fresh current draft'});
+  },{api:{list:async()=>[current.job],detail:async()=>current},initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,
+    storedDraftEntries:[[draftKey,JSON.stringify({result:'Stable draft original'})],[legacy,JSON.stringify({result:'Legacy draft original'})]]});
+});
+
+test('a same-version legacy draft is migrated from its source and is not rediscovered after save and reopen',async()=>{
+  const detail=fixtureDetail();detail.job.version=2;detail.requirements[0]!.answer_version=2;detail.requirements[0]!.answers={result:'Server version two'};
+  const legacy='cabms-form-draft:'+JSON.stringify([actorId,workspaceId,jobId,occurrenceKey,2]);let savedVersion:number|undefined,saveCalls=0;
+  const api={list:async()=>[detail.job],detail:async()=>detail,save:async(_job:Job,requirement:Requirement,answers:Record<string,unknown>)=>{
+    saveCalls++;savedVersion=requirement.answer_version;detail.requirements[0]!.answers={...answers};detail.requirements[0]!.answer_version=3;
+  }};
+  await mounted(async({root,container,window})=>{
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Same-version legacy draft');
+    const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save&&!save.disabled);
+    await act(async()=>{save!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(saveCalls,1);assert.equal(savedVersion,2);
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Same-version legacy draft');
+    assert.doesNotMatch(container.textContent??'',/Your draft is preserved but cannot be saved/);
+    assert.equal(window.sessionStorage.getItem(legacy),null,'successful save removes the actual source key');
+    await act(async()=>root.render(React.createElement(ComplianceWork,{key:'reopened',actorId,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,
+      api:api as any,memberships:[{workspace_id:workspaceId,name:'Solarcell',role:'owner_admin'}],screen:'jobs',activeWorkspace:workspaceId,onJobs:()=>{},onLogin:async()=>{}})));
+    await act(async()=>{await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Same-version legacy draft');
+    assert.doesNotMatch(container.textContent??'',/Your draft is preserved but cannot be saved/,'the removed legacy key cannot reappear as a false stale conflict');
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs',storedDraftEntries:[[legacy,JSON.stringify({result:'Same-version legacy draft'})]]});
+});
+
+test('closed-job archive and restore work, but archive is blocked while selected detail is stale',async()=>{
+  const first=fixtureDetail(),newer=fixtureDetail(),pending=deferred<Detail>();first.job.status='COMPLETED';newer.job.status='COMPLETED';first.job.version=1;newer.job.version=2;
+  let listCalls=0,detailCalls=0,archived=false;const actions:string[]=[];
+  const api={list:async()=>++listCalls===1?[first.job]:[newer.job],detail:async()=>++detailCalls===1?first:pending.promise,
+    operationalData:async()=>({primary_workspace_id:workspaceId,job_id:jobId,owner_workspace_id:workspaceId,title:first.job.title,site_address:'Site',detail_version:1,archived_at:archived?'2026-12-30T00:00:00Z':null,archive_version:archived?2:1,notes:[]}),
+    archiveJob:async(_job:Job,action:'ARCHIVE'|'RESTORE')=>{actions.push(action);archived=action==='ARCHIVE';return {};}};
+  await mounted(async({container})=>{
+    const backToJob=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Back to job');
+    if(backToJob)await act(async()=>backToJob.click());
+    let archive=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Archive job');assert.ok(archive&&!archive.disabled,container.textContent??'');
+    const archivedFilter=container.querySelector<HTMLInputElement>('input[aria-label="Show archived jobs"]');assert.ok(archivedFilter);
+    await act(async()=>{archivedFilter!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(detailCalls,2);
+    archive=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Archive job');assert.ok(archive?.disabled,'stale detail blocks the archive action');
+    const latest=fixtureDetail();latest.job.status='COMPLETED';latest.job.version=2;
+    await act(async()=>{pending.resolve(latest);await new Promise(resolve=>setTimeout(resolve,0));});
+    archive=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Archive job');assert.ok(archive&&!archive.disabled,'closed status does not block archive once detail is current');
+    await act(async()=>{archive!.click();});
+    const confirm=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Archive work order');assert.ok(confirm);
+    await act(async()=>{confirm!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    const restore=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Restore job');assert.ok(restore&&!restore.disabled);
+    await act(async()=>{restore!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(actions,['ARCHIVE','RESTORE']);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},screen:'jobs'});
+});
+
+test('a rejected old-actor detail does not start its version-floor retry after the actor switches',async()=>{
+  const delayedFailure=deferred<Detail>();let solarDetails=0,cctvDetails=0;
+  const solar=fixtureDetail();solar.job.version=3;
+  const cctv=fixtureDetail();cctv.job.workspace_id='cctv';cctv.job.id='job-cctv-reject';cctv.job.title='Current CCTV detail';
+  const api={list:async(workspace:string)=>workspace==='cctv'?[cctv.job]:[solar.job],detail:async(workspace:string)=>{
+    if(workspace==='cctv'){cctvDetails++;return cctv;}
+    solarDetails++;return delayedFailure.promise;
+  }};
+  const memberships=[{workspace_id:workspaceId,name:'Solarcell',role:'owner_admin'},{workspace_id:'cctv',name:'CCTV',role:'owner_admin'}];
+  await mounted(async({root,container})=>{
+    assert.equal(solarDetails,1);
+    await act(async()=>root.render(React.createElement(ComplianceWork,{actorId:'actor-B',initialJob:{workspace_id:'cctv',id:'job-cctv-reject'},initialOccurrenceKey:occurrenceKey,
+      api:api as any,memberships,screen:'jobs',activeWorkspace:'cctv',onJobs:()=>{},onLogin:async()=>{}})));
+    await act(async()=>{await Promise.resolve();});
+    assert.equal(cctvDetails,1);assert.match(container.textContent??'',/Current CCTV detail/);
+    await act(async()=>{delayedFailure.reject(new Error('old actor detail rejected'));await Promise.resolve();});
+    assert.equal(solarDetails,1,'the stale request returns without retrying under the previous actor context');
+    assert.match(container.textContent??'',/Current CCTV detail/);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,memberships,screen:'jobs'});
+});
+
+test('completion refreshes server-filtered pages and totals without resetting the selected list criteria',async()=>{
+  const calls:Array<{scope:string;options:any}>=[];let detailCalls=0,completed=false;
+  const signed=fixtureDetail();signed.requirements[0]!.signed_digest='signed-fixture';
+  const page=async(scope:string,options:any)=>{calls.push({scope,options});return completed
+    ?{jobs:[],page:options.page,page_size:10,total_count:11,total_pages:2,dashboard_totals:{open:11,scheduled:3,in_progress:2}}
+    :{jobs:[signed.job],page:options.page,page_size:10,total_count:21,total_pages:3,dashboard_totals:{open:21,scheduled:7,in_progress:4}};};
+  const api={list:async()=>{throw new Error('must use server-filtered page');},listAllPage:(options:any)=>page('all',options),listPage:(workspace:string,options:any)=>page(workspace,options),
+    detail:async()=>{detailCalls++;return signed;},complete:async()=>{completed=true;return {};}};
+  await mounted(async({container,root,window})=>{
+    const status=container.querySelector<HTMLSelectElement>('select[aria-label="Status"]');assert.ok(status);
+    await act(async()=>{status!.value='OPEN';status!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    const search=container.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]');assert.ok(search);
+    await act(async()=>{setInputValue(window,search!,'pump');await new Promise(resolve=>setTimeout(resolve,0));});
+    const third=container.querySelector<HTMLButtonElement>('button[aria-label="Page 3"]');assert.ok(third);
+    await act(async()=>{third!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const row=container.querySelector<HTMLButtonElement>('button.cw-row');assert.ok(row,container.textContent??'');
+    await act(async()=>{row!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const complete=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Complete job');assert.ok(complete);
+    await act(async()=>{complete!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(calls.slice(-2).map(call=>call.options.page),[3,2],
+      'the mutation refresh retains the current page first, then requests the totals-clamped page');
+    assert.ok(calls.every(call=>call.scope==='all'),'All Businesses refreshes use the global endpoint');
+    assert.deepEqual(calls.at(-1)?.options,{page:2,pageSize:10,q:'pump',status:'OPEN',includeArchived:false},
+      'refresh retains global scope, search, status filter, archive setting, and clamps the page');
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 2 of 2 - 11 jobs/);
+    const back=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Back to jobs'));assert.ok(back);
+    await act(async()=>{back!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/No jobs match these filters/,
+      'the server-filtered OPEN page drops the completed row');
+    await act(async()=>root.render(React.createElement(ComplianceWork,{actorId,api:api as any,memberships:[{workspace_id:workspaceId,name:'Solarcell',role:'owner_admin'}],screen:'dashboard',activeWorkspace:workspaceId,onJobs:()=>{},onLogin:async()=>{}})));
+    assert.match(container.querySelector('[data-testid="dashboard-status-card-open"]')?.textContent??'',/11/,
+      'the dashboard consumes refreshed server-derived totals');
+    assert.equal(detailCalls,2,'opening and completing the job each obtain a fresh selected-job detail');
+  },{api,initialJob:null,screen:'jobs',innerWidth:800});
+});
+
+test('job cancellation refreshes the current server page and totals',async()=>{
+  const calls:Array<{scope:string;options:any}>=[];let detailCalls=0,updateCalls=0,cancelled=false;
+  const job=fixtureDetail().job;
+  const page=async(scope:string,options:any)=>{calls.push({scope,options});return cancelled
+    ?{jobs:[],page:options.page,page_size:10,total_count:8,total_pages:1,dashboard_totals:{open:8,scheduled:2,in_progress:1}}
+    :{jobs:[job],page:options.page,page_size:10,total_count:11,total_pages:2,dashboard_totals:{open:11,scheduled:3,in_progress:2}};};
+  const api={list:async()=>{throw new Error('must use server-filtered page');},listAllPage:(options:any)=>page('all',options),listPage:(workspace:string,options:any)=>page(workspace,options),
+    detail:async()=>{detailCalls++;return fixtureDetail();},technicians:async()=>[],formOptions:async()=>[],updateJob:async(_job:Job,action:string)=>{assert.equal(action,'CANCEL');updateCalls++;cancelled=true;return {};}};
+  await mounted(async({container,window})=>{
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:800});
+    const business=container.querySelector<HTMLSelectElement>('select[aria-label="Business"]');assert.ok(business);
+    await act(async()=>{business!.value=workspaceId;business!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    const status=container.querySelector<HTMLSelectElement>('select[aria-label="Status"]');assert.ok(status);
+    await act(async()=>{status!.value='OPEN';status!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    const search=container.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]');assert.ok(search);
+    await act(async()=>{setInputValue(window,search!,'pump');await new Promise(resolve=>setTimeout(resolve,0));});
+    const row=container.querySelector<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row');assert.ok(row);
+    await act(async()=>{row!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const manage=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Manage job');assert.ok(manage);
+    await act(async()=>{manage!.click();});
+    const cancel=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Cancel whole job');assert.ok(cancel,container.textContent??'');
+    await act(async()=>{cancel!.click();});
+    const confirm=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Confirm job cancellation');assert.ok(confirm);
+    await act(async()=>{confirm!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(updateCalls,1);assert.ok(calls.length>=2,'successful cancellation reloads the server-filtered page');
+    assert.equal(calls.at(-1)?.scope,workspaceId,'single-business refresh uses its workspace page endpoint');
+    assert.deepEqual(calls.at(-1)?.options,{page:1,pageSize:10,q:'pump',status:'OPEN',includeArchived:false});
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 1 of 1 - 8 jobs/);
+    const back=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Back to jobs'));assert.ok(back);
+    await act(async()=>{back!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/No jobs match these filters/,
+      'the fresh server-filtered page removes the cancelled row');
+    assert.equal(detailCalls,2,'cancellation refreshes selected detail as well as list data');
+  },{api,initialJob:null,screen:'jobs',innerWidth:800});
+});
+
+test('successful mutation refreshes server rows and totals even when detail refresh fails',async()=>{
+  const calls:Array<any>=[];let detailCalls=0;
+  const signed=fixtureDetail();signed.requirements[0]!.signed_digest='signed-fixture';
+  const api={list:async()=>{throw new Error('must use numbered server page');},listAllPage:async(options:any)=>{
+    calls.push(options);
+    return calls.length===1?{jobs:[signed.job],page:1,page_size:10,total_count:1,total_pages:1}:
+      {jobs:[],page:1,page_size:10,total_count:0,total_pages:0,dashboard_totals:{open:0,scheduled:0,in_progress:0}};
+  },detail:async()=>{if(++detailCalls>1)throw new Error('detail refresh unavailable');return signed;},complete:async()=>({})};
+  await mounted(async({container})=>{
+    const row=container.querySelector<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row');assert.ok(row);
+    await act(async()=>{row!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const complete=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Complete job');assert.ok(complete,container.textContent??'');
+    await act(async()=>{complete!.click();await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.length,2,'server page refresh is started after mutation success, before detail reconciliation');
+    assert.match(container.textContent??'',/Refresh the job to see its latest state/);
+    const back=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.includes('Back to jobs'));assert.ok(back);
+    await act(async()=>{back!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 1 of 1 - 0 jobs/);
+    assert.match(container.textContent??'',/No jobs match these filters/);
+  },{api,initialJob:null,screen:'jobs',innerWidth:800});
 });
 
 test('compliance resume locator is restored only for the same authorized identity and workspace',()=>{
@@ -1153,4 +1598,61 @@ test('dashboard ignores a delayed global page after switching businesses',async(
     assert.match(container.textContent??'',/Active workspace page/);assert.doesNotMatch(container.textContent??'',/Stale global page/);
     assert.equal(calls.at(-1),workspaceId+' 1');assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 1 of 1/);
   },{api,screen:'dashboard',initialJob:null});
+});
+
+test('server autofill on save permits signed correction and preserves evidence across answer versions',async()=>{
+  const server=fixtureDetail(), requirement=server.requirements[0]!;
+  requirement.answer_version=0;requirement.answers={};requirement.fields=[{key:'job_ref',label:'Job reference',type:'READONLY_AUTOFILL'},{key:'notes',label:'Notes',type:'LONG_TEXT'}];
+  const signatures:Array<{version:number;answers:Record<string,unknown>;photos:string[]}>=[];
+  const api={list:async()=>[structuredClone(server.job)],detail:async()=>structuredClone(server),
+    save:async(_job:Job,r:Requirement,answers:Record<string,unknown>)=>{
+      assert.equal(r.answer_version,requirement.answer_version);assert.equal(Object.hasOwn(answers,'job_ref'),false);
+      requirement.answer_version++;requirement.answers={...answers,job_ref:'Trusted job reference'};requirement.signed_digest=null;
+      if(requirement.answer_version===1){requirement.photos=[{id:'photo-1',bytes:10},{id:'photo-2',bytes:10},{id:'photo-3',bytes:10}];server.job.photo_count=3;}
+      server.job.version++;return {answer_version:requirement.answer_version};
+    },
+    sign:async(_actor:string,_job:Job,r:Requirement)=>{assert.equal(r.answer_version,requirement.answer_version);signatures.push({version:r.answer_version,answers:structuredClone(requirement.answers),photos:requirement.photos.map(photo=>photo.id)});requirement.signed_digest='signed-'+r.answer_version;server.job.version++;return {};}};
+  await mounted(async({container,window})=>{
+    const button=(label:string)=>{const found=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(item=>item.textContent?.trim()===label);assert.ok(found,label);return found;};
+    const notes=()=>{const found=container.querySelector<HTMLTextAreaElement>('#cw-field-notes');assert.ok(found);return found;};
+    await act(async()=>{setTextareaValue(window,notes(),'Original note');});
+    assert.equal(button('Save answers').disabled,false);
+    await act(async()=>{button('Save answers').click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-job_ref')?.value,'Trusted job reference');
+    assert.equal(container.querySelector<HTMLInputElement>('#cw-field-job_ref')?.disabled,true);
+    assert.equal(container.querySelectorAll('button').length>0,true);
+    let confirmation=container.querySelector<HTMLInputElement>('input[type="checkbox"]');assert.ok(confirmation&&!confirmation.disabled);
+    await act(async()=>confirmation!.click());
+    await act(async()=>{button('Sign current version').click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/Signed snapshot recorded/);
+    const correction=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(item=>item.textContent?.trim()==='Start a correction');
+    if(correction)await act(async()=>correction.click());
+    await act(async()=>{setTextareaValue(window,notes(),'Corrected note');});
+    assert.equal(button('Save answers').disabled,false,'the correction save must not be blocked by a false draft conflict');
+    await act(async()=>{button('Save answers').click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(server.requirements[0]!.answer_version,2);assert.equal(server.requirements[0]!.photos.length,3);
+    confirmation=container.querySelector<HTMLInputElement>('input[type="checkbox"]');assert.ok(confirmation&&!confirmation.disabled&&!confirmation.checked);
+    await act(async()=>confirmation!.click());
+    await act(async()=>{button('Sign current version').click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(signatures.map(s=>s.version),[1,2]);
+    assert.equal(signatures[0]!.answers.notes,'Original note');assert.equal(signatures[1]!.answers.notes,'Corrected note');
+    assert.deepEqual(signatures[1]!.photos,['photo-1','photo-2','photo-3']);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey});
+});
+
+test('a save receipt does not acknowledge a later concurrent answer version',async()=>{
+ const server=fixtureDetail(),r=server.requirements[0]!;r.answer_version=0;r.answers={};
+ const api={list:async()=>[structuredClone(server.job)],detail:async()=>structuredClone(server),
+  save:async(_job:Job,_r:Requirement,answers:Record<string,unknown>)=>{
+   r.answer_version=2;r.answers={...answers};server.job.version++;return {answer_version:1};
+  }};
+ await mounted(async({container,window})=>{
+  const input=container.querySelector<HTMLInputElement>('#cw-field-result');assert.ok(input);
+  await act(async()=>{setInputValue(window,input,'Submitted value');});
+  const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save&&!save.disabled);
+  await act(async()=>{save.click();await new Promise(resolve=>setTimeout(resolve,0));});
+  assert.match(container.textContent??'',/changed from version 0 to version 2/);
+  assert.equal(container.querySelector<HTMLInputElement>('#cw-field-result')?.value,'Submitted value');
+  assert.equal(Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers')?.disabled,true);
+ },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey});
 });

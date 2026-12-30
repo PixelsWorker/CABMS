@@ -143,16 +143,21 @@ async function handleAllBusinessComplianceJobs(
     WHERE wm.workspace_id=compliance_jobs.workspace_id AND wm.user_id=? AND im.provider_subject_id=? AND ${approvedMembership}
       AND (wm.role<>'technician' OR compliance_jobs.assignee_id=?))`;
   const where=`${rowScope} ${archiveFilter}
-    AND (?='' OR compliance_jobs.id LIKE ? OR ${title} LIKE ? OR ${customer} LIKE ? OR ${site} LIKE ?
-      OR (SELECT w.name FROM workspaces w WHERE w.id=compliance_jobs.workspace_id) LIKE ? OR ${technician} LIKE ?)
+    AND (?='' OR instr(lower(compliance_jobs.id),lower(?))>0 OR instr(lower(coalesce(${title},'')),lower(?))>0 OR instr(lower(coalesce(${customer},'')),lower(?))>0 OR instr(lower(coalesce(${site},'')),lower(?))>0
+      OR instr(lower(coalesce((SELECT w.name FROM workspaces w WHERE w.id=compliance_jobs.workspace_id),'')),lower(?))>0 OR instr(lower(coalesce(${technician},'')),lower(?))>0)
     AND (? IS NULL OR compliance_jobs.status=? OR (?='SCHEDULED' AND compliance_jobs.status='OPEN' AND ${scheduled})
       OR (?='IN_PROGRESS' AND compliance_jobs.status='OPEN' AND EXISTS(SELECT 1 FROM compliance_answers a WHERE a.workspace_id=compliance_jobs.workspace_id AND a.job_id=compliance_jobs.id)))`;
-  const bindings=[auth.userId,auth.providerSubjectId,auth.userId,q,`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`,status,status,status,status];
-  const createReceiptTime=`(SELECT r.occurred_at FROM compliance_operations created JOIN compliance_receipts r ON r.operation_id=created.id
-    WHERE created.workspace_id=compliance_jobs.workspace_id AND created.target_id=compliance_jobs.id AND created.action='CREATE'
-    ORDER BY r.occurred_at ASC,created.id ASC LIMIT 1)`;
+  const bindings=[auth.userId,auth.providerSubjectId,auth.userId,q,q,q,q,q,q,q,status,status,status,status];
   const total=await env.DB.prepare(`SELECT count(*) AS total FROM compliance_jobs WHERE ${where}`).bind(...bindings).first<number>('total')??0;
-  const rows=await env.DB.prepare(`SELECT compliance_jobs.id,compliance_jobs.workspace_id,
+  const rows=await env.DB.prepare(`WITH page_jobs AS (
+    SELECT compliance_jobs.workspace_id,compliance_jobs.id FROM compliance_jobs WHERE ${where}
+    ),created_receipt AS (
+    SELECT created.workspace_id,created.target_id,MIN(receipt.occurred_at) AS occurred_at
+    FROM compliance_operations created JOIN compliance_receipts receipt ON receipt.operation_id=created.id
+    JOIN page_jobs visible ON visible.workspace_id=created.workspace_id AND visible.id=created.target_id
+    WHERE created.action='CREATE' GROUP BY created.workspace_id,created.target_id
+    )
+    SELECT compliance_jobs.id,compliance_jobs.workspace_id,
     (SELECT w.name FROM workspaces w WHERE w.id=compliance_jobs.workspace_id) AS business_name,
     compliance_jobs.job_type_id,compliance_jobs.policy_id${hasManual?',workflow_kind,brand_id,manual_context,manual_baseline_id,manual_baseline_version':''},
     ${title} AS title,compliance_jobs.status,compliance_jobs.version,${archiveColumns},compliance_jobs.assignee_id,
@@ -161,9 +166,10 @@ async function handleAllBusinessComplianceJobs(
     ${scheduled} AS scheduled,${technician} AS technician,
     (SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id=compliance_jobs.workspace_id) AS photo_cap,
     (SELECT count(DISTINCT storage_key) FROM compliance_evidence WHERE workspace_id=compliance_jobs.workspace_id AND job_id=compliance_jobs.id) AS photo_count
-    FROM compliance_jobs WHERE ${where}
-    ORDER BY (${createReceiptTime}) IS NULL ASC,${createReceiptTime} DESC,
-      compliance_jobs.id DESC LIMIT ? OFFSET ?`).bind(...bindings,pageSize,(page-1)*pageSize).all<Job & {business_name:string}>();
+    FROM compliance_jobs LEFT JOIN created_receipt ON created_receipt.workspace_id=compliance_jobs.workspace_id AND created_receipt.target_id=compliance_jobs.id
+    WHERE ${where}
+    ORDER BY (created_receipt.occurred_at) IS NULL ASC,created_receipt.occurred_at DESC,
+      compliance_jobs.id DESC LIMIT ? OFFSET ?`).bind(...bindings,...bindings,pageSize,(page-1)*pageSize).all<Job & {business_name:string}>();
   const dashboard=await env.DB.prepare(`SELECT
     sum(CASE WHEN compliance_jobs.status='OPEN' THEN 1 ELSE 0 END) AS open,
     sum(CASE WHEN compliance_jobs.status='OPEN' AND ${scheduled} THEN 1 ELSE 0 END) AS scheduled,
@@ -756,24 +762,29 @@ export async function handleComplianceJobs(
       'status=?';
     const pagedWhere=`workspace_id=? AND (? IS NULL OR id=?) ${archiveFilter}
       AND (?<>'technician' OR assignee_id=?) AND ${currentMembership}
-      AND (?='' OR id LIKE ? OR ${effectiveTitle} LIKE ? OR ${effectiveCustomer} LIKE ? OR ${effectiveSite} LIKE ? OR ${technicianLabel} LIKE ?)
+      AND (?='' OR instr(lower(compliance_jobs.id),lower(?))>0 OR instr(lower(coalesce(${effectiveTitle},'')),lower(?))>0 OR instr(lower(coalesce(${effectiveCustomer},'')),lower(?))>0 OR instr(lower(coalesce(${effectiveSite},'')),lower(?))>0 OR instr(lower(coalesce(${technicianLabel},'')),lower(?))>0)
       AND (? IS NULL OR ${statusPredicate})`;
-    const pagedBindings=[workspace,id??null,id??null,member.role,auth.userId,...who,q,`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`,statusParam,...(statusParam==='SCHEDULED'||statusParam==='IN_PROGRESS'?[]:[statusParam])];
+    const pagedBindings=[workspace,id??null,id??null,member.role,auth.userId,...who,q,q,q,q,q,q,statusParam,...(statusParam==='SCHEDULED'||statusParam==='IN_PROGRESS'?[]:[statusParam])];
     if(paged){
       const total=await env.DB.prepare(`SELECT count(*) AS total FROM compliance_jobs WHERE ${pagedWhere}`).bind(...pagedBindings).first<number>('total')??0;
       const offset=(page-1)*pageSize;
-      const createReceiptTime=`(SELECT r.occurred_at FROM compliance_operations created JOIN compliance_receipts r ON r.operation_id=created.id
-        WHERE created.workspace_id=compliance_jobs.workspace_id AND created.target_id=compliance_jobs.id AND created.action='CREATE'
-        ORDER BY r.occurred_at ASC,created.id ASC LIMIT 1)`;
-      const pageRows=await env.DB.prepare(`SELECT id,workspace_id,job_type_id,policy_id${manualColumns},${effectiveTitle} AS title,status,version,${archiveColumns},assignee_id,
+      const pageRows=await env.DB.prepare(`WITH page_jobs AS (
+        SELECT workspace_id,id FROM compliance_jobs WHERE ${pagedWhere}
+        ),created_receipt AS (
+        SELECT created.target_id,MIN(receipt.occurred_at) AS occurred_at
+        FROM compliance_operations created JOIN compliance_receipts receipt ON receipt.operation_id=created.id
+        JOIN page_jobs visible ON visible.workspace_id=created.workspace_id AND visible.id=created.target_id
+        WHERE created.workspace_id=? AND created.action='CREATE' GROUP BY created.target_id
+        )
+        SELECT id,workspace_id,job_type_id,policy_id${manualColumns},${effectiveTitle} AS title,status,version,${archiveColumns},assignee_id,
         ${hasCustomerColumn?'customer_name':'NULL AS customer_name'},${hasSiteColumn||hasEffectiveDetail?`${effectiveSite} AS site_address`:'NULL AS site_address'},
         EXISTS(SELECT 1 FROM compliance_answers a WHERE a.workspace_id=compliance_jobs.workspace_id AND a.job_id=compliance_jobs.id) AS started,
         ${scheduled} AS scheduled,${technicianLabel} AS technician,
         (SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id=compliance_jobs.workspace_id) AS photo_cap,
         (SELECT count(DISTINCT storage_key) FROM compliance_evidence WHERE workspace_id=compliance_jobs.workspace_id AND job_id=compliance_jobs.id) AS photo_count
-        FROM compliance_jobs WHERE ${pagedWhere}
-        ORDER BY (${createReceiptTime}) IS NULL ASC,${createReceiptTime} DESC,id DESC LIMIT ? OFFSET ?`)
-        .bind(...pagedBindings,pageSize,offset).all<Job>();
+        FROM compliance_jobs LEFT JOIN created_receipt ON created_receipt.target_id=compliance_jobs.id WHERE ${pagedWhere}
+        ORDER BY (created_receipt.occurred_at) IS NULL ASC,created_receipt.occurred_at DESC,id DESC LIMIT ? OFFSET ?`)
+        .bind(...pagedBindings,workspace,...pagedBindings,pageSize,offset).all<Job>();
       const dashboard=await env.DB.prepare(`SELECT
         sum(CASE WHEN status='OPEN' THEN 1 ELSE 0 END) AS open,
         sum(CASE WHEN status='OPEN' AND ${scheduled} THEN 1 ELSE 0 END) AS scheduled,

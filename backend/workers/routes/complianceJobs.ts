@@ -876,7 +876,7 @@ export async function handleComplianceJobs(
       FROM compliance_jobs j JOIN workspaces w ON w.id=j.workspace_id
       ${hasEffectiveDetail?'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id':''}
       LEFT JOIN users u ON u.id=j.assignee_id ${previewHasProfiles?'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=j.workspace_id AND tp.user_id=j.assignee_id AND tp.active=1':''}
-      WHERE j.workspace_id=? AND j.id=?`).bind(workspace,id).first<{job_id:string;job_title:string;customer_name:string|null;site_address:string|null;business_name:string|null;tech_name:string|null}>();
+      WHERE j.workspace_id=? AND j.id=? AND (?<>'technician' OR j.assignee_id=?) AND ${currentMembership}`).bind(workspace,id,member.role,auth.userId,...who).first<{job_id:string;job_title:string;customer_name:string|null;site_address:string|null;business_name:string|null;tech_name:string|null}>();
     const signedAutofillSnapshots=new Map<string,Record<string,string|null>>();
     for(const requirement of requirements.results){
       if(!requirement.signed_digest||!requirement.signed_snapshot_json)continue;

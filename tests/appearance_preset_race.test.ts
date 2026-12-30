@@ -279,7 +279,9 @@ test('keyed workspace A-B-A switch with pending save uses 412 and reload recover
         return Response.json(settings('solarcell',serverPreset,serverVersion),{headers:{ETag:'"2"'}});
       }
       if(headers.get('If-Match')==='"2"'&&serverVersion===2){
-        serverVersion=3;serverPreset='dark_neutral';
+        const body=JSON.parse(input instanceof Request?await input.clone().text():String(init?.body??'{}')) as {preferred_preset?:string};
+        assert.equal(body.preferred_preset,'dark_neutral','deliberate retry submits preferred_preset dark_neutral');
+        serverVersion=3;serverPreset=body.preferred_preset!;
         return Response.json(settings('solarcell',serverPreset,serverVersion),{headers:{ETag:'"3"'}});
       }
       saw412=true;

@@ -154,7 +154,7 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
    if(typeof floor!=='number')throw error;
    if(!current())return null;
    try{loaded=await api.detail(requestedJob.workspace_id,requestedJob.id);}
-   catch(retryError){if(!current())return null;throw new Error(`The latest job detail could not be confirmed at version ${floor}. ${describe(retryError)}`);}
+   catch(retryError){if(!current())return null;if(retryError instanceof JobError&&(retryError.status===401||retryError.status===403||retryError.status===404))throw retryError;throw new Error(`The latest job detail could not be confirmed at version ${floor}. ${describe(retryError)}`);}
    if(!current()||loaded.job.workspace_id!==requestedJob.workspace_id||loaded.job.id!==requestedJob.id)return null;
    floor=detailFloorFor(requestContext,requestedJob);
    if(typeof floor==='number'&&(typeof loaded.job.version!=='number'||loaded.job.version<floor))throw new Error(`The server still returned job detail older than the latest list version ${floor}. Retry loading job details before editing.`);
@@ -164,7 +164,7 @@ export function ComplianceWork({actorId,api,memberships,screen,onJobs,onLogin,ac
   let floor=detailFloorFor(requestContext,requestedJob);
   if(typeof floor==='number'&&(typeof loaded.job.version!=='number'||loaded.job.version<floor)){
    try{loaded=await api.detail(requestedJob.workspace_id,requestedJob.id);}
-   catch(error){if(!current())return null;throw new Error(`The latest job detail could not be confirmed at version ${floor}. ${describe(error)}`);}
+   catch(error){if(!current())return null;if(error instanceof JobError&&(error.status===401||error.status===403||error.status===404))throw error;throw new Error(`The latest job detail could not be confirmed at version ${floor}. ${describe(error)}`);}
    if(!current()||loaded.job.workspace_id!==requestedJob.workspace_id||loaded.job.id!==requestedJob.id)return null;
    floor=detailFloorFor(requestContext,requestedJob);
    if(typeof floor==='number'&&(typeof loaded.job.version!=='number'||loaded.job.version<floor))throw new Error(`The server still returned job detail older than the latest list version ${floor}. Retry loading job details before editing.`);
@@ -428,7 +428,7 @@ function JobWork(p:WorkProps){
  {problem?.status===412&&<button onClick={()=>void run(refresh,'Latest version loaded. Review before saving.')}>Reload saved version</button>}
  {problem?.problem.blockers?.length? <section className="cw-blockers" aria-label="Completion blockers"><h2>What needs attention</h2><ul>{problem.problem.blockers.map((b,i)=><li key={i}>{blockerLabel[b.code]??b.code.replaceAll('_',' ')}{b.field?' '+(requirements.find(f=>f.occurrence_key===b.occurrence_key)?.fields.find(f=>f.key===b.field)?.label??b.field):''}{b.occurrence_key&&requirements.some(f=>f.occurrence_key===b.occurrence_key)&&<button onClick={()=>{pick(b.occurrence_key!);if(b.field)requestAnimationFrame(()=>document.getElementById('cw-field-'+b.field)?.focus());}}>Open {formName(requirements.find(f=>f.occurrence_key===b.occurrence_key)!)}</button>}</li>)}</ul>
  {problem.problem.blockers.some(b=>b.code==='RECENT_SIGN_IN_REQUIRED')&&<button disabled={reauthBusy} onClick={()=>void signInAgain()}>{reauthBusy?'Signing in…':'Sign in again'}</button>}</section>:null}
-   {r?<FormWork key={JSON.stringify([p.actorId,job.workspace_id,job.id,r.occurrence_key])} actorId={p.actorId} {...{r,job,api,run,offline}} refreshTrustedAutofill={!!problem?.problem.blockers?.some(b=>b.code==='UNVERIFIED_ANSWER'&&b.occurrence_key===r.occurrence_key&&!!b.field&&r.fields.some(f=>f.key===b.field&&f.type==='READONLY_AUTOFILL'))} disabled={frozen||job.status!=='OPEN'}/>:<>
+   {r?<FormWork key={JSON.stringify([p.actorId,job.workspace_id,job.id,r.occurrence_key])} actorId={p.actorId} {...{r,job,api,run,offline}} refreshTrustedAutofill={!!problem?.problem.blockers?.some(b=>b.code==='UNVERIFIED_ANSWER'&&b.occurrence_key===r.occurrence_key&&!!b.field&&r.fields.some(f=>f.key===b.field&&f.type==='READONLY_AUTOFILL'))} disabled={busy||p.detailStale||job.status!=='OPEN'}/>:<>
  {role&&role!=='technician'&&detail.customer_contact&&(detail.customer_contact.contact_person||detail.customer_contact.email||detail.customer_contact.phone)&&<section className="cabms-card cw-panel" aria-label="Customer contact"><h2>Customer contact</h2>
   {detail.customer_contact.contact_person&&<p>{detail.customer_contact.contact_person}</p>}
   {detail.customer_contact.email&&<p>Email: <a href={`mailto:${detail.customer_contact.email}`}>{detail.customer_contact.email}</a></p>}
@@ -608,6 +608,7 @@ function FormWork({actorId,r,job,api,run,offline,disabled,refreshTrustedAutofill
    acknowledgedSave.current=null;
    previousServer.current={version:r.answer_version,answers:r.answers};
    confirm(false);
+   setLinks({});
    if(clean){setDraft(r.answers);setDraftBaseVersion(r.answer_version);setRestoredDraft(false);edit(!r.signed_digest);}
   },[r.answer_version]);
  const dirty=JSON.stringify(editableAnswers(draft))!==JSON.stringify(editableAnswers(r.answers)),locked=disabled||!editing;

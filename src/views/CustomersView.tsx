@@ -537,7 +537,9 @@ export const CustomersView: React.FC<{
             throw new Error(problem.detail || `Update failed (HTTP ${res.status})`);
           }
           if (!isCurrentEdit()) {
-            if (customerLoadMounted.current && currentEditScope.current === requestScope) {
+            const [reqUser, reqWs] = JSON.parse(requestScope) as [string | undefined, string | undefined];
+            const [curUser, curWs] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
+            if (customerLoadMounted.current && reqUser === curUser && reqWs === curWs) {
               await reloadCustomersForCurrentScope();
             }
             return;

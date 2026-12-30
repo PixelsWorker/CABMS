@@ -178,6 +178,103 @@ test('Manual Workflow customer prefill waits for brand validation, preserves the
   assert.equal(validRejected,0,'the verified customer is not rejected');
 });
 
+test('repeatable answers render accessible responsive rows and save edited rows in order',async()=>{
+  const detail=fixtureDetail();
+  const requirement=detail.requirements[0];
+  requirement.title='Repeatable inspection';
+  requirement.fields=[{key:'server_job_title',label:'Job title',type:'READONLY_AUTOFILL'},
+    {key:'server_site_address',label:'Site address',type:'READONLY_AUTOFILL'},
+    {key:'server_technician',label:'Technician',type:'READONLY_AUTOFILL'},
+    {key:'items',label:'Inspection items',type:'REPEATABLE_TABLE',validation:{max_rows:5,columns:[
+    {key:'location',label:'Location',type:'TEXT'},
+  ]}}];
+  requirement.answers={server_job_title:'Trusted value from saved server answers',items:[{location:'First'},{location:'Second'}]};
+  (requirement as Requirement & {autofill_preview?:Record<string,string|null>}).autofill_preview={
+    server_job_title:'Newer preview must not replace the saved answer',server_site_address:'Preview-only site address',
+  };
+  let savedAnswers:Record<string,unknown>|undefined;
+  const api={list:async()=>[detail.job],detail:async()=>detail,save:async(_job:Job,_r:Requirement,answers:Record<string,unknown>)=>{
+    savedAnswers=answers;
+    requirement.answers=answers;
+    requirement.answer_version++;
+  }};
+  await mounted(async({container,window})=>{
+    const serverValue=container.querySelector<HTMLInputElement>('#cw-field-server_job_title');
+    assert.ok(serverValue,'saved read-only autofill is displayed when the form opens');
+    assert.equal(serverValue!.value,'Trusted value from saved server answers');
+    assert.equal(serverValue!.readOnly,true);
+    assert.equal(serverValue!.disabled,true,'the browser cannot edit trusted server autofill');
+    const previewValue=container.querySelector<HTMLInputElement>('#cw-field-server_site_address');
+    assert.ok(previewValue,'a server preview can be displayed before the field has a saved answer');
+    assert.equal(previewValue!.value,'Preview-only site address');
+    assert.equal(previewValue!.readOnly,true);
+    assert.equal(previewValue!.disabled,true);
+    const missingPreview=container.querySelector<HTMLInputElement>('#cw-field-server_technician');
+    assert.ok(missingPreview);
+    assert.equal(missingPreview!.value,'','without saved value or preview, stale session values are ignored');
+    const table=container.querySelector('table');assert.ok(table,'desktop editor renders a semantic table');
+    assert.equal(table.querySelector('caption')?.textContent,'Inspection items');
+    assert.deepEqual(Array.from(table.querySelectorAll('thead th')).map(cell=>cell.textContent?.trim()),['Row','Location','Actions']);
+    assert.equal(table.querySelector('thead th[scope="col"]')?.textContent?.trim(),'Row');
+    assert.equal(table.querySelector('tbody th[scope="row"]')?.textContent?.trim(),'Row 1');
+    assert.ok(container.querySelector('.md\\:hidden'),'mobile editor markup is present');
+    assert.equal(container.querySelectorAll('.md\\:hidden fieldset').length,2,'mobile editor has one stacked fieldset per row');
+    const controls=Array.from(container.querySelectorAll<HTMLInputElement>('input[id^="cw-field-items-"]'));
+    assert.equal(controls.length,4,'desktop and mobile each render both row controls');
+    assert.equal(new Set(controls.map(control=>control.id)).size,controls.length,'responsive control IDs are unique');
+
+    const second=container.querySelector<HTMLInputElement>('#cw-field-items-desktop-1-location');assert.ok(second);
+    await act(async()=>{setInputValue(window,second!,'Edited second');await Promise.resolve();});
+    const localDraft=JSON.parse(window.sessionStorage.getItem(draftKey)??'{}') as Record<string,unknown>;
+    assert.equal(localDraft.server_site_address,'Stale site from browser','display-only preview does not overwrite stale browser draft data');
+    const add=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Add row');assert.ok(add);
+    await act(async()=>{add!.click();await Promise.resolve();});
+    assert.equal(container.querySelectorAll('.md\\:hidden fieldset').length,3,'adding a row updates the mobile stack');
+    const third=container.querySelector<HTMLInputElement>('#cw-field-items-desktop-2-location');assert.ok(third);
+    await act(async()=>{setInputValue(window,third!,'Third');await Promise.resolve();});
+    const remove=Array.from(table.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Remove row 1');assert.ok(remove);
+    await act(async()=>{remove!.click();await Promise.resolve();});
+    assert.deepEqual(Array.from(container.querySelectorAll<HTMLInputElement>('input[id^="cw-field-items-desktop-"]')).map(input=>input.value),['Edited second','Third']);
+    assert.equal(container.querySelectorAll('.md\\:hidden fieldset').length,2,'removing a row updates the mobile stack');
+
+    const save=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save answers');assert.ok(save&&!save.disabled);
+    await act(async()=>{save!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(savedAnswers,{items:[{location:'Edited second'},{location:'Third'}]},'saved repeatable answers retain the edited values and row order');
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,
+    storedDraft:{server_job_title:'Stale browser value',server_site_address:'Stale site from browser',server_technician:'Stale technician from browser',items:[{location:'First'},{location:'Second'}]}});
+
+  const signed=fixtureDetail();
+  const signedRequirement=signed.requirements[0];
+  signedRequirement.fields=[{key:'signed_title',label:'Signed title',type:'READONLY_AUTOFILL'}];
+  signedRequirement.answers={signed_title:'Mutable saved answer'};
+  signedRequirement.signed_digest='signed-snapshot';
+  (signedRequirement as Requirement & {autofill_preview?:Record<string,string|null>}).autofill_preview={signed_title:'Later live preview'};
+  (signedRequirement as Requirement & {signed_autofill_snapshot?:Record<string,string|null>}).signed_autofill_snapshot={signed_title:'Attested snapshot value'};
+  await mounted(async({container})=>{
+    const signedValue=container.querySelector<HTMLInputElement>('#cw-field-signed_title');
+    assert.ok(signedValue);
+    assert.equal(signedValue!.value,'Attested snapshot value','signed display uses the verified attested snapshot rather than mutable answers or live preview');
+    assert.equal(signedValue!.disabled,true,'signed answers remain locked');
+  },{api:{list:async()=>[signed.job],detail:async()=>signed},initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,
+    storedDraft:{signed_title:'Stale signed browser value'}});
+
+  delete (signedRequirement as Requirement & {signed_autofill_snapshot?:Record<string,string|null>}).signed_autofill_snapshot;
+  await mounted(async({container})=>{
+    const signedValue=container.querySelector<HTMLInputElement>('#cw-field-signed_title');
+    assert.ok(signedValue);
+    assert.equal(signedValue!.value,'','signed autofill fails closed without a verified snapshot map');
+  },{api:{list:async()=>[signed.job],detail:async()=>signed},initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,
+    storedDraft:{signed_title:'Stale signed browser value'}});
+
+  (signedRequirement as Requirement & {signed_autofill_snapshot?:unknown}).signed_autofill_snapshot={signed_title:42};
+  await mounted(async({container})=>{
+    const signedValue=container.querySelector<HTMLInputElement>('#cw-field-signed_title');
+    assert.ok(signedValue);
+    assert.equal(signedValue!.value,'','malformed signed map values are rejected instead of stringified');
+  },{api:{list:async()=>[signed.job],detail:async()=>signed},initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,
+    storedDraft:{signed_title:'Stale signed browser value'}});
+});
+
 test('signing announces progress and confirms success in a live status region',async()=>{
   const pending=deferred<unknown>();
   const api={list:async()=>[fixtureDetail().job],detail:async()=>fixtureDetail(),sign:()=>pending.promise};
@@ -193,6 +290,36 @@ test('signing announces progress and confirms success in a live status region',a
     await act(async()=>{pending.resolve({});await new Promise(resolve=>setTimeout(resolve,0));});
     assert.match(container.querySelector('[role="status"]')?.textContent??'',/Form signed/);
   },{api});
+});
+
+test('unverified trusted autofill blocker enables explicit re-save but never auto-signs',async()=>{
+  const detail=fixtureDetail();
+  const requirement=detail.requirements[0];
+  requirement.fields=[{key:'result',label:'Inspection result',type:'TEXT',required:true},
+    {key:'job_title',label:'Job title',type:'READONLY_AUTOFILL'}];
+  requirement.answers={result:'Pass',job_title:'Previously saved job title'};
+  let signCalls=0;let saved:Record<string,unknown>|undefined;
+  const api={list:async()=>[detail.job],detail:async()=>detail,
+    sign:async()=>{signCalls++;throw new JobError(422,{blockers:[{code:'UNVERIFIED_ANSWER',occurrence_key:occurrenceKey,field:'job_title'}]});},
+    save:async(_job:Job,_r:Requirement,answers:Record<string,unknown>)=>{saved=answers;requirement.answers={...answers,job_title:'Current trusted job title'};requirement.answer_version++;}};
+  await mounted(async({container})=>{
+    const confirm=container.querySelector<HTMLInputElement>('input[type="checkbox"]');assert.ok(confirm);
+    await act(async()=>confirm!.click());
+    const sign=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign current version');assert.ok(sign&&!sign.disabled);
+    await act(async()=>{sign!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(signCalls,1,'the sign click reaches the server sign operation');
+    assert.match(container.querySelector('[role="alert"]')?.textContent??'',/request could not be confirmed/i);
+    assert.match(container.textContent??'',/trusted job details changed since these answers were saved/);
+    const resave=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Save current answers again');
+    assert.ok(resave&&!resave.disabled,'explicit refresh save is available even when editable answers are unchanged');
+    await act(async()=>{resave!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(saved,{result:'Pass'},'re-save sends the same editable answers and excludes read-only autofill');
+    assert.equal(signCalls,1,'re-save does not issue a second sign request');
+    const newConfirmation=container.querySelector<HTMLInputElement>('input[type="checkbox"]');assert.ok(newConfirmation);
+    assert.equal(newConfirmation!.checked,false,'the refreshed answer version requires a fresh confirmation');
+    const refreshedSign=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Sign current version');
+    assert.ok(refreshedSign?.disabled,'signing stays disabled until the user reconfirms');
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey});
 });
 
 async function causeRecentSignIn(container:HTMLDivElement,window:JSDOM['window']){
@@ -410,6 +537,178 @@ test('an initial pending list rejection after mutation shows retry and clears lo
     assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/Fresh job after mutation/);
     assert.doesNotMatch(container.textContent??'',/Loading jobs and compliance records/);
   },{api,initialJob:{workspace_id:workspaceId,id:jobId},initialOccurrenceKey:occurrenceKey,screen:'jobs'});
+});
+
+test('selected-business jobs use numbered server pages, server search/filter, and retain page on detail return',async()=>{
+  const calls:Array<{workspace:string;options:any}>=[];
+  const first={...fixtureDetail().job,title:'First page pump'};
+  const second={...fixtureDetail().job,id:'job-page-two',title:'Second page pump'};
+  const idOnly={...fixtureDetail().job,id:'job-id-only-match',title:'A title with no query token'};
+  const api={list:async()=>[first],listPage:async(workspace:string,options:any)=>{
+    calls.push({workspace,options});
+    if(options.q==='job-id-only-match')return {jobs:[idOnly],page:options.page,page_size:10,total_count:1,total_pages:1};
+    return {jobs:[options.page===2?second:first],page:options.page,page_size:10,total_count:21,total_pages:3};
+  },detail:async(_workspace:string,id:string)=>{const d=fixtureDetail();if(id===second.id){d.job.id=second.id;d.job.title=second.title;}return d;}};
+  await mounted(async({container,window})=>{
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:800});
+    const business=container.querySelector<HTMLSelectElement>('select[aria-label="Business"]');assert.ok(business);
+    await act(async()=>{business!.value=workspaceId;business!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.options.page,1);
+    assert.equal(calls.at(-1)?.options.pageSize,10);
+    assert.equal(container.querySelector('[aria-label="Page 1"]')?.getAttribute('aria-current'),'page');
+
+    const search=container.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]');assert.ok(search);
+    await act(async()=>{setInputValue(window,search!,' pump ');await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.options.q,'pump');
+    assert.equal(calls.at(-1)?.options.status,'OPEN');
+    assert.equal(calls.at(-1)?.options.page,1,'search restarts at the first numbered page');
+
+    await act(async()=>{setInputValue(window,search!,'job-id-only-match');await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.options.q,'job-id-only-match');
+    assert.equal(calls.at(-1)?.options.status,'OPEN','the selected status is sent to the server');
+    assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/A title with no query token/,
+      'an ID-only server match remains visible even when its projected fields do not contain the query');
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 1 of 1.*1 jobs/,
+      'the pager announces the server-returned matching total');
+
+    await act(async()=>{setInputValue(window,search!,'pump');await new Promise(resolve=>setTimeout(resolve,0));});
+    const pageTwo=container.querySelector<HTMLButtonElement>('button[aria-label="Page 2"]');assert.ok(pageTwo);
+    await act(async()=>{pageTwo!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.options.page,2);
+    const row=Array.from(container.querySelectorAll<HTMLButtonElement>('aside[aria-label="Job directory"] button.cw-row')).find(button=>button.textContent?.includes('Second page pump'));assert.ok(row);
+    await act(async()=>{row!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    const back=Array.from(container.querySelectorAll<HTMLButtonElement>('nav[aria-label="Job breadcrumb"] button')).find(button=>button.textContent?.includes('Jobs & Operations'));assert.ok(back);
+    await act(async()=>{back!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(container.querySelector('button[aria-label="Page 2"]')?.getAttribute('aria-current'),'page','detail return retains the current page');
+    assert.equal(calls.at(-1)?.options.page,2,'opening and returning to detail does not refetch another page');
+  },{api,screen:'jobs',initialJob:null});
+});
+
+test('all-business jobs use one global numbered request and render authorized cross-workspace rows',async()=>{
+  const solar={...fixtureDetail().job,id:'global-solar-job',workspace_id:'solarcell',title:'Solarcell global row'};
+  const cctv={...fixtureDetail().job,id:'global-cctv-job',workspace_id:'cctv',title:'CCTV global row'};
+  const outsider={...fixtureDetail().job,id:'global-outsider-job',workspace_id:'not-a-membership',title:'Must not render'};
+  const calls:Array<any>=[];
+  const api={list:async()=>[],listPage:async()=>{throw new Error('workspace page endpoint should not be used for All Businesses');},
+    listAllPage:async(options:any)=>{calls.push(options);return {jobs:[solar,cctv,outsider],page:options.page,page_size:10,total_count:2,total_pages:1};},
+    detail:async()=>fixtureDetail()};
+  await mounted(async({container,window})=>{
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:800});
+    const directory=container.querySelector('aside[aria-label="Job directory"]');assert.ok(directory);
+    assert.match(directory.textContent??'',/Solarcell global row/);
+    assert.match(directory.textContent??'',/CCTV global row/,'one global page includes jobs across authorized workspaces');
+    assert.doesNotMatch(directory.textContent??'',/Must not render/,'the UI still drops any row outside the current membership scope');
+    assert.deepEqual(calls,[{page:1,pageSize:10,q:'',status:'OPEN',includeArchived:false}]);
+    assert.ok(container.querySelector('[data-testid="job-pagination"]'));
+  },{api,screen:'jobs',initialJob:null,memberships:[
+    {workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'},
+    {workspace_id:'cctv',name:'CCTV',role:'office_staff'},
+  ]});
+});
+
+test('global pagination clamps after shrinking totals, resets for server filters, and normalizes zero results',async()=>{
+  const memberships=[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'},{workspace_id:'cctv',name:'CCTV',role:'office_staff'}];
+  const row=(id:string,title:string,status='OPEN'):Job=>({...fixtureDetail().job,id,workspace_id:id.includes('cctv')?'cctv':'solarcell',title,status});
+  const fullPage=row('global-page-three','Global page result');
+  const secondPage=row('global-page-two','Second global page');
+  const cancelled=row('global-cancelled-page-one','Cancelled global row','CANCELLED');
+  const makeApi=(mode:'full'|'shrunk'|'empty')=>{
+    const calls:Array<any>=[];
+    const api={list:async()=>[],listPage:async()=>{throw new Error('All Businesses must use the global endpoint');},
+      listAllPage:async(options:any)=>{
+        calls.push(options);
+        if(mode==='empty')return {jobs:[],page:options.page,page_size:10,total_count:0,total_pages:0};
+        if(mode==='shrunk'&&options.status==='CANCELLED')return {jobs:[cancelled],page:options.page,page_size:10,total_count:15,total_pages:2};
+        if(mode==='shrunk'&&options.page===3)return {jobs:[],page:3,page_size:10,total_count:11,total_pages:2};
+        return {jobs:[options.page===1&&options.status==='CANCELLED'?cancelled:options.page===2?secondPage:fullPage],page:options.page,page_size:10,total_count:mode==='full'?21:11,total_pages:mode==='full'?3:2};
+      },detail:async()=>fixtureDetail()};
+    return {api,calls};
+  };
+  const initial=makeApi('full');
+  await mounted(async({root,container,window})=>{
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:800});
+    const rerender=(api:unknown)=>root.render(React.createElement(ComplianceWork,{actorId,initialJob:undefined,api:api as any,memberships,
+      screen:'jobs',activeWorkspace:workspaceId,onJobs:()=>{},onLogin:async()=>{}}));
+    const pageThree=container.querySelector<HTMLButtonElement>('button[aria-label="Page 3"]');assert.ok(pageThree);
+    await act(async()=>{pageThree!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(initial.calls.at(-1)?.page,3);
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 3 of 3/);
+
+    const shrinking=makeApi('shrunk');
+    await act(async()=>{rerender(shrinking.api);await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(shrinking.calls.map(call=>call.page),[3,2],'an out-of-range response is discarded and the clamped page is re-requested');
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 2 of 2/);
+    assert.doesNotMatch(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 3 of 2/);
+    assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/Second global page/);
+
+    const status=container.querySelector<HTMLSelectElement>('select[aria-label="Status"]');assert.ok(status);
+    await act(async()=>{status!.value='CANCELLED';status!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(shrinking.calls.at(-1)?.page,1,'changing a server filter resets to page one');
+    assert.equal(shrinking.calls.at(-1)?.status,'CANCELLED');
+    assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/Cancelled global row/);
+
+    const pageTwo=container.querySelector<HTMLButtonElement>('button[aria-label="Page 2"]');assert.ok(pageTwo);
+    await act(async()=>{pageTwo!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(shrinking.calls.at(-1)?.page,2);
+    const empty=makeApi('empty');
+    await act(async()=>{rerender(empty.api);await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(empty.calls.map(call=>call.page),[2,1],'a zero-result count clamps to page one and performs a fresh request');
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 1 of 1.*0 jobs/);
+    assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/No jobs match/);
+  },{api:initial.api,screen:'jobs',initialJob:null,memberships});
+});
+
+test('late global page metadata cannot clamp a newer workspace page after a scope switch',async()=>{
+  const pendingGlobal=deferred<{jobs:Job[];page:number;page_size:number;total_count:number;total_pages:number}>();
+  const calls:Array<{scope:string;page:number}>=[];
+  const globalJob={...fixtureDetail().job,id:'global-race-job',title:'Global race row'};
+  const workspaceJob={...fixtureDetail().job,id:'workspace-race-job',title:'Workspace race row'};
+  const api={list:async()=>[],
+    listAllPage:async(options:any)=>{calls.push({scope:'all',page:options.page});return options.page===3?pendingGlobal.promise:{jobs:[globalJob],page:options.page,page_size:10,total_count:30,total_pages:3};},
+    listPage:async(_workspace:string,options:any)=>{calls.push({scope:'workspace',page:options.page});return {jobs:[workspaceJob],page:options.page,page_size:10,total_count:30,total_pages:3};},
+    detail:async()=>fixtureDetail()};
+  const memberships=[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'},{workspace_id:'cctv',name:'CCTV',role:'office_staff'}];
+  await mounted(async({container,window})=>{
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:800});
+    const globalPageThree=container.querySelector<HTMLButtonElement>('button[aria-label="Page 3"]');assert.ok(globalPageThree);
+    await act(async()=>{globalPageThree!.click();await Promise.resolve();});
+    assert.deepEqual(calls.at(-1),{scope:'all',page:3});
+    const business=container.querySelector<HTMLSelectElement>('select[aria-label="Business"]');assert.ok(business);
+    await act(async()=>{business!.value='solarcell';business!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    const workspacePageTwo=container.querySelector<HTMLButtonElement>('button[aria-label="Page 2"]');assert.ok(workspacePageTwo);
+    await act(async()=>{workspacePageTwo!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(calls.at(-1),{scope:'workspace',page:2});
+    await act(async()=>{pendingGlobal.resolve({jobs:[],page:3,page_size:10,total_count:1,total_pages:1});await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(container.querySelector('button[aria-label="Page 2"]')?.getAttribute('aria-current'),'page',
+      'stale global totals cannot clamp the current workspace page');
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 2 of 3/);
+    assert.match(container.querySelector('aside[aria-label="Job directory"]')?.textContent??'',/Workspace race row/);
+  },{api,screen:'jobs',initialJob:null,memberships});
+});
+
+test('customer phone and email appear above job actions only for authorized non-technicians',async()=>{
+  const detail=fixtureDetail();
+  detail.customer_contact={contact_person:'Avery Customer',email:'avery@example.test',phone:'+61 400 123 456'};
+  const api={list:async()=>[detail.job],detail:async()=>detail};
+  await mounted(async({container})=>{
+    const returnToJob=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Back to job');assert.ok(returnToJob);
+    await act(async()=>returnToJob!.click());
+    const contact=container.querySelector<HTMLElement>('[aria-label="Customer contact"]');assert.ok(contact,container.textContent??'');
+    assert.equal(contact.querySelector('a[href="mailto:avery@example.test"]')?.textContent,'avery@example.test');
+    assert.equal(contact.querySelector('a[href="tel:+61400123456"]')?.textContent,'+61 400 123 456');
+    const actions=container.querySelector('[aria-label="Job actions"]');assert.ok(actions);
+    assert.ok(contact.compareDocumentPosition(actions)&4,'contact is placed before job actions');
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},screen:'jobs'});
+  await mounted(async({container})=>{
+    assert.equal(container.querySelector('[aria-label="Customer contact"]'),null,'technicians do not receive contact details');
+    assert.equal(container.textContent?.includes('avery@example.test'),false);
+  },{api,initialJob:{workspace_id:workspaceId,id:jobId},screen:'jobs',memberships:[{workspace_id:workspaceId,name:'Solarcell',role:'technician'}]});
+  const noContact=fixtureDetail();noContact.customer_contact=null;
+  await mounted(async({container})=>{
+    const returnToJob=Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button=>button.textContent?.trim()==='Back to job');assert.ok(returnToJob);
+    await act(async()=>returnToJob!.click());
+    assert.equal(container.querySelector('[aria-label="Customer contact"]'),null,'a null contact is handled without an empty contact panel');
+  },{api:{list:async()=>[noContact.job],detail:async()=>noContact},initialJob:{workspace_id:workspaceId,id:jobId},screen:'jobs'});
 });
 
 test('a mutation response from context A is rejected after an A-to-B-to-A switch',async()=>{
@@ -685,4 +984,173 @@ test('an inaccessible workspace routes the mounted application to a clear failur
     memberships:[{workspace_id:'cctv',name:'CCTV',role:'owner_admin'}],api:{list:async()=>[],detail:async()=>{throw new Error('must not request inaccessible Solarcell data');}}});
   assert.equal(values.has('cabms:compliance-resume:v1'),true,
     'the inaccessible locator remains for AuthenticatedCompliance to render and then clear after acknowledgement');
+});
+
+test('dashboard operational jobs use server numbered pages without draining legacy lists',async()=>{
+  const calls:Array<any>=[];
+  const first={...fixtureDetail().job,id:'dashboard-first',title:'Dashboard first page'};
+  const second={...fixtureDetail().job,id:'dashboard-second',title:'Dashboard second page'};
+  const api={list:async()=>{throw new Error('dashboard must not drain legacy lists');},
+    listAllPage:async(options:any)=>{calls.push(options);return {jobs:[options.page===2?second:first],page:options.page,page_size:10,total_count:21,total_pages:3};},
+    detail:async()=>fixtureDetail()};
+  await mounted(async({container})=>{
+    assert.match(container.textContent??'',/Dashboard first page/);
+    assert.equal(calls[0]?.page,1);assert.equal(calls[0]?.pageSize,10);
+    const next=container.querySelector<HTMLButtonElement>('button[aria-label="Next page"]');assert.ok(next);
+    await act(async()=>{next!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.page,2);assert.match(container.textContent??'',/Dashboard second page/);
+    const previous=container.querySelector<HTMLButtonElement>('button[aria-label="Previous page"]');assert.ok(previous);
+    await act(async()=>{previous!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.page,1);assert.match(container.textContent??'',/Dashboard first page/);
+  },{api,screen:'dashboard',initialJob:null});
+});
+
+test('dashboard pager handles long ranges, search, workspace switching and empty results',async()=>{
+  const calls:Array<{scope:string;options:any}>=[];
+  const row={...fixtureDetail().job,id:'dashboard-pager',title:'Paged dashboard row'};
+  const page=(scope:string,options:any)=>{calls.push({scope,options});return Promise.resolve({jobs:options.q==='empty'?[]:[row],page:options.page,page_size:10,total_count:options.q==='empty'?0:120,total_pages:options.q==='empty'?0:12});};
+  const api={list:async()=>{throw new Error('must use page endpoint');},listAllPage:(options:any)=>page('all',options),listPage:(workspace:string,options:any)=>page(workspace,options),detail:async()=>fixtureDetail()};
+  await mounted(async({container,window})=>{
+    const next=()=>container.querySelector<HTMLButtonElement>('button[aria-label="Next page"]')!;
+    for(let i=0;i<7;i++)await act(async()=>{next().click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.options.page,8);assert.equal(container.querySelector('button[aria-label="Page 8"]')?.getAttribute('aria-current'),'page');
+    assert.equal(container.querySelectorAll('nav[aria-label="Job pages"] button[aria-current]').length,1);
+    assert.ok(container.querySelector('button[aria-label="Page 10"]'));assert.equal(container.querySelector('button[aria-label="Page 1"]'),null);
+    const search=container.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]');assert.ok(search);
+    await act(async()=>{setInputValue(window,search!,'empty');await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.options.page,1);assert.equal(calls.at(-1)?.options.q,'empty');
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 1 of 1.*0 jobs/);
+    assert.match(container.textContent??'',/No jobs match/);
+    const business=container.querySelector<HTMLSelectElement>('select[aria-label="Business"]');assert.ok(business);
+    await act(async()=>{business!.value=workspaceId;business!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.scope,workspaceId);assert.equal(calls.at(-1)?.options.page,1);assert.equal(calls.at(-1)?.options.q,'empty');
+  },{api,screen:'dashboard',initialJob:null});
+});
+
+test('dashboard status totals are independent of the displayed server page and preserve overlap',async()=>{
+  const calls:Array<any>=[];
+  const visible={...fixtureDetail().job,id:'overlap-visible',title:'Visible scheduled and started',status:'OPEN',scheduled:1,started:1};
+  const api={list:async()=>{throw new Error('must not drain legacy list');},listAllPage:async(options:any)=>{
+    calls.push(options);
+    return {jobs:[visible],page:options.page,page_size:10,total_count:25,total_pages:3,dashboard_totals:{open:25,scheduled:12,in_progress:8}};
+  },detail:async()=>fixtureDetail()};
+  await mounted(async({container})=>{
+    assert.match(container.querySelector('[data-testid="dashboard-status-card-open"]')?.textContent??'',/25/);
+    assert.match(container.querySelector('[data-testid="dashboard-status-card-scheduled"]')?.textContent??'',/12/);
+    assert.match(container.querySelector('[data-testid="dashboard-status-card-in_progress"]')?.textContent??'',/8/);
+    const next=container.querySelector<HTMLButtonElement>('button[aria-label="Next page"]');assert.ok(next);
+    await act(async()=>{next!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.querySelector('[data-testid="dashboard-status-card-open"]')?.textContent??'',/25/);
+    assert.equal(calls.filter(call=>call.pageSize===10).at(-1)?.page,2);
+    assert.equal(calls.length,2,'totals arrive with each displayed page, without separate count requests');
+  },{api,screen:'dashboard',initialJob:null});
+});
+
+test('dashboard consumes totals for the current business and archive scope regardless of search or status',async()=>{
+  const calls:Array<{scope:string;options:any}>=[];
+  const page=async(scope:string,options:any)=>{calls.push({scope,options});return {jobs:[],page:options.page,page_size:10,total_count:0,total_pages:0,dashboard_totals:scope==='all'?{open:30,scheduled:14,in_progress:9}:options.includeArchived?{open:8,scheduled:4,in_progress:3}:{open:6,scheduled:2,in_progress:1}};};
+  const api={list:async()=>{throw new Error('legacy drain forbidden');},listAllPage:(options:any)=>page('all',options),listPage:(scope:string,options:any)=>page(scope,options),detail:async()=>fixtureDetail()};
+  await mounted(async({container,window})=>{
+    const counts=()=>['open','scheduled','in_progress'].map(key=>container.querySelector(`[data-testid="dashboard-status-card-${key}"] strong`)?.textContent);
+    assert.deepEqual(counts(),['30','14','9']);
+    const business=container.querySelector<HTMLSelectElement>('select[aria-label="Business"]')!;
+    await act(async()=>{business.value=workspaceId;business.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(counts(),['6','2','1']);
+    const search=container.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]')!;
+    await act(async()=>{setInputValue(window,search,'search with no results');await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(counts(),['6','2','1']);
+    const status=container.querySelector<HTMLSelectElement>('select[aria-label="Status"]')!;
+    await act(async()=>{status.value='IN_PROGRESS';status.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(counts(),['6','2','1']);assert.equal(calls.at(-1)?.options.status,'IN_PROGRESS');
+    const archived=container.querySelector<HTMLInputElement>('input[aria-label="Show archived jobs"]')!;
+    await act(async()=>{archived.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(counts(),['8','4','3']);assert.equal(calls.at(-1)?.options.includeArchived,true);
+    assert.ok(calls.every(call=>call.options.pageSize===10),'no independent count requests');
+  },{api,screen:'dashboard',initialJob:null});
+});
+
+test('dashboard status-card change resets numbered page to one',async()=>{
+  const calls:any[]=[];const row={...fixtureDetail().job,title:'Dashboard row'};
+  const api={list:async()=>[],listAllPage:async(options:any)=>{calls.push(options);return {jobs:[row],page:options.page,page_size:10,total_count:31,total_pages:4};},detail:async()=>fixtureDetail()};
+  await mounted(async({container})=>{
+    const second=container.querySelector<HTMLButtonElement>('button[aria-label="Page 2"]');assert.ok(second);
+    await act(async()=>{second!.click();await new Promise(resolve=>setTimeout(resolve,0));});assert.equal(calls.at(-1)?.page,2);
+    const open=container.querySelector<HTMLButtonElement>('[data-testid="dashboard-status-card-open"]');assert.ok(open);
+    // Switching to another supported status and back exercises the state transition.
+    const select=container.querySelector<HTMLSelectElement>('select[aria-label="Status"]');assert.ok(select);
+    await act(async()=>{select!.value='COMPLETED';select!.dispatchEvent(new Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    const pageTwo=container.querySelector<HTMLButtonElement>('button[aria-label="Page 2"]');assert.ok(pageTwo);
+    await act(async()=>{pageTwo!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    await act(async()=>{open!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.equal(calls.at(-1)?.status,'OPEN');assert.equal(calls.at(-1)?.page,1);
+  },{api,screen:'dashboard',initialJob:null});
+});
+
+test('dashboard search stays mounted and focused while a page request is pending',async()=>{
+  const pending=deferred<{jobs:Job[];page:number;page_size:number;total_count:number;total_pages:number}>();
+  const calls:any[]=[];const row={...fixtureDetail().job,title:'Dashboard row'};
+  const api={list:async()=>[],listAllPage:(options:any)=>{calls.push(options);return options.q?pending.promise:Promise.resolve({jobs:[row],page:1,page_size:10,total_count:1,total_pages:1});},detail:async()=>fixtureDetail()};
+  await mounted(async({container,window})=>{
+    const input=container.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]');assert.ok(input);Object.assign(input!,{attachEvent:()=>{},detachEvent:()=>{}});input!.focus();
+    await act(async()=>{setInputValue(window,input!,'a');await Promise.resolve();});
+    assert.equal(container.querySelector('input[aria-label="Search jobs"]'),input,'pending request must not unmount the search');
+    assert.equal(window.document.activeElement,input,'typing keeps keyboard focus');
+    await act(async()=>{setInputValue(window,input!,'ab');await Promise.resolve();});
+    assert.equal(calls.at(-1)?.q,'ab');
+    await act(async()=>{pending.resolve({jobs:[],page:1,page_size:10,total_count:0,total_pages:0});await Promise.resolve();});
+  },{api,screen:'dashboard',initialJob:null});
+});
+
+test('scheduled and in-progress filters use numbered server requests without legacy draining',async()=>{
+  const calls:any[]=[];const row={...fixtureDetail().job,title:'Filtered row',status:'OPEN',scheduled:1,started:1};
+  const page=async(options:any)=>{calls.push(options);return {jobs:[row],page:options.page,page_size:10,total_count:15,total_pages:2,dashboard_totals:{open:25,scheduled:12,in_progress:8}};};
+  const api={list:async()=>{throw new Error('must not fetch every job');},listAllPage:page,listPage:async(_workspace:string,options:any)=>page(options),detail:async()=>fixtureDetail()};
+  await mounted(async({container,window})=>{
+    const status=container.querySelector<HTMLSelectElement>('select[aria-label="Status"]');assert.ok(status);
+    for(const value of ['SCHEDULED','IN_PROGRESS']){
+      await act(async()=>{status!.value=value;status!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+      assert.equal(calls.at(-1)?.status,value);assert.equal(calls.at(-1)?.page,1);assert.equal(calls.at(-1)?.pageSize,10);
+      assert.match(container.textContent??'',/Filtered row/);
+    }
+    const business=container.querySelector<HTMLSelectElement>('select[aria-label="Business"]');assert.ok(business);
+    await act(async()=>{business!.value=workspaceId;business!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    for(const value of ['SCHEDULED','IN_PROGRESS']){
+      await act(async()=>{status!.value=value;status!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+      assert.equal(calls.at(-1)?.status,value);assert.equal(calls.at(-1)?.pageSize,10);
+    }
+  },{api,screen:'jobs',initialJob:null});
+});
+
+test('dashboard clamps a selected page when server totals shrink',async()=>{
+  const calls:Array<{mode:string;page:number}>=[];let mode='full';const row={...fixtureDetail().job,title:'Dashboard current page'};
+  const api={list:async()=>[],listAllPage:async(options:any)=>{calls.push({mode,page:options.page});return {jobs:mode==='shrunk'&&options.page>2?[]:[row],page:options.page,page_size:10,total_count:mode==='full'?30:11,total_pages:mode==='full'?3:2};},detail:async()=>fixtureDetail()};
+  const memberships=[{workspace_id:workspaceId,name:'Solarcell',role:'owner_admin'}];
+  await mounted(async({container,root})=>{
+    const third=container.querySelector<HTMLButtonElement>('button[aria-label="Page 3"]');assert.ok(third);
+    await act(async()=>{third!.click();await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 3 of 3/);
+    mode='shrunk';
+    await act(async()=>{root.render(React.createElement(ComplianceWork,{actorId,api:{...api} as any,memberships,screen:'dashboard',activeWorkspace:workspaceId,onJobs:()=>{},onLogin:async()=>{}}));await new Promise(resolve=>setTimeout(resolve,0));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.deepEqual(calls.filter(call=>call.mode==='shrunk').map(call=>call.page),[3,2]);
+    assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 2 of 2/);
+  },{api,screen:'dashboard',initialJob:null,memberships});
+});
+
+test('dashboard ignores a delayed global page after switching businesses',async()=>{
+  const pending=deferred<{jobs:Job[];page:number;page_size:number;total_count:number;total_pages:number}>();
+  const globalJob={...fixtureDetail().job,id:'global-pending',title:'Stale global page'};
+  const workspaceJob={...fixtureDetail().job,id:'workspace-active',title:'Active workspace page'};
+  const calls:Array<string>=[];
+  const api={list:async()=>[],listAllPage:(options:any)=>{calls.push('global '+options.page);return options.page===2?pending.promise:Promise.resolve({jobs:[globalJob],page:1,page_size:10,total_count:20,total_pages:2});},
+    listPage:async(workspace:string,options:any)=>{calls.push(workspace+' '+options.page);return {jobs:[workspaceJob],page:options.page,page_size:10,total_count:1,total_pages:1};},detail:async()=>fixtureDetail()};
+  await mounted(async({container,window})=>{
+    const next=container.querySelector<HTMLButtonElement>('button[aria-label="Next page"]');assert.ok(next);
+    await act(async()=>{next!.click();await Promise.resolve();});
+    const business=container.querySelector<HTMLSelectElement>('select[aria-label="Business"]');assert.ok(business);
+    await act(async()=>{business!.value=workspaceId;business!.dispatchEvent(new window.Event('change',{bubbles:true}));await new Promise(resolve=>setTimeout(resolve,0));});
+    assert.match(container.textContent??'',/Active workspace page/);
+    await act(async()=>{pending.resolve({jobs:[globalJob],page:2,page_size:10,total_count:20,total_pages:2});await Promise.resolve();});
+    assert.match(container.textContent??'',/Active workspace page/);assert.doesNotMatch(container.textContent??'',/Stale global page/);
+    assert.equal(calls.at(-1),workspaceId+' 1');assert.match(container.querySelector('[data-testid="job-pagination"]')?.textContent??'',/Page 1 of 1/);
+  },{api,screen:'dashboard',initialJob:null});
 });

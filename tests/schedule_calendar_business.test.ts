@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import React, { act } from 'react';
+import React, { act, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { JSDOM } from 'jsdom';
 import {
@@ -147,6 +147,7 @@ test('Persistent Schedule uses workspace Calendar config and compact CABMS appoi
     assert.ok(appointmentDate && appointmentDate.closest('[hidden]')===null,'CABMS appointment date filter is visible');
     assert.equal(container.querySelector('[data-testid="calendar-view-day"]')?.closest('[hidden]'),null,'custom date-view toolbar is visible');
     assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.closest('[hidden]'),null,'custom date grid is visible');
+    assert.equal(container.querySelector('[data-testid="calendar-view-week"]')?.getAttribute('aria-pressed'),'true','persistent calendar opens in week view by default');
     await act(async()=>triggerReactChange(appointmentDate,'2026-12-20'));
     assert.match(container.textContent??'',/20 Dec 2026 · 09:30 Queensland · Solar Service/,'appointment card shows date and Brisbane time');
     assert.match(container.textContent??'',/Dave/);
@@ -307,6 +308,183 @@ test('PersistentCalendar renders native Google Calendar interface and retains Sc
   await act(async () => {
     root.unmount();
   });
+});
+
+test('Google Calendar event remains visible when the independent CABMS visits request fails', async t => {
+  const { dom, cleanup } = setupDom();
+  const originalFetch = globalThis.fetch;
+  setApiBase('http://localhost');
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(new Request(input).url);
+    if (url.pathname.endsWith('/calendar-config')) return Response.json({ mapped: true, enabled: true, syncEnabled: true,
+      liveEnabled: true, writesEnabled: false, provider: 'google_calendar', embedUrl: 'https://calendar.google.com/calendar/embed?src=test' });
+    if (url.pathname.endsWith('/visits') && url.searchParams.get('source') === 'google') return Response.json({ status: 'available', events: [{ id: 'google-survivor',
+      title: 'Independent Google event', starts_at: '2026-12-29T00:00:00.000Z', ends_at: '2026-12-29T00:30:00.000Z' }] });
+    if (url.pathname.endsWith('/visits')) return Response.json({ detail: 'synthetic visits failure' }, { status: 500 });
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json([]);
+    return Response.json({});
+  }) as typeof fetch;
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const session: Session = { profile: { user: { id: 'calendar-owner', email: 'owner@example.invalid', display_name: 'Owner' },
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }] }, workspaceId: 'solarcell',
+    selectWorkspace: () => {}, token: async () => 'fixture-token', login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' };
+  try {
+    await act(async () => { root.render(React.createElement(SessionContext.Provider, { value: session },
+      React.createElement(CabmsProvider, null, React.createElement(ScheduleView, { onJob: () => {} }))));
+      await new Promise(resolve => setTimeout(resolve, 60)); });
+    await act(async () => triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!, '2026-12-29'));
+    assert.match(dom.window.document.body.textContent ?? '', /Independent Google event/);
+    assert.ok(dom.window.document.querySelector('[data-testid="google-calendar-event-card"]'));
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = originalFetch; resetApiBase(); cleanup();
+  }
+});
+
+test('CABMS visit rows and actions are hidden across same-account role downgrade while Google events remain independent', async t => {
+  const { dom, cleanup } = setupDom();
+  const originalFetch = globalThis.fetch;
+  setApiBase('http://localhost');
+  let visitsMode: 'ready' | 'pending' = 'ready';
+  let resolvePendingVisits!: (response: Response) => void;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(new Request(input).url);
+    if (url.pathname.endsWith('/calendar-config')) return Response.json({ mapped: true, enabled: true, syncEnabled: true,
+      liveEnabled: true, writesEnabled: false, provider: 'google_calendar' });
+    if (url.pathname.endsWith('/visits') && url.searchParams.get('source') === 'google') return Response.json({ status: 'available', events: [{ id: 'scope-google',
+      title: 'Independent Google event', starts_at: '2026-12-29T00:00:00.000Z', ends_at: '2026-12-29T00:30:00.000Z' }] });
+    if (url.pathname.endsWith('/visits')) {
+      if (visitsMode === 'pending') return await new Promise<Response>(resolve => { resolvePendingVisits = resolve; });
+      return Response.json([{ visit_id: 'old-scope-visit', version: 1, job_id: 'old-job', technician_id: 'tech-1', starts_at: '2026-12-29T00:00:00.000Z',
+        duration_minutes: 60, status: 'SCHEDULED', reason: '', title: 'Old-scope CABMS visit', job_status: 'OPEN', technician: 'Dave' }]);
+    }
+    if (url.pathname.endsWith('/compliance-jobs') && url.searchParams.get('view') === 'technicians') return Response.json([{id:'tech-1',display_name:'Dave'}]);
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json({ jobs: [{id:'old-job',workspace_id:'solarcell',title:'Old Job',status:'OPEN',assignee_id:'tech-1'}], after: null });
+    return Response.json({});
+  }) as typeof fetch;
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const makeSession = (role: 'office_staff' | 'technician'): Session => ({ profile: { user: { id: 'scope-owner', email: 'owner@example.invalid', display_name: 'Owner' },
+    memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role }] }, workspaceId: 'solarcell', selectWorkspace: () => {}, token: async () => 'fixture-token',
+    login: async () => {}, logout: async () => {}, invalidate: () => {}, loading: false, error: '' });
+  const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+  let committedDowngradeText=''; let committedDowngradeActions:string[]=[];
+  const CommitProbe:React.FC<{role:'office_staff'|'technician'}>=({role})=>{useLayoutEffect(()=>{if(role==='technician'){committedDowngradeText=dom.window.document.body.textContent??'';committedDowngradeActions=Array.from(dom.window.document.querySelectorAll('button')).map(button=>button.textContent?.trim()??'');}},[role]);return React.createElement(ScheduleView,{onJob:()=>{}});};
+  t.after(async () => { await act(async () => root.unmount()); globalThis.fetch = originalFetch; resetApiBase(); cleanup(); });
+  await act(async () => { root.render(React.createElement(SessionContext.Provider, { value: makeSession('office_staff') },
+    React.createElement(CabmsProvider, null, React.createElement(CommitProbe,{role:'office_staff'})))); });
+  await flush();
+  const dateFilter = dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!;
+  await act(async () => triggerReactChange(dateFilter, '2026-12-29'));
+  await flush();
+  assert.match(dom.window.document.body.textContent ?? '', /Old-scope CABMS visit/);
+  assert.ok(Array.from(dom.window.document.querySelectorAll('button')).some(button => button.textContent?.trim() === 'Open Job'), 'authorized action exists before downgrade');
+  assert.ok(Array.from(dom.window.document.querySelectorAll('button')).some(button => button.textContent?.trim() === 'Reschedule'), 'reschedule is authorized before downgrade');
+  assert.ok(Array.from(dom.window.document.querySelectorAll('button')).some(button => button.textContent?.trim() === 'Cancel Visit'), 'cancel is authorized before downgrade');
+  assert.match(dom.window.document.body.textContent ?? '', /Independent Google event/, 'authorized Google event is visible before downgrade');
+  visitsMode = 'pending';
+  await act(async () => { root.render(React.createElement(SessionContext.Provider, { value: makeSession('technician') },
+    React.createElement(CabmsProvider, null, React.createElement(CommitProbe,{role:'technician'})))); });
+  assert.notEqual(committedDowngradeText,'','layout-effect probe ran on the role downgrade commit');
+  assert.doesNotMatch(committedDowngradeText, /Old-scope CABMS visit|old-job|Independent Google event/,
+    'layout-effect probe confirms first committed downgrade DOM is clean before passive effects');
+  assert.equal(committedDowngradeActions.some(action=>['Open Job','Reschedule','Cancel Visit'].includes(action)),false,
+    'prior CABMS actions are absent at the downgrade commit');
+  await flush();
+  assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Old-scope CABMS visit|old-job/);
+  assert.equal(Array.from(dom.window.document.querySelectorAll('button')).some(button => ['Open Job', 'Reschedule', 'Cancel Visit'].includes(button.textContent?.trim() ?? '')), false,
+    'old CABMS actions are not rendered for the new authorization scope');
+  assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Independent Google event/, 'the downgraded role cannot see Google event data');
+  assert.equal(typeof resolvePendingVisits, 'function', 'new-scope visit request is pending');
+  resolvePendingVisits(Response.json([]));
+  await flush();
+  assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Old-scope CABMS visit|old-job|Independent Google event/);
+});
+
+test('same-scope failed CABMS refresh hides prior visit rows and actions while authorized Google remains visible', async t => {
+  const {dom,cleanup}=setupDom(); const originalFetch=globalThis.fetch; setApiBase('http://localhost'); let visitsCalls=0;
+  globalThis.fetch=(async(input:RequestInfo|URL)=>{const url=new URL(new Request(input).url);
+    if(url.pathname.endsWith('/calendar-config'))return Response.json({mapped:true,liveEnabled:true,provider:'google_calendar'});
+    if(url.pathname.endsWith('/visits')&&url.searchParams.get('source')==='google')return Response.json({status:'available',events:[{id:'failure-independent',title:'Independent Google event',starts_at:'2026-12-29T00:00:00.000Z',ends_at:'2026-12-29T00:30:00.000Z'}]});
+    if(url.pathname.endsWith('/visits')){visitsCalls++;return visitsCalls===1?Response.json([{visit_id:'kept-old',version:1,job_id:'job-old',technician_id:'tech',starts_at:'2026-12-29T00:00:00.000Z',duration_minutes:60,status:'SCHEDULED',reason:'',title:'Prior CABMS visit',job_status:'OPEN',technician:'Dave'}]):new Response('failure',{status:503});}
+    if(url.pathname.endsWith('/compliance-jobs')&&url.searchParams.get('view')==='technicians')return Response.json([{id:'tech',display_name:'Dave'}]);
+    if(url.pathname.endsWith('/compliance-jobs'))return Response.json({jobs:[{id:'job-old',workspace_id:'solarcell',title:'Old Job',status:'OPEN',assignee_id:'tech'}],after:null}); return Response.json({});
+  }) as typeof fetch;
+  const root=createRoot(dom.window.document.getElementById('root')!); t.after(async()=>{await act(async()=>root.unmount());globalThis.fetch=originalFetch;resetApiBase();cleanup();});
+  const session:Session={profile:{user:{id:'failure-owner',email:'x@example.invalid',display_name:'X'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  const render=(version:number)=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView,{onJob:()=>{},workOrderVersion:version}))));
+  const flush=()=>act(async()=>{await new Promise(r=>setTimeout(r,50));});
+  await act(async()=>render(1)); await flush();
+  await act(async()=>triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!,'2026-12-29')); await flush();
+  assert.match(dom.window.document.body.textContent??'',/Prior CABMS visit/);
+  assert.match(dom.window.document.body.textContent??'',/Independent Google event/);
+  for(const action of ['Open Job','Reschedule','Cancel Visit'])assert.ok(Array.from(dom.window.document.querySelectorAll('button')).some(b=>b.textContent?.trim()===action),`${action} exists before same-scope refresh`);
+  assert.equal(visitsCalls,1,'initial CABMS visits request succeeded');
+  await act(async()=>render(2)); await flush();
+  assert.equal(visitsCalls,2,'workOrderVersion initiated the second CABMS visits request under the same actor, workspace, and role');
+  assert.match(dom.window.document.body.textContent??'',/compliance service is unavailable/i,'safe CABMS failure is visible');
+  assert.doesNotMatch(dom.window.document.body.textContent??'',/Prior CABMS visit|Open Job|Reschedule|Cancel Visit/,'stale CABMS rows and actions are hidden after same-scope failure');
+  assert.match(dom.window.document.body.textContent??'',/Independent Google event/,'authorized Google event remains visible after CABMS failure');
+});
+
+test('overlapping Google refreshes keep the newest response when the older request resolves last', async t => {
+  const { dom, cleanup } = setupDom(); const originalFetch = globalThis.fetch; setApiBase('http://localhost');
+  const pending: Array<(response: Response) => void> = []; let googleReads = 0; let holdReads = false;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(new Request(input).url);
+    if (url.pathname.endsWith('/calendar-config')) return Response.json({ mapped:true, enabled:true, syncEnabled:true, liveEnabled:true, writesEnabled:false, provider:'google_calendar' });
+    if (url.pathname.endsWith('/visits') && url.searchParams.get('source') === 'google') {
+      googleReads++;
+      if(holdReads)return await new Promise<Response>(resolve => pending.push(resolve));
+      return Response.json({status:'available',events:[{id:'baseline',title:'Baseline Google event',starts_at:'2026-12-29T00:00:00.000Z',ends_at:'2026-12-29T00:30:00.000Z'}]});
+    }
+    if (url.pathname.endsWith('/visits')) return Response.json([]);
+    if (url.pathname.endsWith('/compliance-jobs')) return Response.json([]);
+    return Response.json({});
+  }) as typeof fetch;
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  t.after(async()=>{await act(async()=>root.unmount());globalThis.fetch=originalFetch;resetApiBase();cleanup();});
+  const session: Session = {profile:{user:{id:'refresh-owner',email:'x@example.invalid',display_name:'X'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView))));await new Promise(r=>setTimeout(r,50));});
+  const initialReads=googleReads;
+  await act(async()=>triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!,'2026-12-29'));
+  await act(async()=>{await new Promise(r=>setTimeout(r,30));});
+  holdReads=true;
+  const baselineReads=googleReads;
+  const refresh=()=>Array.from(dom.window.document.querySelectorAll('button')).find(b=>/^(Refresh|Refreshing).*Google Calendar|^Refreshing\.\.\.$/.test(b.textContent?.trim()??''));
+  assert.equal(googleReads,baselineReads,'fixed-date initial read completed before the refresh race');
+  await act(async()=>{refresh()!.click();await new Promise(r=>setTimeout(r,20));});
+  assert.equal(pending.length,1,'first manual refresh request is pending');
+  await act(async()=>{refresh()!.click();await new Promise(r=>setTimeout(r,20));});
+  assert.equal(pending.length,2,'second manual refresh request is pending before responses resolve');
+  assert.equal(googleReads,baselineReads+2,'both manual refreshes started distinct reads');
+  const response=(title:string)=>Response.json({status:'available',events:[{id:title,title,starts_at:'2026-12-29T00:00:00.000Z',ends_at:'2026-12-29T00:30:00.000Z'}]});
+  await act(async()=>{pending[1](response('Newer Google event'));await new Promise(r=>setTimeout(r,20));});
+  assert.match(dom.window.document.body.textContent??'',/Newer Google event/);
+  await act(async()=>{pending[0](response('Stale Google event'));await new Promise(r=>setTimeout(r,20));});
+  assert.match(dom.window.document.body.textContent??'',/Newer Google event/);
+  assert.doesNotMatch(dom.window.document.body.textContent??'',/Stale Google event/);
+});
+
+test('Google disabled response clears previously displayed event cards and calendar markers', async t => {
+  const {dom,cleanup}=setupDom(); const originalFetch=globalThis.fetch; setApiBase('http://localhost'); let refreshDisabled=false;
+  globalThis.fetch=(async(input:RequestInfo|URL)=>{const url=new URL(new Request(input).url);
+    if(url.pathname.endsWith('/calendar-config'))return Response.json({mapped:true,enabled:true,syncEnabled:true,liveEnabled:true,writesEnabled:false,provider:'google_calendar'});
+    if(url.pathname.endsWith('/visits')&&url.searchParams.get('source')==='google'){
+      return refreshDisabled?Response.json({status:'disabled',events:[]}):Response.json({status:'available',events:[{id:'event-to-clear',title:'Event to clear',starts_at:'2026-12-29T00:00:00.000Z',ends_at:'2026-12-29T00:30:00.000Z'}]});
+    }
+    if(url.pathname.endsWith('/visits'))return Response.json([]); if(url.pathname.endsWith('/compliance-jobs'))return Response.json([]); return Response.json({});
+  }) as typeof fetch;
+  const root=createRoot(dom.window.document.getElementById('root')!); t.after(async()=>{await act(async()=>root.unmount());globalThis.fetch=originalFetch;resetApiBase();cleanup();});
+  const session:Session={profile:{user:{id:'clear-owner',email:'x@example.invalid',display_name:'X'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView))));await new Promise(r=>setTimeout(r,40));});
+  await act(async()=>triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!,'2026-12-29'));
+  assert.ok(dom.window.document.querySelector('[data-testid="google-calendar-event-card"]'),'available response displays Google event');
+  refreshDisabled=true;
+  const refresh=Array.from(dom.window.document.querySelectorAll('button')).find(b=>b.textContent?.trim()==='Refresh Google Calendar' || b.textContent?.trim()==='Refreshing...');
+  assert.ok(refresh); await act(async()=>{refresh!.click();await new Promise(r=>setTimeout(r,30));});
+  assert.equal(dom.window.document.querySelector('[data-testid="google-calendar-event-card"]'),null,'disabled response clears the event card');
+  assert.doesNotMatch(dom.window.document.body.textContent??'',/Event to clear/);
+  assert.match(dom.window.document.body.textContent??'',/Google Calendar live read is disabled/);
 });
 
 test('Calendar config failure and missing mapping do not invent a provider or claim appointment sync', async t => {

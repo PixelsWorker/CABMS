@@ -197,7 +197,7 @@ test('closed work orders expose an explicit status notice and accessible archive
 test('manual workflow embeds authenticated customer, form, job, schedule, compliance and document controls in one page', () => {
   const session: Session = {
     profile: { user: { id: 'workflow-owner', email: 'owner@example.invalid', display_name: 'Owner' },
-      memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'owner_admin' }] },
+      memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }] },
     workspaceId: 'solarcell', selectWorkspace: () => undefined, token: async () => 'synthetic-test-token',
     login: async () => undefined, logout: async () => undefined, invalidate: () => undefined, loading: false, error: '',
   };
@@ -266,6 +266,70 @@ test('manual workflow waits for session and workspace hydration before rendering
   assert.match(html, /aria-busy="true"/);
   assert.doesNotMatch(html, /New Customer|Form Definitions|Create or select a work order/);
   assert.doesNotMatch(html, /Ã|Â/);
+});
+
+test('mounted workflow allows customer replacement before save, then preserves the saved job customer identity', async t => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost:3000' });
+  const keys = ['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const previous = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const key of keys) Object.defineProperty(globalThis, key, { configurable: true, writable: true,
+    value: key === 'IS_REACT_ACT_ENVIRONMENT' ? true : (dom.window as any)[key] });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async input => String(input).includes('/customers') ? Response.json({ customers: [{
+    id: 'customer-a', workspace_id: 'solarcell', myob_customer_id: 'synthetic-a', name: 'Aster Customer',
+    contact_person: '', email: '', phone: '', billing_address: '', brand_affiliations: ['solarcell'], sync_status: 'SYNCED',
+    is_recoverable_draft: false, notes: null, myob_sandbox_mode: true, sandbox_label: 'SYNTHETIC', version: 1, created_at: '2026-01-01T00:00:00Z',
+  }, {
+    id: 'customer-b', workspace_id: 'solarcell', myob_customer_id: 'synthetic-b', name: 'Birch Customer',
+    contact_person: '', email: '', phone: '', billing_address: '', brand_affiliations: ['solarcell'], sync_status: 'SYNCED',
+    is_recoverable_draft: false, notes: null, myob_sandbox_mode: true, sandbox_label: 'SYNTHETIC', version: 1, created_at: '2026-01-01T00:00:00Z',
+  }] }) : Response.json({});
+  const root = createRoot(dom.window.document.getElementById('root')!);
+  const session: Session = {
+    profile: { user: { id: 'workflow-customer-owner', email: 'owner@example.invalid', display_name: 'Owner' },
+      memberships: [{ workspace_id: 'solarcell', name: 'Solarcell', role: 'office_staff' }] },
+    workspaceId: 'solarcell', selectWorkspace: () => undefined, token: async () => 'synthetic-test-token',
+    login: async () => undefined, logout: async () => undefined, invalidate: () => undefined, loading: false, error: '',
+  };
+  const TestCompliance = ((props: any) => React.createElement('div', { 'data-testid': 'workflow-job-test' },
+    React.createElement('span', { 'data-testid': 'initial-customer' }, props.initialCustomer?.id ?? 'none'),
+    React.createElement('button', { type: 'button', onClick: () => {
+      props.onWorkOrderCreated({ id: 'job-linked-to-b', workspace_id: 'solarcell', title: 'Synthetic work order' });
+    } }, 'Save synthetic work order')
+  )) as typeof ComplianceWork;
+  const TrackingCompliance = ((props: any) => {
+    return React.createElement(TestCompliance, props);
+  }) as typeof ComplianceWork;
+  const button = (label: string) => Array.from(dom.window.document.querySelectorAll('button')).find(item => item.textContent?.trim() === label);
+  t.after(async () => { await act(async () => root.unmount()); globalThis.fetch = originalFetch; dom.window.close();
+    for (const key of keys) { const descriptor = previous.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); } });
+  await act(async () => {
+    root.render(React.createElement(SessionContext.Provider, { value: session },
+      React.createElement(CabmsProvider, null,
+        React.createElement(ManualWorkflowView, { complianceComponent: TrackingCompliance }))));
+    await new Promise(resolve => setTimeout(resolve, 35));
+  });
+
+  const selectCustomer = (rowName: string) => {
+    const row = Array.from(dom.window.document.querySelectorAll('tr')).find(item => item.textContent?.includes(rowName));
+    assert.ok(row, `customer row ${rowName} is mounted`);
+    return Array.from(row.querySelectorAll('button')).find(item => item.textContent?.trim() === 'Select')!;
+  };
+  await act(async () => { selectCustomer('Aster Customer').click(); });
+  assert.match(dom.window.document.body.textContent ?? '', /Selected customer: Aster Customer/);
+  assert.ok(button('Change customer'), 'selection can be cleared before a work order exists');
+  await act(async () => { button('Change customer')!.click(); });
+  assert.doesNotMatch(dom.window.document.body.textContent ?? '', /Selected customer: Aster Customer/);
+  await act(async () => { selectCustomer('Birch Customer').click(); });
+  assert.match(dom.window.document.body.textContent ?? '', /Selected customer: Birch Customer/);
+  assert.equal(dom.window.document.querySelector('[data-testid="initial-customer"]')?.textContent, 'customer-b',
+    'the selected replacement customer reaches the embedded work-order creator');
+
+  await act(async () => { button('Save synthetic work order')!.click(); });
+  assert.match(dom.window.document.body.textContent ?? '', /this work order remains linked to its original customer/);
+  assert.equal(button('Change customer'), undefined, 'saved job disables customer replacement');
+  assert.match(dom.window.document.body.textContent ?? '', /Selected customer: Birch Customer/,
+    'saving the job keeps the original customer selection visible');
 });
 
 test('step observer attaches after authorized sections mount and tracks manual scrolling', async t => {

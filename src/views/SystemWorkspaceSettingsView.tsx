@@ -452,6 +452,7 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
                 {editingTechnicianProfiles[String(member.user_id)] ? <>
                   <label className="min-w-0 flex-1 text-xs">Technician display name <input aria-label={`Technician profile name for ${String(member.email)}`}
                     value={profileNames[String(member.user_id)] ?? String(member.technician_display_name || '')}
+                    disabled={busy}
                     onChange={event => setProfileNames(previous => ({ ...previous, [String(member.user_id)]: event.target.value }))}
                     className="ml-1 w-full max-w-64 rounded border bg-transparent px-2 py-1" /></label>
                   <button type="button" aria-label={`Save technician profile for ${String(member.email)}`} disabled={busy || !(profileNames[String(member.user_id)] ?? String(member.technician_display_name || '')).trim()}
@@ -465,6 +466,7 @@ function WorkspaceUserManagement({ session }: { session: NonNullable<ReturnType<
               </div>
             : <><label className="text-xs">Profile label <input aria-label={`Technician profile label for ${String(member.email)}`}
                   value={profileNames[String(member.user_id)] ?? String(member.display_name || '')}
+                  disabled={busy}
                   onChange={event => setProfileNames(previous => ({ ...previous, [String(member.user_id)]: event.target.value }))}
                   className="ml-1 rounded border bg-transparent px-2 py-1" /></label>
                 <button type="button" aria-label={`${Number(member.technician_profile_version) > 0 ? 'Update' : 'Enable'} technician profile for ${String(member.email)}`} disabled={busy} onClick={() => void saveTechnicianProfile(member)} className="rounded border px-2 py-1 text-xs">{Number(member.technician_profile_version) > 0 ? 'Save technician profile' : 'Enable technician profile'}</button></>}

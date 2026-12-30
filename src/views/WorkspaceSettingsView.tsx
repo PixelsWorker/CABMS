@@ -72,6 +72,8 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
     updateBrandConfig,
     visualPreset,
     setVisualPreset,
+    getVisualPresetRevision,
+    applyHydratedVisualPreset,
   } = useCabms();
 
   const session = useG01Session();
@@ -300,9 +302,13 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
     }
   };
 
+  const seenPresetRows = React.useRef(new WeakSet<object>());
   useEffect(() => {
-    if (resource.active && resource.row && 'preferred_preset' in resource.row) setVisualPreset(resource.row.preferred_preset as VisualPreset);
-  }, [resource.row?.version, activeBrandId]);
+    if (resource.active && resource.rowFreshInScope && resource.row && 'preferred_preset' in resource.row && !seenPresetRows.current.has(resource.row)) {
+      seenPresetRows.current.add(resource.row);
+      applyHydratedVisualPreset(resource.row.preferred_preset as VisualPreset);
+    }
+  }, [resource.row, resource.scopeKey]);
 
   // Retain unsaved form drafts per brand across workspace tab switches
   const [drafts, setDrafts] = useState<Record<string, WorkspaceDraft>>({});
@@ -379,7 +385,17 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentBrand) return;
-    if (resource.active) { void resource.save(); return; }
+    if (resource.active) {
+      const requestedPreset = resource.draft.preferred_preset;
+      const revision = getVisualPresetRevision();
+      const scope = providerScope;
+      void resource.save(saved => {
+        if (requestedPreset && saved && 'preferred_preset' in saved &&
+            providerScopeRef.current.mounted && providerScopeRef.current.scope === scope &&
+            getVisualPresetRevision() === revision) setVisualPreset(saved.preferred_preset as VisualPreset);
+      });
+      return;
+    }
     const updated: BrandConfig = {
       ...currentBrand,
       tagline: currentFormValues.tagline,

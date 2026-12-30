@@ -116,13 +116,14 @@ test('LAYER 3: Navigation & Access — Verification of demo safety and zero real
 
 
 // Mounted state assertions supplement SSR structure; JSDOM does not measure CSS layout.
-async function mountView(view: React.ReactNode, run: (ctx: ReturnType<typeof useCabms>, container: HTMLDivElement, window: JSDOM['window']) => Promise<void>) {
+async function mountView(view: React.ReactNode, run: (ctx: ReturnType<typeof useCabms>, container: HTMLDivElement, window: JSDOM['window']) => Promise<void>, beforeMount?: (window: JSDOM['window']) => void) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost:3000' });
   Object.defineProperty(globalThis, 'window', { value: dom.window, configurable: true, writable: true });
   Object.defineProperty(globalThis, 'document', { value: dom.window.document, configurable: true, writable: true });
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   const container = dom.window.document.createElement('div');
   dom.window.document.body.appendChild(container);
+  beforeMount?.(dom.window);
   const root = createRoot(container);
   let current!: ReturnType<typeof useCabms>;
   function Observer() { current = useCabms(); return React.createElement(React.Fragment, null, view); }
@@ -355,5 +356,30 @@ test('LAYER 3: Navigation — brand switcher badge initials and company-panel th
     assert.equal(markBadge.textContent?.trim(), 'C', 'CCTV displays C badge');
     assert.equal(window.document.documentElement.getAttribute('data-company-panel'), 'cctv', 'documentElement data-company-panel updated to cctv');
     assert.ok(topbarIdentity.textContent?.includes('CCTV'), 'CCTV identity rendered');
+  });
+});
+
+test('sidebar defaults collapsed and persists explicit expand/collapse preferences', async () => {
+  await mountView(React.createElement(Navigation), async (_ctx, container, window) => {
+    const shell = container.querySelector('.cabms-shell')!;
+    const toggle = container.querySelector<HTMLButtonElement>('button[aria-controls="cabms-desktop-navigation"]')!;
+    assert.equal(shell.getAttribute('data-sidebar-collapsed'), 'true', 'no saved preference defaults to collapsed');
+    await act(async () => { toggle.click(); });
+    assert.equal(shell.getAttribute('data-sidebar-collapsed'), 'false');
+    assert.equal(window.localStorage.getItem('cabms.sidebar.collapsed'), 'false');
+    await act(async () => { toggle.click(); });
+    assert.equal(window.localStorage.getItem('cabms.sidebar.collapsed'), 'true');
+  });
+});
+
+test('sidebar defaults collapsed when localStorage throws', async () => {
+  await mountView(React.createElement(Navigation), async (_ctx, container) => {
+    assert.equal(container.querySelector('.cabms-shell')?.getAttribute('data-sidebar-collapsed'), 'true', 'storage failure keeps the safe collapsed default');
+  }, window => {
+    const original = window.Storage.prototype.getItem;
+    Object.defineProperty(window.Storage.prototype, 'getItem', { configurable: true, value: function(key: string) {
+      if (key === 'cabms.sidebar.collapsed') throw new Error('storage unavailable');
+      return original.call(this, key);
+    } });
   });
 });

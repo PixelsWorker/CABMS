@@ -137,22 +137,30 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     const {answers,applicable}=applicableFormAnswers(fields,saved);
     if(canonical(saved)!==canonical(answers))blockers.push({code:'ANSWER_REVIEW_REQUIRED',occurrence_key:slot});
     const evidence=await verifyEvidence(env,workspace,job,slot,row.version!,blockers);
+    const hasTechProfilesForSign=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
+    const resolvedNames=await env.DB.prepare(`
+      SELECT
+        (SELECT ${hasTechProfilesForSign ? "COALESCE(NULLIF(TRIM(tp.display_name),''), NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))" : "COALESCE(NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))"}
+         FROM users u
+         ${hasTechProfilesForSign ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=? AND tp.user_id=u.id AND tp.active=1' : ''}
+         WHERE u.id=?) AS signer_name,
+        (SELECT ${hasTechProfilesForSign ? "COALESCE(NULLIF(TRIM(tp.display_name),''), NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))" : "COALESCE(NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))"}
+         FROM compliance_jobs j
+         LEFT JOIN users u ON u.id=j.assignee_id
+         ${hasTechProfilesForSign ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=j.workspace_id AND tp.user_id=j.assignee_id AND tp.active=1' : ''}
+         WHERE j.workspace_id=? AND j.id=?) AS technician_name
+    `).bind(...(hasTechProfilesForSign ? [workspace,auth.userId,workspace,job] : [auth.userId,workspace,job])).first<{signer_name:string|null;technician_name:string|null}>();
     const autofillFields = applicable.filter(f => f.type === 'READONLY_AUTOFILL');
     const trustedAutofill: Record<string, string> = {};
     if (autofillFields.length > 0) {
       const hasEffectiveDetail = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='job_effective_detail'").first());
-      const hasTechProfiles = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
       const jobRecord = await env.DB.prepare(`
         SELECT j.id AS job_id, ${hasEffectiveDetail ? 'COALESCE(d.title,j.title)' : 'j.title'} AS job_title,
                j.customer_name, ${hasEffectiveDetail ? 'COALESCE(d.site_address,j.site_address)' : 'j.site_address'} AS site_address,
-               w.name AS business_name,
-               ${hasTechProfiles ? "COALESCE(NULLIF(TRIM(tp.display_name), ''), NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.email), ''))" : "COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.email), ''))"} AS tech_name,
-               u.email AS tech_email
+               w.name AS business_name
         FROM compliance_jobs j
         ${hasEffectiveDetail ? 'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id' : ''}
         JOIN workspaces w ON w.id = j.workspace_id
-        LEFT JOIN users u ON u.id = j.assignee_id
-        ${hasTechProfiles ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id = j.workspace_id AND tp.user_id = j.assignee_id AND tp.active = 1' : ''}
         WHERE j.workspace_id = ? AND j.id = ?
       `).bind(workspace, job).first<{
         job_id: string;
@@ -160,8 +168,6 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
         customer_name: string;
         site_address: string;
         business_name: string | null;
-        tech_name: string | null;
-        tech_email: string | null;
       }>();
 
       for (const f of autofillFields) {
@@ -173,7 +179,7 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
             case 'customer.name': val = jobRecord.customer_name || null; break;
             case 'site.address': val = jobRecord.site_address || null; break;
             case 'business.name': val = jobRecord.business_name || null; break;
-            case 'technician.name': val = jobRecord.tech_name || jobRecord.tech_email || null; break;
+            case 'technician.name': val = resolvedNames?.technician_name ?? null; break;
           }
         }
         if (val !== null && val !== undefined && val.trim().length > 0) {
@@ -187,7 +193,7 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
       if(['PHOTO','FILE','SIGNATURE'].includes(field.type) && Object.hasOwn(answers,field.key)){
         blockers.push({code:'UNVERIFIED_ANSWER',occurrence_key:slot,field:field.key});
       }
-      if(field.type === 'READONLY_AUTOFILL' && Object.hasOwn(answers,field.key) && answers[field.key] !== trustedAutofill[field.key]){
+      if(field.type === 'READONLY_AUTOFILL' && (Object.hasOwn(answers,field.key) ? answers[field.key] : undefined) !== trustedAutofill[field.key]){
         blockers.push({code:'UNVERIFIED_ANSWER',occurrence_key:slot,field:field.key});
       }
     }
@@ -211,19 +217,6 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     for(const f of applicable)if(failedAnswer(f,effectiveAnswers[f.key]))blockers.push({code:'FAILED_ANSWER',field:f.key,occurrence_key:slot});
     if(blockers.length)return blocked(blockers);
     const signedAt=await env.DB.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS utc").first<string>('utc');
-    const hasTechProfilesForSign=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
-    const resolvedNames=await env.DB.prepare(`
-      SELECT
-        (SELECT ${hasTechProfilesForSign ? "COALESCE(NULLIF(TRIM(tp.display_name),''), NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))" : "COALESCE(NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))"}
-         FROM users u
-         ${hasTechProfilesForSign ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=? AND tp.user_id=u.id AND tp.active=1' : ''}
-         WHERE u.id=?) AS signer_name,
-        (SELECT ${hasTechProfilesForSign ? "COALESCE(NULLIF(TRIM(tp.display_name),''), NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))" : "COALESCE(NULLIF(TRIM(u.display_name),''), NULLIF(TRIM(u.email),''))"}
-         FROM compliance_jobs j
-         LEFT JOIN users u ON u.id=j.assignee_id
-         ${hasTechProfilesForSign ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=j.workspace_id AND tp.user_id=j.assignee_id AND tp.active=1' : ''}
-         WHERE j.workspace_id=? AND j.id=?) AS technician_name
-    `).bind(...(hasTechProfilesForSign ? [workspace,auth.userId,workspace,job] : [auth.userId,workspace,job])).first<{signer_name:string|null;technician_name:string|null}>();
     const snapshot={schema_version:1,workspace_id:workspace,job_id:job,occurrence_key:slot,policy_id:state.policy_id,form_revision_id:form,
       job_version:state.version,answer_version:row.version,answers:effectiveAnswers,evidence,evidence_by_field:links,signer:auth.userId,
       signer_name:resolvedNames?.signer_name??null,technician_name:resolvedNames?.technician_name??null,

@@ -534,6 +534,9 @@ test('LAYER 4: Gate S — collapse retains the mounted page, unsaved input and d
     const search = container.querySelector<HTMLInputElement>('input[placeholder="Search jobs..."]')!;
     assert.ok(search);
     search.value = 'Unsaved operator search';
+    assert.equal(container.querySelector('.cabms-shell')?.getAttribute('data-sidebar-collapsed'), 'true', 'sidebar starts collapsed');
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Expand sidebar"]')!.click(); });
+    assert.equal(container.querySelector('.cabms-shell')?.getAttribute('data-sidebar-collapsed'), 'false');
     const before = structuredClone(ctx.getAuthoritativeState());
     const main = container.querySelector('main');
     const collapse = container.querySelector<HTMLButtonElement>('button[aria-label="Collapse sidebar"]')!;
@@ -623,7 +626,7 @@ test('LAYER 4: Gate S — desktop resize dismisses the drawer and restores focus
       listeners.forEach(listener => listener());
     });
     assert.equal(window.document.querySelector('[role="dialog"]'), null);
-    assert.equal(window.document.activeElement, container.querySelector('button[aria-label="Collapse sidebar"]'));
+    assert.equal(window.document.activeElement, container.querySelector('button[aria-label="Expand sidebar"]'));
     assert.equal(container.hasAttribute('inert'), false);
   }, window => {
     Object.defineProperty(window, 'matchMedia', { value: () => ({

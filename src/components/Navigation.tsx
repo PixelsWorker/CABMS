@@ -116,7 +116,14 @@ export const Navigation: React.FC<{ children?: React.ReactNode; showSavedDemoEnq
     try { if (window.BroadcastChannel) { channel = new window.BroadcastChannel(ENQUIRY_COUNT_CHANNEL); channel.onmessage = event => { if (event.data?.workspace === workspace) reload(); }; } } catch { /* focus refresh remains available */ }
     return () => {active=false; window.removeEventListener(ENQUIRY_COUNT_EVENT,sync); window.removeEventListener('focus',reload); channel?.close();};
   }, [countKey]);
-  const [collapsed, setCollapsed] = React.useState(false);
+  const [collapsed, setCollapsed] = React.useState(() => {
+    try { return typeof window === 'undefined' || window.localStorage.getItem('cabms.sidebar.collapsed') !== 'false'; }
+    catch { return true; }
+  });
+  React.useEffect(() => {
+    try { window.localStorage.setItem('cabms.sidebar.collapsed', String(collapsed)); }
+    catch { /* Sidebar remains usable when storage is unavailable. */ }
+  }, [collapsed]);
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [brandDropdownOpen, setBrandDropdownOpen] = React.useState(false);
   const brandDropdownRef = React.useRef<HTMLDivElement>(null);

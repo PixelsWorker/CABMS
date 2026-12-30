@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { JSDOM } from 'jsdom';
+import { CabmsProvider, useCabms } from '../src/context/CabmsContext.tsx';
+import { SessionContext, type Session } from '../src/context/G01Session.tsx';
+import { WorkspaceSettingsView } from '../src/views/WorkspaceSettingsView.tsx';
+import { setApiBase, resetApiBase, setApiFetchHandler, resetApiFetchHandler } from '../src/services/g01Client.ts';
+
+for (const outcome of ['success', 'failure'] as const) test(`authenticated preset selection survives delayed settings ${outcome}`, async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {url:'http://localhost'});
+  const keys = ['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for (const key of keys) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch = globalThis.fetch;
+  let resolveSettings!: (response:Response)=>void;
+  globalThis.fetch = (async (input:RequestInfo|URL) => String(input).endsWith('/settings')
+    ? new Promise<Response>(resolve => { resolveSettings=resolve; })
+    : Response.json({})) as typeof fetch;
+  const session:Session={profile:{user:{id:'preset-actor',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;
+  const Capture=()=>{ctx=useCabms();return null;};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture))));});
+    assert.ok(resolveSettings, 'authenticated workspace settings request started');
+    await act(async()=>ctx.setVisualPreset('light_neutral'));
+    await act(async()=>resolveSettings(outcome==='success'?Response.json({preferred_preset:'dark_company'}):new Response('',{status:500})));
+    assert.equal(ctx.visualPreset,'light_neutral');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'),'high_visibility_light');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
+  } finally {
+    await act(async()=>root.unmount()); globalThis.fetch=oldFetch; dom.window.close();
+    for(const [key,descriptor] of prior) if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});
+
+test('delayed settings-view hydration does not overwrite an explicit toolbar selection', async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','HTMLInputElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch=globalThis.fetch;
+  globalThis.fetch=(async(input:RequestInfo|URL)=>String(input).endsWith('/settings')?Response.json({preferred_preset:'dark_company'}):Response.json({})) as typeof fetch;
+  let resolveView!: (response:Response)=>void;
+  let resolveSave!: (response:Response)=>void;
+  setApiBase('http://localhost');
+  setApiFetchHandler(async request=>new URL(request.url).pathname.endsWith('/settings')
+    ? new Promise<Response>(resolve=>{if(request.method==='PATCH')resolveSave=resolve;else resolveView=resolve;}) : Response.json({code:'NOT_CONFIGURED'},{status:404}));
+  const session:Session={profile:{user:{id:'actor',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView))));});
+    assert.ok(resolveView,'settings-view resource load started');
+    await act(async()=>ctx.setVisualPreset('light_neutral'));
+    await act(async()=>resolveView(Response.json({workspace_id:'solarcell',preferred_preset:'dark_company',version:1},{headers:{ETag:'"1"'}})));
+    assert.equal(ctx.visualPreset,'light_neutral');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
+    const select=dom.window.document.querySelector<HTMLSelectElement>('#ws-preset')!;
+    assert.ok(select);
+    await act(async()=>{
+      const key=Object.keys(select).find(item=>item.startsWith('__reactProps$'))!;
+      (select as any)[key].onChange({target:{value:'dark_neutral'}});
+    });
+    const button=Array.from(dom.window.document.querySelectorAll('button')).find(item=>item.textContent?.trim()==='Save Workspace Settings');
+    assert.ok(button);
+    await act(async()=>button.closest('form')!.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));
+    assert.ok(resolveSave,'preset save is pending');
+    await act(async()=>ctx.setVisualPreset('light_company'));
+    await act(async()=>resolveSave(Response.json({workspace_id:'solarcell',preferred_preset:'dark_neutral',version:2},{headers:{ETag:'"2"'}})));
+    assert.equal(ctx.visualPreset,'light_company','older confirmed save cannot replace a newer toolbar selection');
+    await act(async()=>{
+      const key=Object.keys(select).find(item=>item.startsWith('__reactProps$'))!;
+      (select as any)[key].onChange({target:{value:'light_neutral'}});
+    });
+    resolveSave=undefined as unknown as (response:Response)=>void;
+    await act(async()=>button.closest('form')!.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));
+    assert.ok(resolveSave,'second preset save is pending');
+    await act(async()=>resolveSave(Response.json({code:'SERVER_ERROR'},{status:500})));
+    assert.equal(ctx.visualPreset,'light_company','failed preset save does not apply an unconfirmed preference');
+  } finally {
+    await act(async()=>root.unmount());resetApiFetchHandler();resetApiBase();globalThis.fetch=oldFetch;dom.window.close();
+    for(const [key,descriptor] of prior)if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});
+
+test('saved presets initialize normally and obsolete workspace or actor responses cannot cross scope', async () => {
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {url:'http://localhost'});
+  const keys = ['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for (const key of keys) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch=globalThis.fetch;
+  const pending:Array<{url:string;resolve:(response:Response)=>void}>=[];
+  globalThis.fetch=(async(input:RequestInfo|URL)=>String(input).endsWith('/settings')
+    ? new Promise<Response>(resolve=>pending.push({url:String(input),resolve})) : Response.json({})) as typeof fetch;
+  const profile={user:{id:'actor-one',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin' as const},{workspace_id:'smart_home',name:'Smart Home',role:'super_admin' as const}]};
+  let session:Session={profile,workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>; const Capture=()=>{ctx=useCabms();return null;};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  const render=()=>act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture))));});
+  try {
+    await render();
+    await act(async()=>pending[0].resolve(Response.json({preferred_preset:'dark_company'})));
+    assert.equal(ctx.visualPreset,'dark_company','saved preset initializes without an explicit selection');
+    session={...session,workspaceId:'smart_home'}; await render();
+    assert.match(pending[1].url,/smart_home\/settings$/);
+    await act(async()=>ctx.setVisualPreset('light_neutral'));
+    session={...session,profile:{...profile,user:{...profile.user,display_name:'Refreshed'}}}; await render();
+    assert.equal(pending.length,2,'same-identity profile refresh does not reload over a deliberate selection');
+    assert.equal(ctx.visualPreset,'light_neutral');
+    session={...session,profile:{...profile,user:{...profile.user,id:'actor-two'}}}; await render();
+    assert.match(pending[2].url,/smart_home\/settings$/);
+    await act(async()=>pending[2].resolve(Response.json({preferred_preset:'light_company'})));
+    await act(async()=>pending[1].resolve(Response.json({preferred_preset:'dark_neutral'})));
+    assert.equal(ctx.visualPreset,'light_company','old actor response cannot replace the new actor preset');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'company');
+    session={...session,workspaceId:'solarcell'}; await render();
+    await act(async()=>pending[3].resolve(Response.json({preferred_preset:'dark_neutral'})));
+    assert.equal(ctx.visualPreset,'dark_neutral','new workspace initializes from its own preference');
+  } finally {
+    await act(async()=>root.unmount());globalThis.fetch=oldFetch;dom.window.close();
+    for(const [key,descriptor] of prior) if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});
+
+test('failed initial settings read retains the workspace fallback without a user selection', async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch=globalThis.fetch;
+  globalThis.fetch=(async(input:RequestInfo|URL)=>String(input).endsWith('/settings')?new Response('',{status:500}):Response.json({})) as typeof fetch;
+  const session:Session={profile:{user:{id:'fallback',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};
+  const root=createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture))));});
+    assert.equal(ctx.visualPreset,'light_company');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'),'high_visibility_light');
+  } finally {
+    await act(async()=>root.unmount());globalThis.fetch=oldFetch;dom.window.close();
+    for(const [key,descriptor] of prior)if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});
+
+test('settings-view hydration recovers saved preset after provider settings read fails', async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','HTMLInputElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch=globalThis.fetch;
+  globalThis.fetch=(async(input:RequestInfo|URL)=>String(input).endsWith('/settings')?new Response('',{status:500}):Response.json({})) as typeof fetch;
+  let resolveView!: (response:Response)=>void;setApiBase('http://localhost');
+  setApiFetchHandler(async request=>new URL(request.url).pathname.endsWith('/settings')?new Promise<Response>(resolve=>{resolveView=resolve;}):Response.json({},{status:404}));
+  const session:Session={profile:{user:{id:'recover',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};const root=createRoot(dom.window.document.getElementById('root')!);
+  try {
+    await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView))));});
+    assert.equal(ctx.visualPreset,'light_company');
+    await act(async()=>resolveView(Response.json({workspace_id:'solarcell',preferred_preset:'dark_neutral',version:1},{headers:{ETag:'"1"'}})));
+    assert.equal(ctx.visualPreset,'dark_neutral');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
+  } finally {
+    await act(async()=>root.unmount());resetApiFetchHandler();resetApiBase();globalThis.fetch=oldFetch;dom.window.close();
+    for(const [key,descriptor] of prior)if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});
+
+test('cached workspace settings never cancel a newer A-B-A provider read', async () => {
+  const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
+  const keys=['window','document','navigator','HTMLElement','HTMLInputElement','IS_REACT_ACT_ENVIRONMENT'];
+  const prior=new Map(keys.map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const key of keys)Object.defineProperty(globalThis,key,{configurable:true,writable:true,value:key==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[key]});
+  const oldFetch=globalThis.fetch;const pending:Array<(response:Response)=>void>=[];
+  globalThis.fetch=(async(input:RequestInfo|URL)=>String(input).endsWith('/settings')?new Promise<Response>(resolve=>pending.push(resolve)):Response.json({})) as typeof fetch;
+  setApiBase('http://localhost');
+  setApiFetchHandler(async request=>{const path=new URL(request.url).pathname;if(path.endsWith('/settings')){const workspace=path.split('/')[4];return Response.json({workspace_id:workspace,preferred_preset:'dark_company',version:1},{headers:{ETag:'"1"'}});}return Response.json({},{status:404});});
+  const profile={user:{id:'actor',email:'fixture@example.invalid',display_name:'Fixture'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'super_admin' as const},{workspace_id:'smart_home',name:'Smart Home',role:'super_admin' as const}]};
+  let session:Session={profile,workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+  let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};const root=createRoot(dom.window.document.getElementById('root')!);
+  const render=()=>act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView))));});
+  try {
+    await render();await act(async()=>pending[0](Response.json({preferred_preset:'dark_company'})));
+    session={...session,workspaceId:'smart_home'};await render();await act(async()=>pending[1](Response.json({preferred_preset:'light_company'})));
+    session={...session,workspaceId:'solarcell'};await render();
+    await act(async()=>pending[2](Response.json({preferred_preset:'light_neutral'})));
+    assert.equal(ctx.visualPreset,'light_neutral','fresh A response wins over cached settings-view row');
+    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
+  } finally {
+    await act(async()=>root.unmount());resetApiFetchHandler();resetApiBase();globalThis.fetch=oldFetch;dom.window.close();
+    for(const [key,descriptor] of prior)if(descriptor)Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);
+  }
+});

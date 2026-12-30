@@ -843,14 +843,15 @@ export async function handleComplianceJobs(
       JOIN users actor ON actor.id=v.actor_id JOIN users tech ON tech.id=v.technician_id
       WHERE v.workspace_id=? AND v.job_id=? AND (?<>'technician' OR (j.assignee_id=? AND v.technician_id=?)) AND ${currentMembership}
       ORDER BY v.occurred_at,v.visit_id,v.version`).bind(workspace,id,member.role,auth.userId,auth.userId,...who).all():null;
-    const billing = member.role!=='technician' && await billingStorageReady(env.DB)
+    const billing = member.role!=='technician' && await billingStorageReady(env.DB) && await env.DB.prepare(`SELECT 1 FROM workspace_memberships wm WHERE ${currentMembership}`).bind(...who).first()
       ? await billingCustomerState(env.DB,workspace,id) : null;
     const customerContact = member.role!=='technician' && billing?.customer_id
       ? await env.DB.prepare(`SELECT c.contact_person,c.email,c.phone
           FROM accounting_job_billing_customer b
           JOIN customers c ON c.workspace_id=b.workspace_id AND c.id=b.customer_id
-          WHERE b.workspace_id=? AND b.job_id=? AND b.customer_id IS NOT NULL`)
-          .bind(workspace,id).first<{contact_person:string|null;email:string|null;phone:string|null}>()
+          WHERE b.workspace_id=? AND b.job_id=? AND b.customer_id IS NOT NULL
+            AND ${currentMembership}`)
+          .bind(workspace,id,...who).first<{contact_person:string|null;email:string|null;phone:string|null}>()
       : null;
     let manualBaselineRevisionIds:string[]|undefined;
     if (hasManualSchema && jobs.results[0].workflow_kind==='MANUAL') {

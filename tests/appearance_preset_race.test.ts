@@ -255,13 +255,14 @@ test('cached workspace settings never cancel a newer A-B-A provider read', async
   }
 });
 
-test('workspace A-B-A switch preserves manual-selection revision so confirmed preset save reconciles',async()=>{
+test('keyed workspace A-B-A switch with pending save uses 412 and reload recovery while preserving manual selection',async()=>{
   const dom=new JSDOM('<!doctype html><div id="root"></div>',{url:'http://localhost'});
   const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];
   const prior=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));
   for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:k==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[k]});
   const rootEl=dom.window.document.getElementById('root')!,root=createRoot(rootEl),oldFetch=globalThis.fetch;
-  let releaseSave!:()=>void,saveStarted!:()=>void;const savePending=new Promise<void>(r=>releaseSave=r),saveStartedPromise=new Promise<void>(r=>saveStarted=r);
+  let releaseSave=()=>{},saveStarted=()=>{};const savePending=new Promise<void>(r=>releaseSave=r),saveStartedPromise=new Promise<void>(r=>saveStarted=r);
+  let serverVersion=1,serverPreset='dark_company',saw412=false;
   const settings=(ws:string,preset:string,v=1)=>({workspace_id:ws,preferred_preset:preset,version:v,updated_at:'2026-01-01'});
   const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'},{workspace_id:'smart_home',name:'Smart Home',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
   let ctx!:ReturnType<typeof useCabms>;const Capture=()=>{ctx=useCabms();return null;};
@@ -271,28 +272,43 @@ test('workspace A-B-A switch preserves manual-selection revision so confirmed pr
   globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
     const url=input instanceof Request?input.url:String(input);
     const method=input instanceof Request?input.method:(init?.method??'GET');
-    if(method!=='GET'&&url.includes('/solarcell/')){saveStarted();await savePending;return Response.json(settings('solarcell','light_neutral',2),{headers:{ETag:'"2"'}})}
+    if(method!=='GET'&&url.includes('/solarcell/')){
+      const headers=input instanceof Request?input.headers:new Headers(init?.headers);
+      if(headers.get('If-Match')==='"1"'&&serverVersion===1){
+        saveStarted();await savePending;serverVersion=2;serverPreset='light_neutral';
+        return Response.json(settings('solarcell',serverPreset,serverVersion),{headers:{ETag:'"2"'}});
+      }
+      saw412=true;
+      return Response.json({error:'VERSION_CONFLICT',message:'Settings changed on server.'},{status:412,headers:{ETag:`"${serverVersion}"`}});
+    }
     if(url.includes('/smart_home/'))return Response.json(settings('smart_home','dark_company',1),{headers:{ETag:'"1"'}});
-    return Response.json(settings('solarcell','dark_company',1),{headers:{ETag:'"1"'}});
+    return Response.json(settings('solarcell',serverPreset,serverVersion),{headers:{ETag:`"${serverVersion}"`}});
   }) as typeof fetch;
   try{
-    const render=(ws:'solarcell'|'smart_home')=>act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:{...session,workspaceId:ws}},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView))));});
+    const render=(ws:'solarcell'|'smart_home')=>act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:{...session,workspaceId:ws}},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView,{key:`owner:${ws}`}))));});
     await render('solarcell');
     await wait(()=>ctx.visualPreset==='dark_company'&&[...rootEl.querySelectorAll('select')].some(s=>s.value==='dark_company'),'initial solarcell preset loaded');
-    await act(async()=>ctx.setVisualPreset('dark_neutral'));
-    const revBefore=ctx.getVisualPresetRevision();
-    assert.ok(revBefore>0,'manual selection increments revision');
     const select=[...rootEl.querySelectorAll('select')].find(s=>s.value==='dark_company') as HTMLSelectElement;
     await act(async()=>props(select).onChange({target:{value:'light_neutral'}}));
     await act(async()=>props(rootEl.querySelector('form')!).onSubmit({preventDefault:()=>{}}));
     await saveStartedPromise;
     await render('smart_home');
     await render('solarcell');
-    assert.equal(ctx.getVisualPresetRevision(),revBefore,'manual-selection revision remains unchanged across A-B-A switch');
+    await wait(()=>[...rootEl.querySelectorAll('select')].some(s=>s.value==='dark_company'),'remounted solarcell loaded v1 before v2 committed');
     await act(async()=>releaseSave());
-    await wait(()=>ctx.visualPreset==='light_neutral','confirmed preset reconciles after A-B-A switch');
-    assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'),'high_visibility_light');
-    assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');
+    assert.equal(serverVersion,2,'committed server save is retained');
+    await act(async()=>ctx.setVisualPreset('dark_neutral'));
+    const revManual=ctx.getVisualPresetRevision();
+    const select2=[...rootEl.querySelectorAll('select')].find(s=>s.value==='dark_company') as HTMLSelectElement;
+    await act(async()=>props(select2).onChange({target:{value:'dark_neutral'}}));
+    await act(async()=>props(rootEl.querySelector('form')!).onSubmit({preventDefault:()=>{}}));
+    await wait(()=>saw412,'stale subsequent save receives 412');
+    await wait(()=>[...rootEl.querySelectorAll('button')].some(b=>/Review latest server values/.test(b.textContent??'')),'reload recovery button is shown on 412');
+    const reloadBtn=[...rootEl.querySelectorAll('button')].find(b=>/Review latest server values/.test(b.textContent??''))!;
+    await act(async()=>reloadBtn.click());
+    await wait(()=>!(rootEl.textContent??'').includes('Review the latest version before saving'),'reload clears 412 review-required state');
+    assert.equal(ctx.getVisualPresetRevision(),revManual,'reload preserves newer manual appearance selection revision');
+    assert.equal(ctx.visualPreset,'dark_neutral','reload preserves newer manual appearance selection');
   }finally{releaseSave();globalThis.fetch=oldFetch;resetApiBase();await act(async()=>root.unmount());dom.window.close();for(const[k,d]of prior)if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k];}
 });
 

@@ -843,8 +843,8 @@ export async function handleComplianceJobs(
       JOIN users actor ON actor.id=v.actor_id JOIN users tech ON tech.id=v.technician_id
       WHERE v.workspace_id=? AND v.job_id=? AND (?<>'technician' OR (j.assignee_id=? AND v.technician_id=?)) AND ${currentMembership}
       ORDER BY v.occurred_at,v.visit_id,v.version`).bind(workspace,id,member.role,auth.userId,auth.userId,...who).all():null;
-    const billing = member.role!=='technician' && await billingStorageReady(env.DB) && await env.DB.prepare(`SELECT 1 FROM workspace_memberships wm WHERE ${currentMembership}`).bind(...who).first()
-      ? await billingCustomerState(env.DB,workspace,id) : null;
+    const billing = member.role!=='technician' && await billingStorageReady(env.DB)
+      ? await billingCustomerState(env.DB,workspace,id,{clause:currentMembership,params:who}) : null;
     const customerContact = member.role!=='technician' && billing?.customer_id
       ? await env.DB.prepare(`SELECT c.contact_person,c.email,c.phone
           FROM accounting_job_billing_customer b

@@ -278,6 +278,10 @@ test('keyed workspace A-B-A switch with pending save uses 412 and reload recover
         saveStarted();await savePending;serverVersion=2;serverPreset='light_neutral';
         return Response.json(settings('solarcell',serverPreset,serverVersion),{headers:{ETag:'"2"'}});
       }
+      if(headers.get('If-Match')==='"2"'&&serverVersion===2){
+        serverVersion=3;serverPreset='dark_neutral';
+        return Response.json(settings('solarcell',serverPreset,serverVersion),{headers:{ETag:'"3"'}});
+      }
       saw412=true;
       return Response.json({error:'VERSION_CONFLICT',message:'Settings changed on server.'},{status:412,headers:{ETag:`"${serverVersion}"`}});
     }
@@ -306,9 +310,14 @@ test('keyed workspace A-B-A switch with pending save uses 412 and reload recover
     await wait(()=>[...rootEl.querySelectorAll('button')].some(b=>/Review latest server values/.test(b.textContent??'')),'reload recovery button is shown on 412');
     const reloadBtn=[...rootEl.querySelectorAll('button')].find(b=>/Review latest server values/.test(b.textContent??''))!;
     await act(async()=>reloadBtn.click());
-    await wait(()=>!(rootEl.textContent??'').includes('Review the latest version before saving'),'reload clears 412 review-required state');
+    await wait(()=>(rootEl.textContent??'').includes('Latest server version loaded. Compare it with your retained edits, then save deliberately.'),'reload shows latest-server-version feedback');
     assert.equal(ctx.getVisualPresetRevision(),revManual,'reload preserves newer manual appearance selection revision');
     assert.equal(ctx.visualPreset,'dark_neutral','reload preserves newer manual appearance selection');
+    const select3=[...rootEl.querySelectorAll('select')].find(s=>s.value==='dark_neutral') as HTMLSelectElement;
+    assert.ok(select3,'retained form edit dark_neutral is preserved after reload');
+    await act(async()=>props(rootEl.querySelector('form')!).onSubmit({preventDefault:()=>{}}));
+    await wait(()=>serverVersion===3,'deliberate retry with refreshed ETag succeeds');
+    assert.equal(serverPreset,'dark_neutral','deliberate retry persists dark_neutral');
   }finally{releaseSave();globalThis.fetch=oldFetch;resetApiBase();await act(async()=>root.unmount());dom.window.close();for(const[k,d]of prior)if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k];}
 });
 

@@ -329,6 +329,7 @@ test('contact-only settings save preserves prior manual toolbar preset selection
     await wait(()=>patchBody!==null,'contact-only PATCH submitted');
     assert.equal((patchBody as any).contact_phone,'0411111111');
     assert.equal(Object.hasOwn(patchBody!,'preferred_preset'),false,'preferred_preset omitted from contact-only PATCH');
+    await wait(()=>(rootEl.textContent??'').includes('Settings saved to the database.'),'authenticated contact-only save-success feedback rendered');
     assert.equal(ctx.visualPreset,'light_neutral','prior manual toolbar selection preserved after contact-only save');
     assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'),'high_visibility_light');
     assert.equal(dom.window.document.documentElement.getAttribute('data-branding'),'neutral');

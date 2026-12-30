@@ -252,7 +252,10 @@ export const ManualWorkflowView: React.FC<{entry?:ManualWorkflowEntryContext|nul
     <section id="manual-customer-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-customer-title">
       <header><div className="flex items-center gap-2"><h2 id="manual-customer-title" className="text-xl font-bold">1. Customer</h2><WorkflowHelpTooltip label="Customer">Select an existing customer or add a new customer record in the selected business.</WorkflowHelpTooltip></div><p className="text-sm text-(--cabms-text-secondary)">Search for an existing customer or add one for this business.</p></header>
       <CustomersView manualWorkflow onCustomerSelected={selectCustomer} selectedCustomerId={current.customer?.id} />
-      {current.customer && <p role="status">Customer selected for this workflow: {current.customer.name}</p>}
+      {current.customer && <div className="cabms-card flex flex-wrap items-center justify-between gap-3 p-3" aria-label="Selected workflow customer">
+        <p role="status" className="min-w-0 text-sm">Selected customer: <strong>{current.customer.name}</strong>{current.workOrder && <span> — this work order remains linked to its original customer.</span>}</p>
+        {!current.workOrder && <button type="button" className="cabms-button-secondary min-h-10 px-3" onClick={() => selectCustomer(null)}>Change customer</button>}
+      </div>}
     </section>
 
     <section id="manual-work-order-section" tabIndex={-1} className="space-y-3 scroll-mt-4 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-400" aria-labelledby="manual-work-order-title">

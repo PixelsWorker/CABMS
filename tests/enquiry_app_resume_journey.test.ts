@@ -54,7 +54,9 @@ test('mounted AppContent opens the authorized website enquiry inbox',async()=>{
  await act(async()=>{(convertAndStart as HTMLButtonElement).click();await new Promise(r=>setTimeout(r,20));});
  for(let i=0;i<100&&!dom.window.document.body.textContent?.includes('Complete Job Workflow');i++)await act(async()=>{await new Promise(r=>setTimeout(r,15));});
  assert.ok(dom.window.document.body.textContent?.includes('Complete Job Workflow'),'successful enquiry conversion should open the complete job workflow');
- assert.ok(dom.window.document.body.textContent?.includes('Customer selected for this workflow: Manual workflow customer'),'customer context should survive conversion and navigation');
+ const selectedCustomer = dom.window.document.querySelector('[aria-label="Selected workflow customer"]');
+ assert.ok(selectedCustomer, 'customer context should survive conversion and navigation');
+ assert.equal(selectedCustomer.querySelector('strong')?.textContent, 'Manual workflow customer', 'converted customer remains selected');
  for(let i=0;i<100&&!dom.window.document.body.textContent?.includes('Manual third-party declarations');i++)await act(async()=>{await new Promise(r=>setTimeout(r,15));});
  assert.ok(dom.window.document.body.textContent?.includes('Manual third-party declarations'),`the shared workflow seam should mount Session B’s job-scoped technician component for the converted manual job; requests=${requested.join(',')}; dom=${dom.window.document.body.textContent}`);
  assert.ok(requested.includes('/api/v1/workspaces/solarcell/compliance-jobs/JOB-PENDING?view=manual-declarations'),'technician component should load declarations scoped to the converted owning business and job');

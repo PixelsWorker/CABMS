@@ -121,7 +121,9 @@ interface CabmsContextType {
   brandingMode: BrandingMode;
   setBrandingMode: (mode: BrandingMode) => void;
   visualPreset: VisualPreset;
-  setVisualPreset: (preset: VisualPreset) => void;
+  setVisualPreset: (preset: VisualPreset, syncActiveBrand?: boolean) => void;
+  getVisualPresetRevision: () => number;
+  applyHydratedVisualPreset: (preset: VisualPreset, version?: number) => void;
   revokeQuote: (jobId: string, reason?: string) => { success: boolean; message: string };
   refuseQuote: (jobId: string, reason?: string) => { success: boolean; message: string };
   technicians: typeof INITIAL_TECHNICIANS;
@@ -514,6 +516,42 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const latestWorkspaceRef = React.useRef<string | null>(activeBrandId);
   latestWorkspaceRef.current = activeBrandId;
   const presetIdentity = session?.profile ? JSON.stringify([session.profile.user.id, activeBrandId]) : null;
+  const manualPresetRef = React.useRef<{identity:string|null; revision:number}>({identity:null, revision:0});
+  const presetReadRef = React.useRef<{identity:string|null; status:'pending'|'success'|'failed'}>({identity:null,status:'pending'});
+  const hydratedPresetRef = React.useRef<{identity:string; preset:VisualPreset; version?:number}|null>(null);
+  const presetScopeRef = React.useRef(presetIdentity);
+  if (presetScopeRef.current !== presetIdentity) {
+    presetScopeRef.current = presetIdentity;
+    manualPresetRef.current = {identity:null, revision:manualPresetRef.current.revision};
+    hydratedPresetRef.current = null;
+  }
+
+  // A newer explicit selection must not be replaced by an older settings read.
+  const selectVisualPreset = (preset: VisualPreset, syncActiveBrand = false) => {
+    if (presetIdentity && !session?.loading) {
+      presetSyncGenRef.current += 1;
+      manualPresetRef.current = {identity:presetIdentity, revision:manualPresetRef.current.revision + 1};
+      setResolvedPresetIdentity(presetIdentity);
+    }
+    setVisualPreset(preset, syncActiveBrand);
+  };
+  const applyHydratedVisualPreset = (preset: VisualPreset, version?: number) => {
+    if (!presetIdentity || session?.loading || manualPresetRef.current.identity === presetIdentity) return;
+    if (!['dark_neutral','dark_company','light_neutral','light_company','high_visibility_dark'].includes(preset)) return;
+    const previous = hydratedPresetRef.current?.identity === presetIdentity ? hydratedPresetRef.current : null;
+    const newerServerVersion = Number.isSafeInteger(version) && version! > (previous?.version ?? 0);
+    if (previous && !newerServerVersion) return;
+    hydratedPresetRef.current = {identity:presetIdentity,preset,version:version ?? previous?.version};
+    if (!previous || newerServerVersion) {
+      setVisualPreset(preset);
+      setResolvedPresetIdentity(presetIdentity);
+      return;
+    }
+    if (presetReadRef.current.identity === presetIdentity && presetReadRef.current.status === 'failed') {
+      setVisualPreset(preset);
+      setResolvedPresetIdentity(presetIdentity);
+    }
+  };
 
   const prevIdentityRef = React.useRef<string | null>(session?.profile?.user.id ?? null);
   useEffect(() => {
@@ -529,13 +567,17 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     if (!session?.profile || !activeBrandId || session.loading) return;
+    if (manualPresetRef.current.identity === presetIdentity) return;
     const gen = ++presetSyncGenRef.current;
     const targetWorkspace = activeBrandId;
     const targetIdentity = JSON.stringify([session.profile.user.id, targetWorkspace]);
+    presetReadRef.current = {identity:targetIdentity,status:'pending'};
     const controller = new AbortController();
     const resolveWithWorkspaceDefault = () => {
       if (!controller.signal.aborted && gen === presetSyncGenRef.current && latestWorkspaceRef.current === targetWorkspace) {
-        const fallback = brands[targetWorkspace]?.preferredPreset;
+        presetReadRef.current = {identity:targetIdentity,status:'failed'};
+        const fallback = hydratedPresetRef.current?.identity === targetIdentity
+          ? hydratedPresetRef.current.preset : brands[targetWorkspace]?.preferredPreset;
         const workspacePreset = fallback === 'dark_neutral' || fallback === 'dark_company' || fallback === 'light_neutral' || fallback === 'light_company' || fallback === 'high_visibility_dark'
           ? fallback : 'light_company';
         setVisualPreset(workspacePreset, false);
@@ -560,11 +602,20 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
         if (controller.signal.aborted || gen !== presetSyncGenRef.current || latestWorkspaceRef.current !== targetWorkspace) return;
         if (!res.ok) { resolveWithWorkspaceDefault(); return; }
-        const data: { preferred_preset?: VisualPreset } | null = await res.json().catch(() => null);
+        const data: { preferred_preset?: VisualPreset; version?: number } | null = await res.json().catch(() => null);
         if (controller.signal.aborted || gen !== presetSyncGenRef.current || latestWorkspaceRef.current !== targetWorkspace) return;
         const p = data?.preferred_preset;
         if (p === 'dark_neutral' || p === 'dark_company' || p === 'light_neutral' || p === 'light_company' || p === 'high_visibility_dark') {
-          setVisualPreset(p, false);
+          presetReadRef.current = {identity:targetIdentity,status:'success'};
+          const hydrated = hydratedPresetRef.current?.identity === targetIdentity ? hydratedPresetRef.current : null;
+          const hasKnownHydratedVersion = Number.isSafeInteger(hydrated?.version);
+          const providerVersionValid = Number.isSafeInteger(data?.version);
+          const providerCannotSupersedeHydrated = hasKnownHydratedVersion
+            && (!providerVersionValid || data!.version! < hydrated!.version!);
+          if (!providerCannotSupersedeHydrated) {
+            hydratedPresetRef.current = {identity:targetIdentity,preset:p as VisualPreset,version:data?.version};
+            setVisualPreset(p, false);
+          }
           setResolvedPresetIdentity(targetIdentity);
         } else resolveWithWorkspaceDefault();
       } catch {
@@ -4862,7 +4913,9 @@ export const CabmsProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         brandingMode,
         setBrandingMode,
         visualPreset,
-        setVisualPreset,
+        setVisualPreset: selectVisualPreset,
+        getVisualPresetRevision: () => manualPresetRef.current.revision,
+        applyHydratedVisualPreset,
         technicians: INITIAL_TECHNICIANS,
         updateBrandConfig: session ? () => ({ success: false, message: 'Use the authenticated settings API.' }) : updateBrandConfig,
         addNewBrandProfile: session ? () => {} : addNewBrandProfile,

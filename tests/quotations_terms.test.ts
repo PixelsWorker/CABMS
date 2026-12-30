@@ -829,12 +829,40 @@ test('Thread #16: revise version/status guards never overwrite customer ACCEPTED
   }, staffToken)).json()) as { quotation: { id: string } };
   const sent1 = (await (await callWorkspace('solarcell', `${q1.quotation.id}/send`, 'POST', {}, staffToken)).json()) as { acceptance_token: string };
 
-  const [acceptRes, reviseRes] = await Promise.all([
-    callPublic(sent1.acceptance_token, 'accept', 'POST', { confirmed: true, accepted_by_name: 'Fast Customer' }),
-    callWorkspace('solarcell', `${q1.quotation.id}/revise`, 'POST', { title: 'Conflicting Revision' }, staffToken),
-  ]);
+  // Hold the revision at its atomic write boundary so acceptance is guaranteed
+  // to commit first. Promise.all alone does not establish which request wins.
+  const originalBatch = db.batch.bind(db);
+  let releaseRevision!: () => void;
+  let revisionReachedBatch!: () => void;
+  const revisionGate = new Promise<void>(resolve => { releaseRevision = resolve; });
+  const revisionEntered = new Promise<void>(resolve => { revisionReachedBatch = resolve; });
+  (db as any).batch = async (statements: any[]) => {
+    if (statements.some(statement => /UPDATE quotations\s+SET acceptance_status = 'SUPERSEDED'/.test(statement.query ?? ''))) {
+      revisionReachedBatch();
+      await revisionGate;
+    }
+    return originalBatch(statements);
+  };
 
-  assert.equal(acceptRes.status, 200);
+  let reviseRes: Response;
+  let revisionGuard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const revisePromise = callWorkspace('solarcell', `${q1.quotation.id}/revise`, 'POST', { title: 'Conflicting Revision' }, staffToken);
+    await Promise.race([
+      revisionEntered,
+      new Promise<never>((_, reject) => { revisionGuard = setTimeout(() => reject(new Error('Revision did not reach its guarded batch')), 5000); }),
+    ]);
+    if (revisionGuard) clearTimeout(revisionGuard);
+    const acceptRes = await callPublic(sent1.acceptance_token, 'accept', 'POST', { confirmed: true, accepted_by_name: 'Fast Customer' });
+    assert.equal(acceptRes.status, 200);
+    releaseRevision();
+    reviseRes = await revisePromise;
+  } finally {
+    releaseRevision();
+    if (revisionGuard) clearTimeout(revisionGuard);
+    (db as any).batch = originalBatch;
+  }
+
   assert.equal(reviseRes.status, 409);
   assert.equal(((await reviseRes.json()) as { code: string }).code, 'ALREADY_ACCEPTED');
 
@@ -842,6 +870,53 @@ test('Thread #16: revise version/status guards never overwrite customer ACCEPTED
   assert.equal(finalOriginal?.acceptance_status, 'ACCEPTED');
   const orphans = await db.prepare(`SELECT id FROM quotations WHERE supersedes_quote_id = ?`).bind(q1.quotation.id).all();
   assert.equal(orphans.results.length, 0, 'Must not create orphaned revised DRAFT when customer accept wins');
+
+  // Verify the opposite serialization too: hold acceptance after its SENT
+  // read, let revision commit, then release the stale conditional acceptance.
+  const q1b = (await (await callWorkspace('solarcell', '', 'POST', {
+    job_id: 'JOB-2026-202',
+    title: 'Revision wins quote',
+    line_items: [{ description: 'Item', quantity: 1, unit_price: 500 }],
+  }, staffToken)).json()) as { quotation: { id: string } };
+  const sent1b = (await (await callWorkspace('solarcell', `${q1b.quotation.id}/send`, 'POST', {}, staffToken)).json()) as { acceptance_token: string };
+  const batchBeforeOppositeRace = db.batch.bind(db);
+  let releaseStaleAcceptance!: () => void;
+  let staleAcceptanceReachedBatch!: () => void;
+  const staleAcceptanceGate = new Promise<void>(resolve => { releaseStaleAcceptance = resolve; });
+  const staleAcceptanceEntered = new Promise<void>(resolve => { staleAcceptanceReachedBatch = resolve; });
+  db.batch = async statements => {
+    if (statements.some(statement => statement.query.includes("SET acceptance_status = 'ACCEPTED'"))) {
+      staleAcceptanceReachedBatch();
+      await staleAcceptanceGate;
+    }
+    return batchBeforeOppositeRace(statements);
+  };
+  let revisionWins: Response;
+  let acceptanceAfterRevision: Response;
+  let staleAcceptanceGuard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const acceptancePromise = callPublic(sent1b.acceptance_token, 'accept', 'POST', { confirmed: true, accepted_by_name: 'Late Customer' });
+    await Promise.race([
+      staleAcceptanceEntered,
+      new Promise<never>((_, reject) => { staleAcceptanceGuard = setTimeout(() => reject(new Error('Acceptance did not reach its guarded batch')), 5000); }),
+    ]);
+    if (staleAcceptanceGuard) clearTimeout(staleAcceptanceGuard);
+    revisionWins = await callWorkspace('solarcell', `${q1b.quotation.id}/revise`, 'POST', { title: 'Winning Revision' }, staffToken);
+    assert.equal(revisionWins.status, 201);
+    releaseStaleAcceptance();
+    acceptanceAfterRevision = await acceptancePromise;
+  } finally {
+    releaseStaleAcceptance();
+    if (staleAcceptanceGuard) clearTimeout(staleAcceptanceGuard);
+    db.batch = batchBeforeOppositeRace;
+  }
+
+  assert.equal(acceptanceAfterRevision.status, 409);
+  assert.equal(((await acceptanceAfterRevision.json()) as { code: string }).code, 'QUOTE_SUPERSEDED');
+  const revisionWinnerState = await db.prepare('SELECT acceptance_status FROM quotations WHERE id=?').bind(q1b.quotation.id).first<{ acceptance_status: string }>();
+  assert.equal(revisionWinnerState?.acceptance_status, 'SUPERSEDED');
+  const revisionWinnerDrafts = await db.prepare('SELECT id FROM quotations WHERE supersedes_quote_id=?').bind(q1b.quotation.id).all();
+  assert.equal(revisionWinnerDrafts.results.length, 1, 'A winning revision creates exactly one replacement draft');
 
   // 2. Concurrent /revise vs /revise creates at most ONE revised draft
   const q2 = (await (await callWorkspace('solarcell', '', 'POST', {

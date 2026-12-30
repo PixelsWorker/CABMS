@@ -121,8 +121,24 @@ export async function signingJourney(url:string,base:string,db:D1Database,bucket
  const snap=await db.prepare('SELECT snapshot_json,digest FROM compliance_signoffs WHERE job_id=? AND occurrence_key=?').bind(job,slot).first<{snapshot_json:string;digest:string}>();assert.ok(snap);
  assert.equal(await db.prepare('SELECT count(*) AS n FROM compliance_signing_session_uses WHERE job_id=? AND occurrence_key=?').bind(job,slot).first('n'),1);
  assert.equal(createHash('sha256').update(snap.snapshot_json).digest('hex'),snap.digest);
- assert.deepEqual(JSON.parse(snap.snapshot_json).answers,{result:'PASS'});
- assert.equal(JSON.parse(snap.snapshot_json).evidence_by_field.proof[0],id);
+ const signedSnapshot=JSON.parse(snap.snapshot_json) as {answers:Record<string,unknown>;evidence_by_field:{proof:string[]};signer:string;signer_name:string|null;technician_name:string|null;provider_subject:string};
+ assert.deepEqual(signedSnapshot.answers,{result:'PASS'});
+ assert.equal(signedSnapshot.evidence_by_field.proof[0],id);
+ assert.equal(signedSnapshot.signer,techId,'the snapshot binds the authenticated signer account');
+ const hasTechProfiles=Boolean(await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
+ const displayName=hasTechProfiles
+   ?"COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),''))"
+   :"COALESCE(NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),''))";
+ const profileJoin=hasTechProfiles?'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=? AND tp.user_id=u.id AND tp.active=1':'';
+ const technicianProfileJoin=hasTechProfiles?'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=j.workspace_id AND tp.user_id=j.assignee_id AND tp.active=1':'';
+ const resolvedIdentity=await db.prepare(`SELECT
+   (SELECT ${displayName} FROM users u ${profileJoin} WHERE u.id=?) AS signer_name,
+   (SELECT ${displayName} FROM compliance_jobs j LEFT JOIN users u ON u.id=j.assignee_id ${technicianProfileJoin}
+    WHERE j.workspace_id='solarcell' AND j.id=?) AS technician_name,
+   (SELECT provider_subject_id FROM user_identity_mappings WHERE user_id=? AND provider_id='firebase') AS provider_subject`)
+   .bind(...(hasTechProfiles?["solarcell",techId,job,techId]:[techId,job,techId]))
+   .first<{signer_name:string|null;technician_name:string|null;provider_subject:string}>();
+ assert.deepEqual({signer_name:signedSnapshot.signer_name,technician_name:signedSnapshot.technician_name,provider_subject:signedSnapshot.provider_subject},resolvedIdentity);
  await expect(await sign(slot,'conflict',input(3,id)),409);
  await save(slot,3,{result:'PASS'});
  await codes(await complete(job,'edited'),'SIGNOFF_REQUIRED',slot);

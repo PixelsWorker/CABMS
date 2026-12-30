@@ -169,6 +169,17 @@ export const CustomersView: React.FC<{
   const [editBrands, setEditBrands] = useState<BrandId[]>([]);
   const [editNotes, setEditNotes] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
+  const [editBusy, setEditBusy] = useState(false);
+  const editGeneration = useRef(0);
+  const editScope = JSON.stringify([workspaceId, session?.profile?.user.id ?? '', sessionRole ?? '', isPersistentMode]);
+  const currentEditScope = useRef(editScope);
+  currentEditScope.current = editScope;
+  useEffect(() => {
+    editGeneration.current++;
+    setEditingCustomer(null);
+    setEditBusy(false);
+    return () => { editGeneration.current++; };
+  }, [editScope]);
 
   // Duplicate Resolution Dialog State (G00-009, G00-010)
   const [duplicateWarning, setDuplicateWarning] = useState<{
@@ -179,7 +190,9 @@ export const CustomersView: React.FC<{
 
   const customerLoadGeneration = useRef(0);
   const customerLoadMounted = useRef(true);
-  const customerLoadScope = JSON.stringify([workspaceId, session?.profile?.user.id, searchQuery, filterBrand]);
+  const customerLoadScope = JSON.stringify([workspaceId, session?.profile?.user.id, sessionRole, isPersistentMode, searchQuery, filterBrand]);
+  const currentCustomerLoadContext = useRef({ isPersistentMode, session, workspaceId, searchQuery, filterBrand });
+  currentCustomerLoadContext.current = { isPersistentMode, session, workspaceId, searchQuery, filterBrand };
   const currentCustomerLoadScope = useRef(customerLoadScope);
   currentCustomerLoadScope.current = customerLoadScope;
   useEffect(() => {
@@ -187,9 +200,9 @@ export const CustomersView: React.FC<{
     return () => { customerLoadMounted.current = false; customerLoadGeneration.current++; };
   }, []);
 
-  const loadCustomersFromApi = useCallback(async () => {
-    if (!isPersistentMode || !session) return;
-    if (!customerLoadMounted.current || currentCustomerLoadScope.current !== customerLoadScope) return;
+  const loadCustomersFromApi = useCallback(async (): Promise<CustomerRecord[] | null> => {
+    if (!isPersistentMode || !session) return null;
+    if (!customerLoadMounted.current || currentCustomerLoadScope.current !== customerLoadScope) return null;
     const generation = ++customerLoadGeneration.current;
     const isCurrent = () => customerLoadMounted.current && generation === customerLoadGeneration.current && currentCustomerLoadScope.current === customerLoadScope;
     setApiLoading(true);
@@ -213,13 +226,55 @@ export const CustomersView: React.FC<{
         throw new Error(problem.detail || `Failed to load customers (HTTP ${res.status})`);
       }
       const data = (await res.json()) as { customers: ApiCustomerRecord[] };
-      if (isCurrent()) setApiCustomers(data.customers.map(mapApiCustomer));
+      if (isCurrent()) {
+        const rows = data.customers.map(mapApiCustomer);
+        setApiCustomers(rows);
+        return rows;
+      }
     } catch (err) {
       if (isCurrent()) setApiError(err instanceof Error ? err.message : 'Unable to load persisted customers');
     } finally {
       if (isCurrent()) setApiLoading(false);
     }
+    return null;
   }, [isPersistentMode, session, workspaceId, searchQuery, filterBrand, customerLoadScope]);
+
+  const reloadCustomersForCurrentScope = useCallback(async (): Promise<CustomerRecord[] | null> => {
+    const context = currentCustomerLoadContext.current;
+    if (!context.isPersistentMode || !context.session || !customerLoadMounted.current) return null;
+    const scope = currentCustomerLoadScope.current;
+    const generation = ++customerLoadGeneration.current;
+    const isCurrent = () => customerLoadMounted.current && generation === customerLoadGeneration.current && currentCustomerLoadScope.current === scope;
+    setApiLoading(true);
+    setApiError(null);
+    setApiCustomers(null);
+    try {
+      const token = await context.session.token();
+      if (!isCurrent()) return null;
+      const params = new URLSearchParams();
+      if (context.searchQuery.trim()) params.set('q', context.searchQuery.trim());
+      if (context.filterBrand !== 'all') params.set('brand', context.filterBrand);
+      const qs = params.toString();
+      const response = await fetch(
+        buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(context.workspaceId)}/customers${qs ? `?${qs}` : ''}`),
+        { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' }, signal: AbortSignal.timeout(10000) },
+      );
+      if (!response.ok) {
+        const problem = (await response.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(problem.detail || `Failed to load customers (HTTP ${response.status})`);
+      }
+      const data = (await response.json()) as { customers: ApiCustomerRecord[] };
+      if (!isCurrent()) return null;
+      const rows = data.customers.map(mapApiCustomer);
+      setApiCustomers(rows);
+      return rows;
+    } catch (error) {
+      if (isCurrent()) setApiError(error instanceof Error ? error.message : 'Unable to load persisted customers');
+      return null;
+    } finally {
+      if (isCurrent()) setApiLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (isPersistentMode) {
@@ -378,8 +433,11 @@ export const CustomersView: React.FC<{
             created.myob_result?.message || `[SANDBOX] Saved customer ${created.customer.name} (${created.customer.myob_customer_id}).`,
             created.customer.sync_status === 'SYNCED' ? 'success' : created.customer.sync_status === 'FAILED' ? 'error' : 'warning'
           );
+          const [curWs, curUser] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
           resetCreateForm();
-          await loadCustomersFromApi();
+          if (customerLoadMounted.current && session?.profile?.user.id === curUser && workspaceId === curWs) {
+            await reloadCustomersForCurrentScope();
+          }
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Failed to create customer');
         } finally {
@@ -422,7 +480,9 @@ export const CustomersView: React.FC<{
   };
 
   const openEditModal = (customer: Customer) => {
+    editGeneration.current++;
     setEditingCustomer(customer);
+    setEditBusy(false);
     setEditError(null);
     setEditName(customer.name);
     setEditContact(customer.contactPerson);
@@ -433,18 +493,28 @@ export const CustomersView: React.FC<{
     setEditNotes(customer.notes || '');
   };
 
+  const closeEditModal = () => {
+    editGeneration.current++;
+    setEditingCustomer(null);
+    setEditBusy(false);
+  };
+
   const handleEditSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCustomer || !editName.trim() || !editEmail.trim()) return;
+    const generation = ++editGeneration.current;
+    const requestScope = editScope;
+    const isCurrentEdit = () => editGeneration.current === generation && currentEditScope.current === requestScope;
     const effectiveBrands = editBrands.filter(id => defaultAffiliations.includes(id));
     const safeBrands = effectiveBrands.length ? effectiveBrands : [activeBrandId];
 
     if (isPersistentMode && session) {
       void (async () => {
-        setApiBusy(true);
+        setEditBusy(true);
         setEditError(null);
         try {
           const token = await session.token();
+          if (!isCurrentEdit()) return;
           const res = await fetch(
             buildApiUrl(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/customers/${encodeURIComponent(editingCustomer.id)}`),
             {
@@ -469,13 +539,21 @@ export const CustomersView: React.FC<{
             const problem = (await res.json().catch(() => ({}))) as { detail?: string };
             throw new Error(problem.detail || `Update failed (HTTP ${res.status})`);
           }
+          if (!isCurrentEdit()) {
+            const [reqUser, reqWs] = JSON.parse(requestScope) as [string | undefined, string | undefined];
+            const [curUser, curWs] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
+            if (customerLoadMounted.current && reqUser === curUser && reqWs === curWs) {
+              await reloadCustomersForCurrentScope();
+            }
+            return;
+          }
           showDemoNotification(`Updated customer ${editName.trim()} and brand affiliations.`, 'success');
           setEditingCustomer(null);
           await loadCustomersFromApi();
         } catch (err) {
-          setEditError(err instanceof Error ? err.message : 'Failed to update customer');
+          if (isCurrentEdit()) setEditError(err instanceof Error ? err.message : 'Failed to update customer');
         } finally {
-          setApiBusy(false);
+          if (isCurrentEdit()) setEditBusy(false);
         }
       })();
       return;
@@ -525,8 +603,11 @@ export const CustomersView: React.FC<{
           const result=await res.json() as {customer:ApiCustomerRecord;myob_result?:{message?:string}};
           window.sessionStorage.removeItem(storageKey);
           const status=result.customer.sync_status;
+          const [curWs, curUser] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
           showDemoNotification(result.myob_result?.message || `[SANDBOX] Customer sync status: ${status}.`,status==='SYNCED'?'success':status==='FAILED'?'error':'warning');
-          await loadCustomersFromApi();
+          if (customerLoadMounted.current && session?.profile?.user.id === curUser && workspaceId === curWs) {
+            await reloadCustomersForCurrentScope();
+          }
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Retry sync failed');
         } finally {
@@ -581,8 +662,11 @@ export const CustomersView: React.FC<{
             confirmSynced ? '[SANDBOX] Customer reconciled and linked to MYOB Sandbox.' : '[SANDBOX] Uncertain draft rejected.',
             'info'
           );
+          const [curWs, curUser] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
           setReconcileCustomerTarget(null);
-          await loadCustomersFromApi();
+          if (customerLoadMounted.current && session?.profile?.user.id === curUser && workspaceId === curWs) {
+            await reloadCustomersForCurrentScope();
+          }
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Reconciliation failed');
         } finally {
@@ -749,7 +833,10 @@ export const CustomersView: React.FC<{
                 filteredCustomers.map(customer => (
                   <tr key={customer.id} className="hover:bg-slate-800/40 transition">
                     <td className="p-3">
-                      <div className="font-bold text-(--cabms-text-primary) text-sm">{customer.name}</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-(--cabms-text-primary) text-sm">{customer.name}</span>
+                        {manualWorkflow && selectedCustomerId === customer.id && <span className="px-2 py-0.5 rounded border border-sky-700 bg-sky-950 text-sky-200 text-[10px] font-bold" aria-label={`Selected customer: ${customer.name}`}>Selected</span>}
+                      </div>
                       <div className="text-[11px] text-(--cabms-text-secondary) flex items-center space-x-1 mt-0.5">
                         <FontAwesomeIcon icon={faLocationDot} className="w-3 h-3 text-slate-500" />
                         <span>{customer.billingAddress || 'No address recorded'}</span>
@@ -1103,14 +1190,14 @@ export const CustomersView: React.FC<{
               <div className="flex items-center justify-end space-x-2 pt-3 border-t border-slate-800">
                 <button
                   type="button"
-                  onClick={() => setEditingCustomer(null)}
+                  onClick={closeEditModal}
                   className="px-4 py-2 cabms-surface-subtle border cabms-border text-(--cabms-text-secondary) rounded font-semibold cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={apiBusy}
+                  disabled={editBusy}
                   className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white rounded font-bold cursor-pointer"
                 >
                   Save Changes

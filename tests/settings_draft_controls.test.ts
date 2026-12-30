@@ -22,10 +22,10 @@ const makeSession = (workspaceId: 'solarcell' | 'smart_home', userId = 'draft-ow
   invalidate: () => {}, loading: false, error: '',
 });
 
-const serverSettings = (workspaceId: string, version = 1, phone = '0400000000') => ({
+const serverSettings = (workspaceId: string, version = 1, phone = '0400000000', tagline = 'Original tagline', preset: 'dark_company' | 'light_neutral' = 'dark_company') => ({
   workspace_id: workspaceId, version, trading_name: `${workspaceId} Trading`, contact_phone: phone,
   contact_email: 'ops@example.invalid', operational_address: '1 Test Street', operating_hours: 'Mon-Fri',
-  tagline: 'Original tagline', preferred_preset: 'dark_company' as const, accent_color: '#123456', contract_threshold_cents: 50000,
+  tagline, preferred_preset: preset, accent_color: '#123456', contract_threshold_cents: 50000,
 });
 
 const providerSettings = (workspaceId = 'solarcell', version = 1) => ({
@@ -99,15 +99,22 @@ test('workspace and provider forms confirm local-only discard; uncertain provide
   const originalFetch = globalThis.fetch;
   const patchRequests: Array<{ url: string; body: Record<string, unknown>; ifMatch: string | null }> = [];
   let providerPatchMode: 'success' | 'uncertain' = 'success';
+  let workspaceConflict = false;
+  let workspaceVersion = 1;
+  let workspacePhoneValue = '0400000000';
+  let workspaceTaglineValue = 'Original tagline';
+  let workspacePresetValue: 'dark_company' | 'light_neutral' = 'dark_company';
+  let workspaceThresholdValue = 50000;
   const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); }); };
   try {
     setApiBase('http://localhost');
     setApiFetchHandler(async request => {
       const workspace = new URL(request.url).pathname.split('/').filter(Boolean).at(-2)!;
       if (request.method === 'PATCH') {
+        if (workspaceConflict) return new Response('', { status: 412 });
         return new Response(JSON.stringify({ ...serverSettings(workspace, 2), ...JSON.parse(await request.text()) }), { headers: { 'Content-Type': 'application/json', ETag: '"2"' } });
       }
-      return new Response(JSON.stringify(serverSettings(workspace)), { headers: { 'Content-Type': 'application/json', ETag: '"1"' } });
+      return new Response(JSON.stringify({ ...serverSettings(workspace, workspaceVersion, workspacePhoneValue, workspaceTaglineValue, workspacePresetValue), contract_threshold_cents: workspaceThresholdValue }), { headers: { 'Content-Type': 'application/json', ETag: `"${workspaceVersion}"` } });
     });
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(String(input), init);
@@ -143,6 +150,44 @@ test('workspace and provider forms confirm local-only discard; uncertain provide
     await act(async () => dom.window.document.querySelector<HTMLButtonElement>('[role="alertdialog"] button:last-child')!.click());
     assert.equal(dom.window.document.querySelector<HTMLInputElement>('#ws-phone')!.value, '0400000000');
     assert.equal(patchRequests.length, 0, 'discarding workspace edits sends no API request');
+
+    const workspacePhone = dom.window.document.querySelector<HTMLInputElement>('#ws-phone')!;
+    const workspacePhoneProps = (workspacePhone as any)[Object.keys(workspacePhone).find(key => key.startsWith('__reactProps$'))!];
+    await act(async () => workspacePhoneProps.onChange({ target: { value: 'retained after conflict' } }));
+    const tagline = dom.window.document.querySelector<HTMLInputElement>('#ws-tagline')!;
+    const taglineProps = (tagline as any)[Object.keys(tagline).find(key => key.startsWith('__reactProps$'))!];
+    await act(async () => taglineProps.onChange({ target: { value: 'local tagline draft' } }));
+    const preset = dom.window.document.querySelector<HTMLSelectElement>('#ws-preset')!;
+    const presetProps = (preset as any)[Object.keys(preset).find(key => key.startsWith('__reactProps$'))!];
+    await act(async () => presetProps.onChange({ target: { value: 'light_neutral' } }));
+    const threshold = dom.window.document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    const thresholdProps = (threshold as any)[Object.keys(threshold).find(key => key.startsWith('__reactProps$'))!];
+    await act(async () => thresholdProps.onChange({ target: { value: '60000', valueAsNumber: 60000 } }));
+    workspaceConflict = true;
+    await act(async () => dom.window.document.querySelector<HTMLFormElement>('form.cabms-card')?.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+    await settle();
+    const reloadWorkspace = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('form.cabms-card button[type="button"]')).find(button => /Review latest server values/.test(button.textContent || ''));
+    assert.ok(reloadWorkspace, '412 exposes an explicit latest-settings reload action');
+    assert.match(dom.window.document.querySelector('form.cabms-card')?.textContent || '', /Review the latest version before saving/);
+    workspaceVersion = 2;
+    workspacePhoneValue = '0411111111';
+    workspaceTaglineValue = 'Latest server tagline';
+    workspacePresetValue = 'dark_company';
+    workspaceThresholdValue = 72000;
+    workspaceConflict = false;
+    await act(async () => reloadWorkspace.click());
+    await settle();
+    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#ws-phone')!.value, 'retained after conflict', 'reload preserves the local edit for deliberate comparison');
+    assert.equal(dom.window.document.querySelector<HTMLInputElement>('#ws-tagline')!.value, 'local tagline draft', 'reload retains a local text-field edit');
+    assert.equal(dom.window.document.querySelector<HTMLSelectElement>('#ws-preset')!.value, 'light_neutral', 'reload retains a local preset edit');
+    assert.equal(threshold.value, '60000', 'reload retains the local numeric threshold draft');
+    assert.match(dom.window.document.querySelector('[aria-label="Latest server contract threshold"]')?.textContent || '', /720\.00 AUD/, 'latest numeric threshold is shown distinctly from its retained draft');
+    const comparisons = dom.window.document.querySelector('form.cabms-card details');
+    assert.ok(comparisons, 'the shared feedback comparison is shown without adding duplicate controls');
+    assert.match(comparisons.textContent || '', /Operational phone[\s\S]*0411111111/, 'latest server phone is distinguishable from the retained draft');
+    assert.match(comparisons.textContent || '', /Tagline[\s\S]*Latest server tagline/, 'latest server text field is distinguishable from the retained draft');
+    assert.match(comparisons.textContent || '', /Appearance preset[\s\S]*dark_company/, 'latest server preset is distinguishable from the retained draft');
+    assert.doesNotMatch(dom.window.document.querySelector('form.cabms-card')?.textContent || '', /Review the latest version before saving/, 'successful review reload clears the conflict gate');
 
     const providerHost = dom.window.document.querySelector<HTMLInputElement>('#provider-smtp-host')!;
     const hostProps = (providerHost as any)[Object.keys(providerHost).find(key => key.startsWith('__reactProps$'))!];

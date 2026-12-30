@@ -33,6 +33,9 @@ export async function revokeSigningSessionsForLogout(actorId:string,getToken:()=
 
 export type Membership={workspace_id:string;role:string;name:string};
 export type Job={started?:number;scheduled?:number|null;id:string;workspace_id:string;title:string;status:string;version:number;archived_at?:string|null;archive_version?:number;workflow_kind?:'TYPED'|'MANUAL';brand_id?:string|null;manual_context?:string|null;manual_baseline_id?:string|null;manual_baseline_version?:number|null;job_type_id?:string|null;policy_id:string|null;assignee_id:string|null;technician:string|null;photo_cap:number|null;photo_count:number;customer_id?:string|null;customer_name?:string|null;site_address?:string|null};
+export type JobPageStatus='DRAFT'|'OPEN'|'SCHEDULED'|'IN_PROGRESS'|'CANCELLED'|'COMPLETED';
+export type JobPageOptions={page?:number;pageSize?:number;q?:string;status?:JobPageStatus;includeArchived?:boolean};
+export type JobPage={jobs:Job[];page:number;page_size:number;total_count:number;total_pages:number;dashboard_totals:{open:number;scheduled:number;in_progress:number}};
 export type ManualJobCreateInput={workflow_kind:'MANUAL';brand_id:string;customer_id:string;customer_name:string;title:string;site_address:string;assignee_id:string|null};
 export type ManualJobReceipt={job_id:string;operation_id:string;status:'DRAFT'|'OPEN';version:number};
 export type ManualDraftSaveReceipt=ManualJobReceipt & {skipped_baseline_revision_ids:string[]};
@@ -43,7 +46,8 @@ export type Finding={id:string;reason:string;resolution:string|null};
 export type Requirement={occurrence_key:string;revision_id:string;title:string;origin:string;required:number;answer_version:number;signed_digest:string|null;has_signed_history?:number;withdrawal_reason?:string|null;may_sign:number;answers:Record<string,unknown>;needs_answer_review?:boolean;fields:Field[];photos:{id:string;bytes:number}[];findings?:Finding[]};
 type VisitEvent=Pick<Visit,'visit_id'|'version'|'status'|'reason'|'starts_at'|'technician'|'duration_minutes'> & {actor:string;occurred_at:string};
 export type BillingCustomer={brand_id:string;customer_id:string|null;customer_name:string|null;version:number;state:'UNLINKED'|'LINKED'|'CONFLICT';frozen:number};
-export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];billing_customer?:BillingCustomer;job:Job;requirements:Requirement[];manual_baseline_revision_ids?:string[]};
+export type CustomerContact={contact_person:string|null;email:string|null;phone:string|null};
+export type Detail={history?:{operation_id?:string;action:string;actor:string;occurred_at:string}[];visit_history?:VisitEvent[];billing_customer?:BillingCustomer;customer_contact?:CustomerContact|null;job:Job;requirements:Requirement[];manual_baseline_revision_ids?:string[]};
 export type JobOperationalData={
  primary_workspace_id:string;job_id:string;owner_workspace_id:string;title:string;site_address:string;detail_version:number;
  archived_at:string|null;archive_version:number;
@@ -65,19 +69,21 @@ export function isConfirmedRejection(error:unknown){
 export const signIntent='I confirm the saved answers and linked evidence for this form occurrence.';
 export const part=encodeURIComponent;
 export function jobsClient(token:()=>Promise<string>){
- async function request<T>(path:string,method='GET',body?:unknown,headers:Record<string,string>={},isCurrent:()=>boolean=()=>true):Promise<T>{
+ async function requestUrl<T>(url:string,method='GET',body?:unknown,headers:Record<string,string>={},isCurrent:()=>boolean=()=>true):Promise<T>{
   let authToken:string;
   try{authToken=await token();}
   catch(err){throw new JobError(401,{detail:err instanceof Error?err.message:'Sign in again to continue.'});}
   if(!isCurrent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED',detail:'The workflow selection changed before this request could be sent.'});
   const binary=body instanceof Blob;
-  const response=await fetch(buildApiUrl('/api/v1/workspaces/'+path),{method,cache:'no-store',signal:AbortSignal.timeout(20000),
+  const response=await fetch(buildApiUrl(url),{method,cache:'no-store',signal:AbortSignal.timeout(20000),
    headers:{Authorization:'Bearer '+authToken,...(body===undefined?{}:{'Content-Type':binary?body.type:'application/json'}),...headers},
    body:body===undefined?undefined:binary?body:JSON.stringify(body)});
   const json=await response.json().catch(()=>({}));
   if(!response.ok)throw new JobError(response.status,json);
   return json as T;
  }
+ const request=<T>(path:string,method='GET',body?:unknown,headers:Record<string,string>={},isCurrent:()=>boolean=()=>true)=>
+  requestUrl<T>('/api/v1/workspaces/'+path,method,body,headers,isCurrent);
  const path=(w:string,j?:string)=>part(w)+'/compliance-jobs'+(j?'/'+part(j):'');
  const form=(w:string,j:string,s:string)=>path(w,j)+'/forms/'+part(s);
  const operational=(job:Job)=>part(job.workspace_id)+'/primary-workspaces/'+part(job.workspace_id)+'/compliance-jobs/'+part(job.id)+'/operational';
@@ -185,6 +191,16 @@ export function jobsClient(token:()=>Promise<string>){
   async list(w:string,includeArchived=false){let after:string|null=null;const rows:Job[]=[];
    do{const query=new URLSearchParams();if(includeArchived)query.set('include_archived','1');if(after)query.set('after',after);const page:{jobs:Job[];after:string|null}=await request(path(w)+(query.size?'?'+query.toString():''));rows.push(...page.jobs);after=page.after;}while(after);
    return rows;
+  },
+  listPage:(w:string,options:JobPageOptions={},isCurrent:()=>boolean=()=>true)=>{
+   const query=new URLSearchParams();query.set('page',String(options.page??1));query.set('page_size',String(options.pageSize??10));
+   if(options.q?.trim())query.set('q',options.q.trim());if(options.status)query.set('status',options.status);if(options.includeArchived)query.set('include_archived','1');
+   return request<JobPage>(path(w)+'?'+query.toString(),'GET',undefined,{},isCurrent);
+  },
+  listAllPage:(options:JobPageOptions={},isCurrent:()=>boolean=()=>true)=>{
+   const query=new URLSearchParams();query.set('page',String(options.page??1));query.set('page_size',String(options.pageSize??10));
+   if(options.q?.trim())query.set('q',options.q.trim());if(options.status)query.set('status',options.status);if(options.includeArchived)query.set('include_archived','1');
+   return requestUrl<JobPage>('/api/v1/compliance-jobs?'+query.toString(),'GET',undefined,{},isCurrent);
   },
   detail:(w:string,j:string,isCurrent:()=>boolean=()=>true)=>request<Detail>(path(w,j),'GET',undefined,{},isCurrent),
   withdraw:(job:Job,r:Requirement,decision:boolean,reason:string,key:string)=>{

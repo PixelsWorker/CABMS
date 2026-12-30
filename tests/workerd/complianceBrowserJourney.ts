@@ -172,6 +172,7 @@ export async function browserJourney(workerUrl:string,base:string,office:string,
   title: 'Autofill inspection', code: 'AUTOFILL-001', description: 'P1 autofill regression form', category: 'Custom', brand_id: 'solarcell',
   schema: { sections: [{ title: 'Details', fields: [
    { key: 'job_ref', label: 'Job reference', type: 'READONLY_AUTOFILL', autofill_source: 'job.id' },
+   { key: 'technician_name', label: 'Technician name', type: 'READONLY_AUTOFILL', autofill_source: 'technician.name' },
    { key: 'result', label: 'Result', type: 'PASS_FAIL', required: true },
    { key: 'notes', label: 'Notes', type: 'TEXT' },
    { key: 'proof', label: 'Proof', type: 'PHOTO', required: true },
@@ -185,15 +186,21 @@ export async function browserJourney(workerUrl:string,base:string,office:string,
  await post(workspace + '/job-types/' + autoType.id + '/policies/' + autoType.policyId + '/approve', admin, 200);
  const { job_id: autoJob } = await post<{ job_id: string }>(base, office, 201, { title: 'Autofill fixture', job_type_id: autoType.id, expected_policy_id: autoType.policyId, customer_name: 'Fixture Customer', site_address: '1 Fixture Street', assignee_id: 'test_g01_usr_technician' }, { 'Idempotency-Key': 'p1-autofill-job' });
  const autoJobPath = base + '/' + autoJob;
+ const technicianIdentity=await db.prepare("SELECT email FROM users WHERE id='test_g01_usr_technician'").first<{email:string}>();
+ assert.ok(technicianIdentity);
+ await db.prepare("UPDATE users SET display_name='',email='' WHERE id='test_g01_usr_technician'").run();
  await db.prepare("INSERT INTO compliance_signer_grants(workspace_id,revision_id,user_id) VALUES('solarcell',?,'test_g01_usr_technician')").bind(autoForm.revision_id).run();
- const autoInitial = await getJson<{ requirements: Array<{ occurrence_key: string }> }>(autoJobPath, technician);
+ const autoInitial = await getJson<{ requirements: Array<{ occurrence_key: string; answers: Record<string, unknown>; autofill_preview?: Record<string, string | null> }> }>(autoJobPath, technician);
  const autoSlot = autoInitial.requirements[0].occurrence_key;
+ assert.deepEqual(autoInitial.requirements[0].answers,{},'unanswered trusted autofill is not fabricated into the mutable answer draft');
+ assert.deepEqual(autoInitial.requirements[0].autofill_preview,{job_ref:autoJob,technician_name:null},'opening detail exposes separate trusted, display-only autofill values, including unavailable sources');
  // Initial answer save omitting READONLY_AUTOFILL.
  const autoSave1 = await callJson(autoJobPath, 'PATCH', technician, { occurrence_key: autoSlot, expected_answer_version: 0, answers: { result: 'PASS' } }, { 'If-Match': '"1"' });
  assert.equal(autoSave1.status, 200, await autoSave1.clone().text());
  const autoAfterSave1 = await getJson<{ requirements: Array<{ answer_version: number; answers: Record<string, unknown> }> }>(autoJobPath, technician);
  assert.equal(autoAfterSave1.requirements[0].answer_version, 1);
  assert.equal(autoAfterSave1.requirements[0].answers.job_ref, autoJob);
+ assert.equal(autoAfterSave1.requirements[0].answers.technician_name,undefined,'unavailable optional autofill is not fabricated into saved answers');
  // Forged READONLY_AUTOFILL submission rejected by server (422 INVALID_FIELD).
  const forgedAuto = await callJson(autoJobPath, 'PATCH', technician, { occurrence_key: autoSlot, expected_answer_version: 1, answers: { result: 'PASS', job_ref: 'forged-id' } }, { 'If-Match': '"1"' });
  assert.equal(forgedAuto.status, 422);
@@ -203,13 +210,33 @@ export async function browserJourney(workerUrl:string,base:string,office:string,
  assert.equal(autoEv1.status, 201);
  const autoEv1Id = (await autoEv1.json() as { upload_id: string }).upload_id;
  await post(autoJobPath + '/forms/' + encodeURIComponent(autoSlot) + '/evidence/' + autoEv1Id + '/finalize', technician, 200);
- await post(autoJobPath + '/forms/' + encodeURIComponent(autoSlot) + '/sign', technician, 200, { expected_job_version: 1, answer_version: 1, intent_version: 'cabms-form-attestation-v1', evidence_by_field: { proof: [autoEv1Id] } }, { 'Idempotency-Key': 'p1-sign-1' });
+ await db.prepare("UPDATE users SET display_name='R03 identity appeared before sign',email=? WHERE id='test_g01_usr_technician'").bind(technicianIdentity.email).run();
+ const changedSourceSign=await callJson(autoJobPath+'/forms/'+encodeURIComponent(autoSlot)+'/sign','POST',technician,
+  {expected_job_version:1,answer_version:1,intent_version:'cabms-form-attestation-v1',evidence_by_field:{proof:[autoEv1Id]}},
+  {'Idempotency-Key':'p1-sign-source-changed'});
+ assert.equal(changedSourceSign.status,409,'source changed since SAVE blocks signing before the immutable D1 snapshot guard');
+ assert.equal((await changedSourceSign.json() as {blockers:Array<{code:string;field?:string}>}).blockers.some(b=>b.code==='UNVERIFIED_ANSWER'&&b.field==='technician_name'),true);
+ await db.prepare("UPDATE users SET display_name='',email='' WHERE id='test_g01_usr_technician'").run();
+ await post(autoJobPath + '/forms/' + encodeURIComponent(autoSlot) + '/sign', technician, 200, { expected_job_version: 1, answer_version: 1, intent_version: 'cabms-form-attestation-v1', evidence_by_field: { proof: [autoEv1Id] } }, { 'Idempotency-Key': 'p1-sign-1', 'X-Test-Identity-Interleave':'after-first-name-read' });
+ const r03Snapshot=await db.prepare('SELECT snapshot_json FROM compliance_signoffs WHERE job_id=? AND occurrence_key=? AND answer_version=1').bind(autoJob,autoSlot).first<{snapshot_json:string}>();
+ assert.ok(r03Snapshot);
+ const r03Signed=JSON.parse(r03Snapshot.snapshot_json) as {answers:Record<string,unknown>;signer_name:string|null;technician_name:string|null};
+ assert.equal(r03Signed.signer_name,null);
+ assert.equal(r03Signed.technician_name,null);
+ assert.equal(r03Signed.answers.technician_name,undefined);
+ const savedAutoJson=await db.prepare("SELECT answers_json FROM compliance_answers WHERE job_id=? AND occurrence_key=? AND version=1").bind(autoJob,autoSlot).first<string>('answers_json');
+ assert.equal(JSON.parse(savedAutoJson??'{}').technician_name,undefined,'immutable answer row remains missing the value unavailable at save');
+ assert.equal(await db.prepare("SELECT display_name FROM users WHERE id='test_g01_usr_technician'").first('display_name'),'R03 identity changed after first resolution');
+ const afterSign=await getJson<{requirements:Array<{autofill_preview?:Record<string,string|null>;signed_autofill_snapshot?:Record<string,string|null>}>}>(autoJobPath,technician);
+ assert.equal(afterSign.requirements[0].autofill_preview,undefined,'signed requirements suppress the display-only preview');
+ assert.deepEqual(afterSign.requirements[0].signed_autofill_snapshot,{job_ref:autoJob},'signed display map contains only values present in the exact, digest-verified snapshot; it does not substitute current source values');
  // Correction of signed form omitting READONLY_AUTOFILL -> answer_version 2.
  const autoSave2 = await callJson(autoJobPath, 'PATCH', technician, { occurrence_key: autoSlot, expected_answer_version: 1, answers: { result: 'PASS', notes: 'Corrected after signoff' } }, { 'If-Match': '"1"' });
  assert.equal(autoSave2.status, 200, await autoSave2.clone().text());
  const autoAfterSave2 = await getJson<{ requirements: Array<{ answer_version: number; answers: Record<string, unknown> }> }>(autoJobPath, technician);
  assert.equal(autoAfterSave2.requirements[0].answer_version, 2);
  assert.equal(autoAfterSave2.requirements[0].answers.job_ref, autoJob);
+ assert.equal(autoAfterSave2.requirements[0].answers.technician_name,'R03 identity changed after first resolution');
  assert.equal(autoAfterSave2.requirements[0].answers.notes, 'Corrected after signoff');
  // Existing v1 snapshot and evidence preserved.
  const v1Snap = await db.prepare('SELECT snapshot_json FROM compliance_signoffs WHERE job_id=? AND occurrence_key=? AND answer_version=1').bind(autoJob, autoSlot).first<{ snapshot_json: string }>();
@@ -224,4 +251,25 @@ export async function browserJourney(workerUrl:string,base:string,office:string,
  const autoEv2Id = (await autoEv2.json() as { upload_id: string }).upload_id;
  await post(autoJobPath + '/forms/' + encodeURIComponent(autoSlot) + '/evidence/' + autoEv2Id + '/finalize', technician, 200);
  await post(autoJobPath + '/forms/' + encodeURIComponent(autoSlot) + '/sign', technician, 200, { expected_job_version: 1, answer_version: 2, intent_version: 'cabms-form-attestation-v1', evidence_by_field: { proof: [autoEv2Id] } }, { 'Idempotency-Key': 'p1-sign-2' });
+ const signedV2=await getJson<{requirements:Array<{signed_autofill_snapshot?:Record<string,string|null>}>}>(autoJobPath,technician);
+ assert.deepEqual(signedV2.requirements[0].signed_autofill_snapshot,{job_ref:autoJob,technician_name:'R03 identity changed after first resolution'},'after saving the changed trusted value, the signed display map matches the immutable snapshot');
+ const signedRow=await db.prepare('SELECT snapshot_json,digest FROM compliance_signoffs WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
+  .bind('solarcell',autoJob,autoSlot).first<{snapshot_json:string;digest:string}>();
+ assert.ok(signedRow);
+ await db.prepare('DROP TRIGGER compliance_signoffs_no_update').run();
+ try{
+  await db.prepare('UPDATE compliance_signoffs SET digest=? WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
+   .bind('0'.repeat(64),'solarcell',autoJob,autoSlot).run();
+  const badDigest=await getJson<{requirements:Array<{signed_autofill_snapshot?:Record<string,string|null>}>}>(autoJobPath,technician);
+  assert.equal(badDigest.requirements[0].signed_autofill_snapshot,undefined,'digest mismatch fails closed for signed autofill display');
+  const wrongScope=JSON.stringify({...JSON.parse(signedRow.snapshot_json),workspace_id:'cctv'});
+  await db.prepare('UPDATE compliance_signoffs SET snapshot_json=?,digest=? WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
+   .bind(wrongScope,createHash('sha256').update(wrongScope).digest('hex'),'solarcell',autoJob,autoSlot).run();
+  const badScope=await getJson<{requirements:Array<{signed_autofill_snapshot?:Record<string,string|null>}>}>(autoJobPath,technician);
+  assert.equal(badScope.requirements[0].signed_autofill_snapshot,undefined,'digest-valid snapshot with mismatched scope fails closed');
+ }finally{
+  await db.prepare('UPDATE compliance_signoffs SET snapshot_json=?,digest=? WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
+   .bind(signedRow.snapshot_json,signedRow.digest,'solarcell',autoJob,autoSlot).run();
+  await db.prepare("CREATE TRIGGER compliance_signoffs_no_update BEFORE UPDATE ON compliance_signoffs BEGIN SELECT RAISE(ABORT,'HISTORY_IMMUTABLE'); END").run();
+ }
 }

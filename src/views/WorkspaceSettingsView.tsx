@@ -72,6 +72,8 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
     updateBrandConfig,
     visualPreset,
     setVisualPreset,
+    getVisualPresetRevision,
+    applyHydratedVisualPreset,
   } = useCabms();
 
   const session = useG01Session();
@@ -300,9 +302,13 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
     }
   };
 
+  const seenPresetRows = React.useRef(new WeakSet<object>());
   useEffect(() => {
-    if (resource.active && resource.row && 'preferred_preset' in resource.row) setVisualPreset(resource.row.preferred_preset as VisualPreset);
-  }, [resource.row?.version, activeBrandId]);
+    if (resource.active && resource.rowFreshInScope && resource.row && 'preferred_preset' in resource.row && !seenPresetRows.current.has(resource.row)) {
+      seenPresetRows.current.add(resource.row);
+      applyHydratedVisualPreset(resource.row.preferred_preset as VisualPreset, resource.row.version);
+    }
+  }, [resource.row, resource.scopeKey]);
 
   // Retain unsaved form drafts per brand across workspace tab switches
   const [drafts, setDrafts] = useState<Record<string, WorkspaceDraft>>({});
@@ -379,7 +385,20 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentBrand) return;
-    if (resource.active) { void resource.save(); return; }
+    if (resource.active) {
+      const requestedPreset = resource.draft.preferred_preset;
+      const revision = getVisualPresetRevision();
+      const scope = providerScope;
+      void resource.save(saved => {
+        if (saved && 'preferred_preset' in saved && saved.preferred_preset &&
+            providerScopeRef.current.mounted && providerScopeRef.current.scope === scope &&
+            getVisualPresetRevision() === revision) {
+          if (requestedPreset) setVisualPreset(saved.preferred_preset as VisualPreset);
+          else applyHydratedVisualPreset(saved.preferred_preset as VisualPreset, saved.version);
+        }
+      });
+      return;
+    }
     const updated: BrandConfig = {
       ...currentBrand,
       tagline: currentFormValues.tagline,
@@ -527,6 +546,9 @@ export const WorkspaceSettingsView: React.FC<{ isActive?: boolean }> = ({ isActi
       <div className="space-y-6">
         <form onSubmit={handleSave} className="cabms-card p-6 space-y-4">
           {resource.active && <SettingsFeedback resource={resource} />}
+          {resource.active && Object.hasOwn(resource.draft, 'contract_threshold_cents') && resource.row && 'contract_threshold_cents' in resource.row && <p role="status" aria-label="Latest server contract threshold">
+            Latest server contract threshold: {resource.row.contract_threshold_cents == null ? 'Not set' : `${(resource.row.contract_threshold_cents / 100).toFixed(2)} AUD`}
+          </p>}
           <fieldset className="space-y-4" disabled={resource.active && (!canEdit || !resource.row || resource.loading)}>
           {resource.active && <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <label className="text-xs">Trading Name<input id="ws-trading-name" required maxLength={100} className="w-full cabms-card-subtle rounded p-2" value={serverValues?.trading_name || ''} onChange={e => resource.setField('trading_name', e.target.value)} /></label>

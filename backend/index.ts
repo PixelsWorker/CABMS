@@ -221,6 +221,7 @@ export function createWorker(
       if (signComplete) return addCors(await handleSignComplete(request,env,authentication,requestId,signComplete,communicationClock),env);
       const evidenceMatch = /^\/api\/v1\/workspaces\/([\w-]+)\/compliance-jobs\/([\w-]+)\/forms\/([^/]+)\/evidence(?:\/([a-f0-9-]{36}|[a-f0-9]{64})(?:\/(finalize|content|carry-forward))?)?$/.exec(pathname);
       if (evidenceMatch) return addCors(await handleEvidence(request,env,authentication,requestId,evidenceMatch),env);
+      if(pathname==='/api/v1/compliance-jobs')return addCors(await handleComplianceJobs(request,env,undefined,undefined,requestId,authentication,communicationClock),env);
       const complianceMatch = /^\/api\/v1\/workspaces\/([A-Za-z0-9_-]+)\/compliance-jobs(?:\/([A-Za-z0-9_-]+))?$/.exec(pathname);
       if (complianceMatch) return addCors(await handleComplianceJobs(request, env, complianceMatch[1], complianceMatch[2], requestId, authentication, communicationClock), env);
 

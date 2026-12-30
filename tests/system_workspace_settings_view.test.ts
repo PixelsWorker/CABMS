@@ -9,10 +9,11 @@ import { SystemWorkspaceSettingsView } from '../src/views/SystemWorkspaceSetting
 import { resetApiBase, resetApiFetchHandler, setApiBase, setApiFetchHandler } from '../src/services/g01Client.ts';
 
 type PhotoSettingsFixture = { photoMaxBytes: number | null; version: number; getCount: number; patchIfMatch: string[] };
+type AppearanceSettingsFixture = { preferredPreset: string; getCount: number };
 
 function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', photoSettings: PhotoSettingsFixture = {
   photoMaxBytes: null, version: 1, getCount: 0, patchIfMatch: [],
-}) {
+}, appearanceSettings: AppearanceSettingsFixture = { preferredPreset: 'dark_company', getCount: 0 }) {
   const accountEvents: Array<{ path: string; body: Record<string, unknown> }> = [];
   const technicianProfileEvents: Array<{ path: string; body: Record<string, unknown> }> = [];
   const settingsValue: Record<string, unknown> = { default_technician_user_id: null, version: 1 };
@@ -45,6 +46,10 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
     value: async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' || input instanceof URL ? String(input) : input.url, 'http://localhost');
       const request = input instanceof Request ? input : new Request(url, init);
+      if (/\/api\/v1\/workspaces\/[^/]+\/settings$/.test(url.pathname)) {
+        appearanceSettings.getCount += 1;
+        return Response.json({ preferred_preset: appearanceSettings.preferredPreset });
+      }
       if (url.pathname.endsWith('/myob/status')) {
         return Response.json({ mode: 'sandbox', configured: true, connection_status: 'CONNECTED_SANDBOX', writes_enabled: false });
       }
@@ -116,12 +121,13 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
     if (url.pathname.endsWith('/settings')) {
       if (request.method === 'PATCH') {
         Object.assign(settingsValue, await request.json() as Record<string, unknown>);
+        if (typeof settingsValue.preferred_preset === 'string') appearanceSettings.preferredPreset = settingsValue.preferred_preset;
         settingsValue.version = Number(settingsValue.version) + 1;
       }
       return Response.json({
         workspace_id: 'solarcell', trading_name: 'Solarcell', tagline: null,
         primary_color: '#ffae14', accent_color: '#ffae14', logo_glyph: 'SC',
-        preferred_preset: 'dark_company', contact_email: null, contact_phone: null,
+        preferred_preset: appearanceSettings.preferredPreset, contact_email: null, contact_phone: null,
         operational_address: null, operating_hours: null, holiday_region: 'brisbane',
         review_url: null, calendar_mapping_name: null, quote_template_name: null,
         invoice_template_name: null, ...settingsValue, transition_nonce: 'test-nonce', updated_at: '2026-01-01',
@@ -176,6 +182,40 @@ function mountSettings(role: 'super_admin' | 'owner_admin' | 'office_staff', pho
     },
   };
 }
+
+test('authenticated appearance preset saves and is restored from the workspace on a fresh mount', async () => {
+  const appearance: AppearanceSettingsFixture = { preferredPreset: 'dark_company', getCount: 0 };
+  const mounted = mountSettings('super_admin', undefined, appearance);
+  try {
+    await mounted.render(); await mounted.settle();
+    const preset = mounted.container.querySelector<HTMLSelectElement>('#ws-preset');
+    assert.ok(preset);
+    assert.deepEqual(Array.from(preset.options, option => option.value), [
+      'dark_neutral', 'dark_company', 'light_neutral', 'light_company', 'high_visibility_dark',
+    ], 'all five approved presets are available, including the two light themes');
+    assert.equal(preset.value, 'dark_company');
+    const setter = Object.getOwnPropertyDescriptor(mounted.dom.window.HTMLSelectElement.prototype, 'value')?.set;
+    setter?.call(preset, 'light_neutral');
+    await act(async () => {
+      const key = Object.keys(preset).find(item => item.startsWith('__reactProps$'));
+      const props = key ? (preset as any)[key] as { onChange?: (event: { target: { value: string } }) => void } : undefined;
+      props?.onChange?.({ target: { value: 'light_neutral' } });
+    });
+    await clickText(mounted.container, 'Save Workspace Settings'); await mounted.settle();
+    assert.equal(appearance.preferredPreset, 'light_neutral', 'authenticated save updates the server-backed workspace preference');
+    assert.equal(mounted.dom.window.document.documentElement.getAttribute('data-appearance'), 'high_visibility_light');
+    assert.equal(mounted.dom.window.document.documentElement.getAttribute('data-branding'), 'neutral');
+  } finally { await mounted.close(); }
+
+  const refreshed = mountSettings('super_admin', undefined, appearance);
+  try {
+    await refreshed.render(); await refreshed.settle();
+    assert.ok(appearance.getCount > 1, 'authenticated refresh performs a fresh workspace preference read');
+    assert.equal(refreshed.container.querySelector<HTMLSelectElement>('#ws-preset')?.value, 'light_neutral');
+    assert.equal(refreshed.dom.window.document.documentElement.getAttribute('data-appearance'), 'high_visibility_light');
+    assert.equal(refreshed.dom.window.document.documentElement.getAttribute('data-branding'), 'neutral');
+  } finally { await refreshed.close(); }
+});
 
 const clickText = async (container: HTMLElement, name: string) => {
   const buttons = Array.from(container.querySelectorAll('button'));
@@ -348,6 +388,54 @@ test('cancel technician-profile edit discards the draft without sending a mutati
     const reopened = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
     assert.equal(reopened?.value, 'Mark Thompson', 'reopening starts from the saved profile, not the cancelled draft');
   } finally { await mounted.close(); }
+});
+
+test('refreshing member rows retains a pending technician-profile edit without saving it', async () => {
+  const mounted = mountSettings('super_admin');
+  try {
+    await mounted.render(); await mounted.settle();
+    const label = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile label for admin@example.invalid"]');
+    assert.ok(label);
+    await changeInput(mounted.dom, label, 'Mark Thompson');
+    const enable = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Enable technician profile for admin@example.invalid"]');
+    assert.ok(enable);
+    await act(async () => { enable.click(); }); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents.length, 1);
+
+    await clickText(mounted.container, 'Edit profile');
+    const draft = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.ok(draft);
+    await changeInput(mounted.dom, draft, 'Pending profile edit');
+    await clickText(mounted.container, 'Refresh'); await mounted.settle();
+    const retained = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.equal(retained?.value, 'Pending profile edit', "refreshing saved rows cannot replace the user's in-progress profile name");
+    assert.equal(mounted.technicianProfileEvents.length, 1, 'refresh does not save or otherwise mutate the profile');
+  } finally { await mounted.close(); }
+});
+
+test('technician-profile input is protected while its save is pending', async () => {
+  const mounted = mountSettings('super_admin');
+  try {
+    await mounted.render(); await mounted.settle();
+    const label = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile label for admin@example.invalid"]');
+    assert.ok(label);
+    await changeInput(mounted.dom, label, 'Mark Thompson');
+    const enable = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Enable technician profile for admin@example.invalid"]');
+    assert.ok(enable);
+    await act(async () => { enable.click(); }); await mounted.settle();
+
+    await clickText(mounted.container, 'Edit profile');
+    const draft = mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]');
+    assert.ok(draft);
+    await changeInput(mounted.dom, draft, 'Pending saved value');
+    mounted.deferNextToken();
+    await clickText(mounted.container, 'Save profile');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(mounted.container.querySelector<HTMLInputElement>('input[aria-label="Technician profile name for admin@example.invalid"]')?.disabled, true,
+      'the active profile field cannot accept edits while its save request is unresolved');
+    mounted.resolveDeferredToken(); await mounted.settle();
+    assert.equal(mounted.technicianProfileEvents.at(-1)?.body.display_name, 'Pending saved value');
+  } finally { mounted.resolveDeferredToken(); await mounted.close(); }
 });
 
 test('Compliance photo limit survives a fresh mount by reading the saved workspace value', async () => {

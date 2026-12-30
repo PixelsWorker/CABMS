@@ -7,6 +7,7 @@ type Row = WorkspaceSettingsRow | LegalIssuerRow;
 type Patch = Partial<EditableWorkspaceSettings & EditableLegalDetails>;
 interface Entry {
   row?: Row;
+  rowFreshInScope?: boolean;
   etag?: string;
   draft: Patch;
   revision: number;
@@ -24,6 +25,8 @@ export function useSettingsResource(kind: 'settings' | 'legal-details') {
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const key = session?.profile && session.workspaceId ? `${session.profile.user.id}:${session.workspaceId}` : '';
+  const scopeGeneration = useRef({key, generation:0});
+  if (scopeGeneration.current.key !== key) scopeGeneration.current = {key, generation:scopeGeneration.current.generation + 1};
   const workspace = session?.workspaceId;
   const entries = useRef<Record<string, Entry>>({});
   const loadGenerations = useRef<Record<string, number>>({});
@@ -61,6 +64,7 @@ export function useSettingsResource(kind: 'settings' | 'legal-details') {
     const currentSession = sessionRef.current;
     if (!key || !workspace || !currentSession) return;
     const target = key;
+    const scopeAtStart = scopeGeneration.current.generation;
     const gen = (loadGenerations.current[target] || 0) + 1;
     loadGenerations.current[target] = gen;
     update(target, { loading: true, message: '', error: false });
@@ -68,7 +72,9 @@ export function useSettingsResource(kind: 'settings' | 'legal-details') {
       const response = await (kind === 'settings' ? apiGetWorkspaceSettings : apiGetLegalDetails)(workspace, await currentSession.token());
       if (!alive.current || loadGenerations.current[target] !== gen) return;
       if (response.ok && response.data && response.etag && response.data.workspace_id === workspace && Number.isSafeInteger(response.data.version) && response.etag === `"${response.data.version}"`) {
-        update(target, { row: response.data, etag: response.etag, reviewRequired: false,
+        const latest = sessionRef.current;
+        const currentKey = latest?.profile && latest.workspaceId ? `${latest.profile.user.id}:${latest.workspaceId}` : '';
+        update(target, { row: response.data, rowFreshInScope: currentKey === target && scopeGeneration.current.generation === scopeAtStart, etag: response.etag, reviewRequired: false,
           message: review ? 'Latest server version loaded. Compare it with your retained edits, then save deliberately.' : '' });
       } else handleFailure(target, response, 'load');
     } catch {
@@ -85,7 +91,7 @@ export function useSettingsResource(kind: 'settings' | 'legal-details') {
     const entry = entries.current[key] || empty();
     update(key, { draft: { ...entry.draft, [field]: value }, revision: entry.revision + 1, message: '', error: false });
   };
-  const save = async () => {
+  const save = async (onSaved?: (row: Row) => void) => {
     const entry = entries.current[key];
     const currentSession = sessionRef.current;
     if (!entry?.row || !entry.etag || entry.saving || entry.loading || entry.reviewRequired || !workspace || !currentSession) return;
@@ -103,8 +109,9 @@ export function useSettingsResource(kind: 'settings' | 'legal-details') {
       if (response.ok && response.data && response.etag && response.data.workspace_id === workspace && Number.isSafeInteger(response.data.version) && response.etag === `"${response.data.version}"`) {
         const unchangedDraft = entries.current[target]?.revision === revision;
         const remainingDraft = Object.fromEntries(Object.entries(entries.current[target]?.draft || {}).filter(([field, value]) => entry.draft[field as keyof Patch] !== value));
-        update(target, { row: response.data, etag: response.etag, draft: unchangedDraft ? {} : remainingDraft,
+        update(target, { row: response.data, rowFreshInScope: false, etag: response.etag, draft: unchangedDraft ? {} : remainingDraft,
           message: unchangedDraft ? 'Settings saved to the database.' : 'Submitted changes saved. Newer edits remain unsaved.', reviewRequired: false });
+        onSaved?.(response.data);
       } else handleFailure(target, response, 'save');
     } catch {
       if (!alive.current || saveGenerations.current[target] !== gen) return;

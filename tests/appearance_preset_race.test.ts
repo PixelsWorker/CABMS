@@ -279,12 +279,16 @@ test('workspace A-B-A switch preserves manual-selection revision so confirmed pr
     const render=(ws:'solarcell'|'smart_home')=>act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:{...session,workspaceId:ws}},React.createElement(CabmsProvider,null,React.createElement(Capture),React.createElement(WorkspaceSettingsView))));});
     await render('solarcell');
     await wait(()=>ctx.visualPreset==='dark_company'&&[...rootEl.querySelectorAll('select')].some(s=>s.value==='dark_company'),'initial solarcell preset loaded');
+    await act(async()=>ctx.setVisualPreset('dark_neutral'));
+    const revBefore=ctx.getVisualPresetRevision();
+    assert.ok(revBefore>0,'manual selection increments revision');
     const select=[...rootEl.querySelectorAll('select')].find(s=>s.value==='dark_company') as HTMLSelectElement;
     await act(async()=>props(select).onChange({target:{value:'light_neutral'}}));
     await act(async()=>props(rootEl.querySelector('form')!).onSubmit({preventDefault:()=>{}}));
     await saveStartedPromise;
     await render('smart_home');
     await render('solarcell');
+    assert.equal(ctx.getVisualPresetRevision(),revBefore,'manual-selection revision remains unchanged across A-B-A switch');
     await act(async()=>releaseSave());
     await wait(()=>ctx.visualPreset==='light_neutral','confirmed preset reconciles after A-B-A switch');
     assert.equal(dom.window.document.documentElement.getAttribute('data-appearance'),'high_visibility_light');

@@ -385,11 +385,15 @@ test('sidebar defaults collapsed when localStorage throws', async () => {
 });
 
 test('expanded sidebar preference is restored when cabms.sidebar.collapsed is false', async () => {
-  await mountView(React.createElement(Navigation), async (_ctx, container, window) => {
-    const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
-    assert.ok(toggle, 'Sidebar toggle should render');
-    assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'sidebar starts collapsed by default');
-    await act(async () => { toggle.click(); });
-    assert.equal(window.localStorage.getItem('cabms.sidebar.collapsed'), 'false', 'expanding persists false');
-  });
+  await mountView(
+    React.createElement(Navigation),
+    async (_ctx, container) => {
+      const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+      assert.ok(toggle, 'Sidebar toggle should render');
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true', 'sidebar should start expanded when cabms.sidebar.collapsed is false');
+    },
+    (window) => {
+      window.localStorage.setItem('cabms.sidebar.collapsed', 'false');
+    },
+  );
 });

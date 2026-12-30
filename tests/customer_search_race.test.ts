@@ -128,3 +128,43 @@ test('pending PATCH triggers current-role directory GET after same-user role cha
   assert.equal((rootEl.querySelector('form input[type="text"]') as HTMLInputElement).value,'Replacement Draft','replacement editor and unsaved input survive');
  }finally{releasePatch();await act(async()=>root.unmount());globalThis.fetch=oldFetch;resetApiBase();dom.window.close();for(const[k,d]of old){if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k]}}
 });
+
+test('pending customer create triggers current-role directory GET after same-user role change',async()=>{
+ const dom=new JSDOM('<div id="root"></div>',{url:'http://localhost:3000'});const keys=['window','document','navigator','HTMLElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','Event','MouseEvent','IS_REACT_ACT_ENVIRONMENT'];const old=new Map(keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)]));for(const k of keys)Object.defineProperty(globalThis,k,{configurable:true,writable:true,value:k==='IS_REACT_ACT_ENVIRONMENT'?true:(dom.window as any)[k]});
+ const rootEl=dom.window.document.getElementById('root')!,root=createRoot(rootEl),oldFetch=globalThis.fetch;
+ let releasePost!:()=>void,postStarted!:()=>void;const postPending=new Promise<void>(r=>releasePost=r),postStartedPromise=new Promise<void>(r=>postStarted=r);
+ let listCalls=0;
+ const rec=(id:string,name:string)=>({id,workspace_id:'solarcell',myob_customer_id:'synthetic',name,contact_person:'Person',email:`${id}@example.invalid`,phone:'0400000000',billing_address:'Fixture',brand_affiliations:['solarcell'],sync_status:'SYNCED',is_recoverable_draft:false,notes:null,version:1,created_at:'2026-01-01'});
+ const props=(el:Element)=>{const k=Object.keys(el).find(x=>x.startsWith('__reactProps$'));return (el as any)[k!]};
+ const wait=async(fn:()=>boolean,label:string)=>{for(let i=0;i<100&&!fn();i++)await act(async()=>{await new Promise(r=>setTimeout(r,10))});assert.ok(fn(),label)};
+ const session:Session={profile:{user:{id:'owner',email:'owner@example.invalid',display_name:'Owner'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'owner_admin'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
+ setApiBase('http://localhost');
+ globalThis.fetch=(async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const url=new URL(typeof input==='string'?input:input instanceof URL?input.toString():input.url,'http://localhost');
+  if(init?.method==='POST'){postStarted();await postPending;return Response.json({customer:rec('C-new','Created Customer')})}
+  if(url.pathname.endsWith('/customers')){
+   listCalls++;
+   if(listCalls===1)return Response.json({customers:[rec('C-1','Initial Customer')]});
+   if(listCalls===2)return Response.json({customers:[rec('C-1','New-Role Pre-Commit Snapshot')]});
+   return Response.json({customers:[rec('C-1','Initial Customer'),rec('C-new','Created Customer')]});
+  }
+  return Response.json({});
+ }) as typeof fetch;
+ try{
+  await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(CustomersView)))));
+  await wait(()=>listCalls===1&&!!rootEl.textContent?.includes('Initial Customer'),'initial directory loaded');
+  const addBtn=[...rootEl.querySelectorAll('button')].find(b=>/Add Customer|New Customer/i.test(b.textContent??''))!;
+  await act(async()=>props(addBtn).onClick());
+  const nameInput=rootEl.querySelector('form input[type="text"]') as HTMLInputElement;
+  await act(async()=>props(nameInput).onChange({target:{value:'Created Customer'}}));
+  const emailInput=rootEl.querySelector('form input[type="email"]') as HTMLInputElement | null;
+  if(emailInput)await act(async()=>props(emailInput).onChange({target:{value:'created@example.invalid'}}));
+  await act(async()=>rootEl.querySelector('form')!.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true})));
+  await postStartedPromise;
+  session.profile!.memberships[0].role='office_staff';
+  await act(async()=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(CustomersView)))));
+  await wait(()=>listCalls===2&&!!rootEl.textContent?.includes('New-Role Pre-Commit Snapshot'),'new-role directory GET finished while POST pending');
+  await act(async()=>releasePost());
+  await wait(()=>listCalls===3&&!!rootEl.textContent?.includes('Created Customer'),'POST completion triggers fresh current-role directory GET');
+ }finally{releasePost();await act(async()=>root.unmount());globalThis.fetch=oldFetch;resetApiBase();dom.window.close();for(const[k,d]of old){if(d)Object.defineProperty(globalThis,k,d);else delete (globalThis as any)[k]}}
+});

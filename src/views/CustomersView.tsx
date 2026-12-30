@@ -433,8 +433,11 @@ export const CustomersView: React.FC<{
             created.myob_result?.message || `[SANDBOX] Saved customer ${created.customer.name} (${created.customer.myob_customer_id}).`,
             created.customer.sync_status === 'SYNCED' ? 'success' : created.customer.sync_status === 'FAILED' ? 'error' : 'warning'
           );
+          const [curWs, curUser] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
           resetCreateForm();
-          await reloadCustomersForCurrentScope();
+          if (customerLoadMounted.current && session?.profile?.user.id === curUser && workspaceId === curWs) {
+            await reloadCustomersForCurrentScope();
+          }
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Failed to create customer');
         } finally {
@@ -600,8 +603,11 @@ export const CustomersView: React.FC<{
           const result=await res.json() as {customer:ApiCustomerRecord;myob_result?:{message?:string}};
           window.sessionStorage.removeItem(storageKey);
           const status=result.customer.sync_status;
+          const [curWs, curUser] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
           showDemoNotification(result.myob_result?.message || `[SANDBOX] Customer sync status: ${status}.`,status==='SYNCED'?'success':status==='FAILED'?'error':'warning');
-          await reloadCustomersForCurrentScope();
+          if (customerLoadMounted.current && session?.profile?.user.id === curUser && workspaceId === curWs) {
+            await reloadCustomersForCurrentScope();
+          }
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Retry sync failed');
         } finally {
@@ -656,8 +662,11 @@ export const CustomersView: React.FC<{
             confirmSynced ? '[SANDBOX] Customer reconciled and linked to MYOB Sandbox.' : '[SANDBOX] Uncertain draft rejected.',
             'info'
           );
+          const [curWs, curUser] = JSON.parse(currentEditScope.current) as [string | undefined, string | undefined];
           setReconcileCustomerTarget(null);
-          await reloadCustomersForCurrentScope();
+          if (customerLoadMounted.current && session?.profile?.user.id === curUser && workspaceId === curWs) {
+            await reloadCustomersForCurrentScope();
+          }
         } catch (err) {
           setApiError(err instanceof Error ? err.message : 'Reconciliation failed');
         } finally {

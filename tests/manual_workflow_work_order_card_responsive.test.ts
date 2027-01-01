@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import type { ChildProcess } from 'node:child_process';
+import { execFileSync, type ChildProcess } from 'node:child_process';
 import { chromium, type Browser, type BrowserServer } from 'playwright-core';
 
 const explicitChromiumPath = process.env.CABMS_CHROMIUM_PATH ?? process.env.CABMS_CHROME_PATH;
@@ -46,7 +46,19 @@ async function closeOwnedBrowserServer(
 
   if (process.exitCode === null && process.signalCode === null) {
     try {
-      if (!process.kill()) errors.push(new Error('Could not signal the owned browser process to exit'));
+      const pid = (process as Partial<ChildProcess>).pid;
+      if (globalThis.process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
+        try {
+          execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
+            stdio: 'ignore',
+            timeout: Math.max(500, Math.min(exitTimeoutMs, 2_000)),
+          });
+        } catch {
+          if (!process.kill('SIGKILL')) errors.push(new Error('Could not signal the owned browser process to exit'));
+        }
+      } else if (!process.kill('SIGKILL')) {
+        errors.push(new Error('Could not signal the owned browser process to exit'));
+      }
     } catch (error) {
       errors.push(error);
     }

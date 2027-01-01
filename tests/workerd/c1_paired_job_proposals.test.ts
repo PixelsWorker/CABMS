@@ -347,9 +347,12 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
     const answerReceipt = await saved.json();
     assert.deepEqual(await (await save(office,'route-save')).json(),answerReceipt);
     assert.equal((await save(owner,'stale')).status,412);
-    assert.equal((await save(owner,'owner-save',1)).status,200);
-    assert.equal((await save(office,'bad-answer',2,'"1"',42)).status,422);
-    const conflicting = await Promise.all([save(office,'race-a',2),save(owner,'race-b',2)]);
+    const incompleteDraft=await req(base+'/'+receipt.job_id,{method:'PATCH',headers:{Authorization:office,'Idempotency-Key':'incomplete-draft','If-Match':'"1"'},
+      body:JSON.stringify({occurrence_key:'route-slot',expected_answer_version:1,answers:{}})});
+    assert.equal(incompleteDraft.status,200,`required fields may be left unanswered in a draft: ${await incompleteDraft.clone().text()}`);
+    assert.equal((await save(office,'bad-answer',2,'"1"',42)).status,422,'invalid provided values remain rejected while drafts are incomplete');
+    assert.equal((await save(owner,'owner-save',2)).status,200);
+    const conflicting = await Promise.all([save(office,'race-a',3),save(owner,'race-b',3)]);
     assert.deepEqual(conflicting.map(response=>response.status).sort(),[200,412]);
     await db.batch([
       db.prepare("INSERT INTO compliance_operations VALUES('route-assign','solarcell',?,'ASSIGN',?,1,?)")
@@ -357,9 +360,9 @@ test('0014 and 0015 exact proposals on disposable workerd/D1', async t => {
       db.prepare("UPDATE compliance_jobs SET assignee_id=?,version=2,operation_id='route-assign' WHERE id=?")
         .bind(G01_TEST_AUTH.technician.userId,receipt.job_id),
     ]);
-    assert.equal((await save(technician,'assigned-tech',3,'"2"')).status,200);
+    assert.equal((await save(technician,'assigned-tech',4,'"2"')).status,200);
     await authTest.test('private R2 evidence staging, finalization, authorization and reconciliation',async()=>{
-      await evidenceJourney(url,base+'/'+receipt.job_id,db,(await worker.getEnv()).PRIVATE_EVIDENCE,{technician,owner,office,superAdmin});
+      await evidenceJourney(url,base+'/'+receipt.job_id,db,(await worker.getEnv()).PRIVATE_EVIDENCE,{technician,owner,office,superAdmin},5);
     });
 
 

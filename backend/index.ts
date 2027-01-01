@@ -29,6 +29,9 @@ import { handleDemoAppointments } from './workers/routes/demoAppointments.ts';
 import { handleJobTypesRoute, handleTemplatesRoute } from './workers/routes/templatesAndContent.ts';
 import { handleFormDefinitions } from './workers/routes/formDefinitions.ts';
 import {handleCalendarConfig,handleVisits} from './workers/routes/visits.ts';
+import { handleIntegrations } from './workers/routes/integrations.ts';
+import type { IntegrationRuntime } from './workers/routes/integrations.ts';
+import { createProductionIntegrationRuntime } from './modules/integrations/googleOAuthAdapters.ts';
 import { assignStaffRole } from './workers/routes/staffRoles.ts';
 import { handleSignComplete } from './workers/routes/signComplete.ts';
 import { handleComplianceSigningSessions } from './workers/routes/complianceSigningSessions.ts';
@@ -60,6 +63,7 @@ export function createWorker(
   myobConnectionFactory: typeof createWorkspaceMyobConnection = createWorkspaceMyobConnection,
   accountingRouter: typeof routeAccounting = routeAccounting,
   quotationFollowUpDispatcher: typeof dispatchDueQuotationFollowUps = dispatchDueQuotationFollowUps,
+  integrationRuntime: IntegrationRuntime | ((env: Env) => IntegrationRuntime) = createProductionIntegrationRuntime,
 ) {
   return {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -227,6 +231,11 @@ export function createWorker(
 
       const visitsMatch=/^\/api\/v1\/workspaces\/([\w-]+)\/visits$/.exec(pathname);
       if(visitsMatch)return addCors(await handleVisits(request,env,visitsMatch[1],requestId,authentication,communicationClock),env);
+
+      const integrationsMatch = /^\/api\/v1\/workspaces\/([\w-]+)\/integrations(?:\/(.*))?$/.exec(pathname);
+      if (integrationsMatch) return addCors(await handleIntegrations(request, env, integrationsMatch[1],
+        integrationsMatch[2] ? integrationsMatch[2].split('/') : [], requestId, authentication,
+        typeof integrationRuntime === 'function' ? integrationRuntime(env) : integrationRuntime), env);
 
       const calendarConfigMatch=/^\/api\/v1\/workspaces\/([\w-]+)\/calendar-config$/.exec(pathname);
       if(calendarConfigMatch)return addCors(await handleCalendarConfig(request,env,calendarConfigMatch[1],requestId,authentication),env);

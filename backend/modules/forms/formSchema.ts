@@ -1,5 +1,7 @@
 /** Validate untrusted form-builder input before persistence or review. */
 const TYPES = new Set(['TEXT', 'LONG_TEXT', 'NUMBER', 'DATE', 'DATETIME', 'DROPDOWN', 'CHECKBOX', 'MULTIPLE_CHOICE', 'MULTISELECT', 'YES_NO_NA', 'PASS_FAIL', 'PASS_FAIL_NA', 'REPEATABLE_TABLE', 'PHOTO', 'FILE', 'SIGNATURE', 'READONLY_AUTOFILL']);
+// Keep this allowlist limited to existing, server-resolved values. A schema
+// source name is a trust grant, not merely a display convenience.
 const AUTOFILL = new Set(['job.id', 'job.title', 'customer.name', 'site.address', 'business.name', 'technician.name']);
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const bounded = (v: unknown, max: number) => typeof v === 'string' && v.trim().length > 0 && v.length <= max;

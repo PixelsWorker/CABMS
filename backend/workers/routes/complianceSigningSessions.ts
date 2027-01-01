@@ -25,9 +25,10 @@ export async function handleComplianceSigningSessions(
 ) {
   const auth = await authentication.authenticateRequest(env.DB, request, env);
   if (!auth) return complianceProblem('AUTHENTICATION_REQUIRED', requestId);
-  const member = await authorizeWorkspaceAccess(env.DB, workspace, auth);
+  const actingWorkspace = new URL(request.url).searchParams.get('acting_workspace_id') ?? workspace;
+  const member = await authorizeWorkspaceAccess(env.DB, actingWorkspace, auth);
   if (!member) return complianceProblem('ACTION_DENIED', requestId);
-  const revokePath = request.url.endsWith('/revoke');
+  const revokePath = new URL(request.url).pathname.endsWith('/revoke');
 
   if (request.method === 'GET') {
     if (revokePath) return new Response(null, { status: 405 });
@@ -74,40 +75,105 @@ export async function handleComplianceSigningSessions(
   if (!identity || !Number.isSafeInteger(identity.authTime) || identity.authTime * 1000 > now + 30_000 || now - identity.authTime * 1000 > 300_000) {
     return json({ code: 'FRESH_SIGN_IN_REQUIRED', request_id: requestId }, 428, requestId);
   }
-  if (member.role === 'technician' && !await env.DB.prepare("SELECT 1 FROM compliance_jobs WHERE workspace_id=? AND id=? AND assignee_id=? AND status='OPEN'")
-    .bind(workspace, job, auth.userId).first()) return complianceProblem('ACTION_DENIED', requestId);
+  const hasCrossCompliance = Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='cross_company_compliance_assignment_current'").first());
+  const hasShareVersionColumn = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_signing_sessions') WHERE name='share_version'").first());
+  const hasResponsibleWorkspaceColumn = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_signing_sessions') WHERE name='responsible_workspace_id'").first());
+  const hasAssignmentColumn = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_signing_sessions') WHERE name='assignment_id'").first());
+  const technicianCross = hasCrossCompliance ? `OR EXISTS(SELECT 1 FROM cross_company_compliance_assignment_current a
+      JOIN cross_company_compliance_signer_grants g ON g.assignment_id=a.assignment_id AND g.user_id=?
+      JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
+        AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+      JOIN workspace_memberships m ON m.workspace_id=a.responsible_workspace_id AND m.user_id=? AND m.membership_status='ACTIVE'
+      WHERE a.primary_workspace_id=j.workspace_id AND a.job_id=j.id AND a.occurrence_key=?
+        AND a.revision_id=(SELECT q.revision_id FROM compliance_active_requirements q WHERE q.workspace_id=j.workspace_id
+          AND q.job_id=j.id AND q.occurrence_key=?) AND a.responsible_workspace_id=? AND a.state='ASSIGNED')` : '';
+  if (member.role === 'technician' && !await env.DB.prepare(`SELECT 1 FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN'
+    AND (j.assignee_id=? ${technicianCross})`)
+    .bind(...(hasCrossCompliance ? [workspace,job,auth.userId,auth.userId,auth.userId,occurrence,occurrence,actingWorkspace] : [workspace,job,auth.userId])).first())
+    return complianceProblem('ACTION_DENIED', requestId);
 
-  const eligible = await env.DB.prepare(`SELECT 1 FROM compliance_jobs j
+  const primaryGrant = `EXISTS(SELECT 1 FROM compliance_signer_grants g
+      JOIN workspace_memberships pm ON pm.workspace_id=g.workspace_id AND pm.user_id=g.user_id AND pm.membership_status='ACTIVE'
+      WHERE g.workspace_id=q.workspace_id AND g.revision_id=q.revision_id AND g.user_id=?
+        AND q.workspace_id=? AND pm.workspace_id=?)`;
+  const crossGrant = hasCrossCompliance ? `EXISTS(SELECT 1 FROM cross_company_compliance_assignment_current a
+      JOIN cross_company_compliance_signer_grants cg ON cg.assignment_id=a.assignment_id AND cg.user_id=?
+      JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
+        AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+      JOIN workspace_memberships cm ON cm.workspace_id=a.responsible_workspace_id AND cm.user_id=? AND cm.membership_status='ACTIVE'
+      WHERE a.primary_workspace_id=j.workspace_id AND a.job_id=j.id AND a.occurrence_key=q.occurrence_key
+        AND a.revision_id=q.revision_id AND a.responsible_workspace_id=? AND a.state='ASSIGNED')` : '0';
+  const eligibilityFromWhere = `FROM compliance_jobs j
     JOIN compliance_active_requirements q ON q.workspace_id=j.workspace_id AND q.job_id=j.id AND q.occurrence_key=?
     JOIN form_revisions r ON r.workspace_id=q.workspace_id AND r.id=q.revision_id AND r.status='PUBLISHED'
     JOIN form_definitions d ON d.workspace_id=r.workspace_id AND d.id=r.form_definition_id AND d.status='ACTIVE'
-    JOIN compliance_signer_grants g ON g.workspace_id=q.workspace_id AND g.revision_id=q.revision_id AND g.user_id=?
-    WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN'`)
-    .bind(occurrence, auth.userId, workspace, job).first();
+    WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN'
+      AND EXISTS(SELECT 1 FROM workspace_memberships actor_membership
+        JOIN users actor_user ON actor_user.id=actor_membership.user_id AND actor_user.disabled=0
+        JOIN user_identity_mappings actor_identity ON actor_identity.user_id=actor_user.id
+          AND actor_identity.provider_id='firebase' AND actor_identity.provider_subject_id=?
+        WHERE actor_membership.workspace_id=? AND actor_membership.user_id=?
+          AND actor_membership.membership_status='ACTIVE' AND actor_membership.role=?)
+      AND (?<>'technician' OR j.assignee_id=? ${hasCrossCompliance ? `OR EXISTS(SELECT 1 FROM cross_company_compliance_assignment_current ta
+        JOIN cross_company_compliance_signer_grants tg ON tg.assignment_id=ta.assignment_id AND tg.user_id=?
+        JOIN cross_company_participation tp ON tp.primary_workspace_id=ta.primary_workspace_id AND tp.job_id=ta.job_id
+          AND tp.participant_workspace_id=ta.responsible_workspace_id AND tp.state='ACTIVE' AND tp.share_version=ta.share_version
+        JOIN workspace_memberships tm ON tm.workspace_id=ta.responsible_workspace_id AND tm.user_id=? AND tm.membership_status='ACTIVE'
+        WHERE ta.primary_workspace_id=j.workspace_id AND ta.job_id=j.id AND ta.occurrence_key=q.occurrence_key
+          AND ta.revision_id=q.revision_id AND ta.responsible_workspace_id=? AND ta.state='ASSIGNED')` : ''})
+      AND (
+      (?=? AND ${primaryGrant}) OR (?<>? AND ${crossGrant})
+    )`;
+  const eligibilitySql = `SELECT 1 ${eligibilityFromWhere}`;
+  const eligibilityBindings = hasCrossCompliance
+    ? [occurrence,workspace,job,auth.providerSubjectId,actingWorkspace,auth.userId,member.role,member.role,auth.userId,auth.userId,auth.userId,actingWorkspace,actingWorkspace,workspace,auth.userId,workspace,workspace,actingWorkspace,workspace,auth.userId,auth.userId,actingWorkspace]
+    : [occurrence,workspace,job,auth.providerSubjectId,actingWorkspace,auth.userId,member.role,member.role,auth.userId,actingWorkspace,workspace,auth.userId,workspace,workspace,actingWorkspace,workspace];
+  const eligible = await env.DB.prepare(eligibilitySql).bind(...eligibilityBindings).first();
   if (!eligible) return complianceProblem('ACTION_DENIED', requestId);
+  const crossAssignment = actingWorkspace === workspace ? null : (await env.DB.prepare(`SELECT a.assignment_id,a.share_version
+    FROM cross_company_compliance_assignment_current a
+    JOIN cross_company_compliance_signer_grants g ON g.assignment_id=a.assignment_id AND g.user_id=?
+    JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
+      AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+    WHERE a.primary_workspace_id=? AND a.job_id=? AND a.occurrence_key=? AND a.revision_id=(
+      SELECT q.revision_id FROM compliance_active_requirements q WHERE q.workspace_id=a.primary_workspace_id AND q.job_id=a.job_id AND q.occurrence_key=a.occurrence_key)
+      AND a.responsible_workspace_id=? AND a.state='ASSIGNED'`).bind(auth.userId,workspace,job,occurrence,actingWorkspace)
+    .first<{assignment_id:string;share_version:number}>());
+  if (actingWorkspace !== workspace && !crossAssignment) return complianceProblem('ACTION_DENIED', requestId);
+  const crossShareVersion = crossAssignment?.share_version ?? 0;
+  const assignmentId = crossAssignment?.assignment_id ?? null;
 
   const idempotencyHash = await digest(idempotencyKey);
+  const replayEligibility = `${hasShareVersionColumn ? 'AND compliance_signing_sessions.share_version=? ' : ' '}${hasResponsibleWorkspaceColumn ? 'AND compliance_signing_sessions.responsible_workspace_id=? ' : ' '}${hasAssignmentColumn ? 'AND compliance_signing_sessions.assignment_id IS ? ' : ' '}AND EXISTS(SELECT 1 ${eligibilityFromWhere})`;
   const existing = await env.DB.prepare(`SELECT session_id_hash,expires_at_ms,revoked_at_ms FROM compliance_signing_sessions
-    WHERE workspace_id=? AND job_id=? AND actor_id=? AND idempotency_key_hash=?`)
-    .bind(workspace, job, auth.userId, idempotencyHash).first<{session_id_hash:string;expires_at_ms:number;revoked_at_ms:number|null}>();
+    WHERE workspace_id=? AND job_id=? AND actor_id=? AND idempotency_key_hash=? ${replayEligibility}`)
+    .bind(workspace, job, auth.userId, idempotencyHash, ...(hasShareVersionColumn ? [crossShareVersion] : []), ...(hasResponsibleWorkspaceColumn ? [actingWorkspace] : []), ...(hasAssignmentColumn ? [assignmentId] : []), ...eligibilityBindings).first<{session_id_hash:string;expires_at_ms:number;revoked_at_ms:number|null}>();
   if (existing) {
     if (existing.session_id_hash !== sessionHash || existing.revoked_at_ms !== null || existing.expires_at_ms <= now) {
       return json({ code: 'IDEMPOTENCY_CONFLICT', request_id: requestId }, 409, requestId);
     }
     return json({ enabled: true, expires_at_ms: existing.expires_at_ms, replay: true }, 200, requestId);
   }
+  // A session secret is a bearer credential, not an idempotency token. Never
+  // let the same secret be rebound to a different participant workspace.
+  const secretCollision = await env.DB.prepare(`SELECT 1 FROM compliance_signing_sessions WHERE session_id_hash=?`).bind(sessionHash).first();
+  if (secretCollision) return json({ code: 'IDEMPOTENCY_CONFLICT', request_id: requestId }, 409, requestId);
 
   const expiry = now + 30 * 60_000;
   try {
-    await env.DB.prepare(`INSERT INTO compliance_signing_sessions
-      (session_id_hash,workspace_id,job_id,actor_id,idempotency_key_hash,firebase_auth_time,issued_at_ms,expires_at_ms,created_request_id)
-      VALUES(?,?,?,?,?,?,?,?,?)`)
-      .bind(sessionHash, workspace, job, auth.userId, idempotencyHash, identity.authTime, now, expiry, requestId).run();
+    const sessionColumns = `${hasShareVersionColumn ? ',share_version' : ''}${hasResponsibleWorkspaceColumn ? ',responsible_workspace_id' : ''}${hasAssignmentColumn ? ',assignment_id' : ''}`;
+    const sessionValue = `${hasShareVersionColumn ? ',?' : ''}${hasResponsibleWorkspaceColumn ? ',?' : ''}${hasAssignmentColumn ? ',?' : ''}`;
+    const inserted = await env.DB.prepare(`INSERT INTO compliance_signing_sessions
+      (session_id_hash,workspace_id,job_id,actor_id,idempotency_key_hash,firebase_auth_time,issued_at_ms,expires_at_ms,created_request_id${sessionColumns})
+      SELECT ?,?,?,?,?,?,?,?,?${sessionValue} ${eligibilityFromWhere}`)
+      .bind(sessionHash, workspace, job, auth.userId, idempotencyHash, identity.authTime, now, expiry, requestId,
+        ...(hasShareVersionColumn ? [crossShareVersion] : []), ...(hasResponsibleWorkspaceColumn ? [actingWorkspace] : []), ...(hasAssignmentColumn ? [assignmentId] : []), ...eligibilityBindings).run();
+    if (inserted.meta.changes < 1) return complianceProblem('ACTION_DENIED', requestId);
   } catch {
     // A raced duplicate may only replay if it has exactly the same secret and scope.
     const raced = await env.DB.prepare(`SELECT session_id_hash,expires_at_ms,revoked_at_ms FROM compliance_signing_sessions
-      WHERE workspace_id=? AND job_id=? AND actor_id=? AND idempotency_key_hash=?`)
-      .bind(workspace, job, auth.userId, idempotencyHash).first<{session_id_hash:string;expires_at_ms:number;revoked_at_ms:number|null}>();
+      WHERE workspace_id=? AND job_id=? AND actor_id=? AND idempotency_key_hash=? ${replayEligibility}`)
+      .bind(workspace, job, auth.userId, idempotencyHash, ...(hasShareVersionColumn ? [crossShareVersion] : []), ...(hasResponsibleWorkspaceColumn ? [actingWorkspace] : []), ...(hasAssignmentColumn ? [assignmentId] : []), ...eligibilityBindings).first<{session_id_hash:string;expires_at_ms:number;revoked_at_ms:number|null}>();
     if (raced?.session_id_hash === sessionHash && raced.revoked_at_ms === null && raced.expires_at_ms > now)
       return json({ enabled: true, expires_at_ms: raced.expires_at_ms, replay: true }, 200, requestId);
     return json({ code: 'SIGNING_SESSION_UNAVAILABLE', request_id: requestId }, 503, requestId);
@@ -117,11 +183,22 @@ export async function handleComplianceSigningSessions(
 
 export async function lookupSigningSession(
   env: Env, rawSecret: string, workspace: string, job: string, actor: string, now: number,
+  responsibleWorkspace = workspace,
 ) {
   if (!secretPattern.test(rawSecret) || !await schemaReady(env).catch(() => false)) return null;
-  const row = await env.DB.prepare(`SELECT session_id_hash,actor_id,expires_at_ms,revoked_at_ms,firebase_auth_time
+  const hasShareVersionColumn = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_signing_sessions') WHERE name='share_version'").first());
+  const hasResponsibleWorkspaceColumn = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_signing_sessions') WHERE name='responsible_workspace_id'").first());
+  const hasAssignmentColumn = Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_signing_sessions') WHERE name='assignment_id'").first());
+  const shareVersionColumn = hasShareVersionColumn ? 'share_version' : '0 AS share_version';
+  const responsibleWorkspaceColumn = hasResponsibleWorkspaceColumn ? 'responsible_workspace_id' : 'workspace_id AS responsible_workspace_id';
+  const assignmentColumn = hasAssignmentColumn ? 'assignment_id' : 'NULL AS assignment_id';
+  const row = await env.DB.prepare(`SELECT session_id_hash,actor_id,expires_at_ms,revoked_at_ms,firebase_auth_time,${shareVersionColumn},${responsibleWorkspaceColumn},${assignmentColumn}
     FROM compliance_signing_sessions WHERE session_id_hash=? AND workspace_id=? AND job_id=?`)
-    .bind(await digest(rawSecret), workspace, job).first<{session_id_hash:string;actor_id:string;expires_at_ms:number;revoked_at_ms:number|null;firebase_auth_time:number}>();
-  if (!row || row.actor_id !== actor || row.revoked_at_ms !== null || row.expires_at_ms <= now) return null;
-  return row;
+    .bind(await digest(rawSecret), workspace, job).first<{session_id_hash:string;actor_id:string;expires_at_ms:number;revoked_at_ms:number|null;firebase_auth_time:number;share_version:number;responsible_workspace_id:string;assignment_id:string|null}>();
+  // 0052 added responsible_workspace_id with an empty-string default so
+  // previously issued primary-business sessions remain usable. Interpret
+  // that legacy value as primary only; it must never match a participant.
+  const legacyPrimary = row?.responsible_workspace_id === '' && responsibleWorkspace === workspace;
+  if (!row || row.actor_id !== actor || (row.responsible_workspace_id !== responsibleWorkspace && !legacyPrimary) || row.revoked_at_ms !== null || row.expires_at_ms <= now) return null;
+  return legacyPrimary ? { ...row, responsible_workspace_id: workspace } : row;
 }

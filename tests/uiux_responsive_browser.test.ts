@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 
@@ -21,16 +24,19 @@ test('UIUX responsive, keyboard, and accessible-control matrix across three work
   assert.ok(chromiumPath, 'CABMS_CHROMIUM_PATH is required for browser acceptance.');
   const previousDemoFlag = process.env.VITE_CABMS_DEMO;
   process.env.VITE_CABMS_DEMO = 'true';
-  const server = await createServer({
-    configFile: 'vite.config.ts',
-    logLevel: 'error',
-    server: { host: '127.0.0.1', port: 0, strictPort: false },
-  });
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'cabms-uiux-vite-'));
+  let server: Awaited<ReturnType<typeof createServer>> | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const externalRequests: string[] = [];
   try {
+    server = await createServer({
+      configFile: 'vite.config.ts',
+      cacheDir,
+      logLevel: 'error',
+      server: { host: '127.0.0.1', port: 0, strictPort: false },
+    });
     await server.listen();
     const address = server.httpServer?.address();
     assert.ok(address && typeof address !== 'string');
@@ -125,10 +131,20 @@ test('UIUX responsive, keyboard, and accessible-control matrix across three work
     assert.deepEqual(pageErrors, [], 'page must not throw runtime errors');
     assert.deepEqual(externalRequests, [], 'the synthetic browser journey makes no external requests');
   } finally {
-    if (browser) await browser.close();
-    await server.close();
-    if (previousDemoFlag === undefined) delete process.env.VITE_CABMS_DEMO;
-    else process.env.VITE_CABMS_DEMO = previousDemoFlag;
+    try {
+      if (browser) await browser.close();
+    } finally {
+      try {
+        await server?.close();
+      } finally {
+        try {
+          await rm(cacheDir, { recursive: true, force: true });
+        } finally {
+          if (previousDemoFlag === undefined) delete process.env.VITE_CABMS_DEMO;
+          else process.env.VITE_CABMS_DEMO = previousDemoFlag;
+        }
+      }
+    }
   }
 });
 

@@ -8,6 +8,7 @@ import { CreateJob } from '../src/views/ComplianceWork.tsx';
 import { ScheduleView } from '../src/views/ScheduleView.tsx';
 import { createManualDraftAttempt, JobError, jobsClient, saveManualDraftWithForms, type Detail } from '../src/services/complianceJobsClient.ts';
 import { resetApiBase, setApiBase } from '../src/services/g01Client.ts';
+import { chooseCalendarDate } from './support/datePickerInteraction.ts';
 
 test('manual draft scope change retains a known create receipt and blocks dependent detail/attachment writes', async () => {
   let current = true, created = 0, detailed = 0;
@@ -91,7 +92,7 @@ test('one Create New Work Order Save with valid appointment creates one job, ope
   };
   await set('input[maxlength="500"]', 'Switchboard repair');
   await set('select', 'tech-1');
-  await set('input[type="date"]', date);
+  await chooseCalendarDate(dom.window.document, 'cw-appointment-date', date);
   const save = Array.from(dom.window.document.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Save work order');
   assert.ok(save && !save.disabled);
   await act(async () => save.click());

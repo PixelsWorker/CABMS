@@ -131,6 +131,80 @@ test('SandboxMyobGateway provides idempotent, clearly labeled sandbox write-thro
   assert.match(reconciled.myobCustomerId, /^MYOB-SBX-REC-/);
 });
 
+test('customer listing paginates filtered results deterministically and preserves unpaged callers', async () => {
+  const db = await setupCustomerTestDb();
+  const fixture = await createFirebaseFixture();
+  const token = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  const call = makeCall(db, createAuthenticationService(fixture.transport), token);
+  for (let i = 0; i < 12; i++) {
+    const created = await call('solarcell', '', { method: 'POST', body: {
+      name: `Page fixture ${String(i).padStart(2, '0')}`,
+      email: `page-fixture-${i}@example.invalid`,
+      brand_affiliations: ['solarcell'],
+    } });
+    assert.equal(created.status, 201);
+  }
+  await db.prepare("UPDATE customers SET created_at='2026-12-01T00:00:00.000Z' WHERE workspace_id='solarcell' AND name LIKE 'Page fixture %'").run();
+  const firstResponse = await call('solarcell', '?q=page fixture&brand=solarcell&page=1&page_size=10');
+  assert.equal(firstResponse.status, 200);
+  const first = await firstResponse.json() as { customers: Array<{ id: string; name: string }>; pagination: { page: number; page_size: number; total: number; total_pages: number } };
+  assert.equal(first.customers.length, 10);
+  assert.deepEqual(first.pagination, { page: 1, page_size: 10, total: 12, total_pages: 2 });
+  const repeatResponse = await call('solarcell', '?q=page fixture&brand=solarcell&page=1&page_size=10');
+  const repeat = await repeatResponse.json() as { customers: Array<{ id: string }> };
+  assert.deepEqual(first.customers.map(row => row.id), repeat.customers.map(row => row.id));
+  const secondResponse = await call('solarcell', '?q=page fixture&brand=solarcell&page=2&page_size=10');
+  const second = await secondResponse.json() as { customers: Array<{ id: string }> };
+  assert.equal(second.customers.length, 2);
+  const expectedIds = [...first.customers, ...second.customers].map(row => row.id).sort();
+  assert.deepEqual(first.customers.map(row => row.id), expectedIds.slice(0, 10), 'outer result order is stable by id when created_at ties');
+  assert.deepEqual(second.customers.map(row => row.id), expectedIds.slice(10), 'later pages retain the same tie-break order');
+  assert.equal(new Set([...first.customers, ...second.customers].map(row => row.id)).size, 12);
+  const legacyResponse = await call('solarcell', '?q=page fixture&brand=solarcell');
+  const legacy = await legacyResponse.json() as { customers: unknown[]; pagination?: unknown };
+  assert.equal(legacy.customers.length, 12);
+  assert.equal(legacy.pagination, undefined);
+  const injectionLikeSearch = await call('solarcell', "?q=%25'%20OR%201%3D1%20--&page=1&page_size=10");
+  const injectionLikeJson = await injectionLikeSearch.json() as { customers: unknown[]; pagination: { total: number } };
+  assert.deepEqual(injectionLikeJson.customers, [], 'search text is bound as data, not executed as SQL');
+  assert.equal(injectionLikeJson.pagination.total, 0);
+  const technicianToken = await fixture.token(G01_TEST_AUTH.technician.uid, G01_TEST_AUTH.technician.email);
+  const deniedTechnicianPage = await call('solarcell', '?page=1&page_size=1', { token: technicianToken });
+  assert.equal(deniedTechnicianPage.status, 403, 'pagination does not bypass customer-list role denial');
+  const invalid = await call('solarcell', '?page=0&page_size=10');
+  assert.equal(invalid.status, 422);
+  const oversizedOffset = await call('solarcell', `?page=${Math.floor(Number.MAX_SAFE_INTEGER / 100) + 2}&page_size=100`);
+  assert.equal(oversizedOffset.status, 422, 'unsafe offsets are rejected as validation errors');
+  const safeOffsetBoundaryPage = Math.floor(Number.MAX_SAFE_INTEGER / 100) + 1;
+  const safeOffsetBoundary = await call('solarcell', `?page=${safeOffsetBoundaryPage}&page_size=100`);
+  assert.equal(safeOffsetBoundary.status, 200, 'the largest safe offset remains valid');
+
+  const emptyFiltered = await call('solarcell', '?q=not-a-real-customer&page=1&page_size=10');
+  const emptyFilteredJson = await emptyFiltered.json() as { customers: unknown[]; pagination: { total: number; total_pages: number } };
+  assert.deepEqual(emptyFilteredJson.customers, [], 'empty filters return no placeholder customer rows');
+  assert.deepEqual(emptyFilteredJson.pagination, { page: 1, page_size: 10, total: 0, total_pages: 0 });
+  const beyondLastPage = await call('solarcell', '?q=page fixture&page=99&page_size=10');
+  const beyondLastPageJson = await beyondLastPage.json() as { customers: unknown[]; pagination: { page: number; total: number; total_pages: number } };
+  assert.deepEqual(beyondLastPageJson.customers, [], 'out-of-range pages return no placeholder customer rows');
+  assert.deepEqual(beyondLastPageJson.pagination, { page: 99, page_size: 10, total: 12, total_pages: 2 });
+});
+
+test('customer identity responses are marked non-cacheable', async t => {
+  const db = await setupCustomerTestDb();
+  t.after(() => db.getSqliteHandle().close());
+  const fixture = await createFirebaseFixture();
+  const auth = createAuthenticationService(fixture.transport);
+  const token = await fixture.token(G01_TEST_AUTH.officeStaff.uid, G01_TEST_AUTH.officeStaff.email);
+  const call = makeCall(db, auth, token, new SandboxMyobGateway());
+  const created = await call('solarcell', '', {method: 'POST', body: {name: 'Cache Test Customer', email: 'cache@example.invalid'}});
+  assert.equal(created.status, 201);
+  const id = (await created.json() as {customer: {id: string}}).customer.id;
+  const collection = await call('solarcell', '');
+  const detail = await call('solarcell', id);
+  assert.equal(collection.headers.get('Cache-Control'), 'no-store');
+  assert.equal(detail.headers.get('Cache-Control'), 'no-store');
+});
+
 test('customer creation claims the operation before dispatch and binds replays to the request', async t => {
   const db = await setupCustomerTestDb();
   t.after(() => db.getSqliteHandle().close());
@@ -318,6 +392,7 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
     },
   });
   assert.equal(createResp.status, 201);
+  assert.equal(createResp.headers.get('Cache-Control'), 'no-store');
   const createdJson = (await createResp.json()) as {
     customer: {
       id: string;
@@ -367,6 +442,7 @@ test('Customers API persists to D1, enforces RBAC & workspace isolation, detects
     },
   });
   assert.equal(dupResp.status, 409);
+  assert.equal(dupResp.headers.get('Cache-Control'), 'no-store');
   const dupProblem = (await dupResp.json()) as { code: string };
   assert.equal(dupProblem.code, 'DUPLICATE_CUSTOMER');
 

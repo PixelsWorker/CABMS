@@ -520,7 +520,7 @@ function SystemIntegrationsHub({ authenticated, onOpenWorkspaceSettings }: {
       <div>
         <h2 id="integration-capabilities-heading" className="text-lg font-bold text-(--cabms-text-primary)">Integration capabilities</h2>
         <p className="text-sm text-(--cabms-text-secondary)">
-          {authenticated
+              {authenticated
             ? 'Use the existing workspace controls for supported configuration and authorization actions. Stored status and sandbox tests do not establish live provider health.'
             : 'This is a local demo. Provider statuses and test results shown in demo controls are simulated and do not establish a live connection.'}
         </p>

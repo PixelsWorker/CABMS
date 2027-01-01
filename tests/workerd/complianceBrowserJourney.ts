@@ -201,10 +201,16 @@ export async function browserJourney(workerUrl:string,base:string,office:string,
  assert.equal(autoAfterSave1.requirements[0].answer_version, 1);
  assert.equal(autoAfterSave1.requirements[0].answers.job_ref, autoJob);
  assert.equal(autoAfterSave1.requirements[0].answers.technician_name,undefined,'unavailable optional autofill is not fabricated into saved answers');
+ // A normal saved answer is immutable; reject direct historical mutation.
+ const legacyAnswers=autoAfterSave1.requirements[0].answers;
+ await assert.rejects(() => db.prepare('UPDATE compliance_answers SET answers_json=? WHERE job_id=? AND occurrence_key=? AND version=1').bind('{}',autoJob,autoSlot).run());
+ assert.deepEqual(JSON.parse((await db.prepare('SELECT answers_json FROM compliance_answers WHERE job_id=? AND occurrence_key=? AND version=1').bind(autoJob,autoSlot).first<string>('answers_json'))!), legacyAnswers);
  // Forged READONLY_AUTOFILL submission rejected by server (422 INVALID_FIELD).
  const forgedAuto = await callJson(autoJobPath, 'PATCH', technician, { occurrence_key: autoSlot, expected_answer_version: 1, answers: { result: 'PASS', job_ref: 'forged-id' } }, { 'If-Match': '"1"' });
  assert.equal(forgedAuto.status, 422);
  assert.equal((await forgedAuto.json() as { code: string }).code, 'INVALID_FIELD');
+ assert.deepEqual(JSON.parse((await db.prepare('SELECT answers_json FROM compliance_answers WHERE job_id=? AND occurrence_key=? AND version=1')
+  .bind(autoJob,autoSlot).first<string>('answers_json'))!),legacyAnswers,'invalid autofill values leave stored answer JSON unchanged');
  // Sign answer_version 1.
  const autoEv1 = await fetch(new URL(autoJobPath + '/forms/' + encodeURIComponent(autoSlot) + '/evidence', workerUrl), { method: 'POST', headers: { Authorization: technician, 'Content-Type': 'image/png', 'If-Match': '"1"', 'X-Answer-Version': '1' }, body: png });
  assert.equal(autoEv1.status, 201);
@@ -216,16 +222,23 @@ export async function browserJourney(workerUrl:string,base:string,office:string,
   {'Idempotency-Key':'p1-sign-source-changed'});
  assert.equal(changedSourceSign.status,409,'source changed since SAVE blocks signing before the immutable D1 snapshot guard');
  assert.equal((await changedSourceSign.json() as {blockers:Array<{code:string;field?:string}>}).blockers.some(b=>b.code==='UNVERIFIED_ANSWER'&&b.field==='technician_name'),true);
+ assert.equal(await db.prepare('SELECT count(*) FROM compliance_signoffs WHERE job_id=? AND occurrence_key=?').bind(autoJob,autoSlot).first<number>('count(*)'),0,
+  'materially changed trusted source creates no signoff or signed snapshot');
  await db.prepare("UPDATE users SET display_name='',email='' WHERE id='test_g01_usr_technician'").run();
  await post(autoJobPath + '/forms/' + encodeURIComponent(autoSlot) + '/sign', technician, 200, { expected_job_version: 1, answer_version: 1, intent_version: 'cabms-form-attestation-v1', evidence_by_field: { proof: [autoEv1Id] } }, { 'Idempotency-Key': 'p1-sign-1', 'X-Test-Identity-Interleave':'after-first-name-read' });
  const r03Snapshot=await db.prepare('SELECT snapshot_json FROM compliance_signoffs WHERE job_id=? AND occurrence_key=? AND answer_version=1').bind(autoJob,autoSlot).first<{snapshot_json:string}>();
  assert.ok(r03Snapshot);
- const r03Signed=JSON.parse(r03Snapshot.snapshot_json) as {answers:Record<string,unknown>;signer_name:string|null;technician_name:string|null};
+ const r03Signed=JSON.parse(r03Snapshot.snapshot_json) as {answers:Record<string,unknown>;signer:string;provider_subject:string;signer_name:string|null;technician_name:string|null};
+ assert.equal(r03Signed.signer,'test_g01_usr_technician','signed snapshot records the authenticated account, not submitted identity');
+ assert.equal(r03Signed.provider_subject,await db.prepare("SELECT provider_subject_id FROM user_identity_mappings WHERE user_id='test_g01_usr_technician' AND provider_id='firebase'").first<string>('provider_subject_id'));
  assert.equal(r03Signed.signer_name,null);
  assert.equal(r03Signed.technician_name,null);
  assert.equal(r03Signed.answers.technician_name,undefined);
+ assert.equal(r03Signed.answers.job_ref,autoJob,'signed snapshot preserves the saved trusted value');
+ assert.equal(createHash('sha256').update(r03Snapshot.snapshot_json).digest('hex'),
+  await db.prepare('SELECT digest FROM compliance_signoffs WHERE job_id=? AND occurrence_key=? AND answer_version=1').bind(autoJob,autoSlot).first<string>('digest'));
  const savedAutoJson=await db.prepare("SELECT answers_json FROM compliance_answers WHERE job_id=? AND occurrence_key=? AND version=1").bind(autoJob,autoSlot).first<string>('answers_json');
- assert.equal(JSON.parse(savedAutoJson??'{}').technician_name,undefined,'immutable answer row remains missing the value unavailable at save');
+ assert.deepEqual(JSON.parse(savedAutoJson??'{}'),legacyAnswers,'signing leaves legacy raw answer row unchanged');
  assert.equal(await db.prepare("SELECT display_name FROM users WHERE id='test_g01_usr_technician'").first('display_name'),'R03 identity changed after first resolution');
  const afterSign=await getJson<{requirements:Array<{autofill_preview?:Record<string,string|null>;signed_autofill_snapshot?:Record<string,string|null>}>}>(autoJobPath,technician);
  assert.equal(afterSign.requirements[0].autofill_preview,undefined,'signed requirements suppress the display-only preview');
@@ -256,20 +269,8 @@ export async function browserJourney(workerUrl:string,base:string,office:string,
  const signedRow=await db.prepare('SELECT snapshot_json,digest FROM compliance_signoffs WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
   .bind('solarcell',autoJob,autoSlot).first<{snapshot_json:string;digest:string}>();
  assert.ok(signedRow);
- await db.prepare('DROP TRIGGER compliance_signoffs_no_update').run();
- try{
-  await db.prepare('UPDATE compliance_signoffs SET digest=? WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
-   .bind('0'.repeat(64),'solarcell',autoJob,autoSlot).run();
-  const badDigest=await getJson<{requirements:Array<{signed_autofill_snapshot?:Record<string,string|null>}>}>(autoJobPath,technician);
-  assert.equal(badDigest.requirements[0].signed_autofill_snapshot,undefined,'digest mismatch fails closed for signed autofill display');
-  const wrongScope=JSON.stringify({...JSON.parse(signedRow.snapshot_json),workspace_id:'cctv'});
-  await db.prepare('UPDATE compliance_signoffs SET snapshot_json=?,digest=? WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
-   .bind(wrongScope,createHash('sha256').update(wrongScope).digest('hex'),'solarcell',autoJob,autoSlot).run();
-  const badScope=await getJson<{requirements:Array<{signed_autofill_snapshot?:Record<string,string|null>}>}>(autoJobPath,technician);
-  assert.equal(badScope.requirements[0].signed_autofill_snapshot,undefined,'digest-valid snapshot with mismatched scope fails closed');
- }finally{
-  await db.prepare('UPDATE compliance_signoffs SET snapshot_json=?,digest=? WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2')
-   .bind(signedRow.snapshot_json,signedRow.digest,'solarcell',autoJob,autoSlot).run();
-  await db.prepare("CREATE TRIGGER compliance_signoffs_no_update BEFORE UPDATE ON compliance_signoffs BEGIN SELECT RAISE(ABORT,'HISTORY_IMMUTABLE'); END").run();
- }
+ // Signoff history is immutable throughout the normal acceptance journey.
+ await assert.rejects(() => db.prepare('UPDATE compliance_signoffs SET digest=? WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2').bind('0'.repeat(64),'solarcell',autoJob,autoSlot).run());
+ assert.deepEqual(await db.prepare('SELECT snapshot_json,digest FROM compliance_signoffs WHERE workspace_id=? AND job_id=? AND occurrence_key=? AND answer_version=2').bind('solarcell',autoJob,autoSlot).first(),signedRow);
+
 }

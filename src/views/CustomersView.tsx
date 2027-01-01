@@ -31,6 +31,18 @@ import {
 import type { BrandId, Customer } from '../types/cabms.ts';
 import { checkCustomerDuplicate } from '../utils/cabmsLogic.ts';
 
+function customerPageWindow(current: number, total: number): Array<number | 'ellipsis'> {
+  if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1);
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  const pages: Array<number | 'ellipsis'> = [1];
+  if (start > 2) pages.push('ellipsis');
+  for (let page = start; page <= end; page += 1) pages.push(page);
+  if (end < total - 1) pages.push('ellipsis');
+  pages.push(total);
+  return pages;
+}
+
 interface ApiCustomerRecord {
   id: string;
   workspace_id: string;
@@ -142,6 +154,16 @@ export const CustomersView: React.FC<{
 
   const [searchQuery, setSearchQuery] = useState('');
   const [filterBrand, setFilterBrand] = useState<string>('all');
+  const [customerPage, setCustomerPage] = useState(1);
+  const [customerPageCount, setCustomerPageCount] = useState(0);
+  const customerPageIdentity = JSON.stringify([workspaceId, session?.profile?.user.id ?? '']);
+  useEffect(() => {
+    setCustomerPage(1);
+    setCustomerPageCount(0);
+  }, [customerPageIdentity]);
+  useEffect(() => {
+    setCustomerPage(page => Math.min(page, Math.max(1, customerPageCount)));
+  }, [customerPageCount]);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [pendingForceDistinct, setPendingForceDistinct] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<CustomerRecord | null>(null);
@@ -190,9 +212,9 @@ export const CustomersView: React.FC<{
 
   const customerLoadGeneration = useRef(0);
   const customerLoadMounted = useRef(true);
-  const customerLoadScope = JSON.stringify([workspaceId, session?.profile?.user.id, sessionRole, isPersistentMode, searchQuery, filterBrand]);
-  const currentCustomerLoadContext = useRef({ isPersistentMode, session, workspaceId, searchQuery, filterBrand });
-  currentCustomerLoadContext.current = { isPersistentMode, session, workspaceId, searchQuery, filterBrand };
+  const customerLoadScope = JSON.stringify([workspaceId, session?.profile?.user.id, sessionRole, isPersistentMode, searchQuery, filterBrand, customerPage]);
+  const currentCustomerLoadContext = useRef({ isPersistentMode, session, workspaceId, searchQuery, filterBrand, customerPage });
+  currentCustomerLoadContext.current = { isPersistentMode, session, workspaceId, searchQuery, filterBrand, customerPage };
   const currentCustomerLoadScope = useRef(customerLoadScope);
   currentCustomerLoadScope.current = customerLoadScope;
   useEffect(() => {
@@ -211,6 +233,7 @@ export const CustomersView: React.FC<{
     try {
       const token = await session.token();
       const params = new URLSearchParams();
+      params.set('page', String(customerPage)); params.set('page_size', '10');
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
       if (filterBrand !== 'all') params.set('brand', filterBrand);
       const qs = params.toString();
@@ -225,10 +248,11 @@ export const CustomersView: React.FC<{
         const problem = (await res.json().catch(() => ({}))) as { detail?: string };
         throw new Error(problem.detail || `Failed to load customers (HTTP ${res.status})`);
       }
-      const data = (await res.json()) as { customers: ApiCustomerRecord[] };
+      const data = (await res.json()) as { customers: ApiCustomerRecord[]; pagination?: { total_pages: number } };
       if (isCurrent()) {
         const rows = data.customers.map(mapApiCustomer);
         setApiCustomers(rows);
+        setCustomerPageCount(data.pagination?.total_pages ?? 0);
         return rows;
       }
     } catch (err) {
@@ -237,7 +261,7 @@ export const CustomersView: React.FC<{
       if (isCurrent()) setApiLoading(false);
     }
     return null;
-  }, [isPersistentMode, session, workspaceId, searchQuery, filterBrand, customerLoadScope]);
+  }, [isPersistentMode, session, workspaceId, searchQuery, filterBrand, customerPage, customerLoadScope]);
 
   const reloadCustomersForCurrentScope = useCallback(async (): Promise<CustomerRecord[] | null> => {
     const context = currentCustomerLoadContext.current;
@@ -252,6 +276,7 @@ export const CustomersView: React.FC<{
       const token = await context.session.token();
       if (!isCurrent()) return null;
       const params = new URLSearchParams();
+      params.set('page', String(context.customerPage)); params.set('page_size', '10');
       if (context.searchQuery.trim()) params.set('q', context.searchQuery.trim());
       if (context.filterBrand !== 'all') params.set('brand', context.filterBrand);
       const qs = params.toString();
@@ -263,10 +288,11 @@ export const CustomersView: React.FC<{
         const problem = (await response.json().catch(() => ({}))) as { detail?: string };
         throw new Error(problem.detail || `Failed to load customers (HTTP ${response.status})`);
       }
-      const data = (await response.json()) as { customers: ApiCustomerRecord[] };
+      const data = (await response.json()) as { customers: ApiCustomerRecord[]; pagination?: { total_pages: number } };
       if (!isCurrent()) return null;
       const rows = data.customers.map(mapApiCustomer);
       setApiCustomers(rows);
+      setCustomerPageCount(data.pagination?.total_pages ?? 0);
       return rows;
     } catch (error) {
       if (isCurrent()) setApiError(error instanceof Error ? error.message : 'Unable to load persisted customers');
@@ -782,7 +808,7 @@ export const CustomersView: React.FC<{
             aria-label="Search customers"
             placeholder="Search by name, email, phone, MYOB Card ID..."
             value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
+            onChange={e => { setSearchQuery(e.target.value); setCustomerPage(1); }}
             className="w-full cabms-card-subtle pl-9 pr-3 py-1.5 text-xs text-(--cabms-text-primary) placeholder-slate-500 focus:outline-none focus:border-sky-500"
           />
         </div>
@@ -793,7 +819,7 @@ export const CustomersView: React.FC<{
             id="customer-directory-brand"
             aria-label="Filter customers by brand affiliation"
             value={filterBrand}
-            onChange={e => setFilterBrand(e.target.value)}
+            onChange={e => { setFilterBrand(e.target.value); setCustomerPage(1); }}
             className="cabms-card-subtle rounded px-2.5 py-1 text-xs text-(--cabms-text-primary) cursor-pointer"
           >
             <option value="all">All Brand Affiliations</option>
@@ -803,6 +829,13 @@ export const CustomersView: React.FC<{
           </select>
         </div>
       </div>
+
+      {isPersistentMode && customerPageCount > 1 && <nav aria-label="Customer pages" className="flex flex-wrap items-center justify-center gap-2 py-3">
+        <span aria-live="polite" className="px-2 text-xs text-(--cabms-text-secondary)">Page {customerPage} of {customerPageCount}</span>
+        <button type="button" className="cabms-button-secondary min-h-9 px-3" disabled={customerPage <= 1 || apiLoading} onClick={() => setCustomerPage(p => Math.max(1, p - 1))}>Previous</button>
+        {customerPageWindow(customerPage, customerPageCount).map((page, index) => page === 'ellipsis' ? <span key={`ellipsis-${index}`} aria-hidden="true" className="px-1">…</span> : <button key={page} type="button" aria-current={page === customerPage ? 'page' : undefined} aria-label={`Page ${page}`} className={`min-h-9 min-w-9 rounded border px-2 ${page === customerPage ? 'border-sky-500 bg-sky-700 text-white' : 'cabms-button-secondary'}`} disabled={apiLoading} onClick={() => setCustomerPage(page)}>{page}</button>)}
+        <button type="button" className="cabms-button-secondary min-h-9 px-3" disabled={customerPage >= customerPageCount || apiLoading} onClick={() => setCustomerPage(p => Math.min(customerPageCount, p + 1))}>Next</button>
+      </nav>}
 
       {/* Customers Table */}
       <div className="cabms-card overflow-hidden shadow-sm">

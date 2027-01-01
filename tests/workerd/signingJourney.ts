@@ -50,6 +50,16 @@ export async function signingJourney(url:string,base:string,db:D1Database,bucket
  await expect(await sign(slot,'no-grant',input(1)),403);
  await db.prepare("INSERT INTO compliance_signer_grants VALUES('solarcell','guard-rev',?)").bind(techId).run();
  const sessionPath=base+'/'+job+'/signing-sessions';
+ // The same identity is a member of both workspaces; a primary signer grant
+ // must not be usable when the request claims an unrelated acting workspace.
+ await db.prepare(`INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at,membership_status)
+   VALUES('test_signing_unrelated_membership','cctv',?,'technician','2026-01-01','2026-01-01','ACTIVE')`).bind(techId).run();
+ const spoofSecret=randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
+ const spoof=await call(sessionPath+'?acting_workspace_id=cctv','POST',technician,'unrelated-workspace-session',
+   {session_secret:spoofSecret,occurrence_key:slot});
+ await expect(spoof,403);
+ assert.equal(await db.prepare('SELECT count(*) AS n FROM compliance_signing_sessions WHERE session_id_hash=?')
+   .bind(createHash('sha256').update(spoofSecret).digest('hex')).first('n'),0,'unrelated workspace context cannot issue a primary-grant session');
  const ready=await call(sessionPath,'GET',technician,randomUUID());await expect(ready,200);assert.deepEqual(await ready.json(),{enabled:true});
  const revokedSecret=randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
  const staleIssue=await call(sessionPath,'POST',roles.staleTech,'stale-session-key',{session_secret:revokedSecret,occurrence_key:slot});await expect(staleIssue,428);
@@ -61,6 +71,9 @@ export async function signingJourney(url:string,base:string,db:D1Database,bucket
  assert.ok(storedSession);assert.notEqual(storedSession.session_id_hash,revokedSecret);assert.equal(storedSession.actor_id,techId);assert.equal(storedSession.workspace_id,'solarcell');assert.equal(storedSession.job_id,job);
  assert.ok(storedSession.expires_at_ms>Date.now()&&storedSession.expires_at_ms<=Date.now()+30*60_000);
  const replaySession=await issueRevoked();await expect(replaySession,200);assert.equal((await replaySession.json() as {replay:boolean}).replay,true);
+ await db.prepare("DELETE FROM compliance_signer_grants WHERE workspace_id='solarcell' AND revision_id='guard-rev' AND user_id=?").bind(techId).run();
+ await expect(await issueRevoked(),403);
+ await db.prepare("INSERT INTO compliance_signer_grants VALUES('solarcell','guard-rev',?)").bind(techId).run();
  const differentSecret=randomUUID().replaceAll('-','')+randomUUID().replaceAll('-','');
  await expect(await call(sessionPath,'POST',technician,'session-revoked-key',{session_secret:differentSecret,occurrence_key:slot}),409);
  await expect(await call(sessionPath+'/revoke','POST',technician,randomUUID(),{session_secret:revokedSecret,reason:'OWNER_REQUEST'}),200);

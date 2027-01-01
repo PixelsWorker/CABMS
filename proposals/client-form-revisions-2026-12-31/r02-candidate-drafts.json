@@ -1,0 +1,189 @@
+{
+  "status": "LOCAL DRAFT CANDIDATES — NOT SAVED TO CATALOGUE; NOT REVIEWED OR APPROVED FOR PUBLICATION",
+  "schema": "form definition sections[].fields[]; field types validated by backend/modules/forms/formSchema.ts",
+  "autofill_policy": "Only exact Customer name/Client name -> customer.name and Site address -> site.address labels are included. No signer, distinct-if-different address, or inferred mappings.",
+  "candidates": [
+    {
+      "target": "CCTV JSA",
+      "brand_assignment": "CCTV (source branding)",
+      "sections": [
+        {
+          "title": "Job & site details",
+          "fields": [
+            {
+              "key": "client_name",
+              "label": "Client name",
+              "type": "READONLY_AUTOFILL",
+              "autofill_source": "customer.name",
+              "required": false
+            },
+            {
+              "key": "site_address",
+              "label": "Site address",
+              "type": "READONLY_AUTOFILL",
+              "autofill_source": "site.address",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "unresolved": [
+        "Visual review of original layout, exact field requirements, and JSA prompts/sign-off",
+        "Job-specific answers and all unsourced mappings"
+      ]
+    },
+    {
+      "target": "Smart Home JSA",
+      "brand_assignment": "Smart Home (source branding)",
+      "sections": [
+        {
+          "title": "Job & site details",
+          "fields": [
+            {
+              "key": "client_name",
+              "label": "Client name",
+              "type": "READONLY_AUTOFILL",
+              "autofill_source": "customer.name",
+              "required": false
+            },
+            {
+              "key": "site_address",
+              "label": "Site address",
+              "type": "READONLY_AUTOFILL",
+              "autofill_source": "site.address",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "unresolved": [
+        "Visual review of this distinct original and comparison of every section against the CCTV JSA candidate",
+        "Job-specific answers and all unsourced mappings"
+      ]
+    },
+    {
+      "target": "Solarcell JSA",
+      "brand_assignment": "Solarcell (source branding)",
+      "sections": [
+        {
+          "title": "Job & site details",
+          "fields": [
+            {
+              "key": "client_name",
+              "label": "Client name",
+              "type": "READONLY_AUTOFILL",
+              "autofill_source": "customer.name",
+              "required": false
+            },
+            {
+              "key": "site_address",
+              "label": "Site address",
+              "type": "READONLY_AUTOFILL",
+              "autofill_source": "site.address",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "unresolved": [
+        "Visual review of source-specific branding, wording, and sign-off",
+        "Job-specific answers and all unsourced mappings"
+      ]
+    },
+    {
+      "target": "CCTV CoTC",
+      "brand_assignment": "CCTV (filename only; confirm source branding)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: no field payload drafted from filename alone; visually inspect issuer, test sections, labels and layout in original"
+      ]
+    },
+    {
+      "target": "Smart Home CoTC",
+      "brand_assignment": "UNRESOLVED — competing source variants have identity/content conflict (F-03)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: two distinct conflicting originals; owner must select/resolve target version and branding before fields can be drafted"
+      ]
+    },
+    {
+      "target": "Solarcell CoTC",
+      "brand_assignment": "Solarcell (two variants; do not merge)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: issuer wording conflicts and later variant appears to omit Part B/sections 7–8 (F-01/F-04); no completion or issuer selection inferred"
+      ]
+    },
+    {
+      "target": "CCTV smoke alarm",
+      "brand_assignment": "CCTV (filename only; confirm source branding)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: inspect original header and exact fields before drafting; no structural fields inferred from filename"
+      ]
+    },
+    {
+      "target": "Smart Home smoke alarm",
+      "brand_assignment": "Smart Home (two variants; do not merge)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: variant conflict F-05; preserve differing status wording and earlier-only database/dropdown/expandable room/model and expiry notes; no global limits or automatic pass"
+      ]
+    },
+    {
+      "target": "Solarcell smoke alarm",
+      "brand_assignment": "Solarcell (source filename)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: inspect original header/fields and variant status before drafting; no structural fields inferred from filename"
+      ]
+    },
+    {
+      "target": "CCTV TCA1",
+      "brand_assignment": "CCTV (filename; confirm ownership)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: issuer, cabler fields and complete certification text require original visual review"
+      ]
+    },
+    {
+      "target": "Smart Home TCA1",
+      "brand_assignment": "UNRESOLVED — filename names two businesses",
+      "sections": [],
+      "unresolved": [
+        "Blocked: owner mapping required before brand assignment; issuer and certification wording require visual review"
+      ]
+    },
+    {
+      "target": "CCTV TCA2",
+      "brand_assignment": "UNRESOLVED — filename CCTV but extracted business details name Gold Coast Smart Home Solutions (F-03)",
+      "sections": [],
+      "unresolved": [
+        "Blocked: do not assign to CCTV as fact; resolve target brand/issuer; also source label Site address (if different) is not eligible for site.address autofill"
+      ]
+    },
+    {
+      "target": "Smart Home TCA2",
+      "brand_assignment": "Gold Coast Smart Home Solutions (extracted details)",
+      "sections": [
+        {
+          "title": "Customer and site details",
+          "fields": [
+            {
+              "key": "customer_name",
+              "label": "Customer name",
+              "type": "READONLY_AUTOFILL",
+              "autofill_source": "customer.name",
+              "required": false
+            }
+          ]
+        }
+      ],
+      "unresolved": [
+        "Site address (if different) is not eligible for site.address autofill",
+        "Validate original layout and issuer; resolve relationship to a distinct source variant"
+      ]
+    }
+  ],
+  "source_traceability": "Private source mappings and originals are kept outside the repository; see authorized local verification test configuration."
+}

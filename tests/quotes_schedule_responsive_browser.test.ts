@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createServer } from 'vite';
 import { chromium } from 'playwright-core';
 
@@ -15,16 +17,28 @@ test('Quotes, Schedule, and Jobs search stay within 390px and 320px viewports', 
   assert.ok(chromiumPath);
   const previousDemoFlag = process.env.VITE_CABMS_DEMO;
   process.env.VITE_CABMS_DEMO = 'true';
-  const screenshotDir = process.env.CABMS_SCREENSHOT_DIR ?? path.resolve('..', '..', 'evidence', 'quotes-schedule-responsive-20261217');
-  mkdirSync(screenshotDir, { recursive: true });
-  const server = await createServer({
-    configFile: 'vite.config.ts',
-    logLevel: 'error',
-    server: { host: '127.0.0.1', port: 0, strictPort: false },
-  });
+  const requestedScreenshotDir = process.env.CABMS_SCREENSHOT_DIR;
+  const evidenceRoot = path.resolve(import.meta.dirname, '..', '..', '..', 'evidence');
+  const screenshotDir = requestedScreenshotDir
+    ? path.resolve(requestedScreenshotDir)
+    : await mkdtemp(path.join(evidenceRoot, `quotes-schedule-responsive-${new Date().toISOString().slice(0, 10)}-`));
+  if (requestedScreenshotDir) {
+    assert.equal(existsSync(screenshotDir), false, `screenshot output path must be new to avoid overwriting evidence: ${screenshotDir}`);
+    mkdirSync(screenshotDir, { recursive: true });
+  }
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'cabms-quotes-schedule-vite-'));
+  let server: Awaited<ReturnType<typeof createServer>> | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   try {
+    server = await createServer({
+      configFile: 'vite.config.ts',
+      cacheDir,
+      logLevel: 'error',
+      server: { host: '127.0.0.1', port: 0, strictPort: false },
+    });
     await server.listen();
+    const scanProcessing = server.environments.client.depsOptimizer?.scanProcessing;
+    if (scanProcessing) await scanProcessing;
     const address = server.httpServer?.address();
     assert.ok(address && typeof address !== 'string');
     const origin = `http://127.0.0.1:${address.port}`;
@@ -86,9 +100,19 @@ test('Quotes, Schedule, and Jobs search stay within 390px and 320px viewports', 
     await context.close();
     console.log(`Responsive screenshots: ${screenshotDir}`);
   } finally {
-    if (browser) await browser.close();
-    await server.close();
-    if (previousDemoFlag === undefined) delete process.env.VITE_CABMS_DEMO;
-    else process.env.VITE_CABMS_DEMO = previousDemoFlag;
+    try {
+      if (browser) await browser.close();
+    } finally {
+      try {
+        await server?.close();
+      } finally {
+        try {
+          await rm(cacheDir, { recursive: true, force: true });
+        } finally {
+          if (previousDemoFlag === undefined) delete process.env.VITE_CABMS_DEMO;
+          else process.env.VITE_CABMS_DEMO = previousDemoFlag;
+        }
+      }
+    }
   }
 });

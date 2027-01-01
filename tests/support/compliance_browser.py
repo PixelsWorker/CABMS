@@ -3,12 +3,22 @@ import base64
 import os
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
 url, directory = sys.argv[1:]
 out = Path(directory)
+def select_date(page, label, iso):
+    selected = date.fromisoformat(iso)
+    page.get_by_role('textbox', name=re.compile('^' + re.escape(label) + r'(?: \(required\))?$')).click()
+    dialog = page.get_by_role('dialog', name=label + ' calendar')
+    year = dialog.get_by_label('Jump to year')
+    year.fill(str(selected.year))
+    year.press('Tab')
+    dialog.get_by_label('Jump to month').select_option(str(selected.month))
+    dialog.locator('[data-date="' + iso + '"]').click()
+
 photo = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC')
 with sync_playwright() as pw:
     browser = pw.chromium.launch(executable_path=os.environ.get('CABMS_CHROME_PATH'), headless=True)
@@ -240,13 +250,13 @@ with sync_playwright() as pw:
     expect(office.get_by_text('Visit saved.',exact=True)).to_be_visible()
     created_visit_card=office.get_by_role('article').filter(has_text='Browser-created work order')
     created_visit_card.get_by_role('button',name='Reschedule',exact=True).click()
-    original_day = date.fromisoformat(office.get_by_label('Filter CABMS appointments by date').input_value())
+    original_day = datetime.strptime(office.get_by_role('textbox', name='Filter CABMS appointments by date', exact=True).input_value(), '%d-%m-%Y').date()
     moved_day = (original_day + timedelta(days=1)).isoformat()
-    office.get_by_label('Visit date').fill(moved_day)
+    select_date(office, 'Visit date', moved_day)
     office.get_by_label('Visit time (Queensland)').fill('14:30')
     office.get_by_label('Duration (minutes)').fill('95')
     office.get_by_role('button',name='Save visit').click()
-    expect(office.get_by_label('Filter CABMS appointments by date')).to_have_value(moved_day)
+    expect(office.get_by_role('textbox', name='Filter CABMS appointments by date', exact=True)).to_have_value(date.fromisoformat(moved_day).strftime('%d-%m-%Y'))
     moved_visit=created_visit_card
     expect(moved_visit.get_by_text('14:30 Queensland',exact=False)).to_be_visible()
     expect(moved_visit.get_by_text('95 min',exact=False)).to_be_visible()
@@ -257,7 +267,7 @@ with sync_playwright() as pw:
     expect(moved_visit.locator('p').filter(has_text=re.compile(r'(?:^| · )Cancelled(?: ·|$)'))).to_be_visible()
     office.reload()
     nav.get_by_role('button',name='Schedule',exact=True).click()
-    office.get_by_label('Filter CABMS appointments by date').fill(moved_day)
+    select_date(office, 'Filter CABMS appointments by date', moved_day)
     expect(moved_visit.locator('p').filter(has_text=re.compile(r'(?:^| · )Cancelled(?: ·|$)'))).to_be_visible()
     persisted_visit=office.evaluate("""async ({jobId,visitId})=>{
       const token=(await (await fetch('/fixture-token?actor=office',{cache:'no-store'})).text()).trim();
@@ -418,7 +428,7 @@ with sync_playwright() as pw:
     expect(admin.get_by_text('Resolution recorded.')).to_be_visible()
     office.set_viewport_size({'width':1280,'height':900})
     nav.get_by_role('button',name='Schedule',exact=True).click()
-    office.get_by_label('Filter CABMS appointments by date').fill('2025-01-01')
+    select_date(office, 'Filter CABMS appointments by date', '2025-01-01')
     seeded_visit=office.get_by_role('article').filter(has_text='Switchboard inspection')
     expect(seeded_visit.get_by_text('1 Jan 2025 · 10:00 Queensland · Switchboard inspection',exact=True)).to_be_visible()
     seeded_visit.get_by_role('button',name='Cancel Visit',exact=True).click()

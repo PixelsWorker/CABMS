@@ -3,6 +3,7 @@ import { onIdTokenChanged, signInWithPopup, signOut, type User } from 'firebase/
 import { auth, googleAuthProvider, selectAccountGoogleProvider } from '../services/firebase.ts';
 import { apiGetCurrentUser, apiRequestWorkspaceAccess } from '../services/g01Client.ts';
 import { revokeSigningSessionsForLogout } from '../services/complianceJobsClient.ts';
+import { OAUTH_RETURN_WORKSPACE_KEY } from '../services/oauthCallbackRouting.ts';
 import type { Persona, BrandId } from '../types/cabms.ts';
 
 type Profile = NonNullable<Awaited<ReturnType<typeof apiGetCurrentUser>>['data']>;
@@ -140,7 +141,15 @@ export function G01SessionProvider({ children, dependencies = productionDependen
           authorizedProfile.current = response;
           setProfile(response);
           principal.current = user.uid;
-          setWorkspaceId(previous => response.memberships.some(m => m.workspace_id === previous) ? previous : response.memberships[0].workspace_id as BrandId);
+          let callbackWorkspace: string | null = null;
+          try {
+            callbackWorkspace = typeof window === 'undefined' ? null : window.sessionStorage.getItem(OAUTH_RETURN_WORKSPACE_KEY);
+            if (typeof window !== 'undefined') window.sessionStorage.removeItem(OAUTH_RETURN_WORKSPACE_KEY);
+            if (!callbackWorkspace || !response.memberships.some(m => m.workspace_id === callbackWorkspace)) callbackWorkspace = null;
+          } catch { callbackWorkspace = null; }
+          setWorkspaceId(previous => callbackWorkspace
+            ? callbackWorkspace as BrandId
+            : response.memberships.some(m => m.workspace_id === previous) ? previous : response.memberships[0].workspace_id as BrandId);
         }
       } catch (error) {
         const code = (error as { code?: string })?.code;

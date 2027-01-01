@@ -19,13 +19,13 @@ function pngWithSize(size:number) {
 }
 
 export async function evidenceJourney(url:string,jobPath:string,db:D1Database,bucket:NonNullable<Env['PRIVATE_EVIDENCE']>,
-  roles:{technician:string;office:string;owner:string;superAdmin:string}) {
+  roles:{technician:string;office:string;owner:string;superAdmin:string}, answerVersion=4) {
   const job=jobPath.split('/').at(-1)!;
   const base=jobPath+'/forms/route-slot/evidence';
   const call=(path:string,method='GET',token=roles.technician,headers:Record<string,string>={},body?:Uint8Array<ArrayBuffer>)=>
     fetch(new URL(path,url),{method,headers:{Authorization:token,...headers},body});
   const stage=(token=roles.technician,bytes=png,media='image/png',extra={})=>call(base,'POST',token,{
-    'Content-Type':media,'If-Match':'"2"','X-Answer-Version':'4',...extra},Uint8Array.from(bytes));
+    'Content-Type':media,'If-Match':'"2"','X-Answer-Version':String(answerVersion),...extra},Uint8Array.from(bytes));
   const fresh=async(token=roles.technician)=>{
     const res=await stage(token);assert.equal(res.status,201,await res.clone().text());
     return (await res.json() as {upload_id:string}).upload_id;
@@ -118,10 +118,13 @@ export async function evidenceJourney(url:string,jobPath:string,db:D1Database,bu
   await bucket.put(storage,changed);
   assert.equal((await call(base+'/'+first+'/content')).status,422);
   await bucket.put(storage,png);
-  for(const ref of [first,broken,'private/arbitrary']){
-    const invalidRef=await call(jobPath,'PATCH',roles.technician,{'If-Match':'"2"','Idempotency-Key':'reject-ref'},
-      new TextEncoder().encode(JSON.stringify({occurrence_key:'route-slot',expected_answer_version:4,answers:{result:'PASS'},evidence_ids:[ref]})));
+  for(const [index,ref] of [first,broken,'private/arbitrary'].entries()){
+    const beforeAnswers=await db.prepare("SELECT version,answers_json FROM compliance_answers WHERE job_id=? AND occurrence_key='route-slot' ORDER BY version DESC LIMIT 1").bind(job).first<{version:number;answers_json:string}>();
+    const invalidRef=await call(jobPath,'PATCH',roles.technician,{'If-Match':'"2"','Idempotency-Key':`reject-ref-${index}`},
+      new TextEncoder().encode(JSON.stringify({occurrence_key:'route-slot',expected_answer_version:answerVersion,answers:{result:'PASS'},evidence_ids:[ref]})));
     assert.equal(invalidRef.status,422);
+    assert.deepEqual(await db.prepare("SELECT version,answers_json FROM compliance_answers WHERE job_id=? AND occurrence_key='route-slot' ORDER BY version DESC LIMIT 1").bind(job).first(),beforeAnswers,
+      'invalid evidence reference leaves the answer version unchanged');
   }
   await db.prepare("INSERT INTO compliance_job_byte_limits VALUES('solarcell',?)").bind(png.length*2).run();
   const ids=await Promise.all([fresh(),fresh()]);

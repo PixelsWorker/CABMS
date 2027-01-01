@@ -396,13 +396,143 @@ test('proposed carry exemption rejects forged metadata and rolls back on real Wo
     const evId = ((await evStageRes.json()) as { upload_id: string }).upload_id;
     assert.equal((await call(techToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/${occKey}/evidence/${evId}/finalize`, 'POST', {}, { 'Idempotency-Key': randomUUID() })).status, 200);
 
-    const sign = await call(techToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/${occKey}/sign`, 'POST', {
-      expected_job_version: jobVersion,
-      answer_version: 1,
-      intent_version: 'cabms-form-attestation-v1',
-      evidence_by_field: { proof: [evId] },
-    }, { 'Idempotency-Key': randomUUID() });
-    assert.equal(sign.status, 200);
+    const participantWorkspace='synthetic-participant';
+    await db.prepare(`INSERT INTO workspaces(id,name,slug,created_at,updated_at)
+      VALUES(?, 'Synthetic Participant', ?, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')`).bind(participantWorkspace,participantWorkspace).run();
+    await db.prepare(`INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at)
+      VALUES('synthetic-participant-tech',?,?, 'technician','2026-11-28T00:00:00Z','2026-11-28T00:00:00Z')`)
+      .bind(participantWorkspace,G01_TEST_AUTH.technician.userId).run();
+    await db.prepare(`INSERT INTO workspace_memberships(id,workspace_id,user_id,role,created_at,updated_at)
+      VALUES('synthetic-participant-ungranted',?,?, 'technician','2026-11-28T00:00:00Z','2026-11-28T00:00:00Z')`)
+      .bind(participantWorkspace,G01_TEST_AUTH.officeStaff.userId).run();
+    await db.prepare(`INSERT INTO cross_company_commands(operation_id,actor_workspace_id,actor_user_id,idempotency_key,
+      primary_workspace_id,job_id,participant_workspace_id,action,expected_version,share_version,state,fingerprint,occurred_at_ms)
+      VALUES(?,?,?,?,?,?,'synthetic-participant','ADD',0,1,'ACTIVE',?,?)`)
+      .bind(randomUUID(),'solarcell',G01_TEST_AUTH.ownerAdmin.userId,'synthetic-compliance-share', 'solarcell',jobId,'c'.repeat(64),initialTime).run();
+    const responsibility=await call(superToken,`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?view=compliance-responsibility`,'POST',{
+      occurrence_key:rawOccKey,responsible_workspace_id:participantWorkspace,user_ids:[G01_TEST_AUTH.technician.userId],
+    },{'If-Match':'"0"'});
+    assert.equal(responsibility.status,201,JSON.stringify(responsibility.json));
+    const assignmentId=await db.prepare(`SELECT assignment_id FROM cross_company_compliance_assignment_current
+      WHERE primary_workspace_id='solarcell' AND job_id=? AND occurrence_key=?`).bind(jobId,rawOccKey).first<string>('assignment_id');
+    assert.ok(assignmentId);
+    const assignmentHistoryBefore=await db.prepare(`SELECT assignment_id,assignment_version,share_version,state,signer_grant_user_ids_json
+      FROM cross_company_compliance_assignments WHERE assignment_id=?`).bind(assignmentId).first();
+    const grantsBefore=(await db.prepare(`SELECT user_id,granted_by_user_id,granted_at_ms
+      FROM cross_company_compliance_signer_grants WHERE assignment_id=? ORDER BY user_id`).bind(assignmentId).all()).results;
+    await assert.rejects(()=>db.prepare(`INSERT OR REPLACE INTO cross_company_compliance_assignments
+      SELECT assignment_id,primary_workspace_id,job_id,occurrence_key,revision_id,assignment_version+1,share_version,
+        responsible_workspace_id,signer_grant_user_ids_json,state,assigned_by_user_id,assigned_at_ms
+      FROM cross_company_compliance_assignments WHERE assignment_id=?`).bind(assignmentId).run(),
+      /CROSS_COMPANY_COMPLIANCE_ASSIGNMENT_IMMUTABLE/,'REPLACE reusing assignment_id with a new version cannot rewrite immutable history');
+    assert.deepEqual(await db.prepare(`SELECT assignment_id,assignment_version,share_version,state,signer_grant_user_ids_json
+      FROM cross_company_compliance_assignments WHERE assignment_id=?`).bind(assignmentId).first(),assignmentHistoryBefore);
+    assert.deepEqual((await db.prepare(`SELECT user_id,granted_by_user_id,granted_at_ms
+      FROM cross_company_compliance_signer_grants WHERE assignment_id=? ORDER BY user_id`).bind(assignmentId).all()).results,grantsBefore);
+    await assert.rejects(()=>db.prepare(`INSERT INTO cross_company_compliance_signer_grants
+      (assignment_id,user_id,granted_by_user_id,granted_at_ms) SELECT assignment_id,?,?,assigned_at_ms
+      FROM cross_company_compliance_assignments WHERE assignment_id=?`)
+      .bind(G01_TEST_AUTH.officeStaff.userId,G01_TEST_AUTH.ownerAdmin.userId,assignmentId).run(),
+      /CROSS_COMPANY_COMPLIANCE_SIGNER_INELIGIBLE/,'a later direct insert cannot expand the sealed signer snapshot');
+    await assert.rejects(()=>db.prepare(`INSERT OR REPLACE INTO cross_company_compliance_signer_grants
+      (assignment_id,user_id,granted_by_user_id,granted_at_ms) SELECT g.assignment_id,g.user_id,a.assigned_by_user_id,a.assigned_at_ms
+      FROM cross_company_compliance_signer_grants g JOIN cross_company_compliance_assignments a USING(assignment_id) WHERE g.assignment_id=?`)
+      .bind(assignmentId).run(),/CROSS_COMPANY_COMPLIANCE_GRANT_IMMUTABLE/,'REPLACE cannot rewrite grant history');
+    const ungranted=await call(officeToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/${occKey}/sign?acting_workspace_id=${participantWorkspace}`, 'POST', {
+      expected_job_version:jobVersion,answer_version:1,intent_version:'cabms-form-attestation-v1',evidence_by_field:{proof:[evId]},
+    },{'Idempotency-Key':randomUUID()});
+    assert.equal(ungranted.status,404,JSON.stringify(ungranted.json));
+    assert.equal(ungranted.json.code,'RESOURCE_NOT_FOUND','active participant membership without this assignment grant receives a non-disclosing denial');
+    assert.equal(await db.prepare('SELECT count(*) FROM compliance_signoffs WHERE workspace_id=? AND job_id=? AND occurrence_key=?').bind('solarcell',jobId,rawOccKey).first<number>('count(*)'),0,'unauthorized attempt leaves the unsigned occurrence unsigned');
+    // This proves participant-only authorization: the signer has no active
+    // membership in the canonical workspace at the actual sign boundary.
+    const revokePrimaryMembership=await call(superToken,`/api/v1/workspaces/solarcell/user-management/members/${G01_TEST_AUTH.technician.userId}`,'POST',{
+      operation:'SUSPEND',expected_role:'technician',next_role:'technician',expected_status:'ACTIVE',next_status:'SUSPENDED',
+    });
+    assert.equal(revokePrimaryMembership.status,200,JSON.stringify(revokePrimaryMembership.json));
+    const sessionSecret='a'.repeat(64);
+    const freshTechToken=await fixture.token(G01_TEST_AUTH.technician.uid,G01_TEST_AUTH.technician.email,{auth_time:Math.floor(initialTime/1000)-10});
+    const sessionPath=`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/signing-sessions`;
+    const sessionKey=randomUUID();
+    const participantSession=await call(freshTechToken,`${sessionPath}?acting_workspace_id=${participantWorkspace}`,'POST',{
+      session_secret:sessionSecret,occurrence_key:rawOccKey,
+    },{'Idempotency-Key':sessionKey});
+    assert.equal(participantSession.status,201,JSON.stringify(participantSession.json));
+    const participantReplay=await call(freshTechToken,`${sessionPath}?acting_workspace_id=${participantWorkspace}`,'POST',{
+      session_secret:sessionSecret,occurrence_key:rawOccKey,
+    },{'Idempotency-Key':sessionKey});
+    assert.equal(participantReplay.status,200,JSON.stringify(participantReplay.json));
+    assert.equal(participantReplay.json.replay,true,'participant signer can replay the currently eligible session');
+    const signingPath=`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/${occKey}/sign?acting_workspace_id=${participantWorkspace}`;
+    const signingBody={expected_job_version:jobVersion,answer_version:1,intent_version:'cabms-form-attestation-v1',evidence_by_field:{proof:[evId]}};
+    const sessionSignKey=randomUUID();
+    const sessionBackedSign=await call(freshTechToken,signingPath,'POST',signingBody,
+      {'Idempotency-Key':sessionSignKey,'X-CABMS-Signing-Session':sessionSecret});
+    assert.equal(sessionBackedSign.status,200,JSON.stringify(sessionBackedSign.json));
+    const identicalKeyRetry=await call(freshTechToken,signingPath,'POST',signingBody,
+      {'Idempotency-Key':sessionSignKey,'X-CABMS-Signing-Session':sessionSecret});
+    assert.equal(identicalKeyRetry.status,200,JSON.stringify(identicalKeyRetry.json));
+    assert.deepEqual(identicalKeyRetry.json,sessionBackedSign.json,'identical-key retry returns the original signing receipt');
+    const distinctKeyRetry=await call(freshTechToken,signingPath,'POST',signingBody,
+      {'Idempotency-Key':randomUUID(),'X-CABMS-Signing-Session':sessionSecret});
+    assert.equal(distinctKeyRetry.status,409,JSON.stringify(distinctKeyRetry.json));
+    assert.equal(distinctKeyRetry.json.code,'SIGNOFF_BLOCKED',JSON.stringify(distinctKeyRetry.json));
+    assert.ok(distinctKeyRetry.json.blockers?.some((blocker: {code: string; occurrence_key?: string}) =>
+      blocker.code==='ALREADY_SIGNED' && blocker.occurrence_key===rawOccKey),'second distinct-key signing attempt is rejected as already signed');
+    const participantRevocation=await call(freshTechToken,`${sessionPath}/revoke?acting_workspace_id=${participantWorkspace}`,'POST',{
+      session_secret:sessionSecret,reason:'OWNER_REQUEST',
+    });
+    assert.equal(participantRevocation.status,200,JSON.stringify(participantRevocation.json));
+    assert.equal(participantRevocation.json.revoked,true,'participant-only signer can revoke its own session with acting_workspace_id query');
+
+    const signedHistory=await db.prepare(`SELECT count(*) FROM compliance_signoffs WHERE workspace_id='solarcell' AND job_id=? AND occurrence_key=?`)
+      .bind(jobId,rawOccKey).first<number>('count(*)');
+    assert.equal(signedHistory,1);
+    // Create a distinct unsigned version via the guarded SAVE schema. Keep it
+    // free of carried evidence for the later forged-carry checks.
+    const unsignedOp=randomUUID();await db.batch([
+      db.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint) VALUES(?,?,?,'SAVE',?,?,?)`).bind(unsignedOp,'solarcell',G01_TEST_AUTH.superAdmin.userId,jobId,Number(jobVersion),'b'.repeat(64)),
+      db.prepare('INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id) VALUES(?,?,?,?,?,?)').bind('solarcell',jobId,rawOccKey,2,JSON.stringify({ok:'PASS'}),unsignedOp),
+    ]);
+    assert.equal(await db.prepare(`SELECT count(*) FROM compliance_signoffs WHERE workspace_id='solarcell' AND job_id=? AND occurrence_key=? AND answer_version=2`).bind(jobId,rawOccKey).first<number>('count(*)'),0,'authorization denials use an unsigned answer');
+    const suspendParticipantSigner=await call(superToken,`/api/v1/workspaces/solarcell/user-management/members/${G01_TEST_AUTH.technician.userId}`,'POST',{
+      operation:'ACCOUNT_SUSPEND',expected_disabled:0,
+    });
+    assert.equal(suspendParticipantSigner.status,200,JSON.stringify(suspendParticipantSigner.json));
+    const inactiveMember=await call(techToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/${occKey}/sign?acting_workspace_id=${participantWorkspace}`, 'POST', {
+      expected_job_version:jobVersion,answer_version:2,intent_version:'cabms-form-attestation-v1',evidence_by_field:{},
+    },{'Idempotency-Key':randomUUID()});
+    assert.equal(inactiveMember.status,401,JSON.stringify(inactiveMember.json));
+    assert.equal(inactiveMember.json.code,'AUTHENTICATION_REQUIRED');
+    assert.equal(await db.prepare(`SELECT count(*) FROM compliance_signoffs WHERE workspace_id='solarcell' AND job_id=? AND occurrence_key=?`)
+      .bind(jobId,rawOccKey).first<number>('count(*)'),signedHistory,'membership denial retains existing signed history');
+    const activateParticipantSigner=await call(superToken,`/api/v1/workspaces/solarcell/user-management/members/${G01_TEST_AUTH.technician.userId}`,'POST',{
+      operation:'ACCOUNT_ACTIVATE',expected_disabled:1,
+    });
+    assert.equal(activateParticipantSigner.status,200,JSON.stringify(activateParticipantSigner.json));
+    const revokeAssignment=await call(superToken,`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?view=compliance-responsibility`,'POST',{
+      occurrence_key:rawOccKey,responsible_workspace_id:participantWorkspace,user_ids:[],state:'REVOKED',
+    },{'If-Match':'"1"'});
+    assert.equal(revokeAssignment.status,201,JSON.stringify(revokeAssignment.json));
+    const revokedAssignment=await call(techToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/${occKey}/sign?acting_workspace_id=${participantWorkspace}`, 'POST', {
+      expected_job_version:jobVersion,answer_version:2,intent_version:'cabms-form-attestation-v1',evidence_by_field:{},
+    }, {'Idempotency-Key':randomUUID()});
+    assert.equal(revokedAssignment.status,404,JSON.stringify(revokedAssignment.json));
+    assert.equal(revokedAssignment.json.code,'RESOURCE_NOT_FOUND');
+    assert.equal(await db.prepare(`SELECT count(*) FROM compliance_signoffs WHERE workspace_id='solarcell' AND job_id=? AND occurrence_key=?`)
+      .bind(jobId,rawOccKey).first<number>('count(*)'),signedHistory,'assignment revocation never erases signed history');
+    const reassigned=await call(superToken,`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?view=compliance-responsibility`,'POST',{
+      occurrence_key:rawOccKey,responsible_workspace_id:participantWorkspace,user_ids:[G01_TEST_AUTH.technician.userId],
+    },{'If-Match':'"2"'});
+    assert.equal(reassigned.status,201,JSON.stringify(reassigned.json));
+    const staleReassignment=await call(superToken,`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?view=compliance-responsibility`,'POST',{
+      occurrence_key:rawOccKey,responsible_workspace_id:participantWorkspace,user_ids:[G01_TEST_AUTH.technician.userId],
+    },{'If-Match':'"2"'});
+    assert.equal(staleReassignment.status,412,'stale assignment version cannot create another grant snapshot');
+    const restorePrimaryMembership=await call(superToken,`/api/v1/workspaces/solarcell/user-management/members/${G01_TEST_AUTH.technician.userId}`,'POST',{
+      operation:'REACTIVATE',expected_role:'technician',next_role:'technician',expected_status:'SUSPENDED',next_status:'ACTIVE',
+    });
+    assert.equal(restorePrimaryMembership.status,200,JSON.stringify(restorePrimaryMembership.json));
 
     const revisionsPath = `/api/v1/workspaces/solarcell/form-definitions/${formId}/revisions`;
     const nextDraft = await call(officeToken, revisionsPath, 'POST', {});
@@ -435,6 +565,21 @@ test('proposed carry exemption rejects forged metadata and rolls back on real Wo
     `).bind(jobId).first('revision_id'), nextRevId);
 
     const versionAfterAdd = await db.prepare("SELECT version FROM compliance_jobs WHERE workspace_id='solarcell' AND id=?").bind(jobId).first('version');
+    const wrongRevision=await call(techToken,`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/additional-revision/sign?acting_workspace_id=${participantWorkspace}`,'POST',{
+      expected_job_version:Number(versionAfterAdd),answer_version:1,intent_version:'cabms-form-attestation-v1',evidence_by_field:{},
+    },{'Idempotency-Key':randomUUID()});
+    assert.notEqual(wrongRevision.status,200,'a revision-1 assignment cannot sign an occurrence pinned to revision 2');
+    await db.prepare(`INSERT INTO cross_company_commands(operation_id,actor_workspace_id,actor_user_id,idempotency_key,
+      primary_workspace_id,job_id,participant_workspace_id,action,expected_version,share_version,state,fingerprint,occurred_at_ms)
+      VALUES(?,?,?,'synthetic-compliance-share-revoke',?,?,'synthetic-participant','REVOKE',1,2,'REVOKED',?,?)`)
+      .bind(randomUUID(),'solarcell',G01_TEST_AUTH.ownerAdmin.userId,'solarcell',jobId,'d'.repeat(64),initialTime+1).run();
+    const revokedShare=await call(techToken, `/api/v1/workspaces/solarcell/compliance-jobs/${jobId}/forms/${occKey}/sign?acting_workspace_id=${participantWorkspace}`, 'POST', {
+      expected_job_version:Number(versionAfterAdd),answer_version:2,intent_version:'cabms-form-attestation-v1',evidence_by_field:{},
+    }, {'Idempotency-Key':randomUUID()});
+    assert.equal(revokedShare.status,404,JSON.stringify(revokedShare.json));
+    assert.equal(revokedShare.json.code,'RESOURCE_NOT_FOUND');
+    assert.equal(await db.prepare(`SELECT count(*) FROM compliance_signoffs WHERE workspace_id='solarcell' AND job_id=? AND occurrence_key=?`)
+      .bind(jobId,rawOccKey).first<number>('count(*)'),signedHistory,'share revocation leaves signed history intact');
     // Assessment: all changes below are synthetic and use this fixture's
     // disposable Workerd D1/R2. A has one signed, verified image; B has a
     // distinct current answer version 2 and twenty valid staged objects.
@@ -453,12 +598,8 @@ test('proposed carry exemption rejects forged metadata and rolls back on real Wo
     const bucket=env.PRIVATE_EVIDENCE!;
     const stageKeys:string[]=[];
     for(const id of staged){const key=await db.prepare("SELECT storage_key FROM compliance_upload_stage_generations WHERE upload_id=? AND state='ACTIVE'").bind(id).first('storage_key');assert.equal(typeof key,'string');stageKeys.push(String(key));assert.ok(await bucket.get(String(key)));}
-    // Seed only the next answer using the same guarded SAVE schema, without
-    // the automatic carry, to exercise the explicit carry-forward route.
-    const op=randomUUID();await db.batch([
-      db.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint) VALUES(?,?,?,'SAVE',?,?,?)`).bind(op,'solarcell',G01_TEST_AUTH.technician.userId,jobId,Number(version),'b'.repeat(64)),
-      db.prepare('INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id) VALUES(?,?,?,?,?,?)').bind('solarcell',jobId,rawOccKey,2,JSON.stringify({ok:'PASS'}),op),
-    ]);
+    // Version 2 was seeded through the guarded SAVE schema above, without
+    // automatic carry, to exercise the explicit carry-forward route.
     const source=await db.prepare('SELECT byte_length,digest,storage_key FROM compliance_evidence WHERE id=?').bind(evId).first<{byte_length:number;digest:string;storage_key:string}>();assert.ok(source);
     for (const change of ['media','digest','length','actor'] as const) {
       const id=randomUUID();const uploadMedia=change==='media'?'image/jpeg':'image/png';const uploadDigest=change==='digest'?'c'.repeat(64):source!.digest;const length=change==='length'?source!.byte_length+1:source!.byte_length;const actor=change==='actor'?G01_TEST_AUTH.officeStaff.userId:G01_TEST_AUTH.technician.userId;

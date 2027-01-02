@@ -342,8 +342,8 @@ export async function handleComplianceJobs(
           env.DB.prepare(`INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id)
             SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
             .bind(workspace,id,occurrence,input.expected_answer_version+1,JSON.stringify(resolved),op,op,workspace,auth.userId),
-          ...(input.expected_answer_version>0?[env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,sha256,operation_id)
-            SELECT e.id,e.workspace_id,e.job_id,e.occurrence_key,?,e.byte_length,e.sha256,? FROM compliance_evidence e
+          ...(input.expected_answer_version>0?[env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,digest,storage_key,operation_id)
+            SELECT lower(hex(randomblob(16))),e.workspace_id,e.job_id,e.occurrence_key,?,e.byte_length,e.digest,e.storage_key,? FROM compliance_evidence e
             WHERE e.workspace_id=? AND e.job_id=? AND e.occurrence_key=? AND e.answer_version=?
               AND EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
             .bind(input.expected_answer_version+1,op,workspace,id,occurrence,input.expected_answer_version,op,workspace,auth.userId)]:[]),

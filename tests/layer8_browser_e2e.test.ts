@@ -202,7 +202,7 @@ test('LAYER 8: FC-06 blocks case and encoding variants over dev and preview HTTP
     ? [new Error(`${shutdownNames[index]} server shutdown failed`, { cause: result.reason })]
     : []);
   try {
-    fs.rmSync(devOut, { recursive: true, force: true });
+    fs.rmSync(devOut, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   } catch (error) {
     shutdownErrors.push(new Error('Temporary Vite cache/output cleanup failed', { cause: error }));
   }

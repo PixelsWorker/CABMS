@@ -97,7 +97,11 @@ test('participant scoped form save and reload on disposable Workerd/D1', { timeo
     assert.equal(denied.status,404,'actor without responsible-business membership cannot read participant form');
     const initial=await worker.fetch(url,{headers:{Authorization:`Bearer ${techToken}`}});
     assert.equal(initial.status,200,`participant scoped read: ${await initial.clone().text()}`);
-    const data=await initial.json() as {requirement:{job_version:number;answer_version:number}};
+    const data=await initial.json() as {requirement:{job_version:number;answer_version:number;autofill?:{business?:string;technician?:string}}};
+    const business=await db.prepare('SELECT name FROM workspaces WHERE id=?').bind(participant).first('name');
+    const technician=await db.prepare(`SELECT COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),'')) AS name FROM users u LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=? AND tp.user_id=u.id AND tp.active=1 WHERE u.id=?`).bind(participant,tech.userId).first('name');
+    assert.equal(data.requirement.autofill?.business,business,'initial participant preview includes responsible business name');
+    assert.equal(data.requirement.autofill?.technician,technician,'initial participant preview includes performing technician name');
     const deniedWrite=await worker.fetch(url,{method:'PATCH',headers:{Authorization:`Bearer ${outsiderToken}`,'Content-Type':'application/json','Idempotency-Key':'outsider-save','If-Match':`"${data.requirement.job_version}"`},body:JSON.stringify({expected_answer_version:data.requirement.answer_version,answers:{}})});
     assert.equal(deniedWrite.status,404,'nonparticipant cannot save');
     assert.equal(await db.prepare(`SELECT count(*) FROM compliance_answers WHERE workspace_id=? AND job_id=? AND occurrence_key='g809:slot'`).bind(primary,job).first('count(*)'),0,'denied save creates no answer');
@@ -107,8 +111,6 @@ test('participant scoped form save and reload on disposable Workerd/D1', { timeo
     assert.equal(reload.status,200,await reload.clone().text());
     const reloaded=await reload.json() as {requirement:{answer_version:number;answers:{business:string;technician:string}}};
     assert.equal(reloaded.requirement.answer_version,data.requirement.answer_version+1);
-    const business=await db.prepare('SELECT name FROM workspaces WHERE id=?').bind(participant).first('name');
-    const technician=await db.prepare(`SELECT COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),'')) AS name FROM users u LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=? AND tp.user_id=u.id AND tp.active=1 WHERE u.id=?`).bind(participant,tech.userId).first('name');
     assert.equal(reloaded.requirement.answers.business,business,'responsible business, not primary, supplies trusted name');
     assert.equal(reloaded.requirement.answers.technician,technician,'performer supplies trusted name');
     const signerToken=await fixture.token(G01_TEST_AUTH.officeStaff.uid,G01_TEST_AUTH.officeStaff.email);

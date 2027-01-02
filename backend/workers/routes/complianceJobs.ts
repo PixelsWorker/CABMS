@@ -301,11 +301,12 @@ export async function handleComplianceJobs(
         LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=wm.workspace_id AND tp.user_id=wm.user_id AND tp.active=1
         JOIN workspaces w ON w.id=a.responsible_workspace_id
         JOIN compliance_jobs j ON j.workspace_id=a.primary_workspace_id AND j.id=a.job_id AND j.status='OPEN'
+        LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id
         JOIN compliance_active_requirements q ON q.workspace_id=a.primary_workspace_id AND q.job_id=a.job_id AND q.occurrence_key=a.occurrence_key AND q.revision_id=a.revision_id
         WHERE a.primary_workspace_id=? AND a.job_id=? AND a.occurrence_key=? AND a.responsible_workspace_id=? AND a.state='ASSIGNED'
           AND ${approvedMembership} AND (wm.role='technician' OR tp.active=1)`;
       const binds=[auth.userId,auth.providerSubjectId,workspace,id,occurrence,acting];
-      const current=await env.DB.prepare(`SELECT a.assignment_id,q.revision_id,j.version,j.title,j.customer_name,j.site_address,w.name AS business_name,
+      const current=await env.DB.prepare(`SELECT a.assignment_id,q.revision_id,j.version,COALESCE(d.title,j.title) AS title,j.customer_name,COALESCE(d.site_address,j.site_address) AS site_address,w.name AS business_name,
         COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),'')) AS technician_name ${guard}`)
         .bind(...binds).first<{assignment_id:string;revision_id:string;version:number;title:string;customer_name:string;site_address:string;business_name:string;technician_name:string|null}>();
       if(!current)return complianceProblem('RESOURCE_NOT_FOUND',requestId);
@@ -345,6 +346,8 @@ export async function handleComplianceJobs(
       }catch(error){return complianceProblem(complianceStorageProblem(error),requestId);}
     }
     const row=await env.DB.prepare(`SELECT q.occurrence_key,q.revision_id,q.required,d.title,j.version AS job_version,
+      j.id AS job_id,COALESCE(jed.title,j.title) AS job_title,j.customer_name,COALESCE(jed.site_address,j.site_address) AS site_address,
+      rw.name AS business_name,COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(performer.display_name),''),NULLIF(TRIM(performer.email),'')) AS technician_name,
       a.responsible_workspace_id,pt.technician_user_id AS performing_technician_user_id,
       coalesce(ans.version,0) AS answer_version,ans.answers_json,
       (SELECT json_group_array(json_object('id',ev.id,'answer_version',ev.answer_version,'byte_length',ev.byte_length,'media_type',up.media_type))
@@ -360,10 +363,13 @@ export async function handleComplianceJobs(
       JOIN cross_company_compliance_performing_technicians pt ON pt.assignment_id=a.assignment_id
       JOIN users performer ON performer.id=pt.technician_user_id AND performer.disabled=0
       JOIN workspace_memberships pm ON pm.workspace_id=a.responsible_workspace_id AND pm.user_id=pt.technician_user_id AND pm.membership_status='ACTIVE'
+      LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=pm.workspace_id AND tp.user_id=pm.user_id AND tp.active=1
+      JOIN workspaces rw ON rw.id=a.responsible_workspace_id
       JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=?
       JOIN users actor ON actor.id=wm.user_id AND actor.disabled=0
       JOIN user_identity_mappings im ON im.user_id=wm.user_id AND im.provider_id='firebase' AND im.provider_subject_id=?
       JOIN compliance_jobs j ON j.workspace_id=a.primary_workspace_id AND j.id=a.job_id AND j.status='OPEN'
+      LEFT JOIN job_effective_detail jed ON jed.primary_workspace_id=j.workspace_id AND jed.job_id=j.id
       JOIN compliance_active_requirements q ON q.workspace_id=a.primary_workspace_id AND q.job_id=a.job_id AND q.occurrence_key=a.occurrence_key AND q.revision_id=a.revision_id
       JOIN form_revisions rev ON rev.workspace_id=q.workspace_id AND rev.id=q.revision_id
       JOIN form_definitions d ON d.workspace_id=rev.workspace_id AND d.id=rev.form_definition_id
@@ -371,10 +377,14 @@ export async function handleComplianceJobs(
       WHERE a.primary_workspace_id=? AND a.job_id=? AND a.occurrence_key=? AND a.responsible_workspace_id=? AND a.state='ASSIGNED' AND ${approvedMembership}
         AND (pm.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles ep WHERE ep.workspace_id=pm.workspace_id AND ep.user_id=pm.user_id AND ep.active=1))
         AND (wm.role IN ('owner_admin','super_admin') OR pt.technician_user_id=wm.user_id OR EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants sg WHERE sg.assignment_id=a.assignment_id AND sg.user_id=wm.user_id))`)
-      .bind(auth.userId,auth.userId,auth.providerSubjectId,workspace,id,occurrence,acting).first<{fields_json:string;answers_json:string|null;evidence_json:string}>();
+      .bind(auth.userId,auth.userId,auth.providerSubjectId,workspace,id,occurrence,acting).first<{fields_json:string;answers_json:string|null;evidence_json:string;job_id:string;job_title:string;customer_name:string;site_address:string;business_name:string;technician_name:string|null}>();
     if(!row)return complianceProblem('RESOURCE_NOT_FOUND',requestId);
-    const {fields_json,answers_json,evidence_json,...scope}=row;
-    return Response.json({requirement:{...scope,fields:JSON.parse(fields_json),answers:JSON.parse(answers_json??'{}'),evidence:JSON.parse(evidence_json)}},{headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
+    const {fields_json,answers_json,evidence_json,job_id,job_title,customer_name,site_address,business_name,technician_name,...scope}=row;
+    const fields=JSON.parse(fields_json) as Array<{key:string;type:string;autofill_source?:string}>;
+    const autofillValues:Record<string,string|null>={'job.id':job_id,'job.title':job_title,'customer.name':customer_name,'site.address':site_address,'business.name':business_name,'technician.name':technician_name};
+    const autofill:Record<string,string>={};
+    for(const f of fields)if(f.type==='READONLY_AUTOFILL'&&f.autofill_source){const v=autofillValues[f.autofill_source];if(typeof v==='string'&&v.trim())autofill[f.key]=v.trim();}
+    return Response.json({requirement:{...scope,fields,answers:JSON.parse(answers_json??'{}'),evidence:JSON.parse(evidence_json),autofill}},{headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
   }
   if(workspace===undefined)return handleAllBusinessComplianceJobs(request,env,auth,requestId);
   const member = await authorizeWorkspaceAccess(env.DB,workspace,auth);

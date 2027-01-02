@@ -5,6 +5,7 @@ import {applicableFormAnswers} from '../../../contracts/applicableFormAnswers.ts
 import {photoDigest} from '../../modules/compliance/photoEvidence.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
 import {currentMembership} from './complianceJobs.ts';
+import {approvedMembership} from '../privilegedApproval.ts';
 import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
 import { lookupSigningSession } from './complianceSigningSessions.ts';
 
@@ -90,10 +91,11 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     JOIN users perf_user ON perf_user.id=perf.technician_user_id AND perf_user.disabled=0
     JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
       AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
-    JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=? AND wm.membership_status='ACTIVE'
+    JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=?
     JOIN users u ON u.id=wm.user_id AND u.disabled=0
     JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase' AND im.provider_subject_id=?
     WHERE q.workspace_id=j.workspace_id AND q.job_id=j.id AND q.occurrence_key=?
+      AND ${approvedMembership}
       AND (perf_member.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles ep WHERE ep.workspace_id=perf_member.workspace_id AND ep.user_id=perf_member.user_id AND ep.active=1))
       AND a.responsible_workspace_id=? AND (wm.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles tp
         WHERE tp.workspace_id=wm.workspace_id AND tp.user_id=wm.user_id AND tp.active=1)))`;
@@ -138,7 +140,7 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
       AND a.occurrence_key=q.occurrence_key AND a.revision_id=q.revision_id AND a.state='ASSIGNED'
     JOIN cross_company_compliance_signer_grants g ON g.assignment_id=a.assignment_id AND g.user_id=?
     JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
-      AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+      AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.approval_status='APPROVED' AND p.share_version=a.share_version
     WHERE q.workspace_id=? AND q.job_id=? AND q.occurrence_key=? AND a.responsible_workspace_id=?)`
     :'EXISTS(SELECT 1 FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=?)';
   const grantArgs=()=>crossReady?[auth.userId,workspace,job,slot,actingWorkspace]:[workspace,form,auth.userId];

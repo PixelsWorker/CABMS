@@ -204,7 +204,7 @@ function ScopedIntegrationsView({ workspaceId, identityId, token, isActive = tru
       {loading ? <p role="status">Loading connections…</p> : !dataIsCurrent ? null : visibleConnections.length === 0 ? <p className="text-sm">No accessible connections in this workspace.</p> : <ul className="space-y-2">
         {visibleConnections.map(connection => <li key={connection.connection_id} className="rounded border px-3 py-2 text-sm" data-testid={`integration-connection-${connection.connection_id}`}>
           <div className="flex flex-wrap justify-between gap-2"><strong>{connection.display_label || providerName(connection.provider)}</strong><span>{stateLabel(connection.state)}</span></div>
-          {connection.provider_operation_status === 'IN_FLIGHT_OR_UNCERTAIN' && <div className="mt-2 rounded border border-amber-700 p-2" role="status">
+          {connection.state !== 'DISCONNECTED' && connection.provider_operation_status === 'IN_FLIGHT_OR_UNCERTAIN' && <div className="mt-2 rounded border border-amber-700 p-2" role="status">
             Provider operation in flight or uncertain. Do not assume the provider stopped. Recovery requires explicit acknowledgement and fresh provider authorization.
             {connection.authorized_workspace_id === workspaceId
               ? <button type="button" disabled={busy || loading || !dataIsCurrent || recoveryRefreshRequired === connection.connection_id} onClick={() => void recoverProviderOperation(connection)} className="ml-2 rounded border px-2 py-1">Acknowledge risk and require fresh authorization</button>

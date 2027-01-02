@@ -757,10 +757,10 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
   const key=`${initialJobId??''}|${initialAppointment.date}|${initialAppointment.time}`;
   if(appliedAppointment.current===key&&(!initialJobId||!autoSaveAttempt||edit?.job_id===initialJobId||autoAppointmentAttempt.current===autoSaveAttempt.identity))return;
   setDay(initialAppointment.date);setAnchor(initialAppointment.date);setDate(initialAppointment.date);setTime(initialAppointment.time);setNewJobDate(initialAppointment.date);
-  appliedAppointment.current=key;
-  if(!initialJobId)return;
+  if(!initialJobId){appliedAppointment.current=key;return;}
   const job=schedulable.find(item=>item.id===initialJobId);
   if(!job)return;
+  appliedAppointment.current=key;
   const visitId=autoSaveAttempt?.jobId===job.id?autoSaveAttempt.visitId:generateUuid();
   if(autoSaveAttempt?.jobId===job.id)visitOperationKeys.current.set(visitId,autoSaveAttempt.key);
   setDateError('');

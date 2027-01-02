@@ -65,7 +65,7 @@ export async function handleComplianceSigningSessions(
   if (request.method !== 'POST' || Object.keys(body).some(key => !['session_secret', 'occurrence_key'].includes(key))) return new Response(null, { status: 405 });
   const occurrence = body.occurrence_key;
   const idempotencyKey = request.headers.get('Idempotency-Key');
-  if (typeof occurrence !== 'string' || !/^[A-Za-z0-9:_-]{1,128}$/.test(occurrence) || !idempotencyKey || !keyPattern.test(idempotencyKey)) {
+  if (typeof occurrence !== 'string' || !occurrence.trim() || occurrence.length > 200 || !idempotencyKey || !keyPattern.test(idempotencyKey)) {
     return complianceProblem('INVALID_FIELD', requestId);
   }
 

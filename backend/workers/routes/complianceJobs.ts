@@ -346,22 +346,21 @@ export async function handleComplianceJobs(
           env.DB.prepare(`INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id)
             SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
             .bind(workspace,id,occurrence,input.expected_answer_version+1,JSON.stringify(resolved),op,op,workspace,auth.userId),
-          ...(priorEv.results.length>0?[
-            env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
-              SELECT ?,?,?,'EVIDENCE',?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
-              .bind(`${op}:evidence`,workspace,auth.userId,id,version,digest,op,workspace,auth.userId),
-            ...priorEv.results.flatMap(pe=>{
-              const newEvId=crypto.randomUUID();
-              return [
-                env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,digest,storage_key,operation_id)
-                  SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
-                  .bind(newEvId,workspace,id,occurrence,input.expected_answer_version+1,pe.byte_length,pe.digest,pe.storage_key,`${op}:evidence`,`${op}:evidence`,workspace,auth.userId),
-                env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
-                  SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
-                  .bind(newEvId,workspace,id,occurrence,auth.userId,version,input.expected_answer_version+1,pe.media_type??'image/png',pe.byte_length,pe.digest,`${op}:evidence`,workspace,auth.userId),
-              ];
-            }),
-          ]:[]),
+          ...priorEv.results.flatMap((pe,index)=>{
+            const newEvId=crypto.randomUUID();
+            const evOp=`${op}:evidence:${index}`;
+            return [
+              env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
+                SELECT ?,?,?,'EVIDENCE',?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                .bind(evOp,workspace,auth.userId,id,version,digest,op,workspace,auth.userId),
+              env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,digest,storage_key,operation_id)
+                SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                .bind(newEvId,workspace,id,occurrence,input.expected_answer_version+1,pe.byte_length,pe.digest,pe.storage_key,evOp,evOp,workspace,auth.userId),
+              env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
+                SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                .bind(newEvId,workspace,id,occurrence,auth.userId,version,input.expected_answer_version+1,pe.media_type??'image/png',pe.byte_length,pe.digest,evOp,workspace,auth.userId),
+            ];
+          }),
         ]);
         const saved=await env.DB.prepare(`SELECT a.version FROM compliance_answers a JOIN compliance_receipts r ON r.operation_id=a.operation_id WHERE a.operation_id=?`).bind(op).first<{version:number}>();
         return saved?respond({answer_version:saved.version,operation_id:op}):complianceProblem('OPERATION_UNCONFIRMED',requestId);
@@ -469,6 +468,7 @@ export async function handleComplianceJobs(
           .bind(input.responsible_workspace_id,userId).first();
         if(!eligible)return complianceProblem('INVALID_FIELD',requestId);
       }
+      if(input.responsible_workspace_id===workspace&&input.user_ids.length>0)return complianceProblem('INVALID_FIELD',requestId);
     }
     const assignmentId=crypto.randomUUID(),at=Date.now(),next=expected+1;
     const batch=[env.DB.prepare(`INSERT INTO cross_company_compliance_assignments

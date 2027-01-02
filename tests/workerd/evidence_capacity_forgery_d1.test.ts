@@ -410,7 +410,7 @@ test('proposed carry exemption rejects forged metadata and rolls back on real Wo
       VALUES(?,?,?,?,?,?,'synthetic-participant','ADD',0,1,'ACTIVE',?,?)`)
       .bind(randomUUID(),'solarcell',G01_TEST_AUTH.ownerAdmin.userId,'synthetic-compliance-share', 'solarcell',jobId,'c'.repeat(64),initialTime).run();
     const responsibility=await call(superToken,`/api/v1/workspaces/solarcell/compliance-jobs/${jobId}?view=compliance-responsibility`,'POST',{
-      occurrence_key:rawOccKey,responsible_workspace_id:participantWorkspace,user_ids:[G01_TEST_AUTH.technician.userId],
+      occurrence_key:rawOccKey,responsible_workspace_id:participantWorkspace,performing_technician_user_id:G01_TEST_AUTH.technician.userId,user_ids:[G01_TEST_AUTH.technician.userId],
     },{'If-Match':'"0"'});
     assert.equal(responsibility.status,201,JSON.stringify(responsibility.json));
     const assignmentId=await db.prepare(`SELECT assignment_id FROM cross_company_compliance_assignment_current

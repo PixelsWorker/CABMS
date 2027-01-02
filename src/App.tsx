@@ -207,7 +207,8 @@ export const AppContent: React.FC = () => {
   const publicQuoteToken = getQuoteTokenFromLocation();
   const isMyobOAuthCallback = typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
 
-  if (isIntegrationsOAuthCallback()) return <IntegrationsOAuthCallback />;
+  const integrationsCallback=(()=>{try{return isIntegrationsOAuthCallback();}catch{return false;}})();
+  if (integrationsCallback) return <IntegrationsOAuthCallback />;
 
   if (session && isMyobCallback()) {
     return <MyobOAuthCallback />;

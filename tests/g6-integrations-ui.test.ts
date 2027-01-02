@@ -125,7 +125,7 @@ test('browser callback scrubs code/state and relays once using the current beare
     ] }, workspaceId: 'solarcell', selectWorkspace: (id: string) => selected.push(id), token: async () => 'synthetic-bearer' };
     try {
       await act(async () => { root.render(createElement(SessionContext.Provider, { value: session as never }, createElement(IntegrationsOAuthCallback))); await waitForUi(); });
-      await act(async () => { root.render(createElement(SessionContext.Provider, { value: session as never }, createElement(IntegrationsOAuthCallback))); await waitForUi(); });
+      await act(async () => { root.render(createElement(SessionContext.Provider, { value: { ...session, workspaceId: 'smart_home' } as never }, createElement(IntegrationsOAuthCallback))); await waitForUi(); });
       assert.ok(request);
       assert.equal(calls, 1, 'callback relay is at-most-once across session/provider rerenders');
       assert.deepEqual(selected, [], 'callback must not rely on an in-memory selection that can be lost on navigation');

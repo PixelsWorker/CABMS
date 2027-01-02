@@ -192,14 +192,15 @@ export async function handleComplianceJobs(
   if (!auth) return complianceProblem('AUTHENTICATION_REQUIRED',requestId);
   // A participant signer may discover only the canonical job reference when
   // its own current assignment, membership and participation epoch agree.
+  const hasPerformersTable=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_company_compliance_performing_technicians'").first());
   const participantSignerDiscovery=`EXISTS(SELECT 1 FROM cross_company_compliance_assignment_current da
     JOIN compliance_active_requirements dq ON dq.workspace_id=da.primary_workspace_id AND dq.job_id=da.job_id
       AND dq.occurrence_key=da.occurrence_key AND dq.revision_id=da.revision_id
     WHERE da.primary_workspace_id=j.workspace_id AND da.job_id=j.id AND da.state='ASSIGNED'
       AND da.responsible_workspace_id=wm.workspace_id AND p.participant_workspace_id=wm.workspace_id
       AND p.state='ACTIVE' AND p.share_version=da.share_version
-      AND (EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants dg WHERE dg.assignment_id=da.assignment_id AND dg.user_id=wm.user_id)
-        OR EXISTS(SELECT 1 FROM cross_company_compliance_performing_technicians dp WHERE dp.assignment_id=da.assignment_id AND dp.technician_user_id=wm.user_id)))`;
+      AND (EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants dg WHERE dg.assignment_id=da.assignment_id AND dg.user_id=wm.user_id)${hasPerformersTable?`
+        OR EXISTS(SELECT 1 FROM cross_company_compliance_performing_technicians dp WHERE dp.assignment_id=da.assignment_id AND dp.technician_user_id=wm.user_id)`:''}))`;
   const participationParams = new URL(request.url).searchParams;
   if (!id && participationParams.get('view') === 'participation') {
     if (request.method !== 'GET') return new Response(null,{status:405});
@@ -341,6 +342,11 @@ export async function handleComplianceJobs(
           env.DB.prepare(`INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id)
             SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
             .bind(workspace,id,occurrence,input.expected_answer_version+1,JSON.stringify(resolved),op,op,workspace,auth.userId),
+          ...(input.expected_answer_version>0?[env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,sha256,operation_id)
+            SELECT e.id,e.workspace_id,e.job_id,e.occurrence_key,?,e.byte_length,e.sha256,? FROM compliance_evidence e
+            WHERE e.workspace_id=? AND e.job_id=? AND e.occurrence_key=? AND e.answer_version=?
+              AND EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+            .bind(input.expected_answer_version+1,op,workspace,id,occurrence,input.expected_answer_version,op,workspace,auth.userId)]:[]),
         ]);
         const saved=await env.DB.prepare(`SELECT a.version FROM compliance_answers a JOIN compliance_receipts r ON r.operation_id=a.operation_id WHERE a.operation_id=?`).bind(op).first<{version:number}>();
         return saved?respond({answer_version:saved.version,operation_id:op}):complianceProblem('OPERATION_UNCONFIRMED',requestId);
@@ -461,7 +467,7 @@ export async function handleComplianceJobs(
     if(state==='ASSIGNED')batch.push(env.DB.prepare(`INSERT INTO cross_company_compliance_performing_technicians
       (assignment_id,technician_user_id,assigned_by_user_id,assigned_at_ms) VALUES (?,?,?,?)`)
       .bind(assignmentId,input.performing_technician_user_id,auth.userId,at));
-    for(const userId of input.user_ids)batch.push(env.DB.prepare(`INSERT INTO cross_company_compliance_signer_grants
+    if(state==='ASSIGNED'&&input.responsible_workspace_id!==workspace)for(const userId of input.user_ids)batch.push(env.DB.prepare(`INSERT INTO cross_company_compliance_signer_grants
       (assignment_id,user_id,granted_by_user_id,granted_at_ms) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM cross_company_compliance_assignments
         WHERE assignment_id=? AND state='ASSIGNED')`).bind(assignmentId,userId,auth.userId,at,assignmentId));
     let batchResults;

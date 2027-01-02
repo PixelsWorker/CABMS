@@ -193,12 +193,13 @@ export async function handleComplianceJobs(
   // A participant signer may discover only the canonical job reference when
   // its own current assignment, membership and participation epoch agree.
   const participantSignerDiscovery=`EXISTS(SELECT 1 FROM cross_company_compliance_assignment_current da
-    JOIN cross_company_compliance_signer_grants dg ON dg.assignment_id=da.assignment_id AND dg.user_id=wm.user_id
     JOIN compliance_active_requirements dq ON dq.workspace_id=da.primary_workspace_id AND dq.job_id=da.job_id
       AND dq.occurrence_key=da.occurrence_key AND dq.revision_id=da.revision_id
     WHERE da.primary_workspace_id=j.workspace_id AND da.job_id=j.id AND da.state='ASSIGNED'
       AND da.responsible_workspace_id=wm.workspace_id AND p.participant_workspace_id=wm.workspace_id
-      AND p.state='ACTIVE' AND p.share_version=da.share_version)`;
+      AND p.state='ACTIVE' AND p.share_version=da.share_version
+      AND (EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants dg WHERE dg.assignment_id=da.assignment_id AND dg.user_id=wm.user_id)
+        OR EXISTS(SELECT 1 FROM cross_company_compliance_performing_technicians dp WHERE dp.assignment_id=da.assignment_id AND dp.technician_user_id=wm.user_id)))`;
   const participationParams = new URL(request.url).searchParams;
   if (!id && participationParams.get('view') === 'participation') {
     if (request.method !== 'GET') return new Response(null,{status:405});

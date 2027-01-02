@@ -1271,6 +1271,7 @@ export const CustomersView: React.FC<{
                   setDuplicateWarning({ isOpen: false });
                   setIsAddModalOpen(false);
                   setSearchQuery(existing.name);
+                  setCustomerPage(1);
                   showDemoNotification(`Selected existing customer: ${existing.name} (${existing.myobCustomerId}). Linked for operations.`, 'success');
                 }}
                 className="w-full sm:w-auto px-3.5 py-2 cabms-surface-subtle border cabms-border text-(--cabms-text-secondary) rounded font-semibold cursor-pointer"

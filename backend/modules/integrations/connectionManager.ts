@@ -56,10 +56,10 @@ export async function createIntegrationConnection(db: D1Database, input: {
     WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND wm.role='super_admin' AND ${approvedMembership})`;
   const result = await db.prepare(`INSERT INTO integration_connections
     (connection_id,provider,display_label,state,revision,created_at_ms,updated_at_ms,authorized_workspace_id,authorized_by_user_id,updated_by_user_id)
-    SELECT ?,?,?,'REAUTH_REQUIRED',1,?,?,?,?,? WHERE ${guard}`)
+    SELECT ?,?,?,'REAUTH_REQUIRED',1,?,?,?,?,? WHERE ${guard} RETURNING connection_id`)
     .bind(input.connectionId,input.provider,input.label,input.nowMs,input.nowMs,input.workspaceId,input.actorUserId,input.actorUserId,
-      input.workspaceId,input.actorUserId,input.actorSubjectId).run();
-  return result.meta.changes === 1;
+      input.workspaceId,input.actorUserId,input.actorSubjectId).first<{connection_id:string}>();
+  return result?.connection_id === input.connectionId;
 }
 
 /** Read non-secret connection status only within the authorized workspace. */
@@ -118,12 +118,12 @@ export async function saveEncryptedCredential(db: D1Database, input: {
     ON CONFLICT(connection_id,purpose) DO UPDATE SET revision=excluded.revision,key_id=excluded.key_id,
       envelope=excluded.envelope,request_id=excluded.request_id,updated_at_ms=excluded.updated_at_ms,
       updated_by_user_id=excluded.updated_by_user_id
-    WHERE integration_credentials.revision=? AND ${guard}`)
+    WHERE integration_credentials.revision=? AND ${guard} RETURNING connection_id`)
     .bind(input.connectionId,input.purpose,input.revision,input.keyId,input.envelope,input.requestId,input.nowMs,input.nowMs,input.actorUserId,
       input.workspaceId,input.actorUserId,input.actorSubjectId,input.connectionId,input.workspaceId,input.provider,input.revision,
       input.connectionId,input.purpose,input.revision-1,input.revision-1,
-      input.workspaceId,input.actorUserId,input.actorSubjectId).run();
-  return result.meta.changes === 1;
+      input.workspaceId,input.actorUserId,input.actorSubjectId).first<{connection_id:string}>();
+  return result?.connection_id === input.connectionId;
 }
 
 /** One D1 statement returns availability and any mappings from the same read snapshot. */

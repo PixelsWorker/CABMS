@@ -65,9 +65,9 @@
   },
   "overrides": {
     "@firebase/firestore": {
-      "@grpc/grpc-js": "1.13.6"
+      "@grpc/grpc-js": "1.13.7"
     },
-    "ws": "8.23.1",
+    "ws": "8.23.4",
     "websocket-driver": "0.8.3"
   }
 }

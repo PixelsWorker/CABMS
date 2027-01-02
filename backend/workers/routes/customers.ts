@@ -268,7 +268,7 @@ export async function handleCustomers(
   const url = new URL(request.url);
   const method = request.method;
   const reply = (data: unknown, status = 200, extraHeaders?: Record<string, string>) =>
-    Response.json(data, { status, headers: { 'X-Request-Id': requestId, ...(extraHeaders ?? {}) } });
+    Response.json(data, { status, headers: { 'X-Request-Id': requestId, 'Cache-Control': 'no-store', ...(extraHeaders ?? {}) } });
 
   // Collection routes: /customers and /customers/check-duplicate
   if (!customerId) {
@@ -303,6 +303,17 @@ export async function handleCustomers(
       const q = (url.searchParams.get('q') || '').trim().toLowerCase();
       const brand = (url.searchParams.get('brand') || '').trim();
       const syncStatus = (url.searchParams.get('sync_status') || '').trim().toUpperCase();
+      const paginated = url.searchParams.has('page') || url.searchParams.has('page_size');
+      const pageRaw = url.searchParams.get('page');
+      const pageSizeRaw = url.searchParams.get('page_size');
+      const page = pageRaw === null ? 1 : Number(pageRaw);
+      const pageSize = pageSizeRaw === null ? 10 : Number(pageSizeRaw);
+      const offset = (page - 1) * pageSize;
+      if (paginated && (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100 || !Number.isSafeInteger(offset))) {
+        return validationErrorResponse('Invalid customer pagination', [
+          { pointer: '/query/page', code: 'INVALID_PAGE', message: 'page must be a positive integer with a safe offset, and page_size must be between 1 and 100' },
+        ], requestId);
+      }
 
       const conditions = ['c.workspace_id = ?'];
       const params: unknown[] = [workspaceId];
@@ -326,19 +337,31 @@ export async function handleCustomers(
         params.push(brand);
       }
 
-      const rows = await env.DB
-        .prepare(`SELECT c.* FROM customers c WHERE ${conditions.join(' AND ')} ORDER BY c.created_at DESC`)
-        .bind(...params)
-        .all<CustomerRow>();
+      const rowQuery = paginated
+        ? env.DB.prepare(`WITH filtered AS (
+            SELECT c.* FROM customers c WHERE ${conditions.join(' AND ')}
+          ), page_rows AS (
+            SELECT * FROM filtered ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?
+          )
+          SELECT (SELECT COUNT(*) FROM filtered) AS total, page_rows.*
+          FROM (SELECT 1) AS singleton LEFT JOIN page_rows ON 1=1
+          ORDER BY page_rows.created_at DESC, page_rows.id ASC`)
+            .bind(...params, pageSize, offset)
+        : env.DB.prepare(`SELECT c.* FROM customers c WHERE ${conditions.join(' AND ')} ORDER BY c.created_at DESC, c.id ASC`)
+            .bind(...params);
+      const rows = await rowQuery.all<Omit<CustomerRow, 'id'> & { id: string | null; total?: number | null }>();
+      const total = paginated ? Number(rows.results[0]?.total ?? 0) : null;
+      const customerRows = rows.results.filter((row): row is CustomerRow & { total?: number | null } => row.id !== null);
 
       const brandsMap = await loadBrandsForCustomers(
         env.DB,
         workspaceId,
-        rows.results.map(r => r.id)
+        customerRows.map(r => r.id)
       );
 
       return reply({
-        customers: rows.results.map(r => formatCustomer(r, brandsMap.get(r.id) ?? [])),
+        customers: customerRows.map(r => formatCustomer(r, brandsMap.get(r.id) ?? [])),
+        ...(paginated ? { pagination: { page, page_size: pageSize, total, total_pages: Math.ceil(total! / pageSize) } } : {}),
         myob_connection: {
           mode: 'sandbox',
           is_sandbox: true,
@@ -428,7 +451,8 @@ export async function handleCustomers(
             `A customer matching ${dup.field} already exists (${dup.matchedCustomer.name} - ${dup.matchedCustomer.myob_customer_id}).`,
             requestId,
             undefined,
-            [{ pointer: `/${dup.field}`, code: 'DUPLICATE_DETECTED', message: `Matches existing customer ${dup.matchedCustomer.id}` }]
+            [{ pointer: `/${dup.field}`, code: 'DUPLICATE_DETECTED', message: `Matches existing customer ${dup.matchedCustomer.id}` }],
+            { 'Cache-Control': 'no-store' }
           );
         }
       }
@@ -499,7 +523,8 @@ export async function handleCustomers(
             if (dup.isDuplicate && dup.matchedCustomer) return createProblemResponse(
               409, 'DUPLICATE_CUSTOMER', 'duplicate-customer', 'Potential Customer Duplicate Detected',
               `A customer matching ${dup.field} already exists (${dup.matchedCustomer.name} - ${dup.matchedCustomer.myob_customer_id}).`,
-              requestId, undefined, [{ pointer: `/${dup.field}`, code: 'DUPLICATE_DETECTED', message: `Matches existing customer ${dup.matchedCustomer.id}` }]
+              requestId, undefined, [{ pointer: `/${dup.field}`, code: 'DUPLICATE_DETECTED', message: `Matches existing customer ${dup.matchedCustomer.id}` }],
+              { 'Cache-Control': 'no-store' }
             );
             const membership = await authorizeWorkspaceAccess(env.DB, workspaceId, auth);
             if (membership && membership.role !== 'technician') return createProblemResponse(

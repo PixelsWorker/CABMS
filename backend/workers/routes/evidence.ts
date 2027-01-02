@@ -3,6 +3,7 @@ import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts
 import { complianceProblem, complianceStorageProblem } from '../../modules/compliance/problems.ts';
 import { detectPhotoMediaType, finalizePhoto, inspectPhoto, photoDigest } from '../../modules/compliance/photoEvidence.ts';
 import { currentMembership, fingerprint } from './complianceJobs.ts';
+import { approvedMembership } from '../privilegedApproval.ts';
 
 async function boundedBody(request:Request,limit:number) {
   if (!request.body || Number(request.headers.get('content-length'))>limit) return null;
@@ -28,16 +29,36 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
   const fail=(code:Parameters<typeof complianceProblem>[0])=>complianceProblem(code,requestId);
   const auth=await authentication.authenticateRequest(env.DB,request,env);
   if(!auth)return fail('AUTHENTICATION_REQUIRED');
-  const member=await authorizeWorkspaceAccess(env.DB,workspace,auth);
+  const actingWorkspace=new URL(request.url).searchParams.get('acting_workspace_id')??workspace;
+  const member=await authorizeWorkspaceAccess(env.DB,actingWorkspace,auth);
   if(!member)return fail('ACTION_DENIED');
   const store=env.PRIVATE_EVIDENCE;
   if(!store)return fail('TEMPORARILY_UNAVAILABLE');
   const db=env.DB;
   const scope=[workspace,job,slot];
   const who=[workspace,auth.userId,auth.providerSubjectId,member.role];
-  const access=`FROM compliance_jobs j JOIN compliance_active_requirements q ON q.workspace_id=j.workspace_id AND q.job_id=j.id
+  const participant=actingWorkspace!==workspace;
+  // Participant writes belong solely to the explicitly assigned performer.
+  // Reads may also be made by the current occurrence-specific signer or an
+  // authorized administrator; no primary-workspace membership is implied.
+  const participantRead=request.method==='GET';
+  const access=participant?`FROM compliance_jobs j JOIN compliance_active_requirements q ON q.workspace_id=j.workspace_id AND q.job_id=j.id
+    JOIN cross_company_compliance_assignment_current a ON a.primary_workspace_id=q.workspace_id AND a.job_id=q.job_id
+      AND a.occurrence_key=q.occurrence_key AND a.revision_id=q.revision_id AND a.state='ASSIGNED'
+    JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
+      AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+    JOIN cross_company_compliance_performing_technicians perf ON perf.assignment_id=a.assignment_id
+    JOIN users pu ON pu.id=perf.technician_user_id AND pu.disabled=0
+    JOIN workspace_memberships pm ON pm.workspace_id=a.responsible_workspace_id AND pm.user_id=perf.technician_user_id AND pm.membership_status='ACTIVE'
+    JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=? AND wm.membership_status='ACTIVE'
+    JOIN users u ON u.id=wm.user_id AND u.disabled=0
+    JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase' AND im.provider_subject_id=?
+    WHERE j.workspace_id=? AND j.id=? AND q.occurrence_key=? AND a.responsible_workspace_id=? AND ${approvedMembership}
+      AND (pm.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles pt WHERE pt.workspace_id=pm.workspace_id AND pt.user_id=pm.user_id AND pt.active=1))
+      AND (perf.technician_user_id=wm.user_id OR (?=1 AND (wm.role IN ('owner_admin','super_admin') OR EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants g WHERE g.assignment_id=a.assignment_id AND g.user_id=wm.user_id))))`
+    :`FROM compliance_jobs j JOIN compliance_active_requirements q ON q.workspace_id=j.workspace_id AND q.job_id=j.id
     WHERE j.workspace_id=? AND j.id=? AND q.occurrence_key=? AND (?<>'technician' OR j.assignee_id=?) AND ${currentMembership}`;
-  const args=[...scope,member.role,auth.userId,...who];
+  const args=participant?[auth.userId,auth.providerSubjectId,...scope,actingWorkspace,participantRead?1:0]:[...scope,member.role,auth.userId,...who];
   const latest=`(SELECT max(a.version) FROM compliance_answers a WHERE a.workspace_id=j.workspace_id AND a.job_id=j.id AND a.occurrence_key=q.occurrence_key)`;
   const state=await db.prepare(`SELECT j.status,j.version,j.assignee_id,${latest} AS answer_version,
     (SELECT max_bytes FROM compliance_photo_limits WHERE workspace_id=j.workspace_id) AS cap ${access}`).bind(...args)
@@ -137,11 +158,11 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
           // Retire only reservations that are stale for their own occurrence.
           // The generation key is never reused; the scheduled cleaner waits 24h
           // from the object's actual R2 upload time before reclaiming its bytes.
-          const staleGuard=`u.workspace_id=? AND u.job_id=? AND NOT EXISTS(SELECT 1 FROM compliance_evidence e WHERE e.id=u.id)
+          const staleGuard=`u.workspace_id=? AND u.job_id=? ${participant?'AND u.occurrence_key=?':''} AND NOT EXISTS(SELECT 1 FROM compliance_evidence e WHERE e.id=u.id)
             AND (u.job_version < ? OR u.answer_version < (SELECT max(a.version) FROM compliance_answers a
               WHERE a.workspace_id=u.workspace_id AND a.job_id=u.job_id AND a.occurrence_key=u.occurrence_key))
             AND EXISTS(SELECT 1 ${access} AND j.status='OPEN' AND j.version=?)`;
-          const staleBind=[workspace,job,expectedVersion,...args,expectedVersion];
+          const staleBind=[workspace,job,...(participant?[slot]:[]),expectedVersion,...args,expectedVersion];
           await db.batch([
             db.prepare(`UPDATE compliance_upload_stage_generations SET state='RETIRED',retired_at=unixepoch()
               WHERE state='ACTIVE' AND upload_id IN (SELECT u.id FROM compliance_uploads u WHERE ${staleGuard})`)
@@ -217,7 +238,7 @@ export async function handleEvidence(request:Request,env:Env,authentication:Auth
     if(state.status!=='OPEN')return fail('JOB_STATE_CONFLICT');
     // Remove temporary bytes first so a failed object delete can be retried by an authorized cleaner.
     // Allowed only for office/admin or the current job assignee on an OPEN job (original uploader status alone is never sufficient).
-    const canDelete=member.role!=='technician'||state.assignee_id===auth.userId;
+    const canDelete=participant||member.role!=='technician'||state.assignee_id===auth.userId;
     if(!canDelete)return fail('ACTION_DENIED');
     const discarded=await db.batch([
       db.prepare(`UPDATE compliance_upload_stage_generations SET state='RETIRED',retired_at=unixepoch()

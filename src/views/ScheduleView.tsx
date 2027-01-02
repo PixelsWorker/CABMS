@@ -31,6 +31,7 @@ import {
   faUser,
 } from '@fortawesome/free-solid-svg-icons';
 import { Job } from '../types/cabms.ts';
+import { DatePicker } from '../components/DatePicker.tsx';
 
 type OpenJob=(j:{id:string;workspace_id:string})=>void;
 type SavedVisit=(v:{visit_id:string;job_id:string;workspace_id:string})=>void;
@@ -87,8 +88,13 @@ const SimulatedScheduleView: React.FC = () => {
   const [rescheduleTarget, setRescheduleTarget] = useState<Job | null>(null);
   const [newDate, setNewDate] = useState('2026-11-03');
   const [newTime, setNewTime] = useState('14:00');
+  const [rescheduleDateError, setRescheduleDateError] = useState('');
   const [cancelTarget, setCancelTarget] = useState<Job | null>(null);
   const [cancelReason, setCancelReason] = useState('Customer requested later date');
+
+  useEffect(() => {
+    setRescheduleDateError('');
+  }, [rescheduleTarget]);
 
   // Filter jobs by selected date and persona restrictions
   const scheduledJobs = jobs.filter(j => {
@@ -113,6 +119,11 @@ const SimulatedScheduleView: React.FC = () => {
       setRescheduleTarget(null);
       return;
     }
+    if (!isValidCalendarDate(newDate)) {
+      setRescheduleDateError('Choose a valid appointment date before rescheduling.');
+      return;
+    }
+    setRescheduleDateError('');
     rescheduleJobAppointment(rescheduleTarget.id, newDate, newTime);
     setRescheduleTarget(null);
   };
@@ -437,14 +448,8 @@ const SimulatedScheduleView: React.FC = () => {
 
             <form onSubmit={handleRescheduleSubmit} className="space-y-3 text-xs">
               <div>
-                <label className="block text-(--cabms-text-secondary) font-semibold mb-1">New Appointment Date</label>
-                <input
-                  type="date"
-                  required
-                  value={newDate}
-                  onChange={e => setNewDate(e.target.value)}
-                  className="w-full p-2 cabms-input rounded text-(--cabms-text-primary) focus:outline-none focus:border-sky-500"
-                />
+                <DatePicker id="reschedule-appointment-date" label="New Appointment Date" value={newDate} required allowClear onChange={value => { setNewDate(value); setRescheduleDateError(''); }} className="text-xs" />
+                {rescheduleDateError && <p role="alert">{rescheduleDateError}</p>}
               </div>
 
               <div>
@@ -750,14 +755,15 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  useEffect(()=>{
   if(!initialAppointment||loading||!isValidCalendarDate(initialAppointment.date)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(initialAppointment.time))return;
   const key=`${initialJobId??''}|${initialAppointment.date}|${initialAppointment.time}`;
-  if(appliedAppointment.current===key&&(!autoSaveAttempt||edit?.job_id===initialJobId||autoAppointmentAttempt.current===autoSaveAttempt.identity))return;
+  if(appliedAppointment.current===key&&(!initialJobId||!autoSaveAttempt||edit?.job_id===initialJobId||autoAppointmentAttempt.current===autoSaveAttempt.identity))return;
   setDay(initialAppointment.date);setAnchor(initialAppointment.date);setDate(initialAppointment.date);setTime(initialAppointment.time);setNewJobDate(initialAppointment.date);
-  if(!initialJobId)return;
+  if(!initialJobId){appliedAppointment.current=key;return;}
   const job=schedulable.find(item=>item.id===initialJobId);
   if(!job)return;
   appliedAppointment.current=key;
   const visitId=autoSaveAttempt?.jobId===job.id?autoSaveAttempt.visitId:generateUuid();
   if(autoSaveAttempt?.jobId===job.id)visitOperationKeys.current.set(visitId,autoSaveAttempt.key);
+  setDateError('');
   setEdit({visit_id:visitId,version:1,job_id:job.id,technician_id:job.assignee_id??'',starts_at:'',duration_minutes:60,status:'SCHEDULED',reason:''});
  },[initialAppointment?.date,initialAppointment?.time,initialJobId,autoSaveAttempt?.identity,loading,schedulable,edit?.job_id]);
  useEffect(()=>{
@@ -797,7 +803,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
   let startsAt=edit.starts_at;
   if(edit.status!=='CANCELLED'){
    const parsed=parseVisitDateTimeIso(date,time);
-   if(!parsed){setNotice('Enter a valid visit date (4-digit year YYYY-MM-DD) and time.');return;}
+   if(!parsed){setDateError('Choose a valid visit date and time before saving.');setNotice('');return;}
    startsAt=parsed;
   }
   if(latches.current.has(attemptToken))return;
@@ -884,7 +890,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
   <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" aria-label={`Previous ${calendarView}`} onClick={()=>shiftAnchor(calendarView==='month'?-1:-dayCount)}>Previous {calendarView}</button>
   <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" onClick={()=>{const today=normalizeCalendarDate(businessDay(new Date()));setDateError('');setDay(today);setAnchor(today);setNewJobDate(today);}}>Today</button>
   <button type="button" className="cabms-surface-subtle border cabms-border min-h-control px-3 rounded font-semibold cursor-pointer" aria-label={`Next ${calendarView}`} onClick={()=>shiftAnchor(calendarView==='month'?1:dayCount)}>Next {calendarView}</button>
-  <label>Calendar date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const val=e.target.value;if(!isValidCalendarDate(val)){setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');return;}setDateError('');setDay(val);setAnchor(val);setNewJobDate(val);}}/></label>
+  <DatePicker id="schedule-calendar-date" label="Calendar date" className="text-xs" min="1900-01-01" max="9999-12-31" value={day} onChange={val=>{if(!isValidCalendarDate(val)){setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');return;}setDateError('');setDay(val);setAnchor(val);setNewJobDate(val);}}/>
  </div></div></div>
  {dateError&&<p role="alert" className="mt-2 text-xs text-red-400">{dateError}</p>}
  {initialAppointment&&!edit&&<p role="status" data-testid="schedule-restored-appointment-context" className="cabms-card p-3 text-sm text-(--cabms-text-secondary)">Appointment selection restored: {formatBusinessCalendarDate(initialAppointment.date,{weekday:'long',day:'numeric',month:'long'})} at {initialAppointment.time}. Choose an eligible work order before scheduling.</p>}
@@ -892,7 +898,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
   <div className="min-w-56 flex-1"><p className="text-sm font-semibold">Create New Job</p><p className="text-xs text-(--cabms-text-secondary)">Continue in the shared workflow, then return here to schedule the saved visit.</p></div>
   {businessScope==='all'&&<label className="cw-field">Business<select className="cabms-input" aria-label="Business for new job" value={workflowBusiness} onChange={e=>setWorkflowBusiness(e.target.value)}><option value="">Choose an authorized business</option>{session.profile?.memberships.filter(m=>m.role!=='technician').map(m=><option key={m.workspace_id} value={m.workspace_id}>{m.name}</option>)}</select></label>}
   <label className="cw-field">Appointment time <input className="cabms-input" data-testid="schedule-new-job-time" aria-label="Appointment time for new work order" type="time" value={time} disabled={!!edit} onChange={e=>setTime(e.target.value)}/></label>
-  <label className="cw-field">Appointment date <input className="cabms-input" data-testid="schedule-new-job-date" aria-label="Appointment date for new work order" type="date" min="1900-01-01" max="9999-12-31" value={newJobDate} disabled={!!edit} onChange={e=>{const value=e.target.value;setNewJobDate(value);}}/></label>
+  <DatePicker id="schedule-new-job-date" label="Appointment date for new work order" className="text-xs" min="1900-01-01" max="9999-12-31" value={newJobDate} allowClear disabled={!!edit} onChange={value=>{setNewJobDate(value);setDateError(isValidCalendarDate(value)?'':'Choose a valid appointment date before creating a work order.');}}/>
   <button type="button" className="cabms-btn-primary min-h-control px-4" disabled={!selectedWorkflowWorkspace||!!edit||!isValidCalendarDate(newJobDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)} onClick={()=>selectedWorkflowWorkspace&&isValidCalendarDate(newJobDate)&&onStartManualWorkflow({workspaceId:selectedWorkflowWorkspace,date:newJobDate,time})}>Create New Job</button>
  </div>}
  {currentCalendarConfig.loading&&<div className="cabms-card p-4 text-center text-(--cabms-text-secondary) text-xs"><p role="status">Loading Google Calendar configuration…</p></div>}
@@ -905,7 +911,7 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  <div>{calendarView==='month'?<div data-testid="calendar-date-strip" className="mt-3 grid grid-cols-7 gap-1 sm:gap-2" aria-label="Month calendar"><div className="col-span-7 grid grid-cols-7 text-center text-xs font-semibold text-(--cabms-text-secondary)">{['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(x=><span key={x} className="py-1">{x}</span>)}</div>{days.map(d=>{const outside=d.slice(0,7)!==anchor.slice(0,7);const dayGoogleEvents=currentGoogleState.events.filter(ev=>googleEventOverlapsBusinessDay(ev,d));const hasVisit=visits.some(v=>businessDay(new Date(v.starts_at))===d&&v.status==='SCHEDULED')||dayGoogleEvents.length>0;return <button key={d} type="button" aria-pressed={d===day} aria-label={formatBusinessCalendarDate(d,{weekday:'long',day:'numeric',month:'long'})} onClick={()=>{setDateError('');setDay(d);setNewJobDate(d);if(outside)setAnchor(d);}} className={`min-h-10 sm:min-h-14 rounded border p-1 text-left text-sm ${d===day?'border-(--cabms-border-focus) bg-(--cabms-surface-selected) font-bold':'border-(--cabms-border) bg-(--cabms-surface-subtle)'} ${outside?'opacity-50':''}`}><span className="block text-center">{Number(d.slice(8,10))}</span>{dayGoogleEvents.slice(0,2).map(ev=><span key={ev.id} className="mt-0.5 hidden sm:block truncate rounded bg-(--cabms-surface) px-1 text-[10px] font-normal leading-tight text-(--cabms-text-secondary)">{googleEventTimeLabel(ev,d)} {ev.title}</span>)}{hasVisit&&<span aria-hidden="true" className="mx-auto mt-0.5 block h-1.5 w-1.5 rounded-full bg-(--cabms-accent)"/>}</button>})}</div>:<div data-testid="calendar-date-strip"><CalendarDays days={days} selectedDay={day} setSelectedDay={d=>{if(isValidCalendarDate(d)){setDateError('');setDay(d);setNewJobDate(d);if(calendarView==='day')setAnchor(d);}}}/></div>}</div>
  </div>
  <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-2"><h2 className="text-sm font-bold uppercase tracking-wider"><FontAwesomeIcon icon={faCalendarDays}/> CABMS Visits</h2>
- <label className="cw-field">Appointment date <input className="cabms-input" data-testid="cabms-appointment-date-filter" aria-label="Filter CABMS appointments by date" type="date" min="1900-01-01" max="9999-12-31" value={day} onChange={e=>{const value=e.target.value;if(isValidCalendarDate(value)){setDateError('');setDay(value);setAnchor(value);setNewJobDate(value);}else setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');}}/></label>
+ <DatePicker id="cabms-appointment-date-filter" label="Filter CABMS appointments by date" className="text-xs" min="1900-01-01" max="9999-12-31" value={day} onChange={value=>{if(isValidCalendarDate(value)){setDateError('');setDay(value);setAnchor(value);setNewJobDate(value);}else setDateError('Enter a valid 4-digit year date (YYYY-MM-DD).');}}/>
  {dispatch&&!loading&&!error&&<button className="cabms-card px-3 py-2" disabled={!!edit||!schedulable.length} onClick={()=>start()}>Schedule visit</button>}</div>
  <span className="text-xs text-(--cabms-text-secondary)">{scheduledCount} visit{scheduledCount===1?'':'s'} scheduled</span>
  {dispatch&&!loading&&!error&&!schedulable.length&&<p>Assign an active technician to an open work order to schedule a visit.</p>}
@@ -946,9 +952,9 @@ function PersistentCalendar({workspace,onJob,onVisitSaved,initialJobId,workOrder
  {edit&&<form className="cabms-card p-5" onSubmit={submit}><fieldset className="grid gap-3" disabled={busy||loading||!!recovery}><legend>{edit.status==='CANCELLED'?'Cancel visit':edit.version===1?'Schedule visit':'Reschedule visit'}</legend>
  {!(embedded&&initialJobId)&&<label>Work order <select className="cabms-input" aria-label="Work order" disabled={edit.version!==1} value={edit.job_id} onChange={e=>{const job=schedulable.find(j=>j.id===e.target.value);if(job)setEdit({...edit,job_id:job.id,technician_id:job.assignee_id??''});}}>{(edit.version===1?schedulable:jobs.filter(j=>j.id===edit.job_id)).map(j=><option key={j.id} value={j.id}>{j.id} — {j.title}</option>)}</select></label>}
  <label>Visit technician <input className="cabms-input" readOnly value={edit.status==='CANCELLED'?(visits.find(v=>v.visit_id===edit.visit_id)?.technician??''):eligible?technicianDisplayLabel(eligible.display_name):'No eligible technician assigned'}/></label>
- <label>Visit date <input className="cabms-input" type="date" min="1900-01-01" max="9999-12-31" required disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={date} onChange={e=>setDate(e.target.value)}/></label>
+ <DatePicker id="visit-date" label="Visit date" min="1900-01-01" max="9999-12-31" required allowClear disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={date} onChange={value=>{setDate(value);setDateError('');}}/>
  <label>Visit time (Queensland) <input className="cabms-input" type="time" required disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={time} onChange={e=>setTime(e.target.value)}/></label>
  <label>Duration (minutes) <input className="cabms-input" type="number" min={1} max={1440} required disabled={edit.status==='CANCELLED'||!!activeAutoAttempt} value={edit.duration_minutes||''} onChange={e=>setEdit({...edit,duration_minutes:Number(e.target.value)})}/></label>
  {edit.status==='CANCELLED'&&<label>Cancellation reason <input className="cabms-input" required maxLength={1000} value={edit.reason} onChange={e=>setEdit({...edit,reason:e.target.value})}/></label>}
- <div className="flex gap-2"><button type="submit" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer" disabled={edit.status!=='CANCELLED'&&!eligible}>{activeAutoAttempt&&autoAppointmentAttempt.current===activeAutoAttempt.identity?'Retry visit':'Save visit'}</button>{!activeAutoAttempt&&<button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded-lg text-xs cursor-pointer" onClick={()=>setEdit(null)}>Discard changes</button>}</div></fieldset></form>}</div>;
+ <div className="flex gap-2"><button type="submit" className="cabms-btn-primary px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer" disabled={edit.status!=='CANCELLED'&&!eligible}>{activeAutoAttempt&&autoAppointmentAttempt.current===activeAutoAttempt.identity?'Retry visit':'Save visit'}</button>{!activeAutoAttempt&&<button type="button" className="cabms-surface-subtle border cabms-border px-3 py-1.5 rounded-lg text-xs cursor-pointer" onClick={()=>{setDateError('');setEdit(null);}}>Discard changes</button>}</div></fieldset></form>}</div>;
 }

@@ -25,6 +25,8 @@ test('mounted AppContent opens the authorized website enquiry inbox',async()=>{
   if(url.pathname.endsWith('/participants/cctv/add'))return Response.json({primary_workspace_id:'solarcell',job_id:'JOB-APP',participant_workspace_id:'cctv',state:'ACTIVE',version:1},{status:201});
   if(url.pathname.endsWith('/operational')){const jobId=url.pathname.includes('/JOB-PENDING/')?'JOB-PENDING':'JOB-APP';return Response.json({primary_workspace_id:'solarcell',job_id:jobId,owner_workspace_id:'solarcell',title:jobId==='JOB-PENDING'?'Replace switchboard':'Linked synthetic job',site_address:jobId==='JOB-PENDING'?'10 Demo Street':'Fixture',detail_version:0,archived_at:null,archive_version:0,notes:[]});}
   if(url.pathname.endsWith('/operational/notes'))return Response.json({primary_workspace_id:'solarcell',job_id:'JOB-APP',owner_workspace_id:'solarcell',title:'Linked synthetic job',site_address:'Fixture',detail_version:0,archived_at:null,archive_version:0,notes:[]},{status:201});
+  if(url.pathname.includes('/compliance-jobs/')&&url.searchParams.get('view')==='compliance-responsibility')return Response.json({assignments:[]});
+  if(url.pathname.includes('/compliance-jobs/')&&url.searchParams.get('view')==='participation')return Response.json({participations:[]});
   if(url.pathname.endsWith('/calendar-config'))return Response.json({mapped:false,provider:null,enabled:false,syncEnabled:false,liveEnabled:false,writesEnabled:false,calendarId:null,calendarUrl:null,embedUrl:null});
   if(url.pathname.endsWith('/visits'))return Response.json([]);
   if(url.pathname==='/api/v1/workspaces/cctv/compliance-jobs'||url.pathname==='/api/v1/workspaces/smart_home/compliance-jobs')return Response.json({jobs:[],after:null});

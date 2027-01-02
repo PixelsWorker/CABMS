@@ -54,6 +54,10 @@ export const G01_MIGRATION_MANIFEST = [
   ['0048_job_technician_attestations.sql', '975eaddd281aebf5bfd8f97af651e9e984e22b018f1b91d11f398f2a32f3dd85'],
   ['0049_compliance_document_issuance.sql', '1d8e3f8c831df5b4dded8dbf4ea21fa72ff44de4e5e779a171456b67607cfcd5'],
   ['0050_signer_grant_audit.sql', 'a96f6b66c38dd4af000ab30a091ff68d34a44739cdf2c8b9568a86f02c9aec87'],
+  ['0051_cross_company_participation.sql', 'fcf4e32fab603963cfb8ac316e874cf4c115ba6066511c1b78337945deca4162'],
+  ['0052_cross_company_visits_compliance.sql', '47454f381cf78fa414b2720e26782dbf222e0adda423667ba3d7aaa4c0eec15a'],
+  ['0053_provider_secret_envelopes.sql', '91d082e30cefa9b6b87b06adb5dd0d35b937f1805bcd9c10f4f40df998498a18'],
+  ['0054_compliance_performing_technician.sql', '6a9d54381c91c4620cff60576583eb78646271895c0a7a460955612cefbd7fce'],
 ] as const;
 
 const migrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../migrations');

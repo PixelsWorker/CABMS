@@ -53,6 +53,10 @@ export type JobOperationalData={
  archived_at:string|null;archive_version:number;
  notes:{item_id:string;body:string;actor_id:string;occurred_at:string}[];
 };
+export type JobParticipation={primary_workspace_id:string;job_id:string;other_workspace_id:string;status:string;job_version:number;state:'ACTIVE';version:number};
+export type SharedJobParticipation={primary_workspace_id:string;job_id:string;status:string;job_version:number};
+export type ComplianceResponsibility={occurrence_key:string;revision_id:string;assignment_version:number;responsible_workspace_id:string;state:'ASSIGNED'|'REVOKED';granted_user_ids:string[];performing_technician_user_id:string|null};
+export type ParticipantComplianceRequirement={occurrence_key:string;revision_id:string;required:number;title:string;job_version:number;responsible_workspace_id:string;performing_technician_user_id:string;answer_version:number;may_sign:number;fields:Field[];answers:Record<string,unknown>;autofill?:Record<string,string>;evidence?:{id:string;answer_version:number;byte_length:number;media_type:string|null}[]};
 export type ManualTechnicianDeclaration={id:string;version:number;third_party_name:string;organization:string|null;declaration:string;actor_id:string;occurred_at:string};
 export type ManualTechnicianDeclarationInput=Pick<ManualTechnicianDeclaration,'id'|'third_party_name'|'organization'|'declaration'>;
 export type Blocker={code:string;occurrence_key?:string;field?:string;evidence_id?:string};
@@ -201,6 +205,51 @@ export function jobsClient(token:()=>Promise<string>){
    const query=new URLSearchParams();query.set('page',String(options.page??1));query.set('page_size',String(options.pageSize??10));
    if(options.q?.trim())query.set('q',options.q.trim());if(options.status)query.set('status',options.status);if(options.includeArchived)query.set('include_archived','1');
    return requestUrl<JobPage>('/api/v1/compliance-jobs?'+query.toString(),'GET',undefined,{},isCurrent);
+  },
+  listParticipations:(primaryWorkspaceId:string,jobId:string,actingWorkspaceId=primaryWorkspaceId,isCurrent:()=>boolean=()=>true)=>
+   request<{participations:JobParticipation[]}>(path(primaryWorkspaceId,jobId)+'?view=participation&acting_workspace_id='+part(actingWorkspaceId),'GET',undefined,{},isCurrent),
+  complianceResponsibilities:(job:Pick<Job,'workspace_id'|'id'>,isCurrent:()=>boolean=()=>true)=>
+   request<{assignments:ComplianceResponsibility[]}>(path(job.workspace_id,job.id)+'?view=compliance-responsibility','GET',undefined,{},isCurrent),
+  setComplianceResponsibility:(job:Pick<Job,'workspace_id'|'id'>,input:{occurrence_key:string;responsible_workspace_id:string;performing_technician_user_id:string|null;user_ids:string[];state:'ASSIGNED'|'REVOKED'},version:number,isCurrent:()=>boolean=()=>true)=>
+   request<ComplianceResponsibility>(path(job.workspace_id,job.id)+'?view=compliance-responsibility','POST',input,{'If-Match':'"'+version+'"'},isCurrent),
+  listSharedJobs:(actingWorkspaceId:string,page=1,pageSize=20,isCurrent:()=>boolean=()=>true)=>
+   requestUrl<{participations:SharedJobParticipation[];page:number;page_size:number;total_count:number;total_pages:number}>(
+    '/api/v1/compliance-jobs?view=participation&acting_workspace_id='+part(actingWorkspaceId)+'&page='+page+'&page_size='+pageSize,'GET',undefined,{},isCurrent),
+  participantComplianceList:(actingWorkspaceId:string,primaryWorkspaceId:string,jobId:string,isCurrent:()=>boolean=()=>true)=>
+   request<{requirements:{occurrence_key:string;revision_id:string}[]}>(path(primaryWorkspaceId,jobId)+'?view=participant-compliance-list&acting_workspace_id='+part(actingWorkspaceId),'GET',undefined,{},isCurrent),
+  participantComplianceDetail:(actingWorkspaceId:string,primaryWorkspaceId:string,jobId:string,occurrenceKey:string,isCurrent:()=>boolean=()=>true)=>
+   request<{requirement:ParticipantComplianceRequirement}>(path(primaryWorkspaceId,jobId)+'?view=participant-compliance&acting_workspace_id='+part(actingWorkspaceId)+'&occurrence_key='+part(occurrenceKey),'GET',undefined,{},isCurrent),
+  participantComplianceSave:async(actingWorkspaceId:string,primaryWorkspaceId:string,jobId:string,requirement:ParticipantComplianceRequirement,answers:Record<string,unknown>,key:string,isCurrent:()=>boolean=()=>true)=>{
+   const url=path(primaryWorkspaceId,jobId)+'?view=participant-compliance&acting_workspace_id='+part(actingWorkspaceId)+'&occurrence_key='+part(requirement.occurrence_key);
+   const write=()=>request<{answer_version:number;operation_id:string}>(url,'PATCH',{expected_answer_version:requirement.answer_version,answers},{'If-Match':'"'+requirement.job_version+'"','Idempotency-Key':key},isCurrent);
+   try{return await write();}catch(error){if(error instanceof JobError&&error.status<500)throw error;throw new JobError(503,{code:'UNKNOWN_RESULT',detail:'Save outcome unknown. Check the original operation before editing again.'},async()=>{await write();});}
+  },
+  participantComplianceSign:async(actingWorkspaceId:string,primaryWorkspaceId:string,jobId:string,requirement:ParticipantComplianceRequirement,key:string,isCurrent:()=>boolean=()=>true,links:Record<string,string[]>={})=>{
+   const bytes=crypto.getRandomValues(new Uint8Array(32));const secret=[...bytes].map(value=>value.toString(16).padStart(2,'0')).join('');
+   const sessionPath=path(primaryWorkspaceId,jobId)+'/signing-sessions?acting_workspace_id='+part(actingWorkspaceId);
+   const issued=await request<{enabled:boolean}>(sessionPath,'POST',{session_secret:secret,occurrence_key:requirement.occurrence_key},{'Idempotency-Key':generateUuid()},isCurrent);
+   if(!issued.enabled)throw new JobError(503,{code:'SIGNING_SESSION_UNAVAILABLE',detail:'A protected signing session is required.'});
+   const url=form(primaryWorkspaceId,jobId,requirement.occurrence_key)+'/sign?acting_workspace_id='+part(actingWorkspaceId);
+   const verify=async()=>{const current=await request<{requirement:ParticipantComplianceRequirement}>(path(primaryWorkspaceId,jobId)+'?view=participant-compliance&acting_workspace_id='+part(actingWorkspaceId)+'&occurrence_key='+part(requirement.occurrence_key),'GET',undefined,{},isCurrent);if(current.requirement.occurrence_key!==requirement.occurrence_key||current.requirement.responsible_workspace_id!==actingWorkspaceId)throw new JobError(404,{code:'RESOURCE_NOT_FOUND'});};
+   return mutation(url,'POST',{expected_job_version:requirement.job_version,answer_version:requirement.answer_version,intent_version:'cabms-form-attestation-v1',evidence_by_field:links},key,url,{'X-CABMS-Signing-Session':secret},verify,isCurrent);
+  },
+  participantComplianceUpload:async(actingWorkspaceId:string,primaryWorkspaceId:string,jobId:string,requirement:ParticipantComplianceRequirement,blob:Blob,isCurrent:()=>boolean=()=>true)=>{
+   const base=form(primaryWorkspaceId,jobId,requirement.occurrence_key)+'/evidence';const scope='?acting_workspace_id='+part(actingWorkspaceId);const key=generateUuid();
+   const stage=()=>request<{upload_id:string;status:string}>(base+scope,'POST',blob,{'If-Match':'"'+requirement.job_version+'"','X-Answer-Version':String(requirement.answer_version),'Idempotency-Key':key},isCurrent);
+   const finish=async(upload:{upload_id:string;status:string})=>{if(upload.status==='verified')return;const record=base+'/'+part(upload.upload_id);try{await request(record+'/finalize'+scope,'POST',undefined,{},isCurrent);}catch(error){if(error instanceof JobError&&error.status<500)throw error;const current=await request<{status:string}>(record+scope,'GET',undefined,{},isCurrent);if(current.status!=='verified')throw error;}};
+   try{await finish(await stage());}catch(error){if(error instanceof JobError&&error.status<500)throw error;throw new JobError(503,{code:'UNKNOWN_RESULT',detail:'Upload outcome unknown. Check the original upload before continuing.'},async()=>{await finish(await stage());});}
+  },
+  participantCompliancePhoto:async(actingWorkspaceId:string,primaryWorkspaceId:string,jobId:string,occurrenceKey:string,id:string,signal:AbortSignal,isCurrent:()=>boolean=()=>true)=>{
+   const authToken=await token();if(!isCurrent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED'});
+   const url='/api/v1/workspaces/'+form(primaryWorkspaceId,jobId,occurrenceKey)+'/evidence/'+part(id)+'/content?acting_workspace_id='+part(actingWorkspaceId);
+   const response=await fetch(buildApiUrl(url),{cache:'no-store',signal:AbortSignal.any([signal,AbortSignal.timeout(20000)]),headers:{Authorization:'Bearer '+authToken}});
+   if(!response.ok)throw new JobError(response.status,await response.json().catch(()=>({})));const blob=await response.blob();if(!isCurrent())throw new JobError(409,{code:'WORKFLOW_SCOPE_CHANGED'});return blob;
+  },
+  changeParticipation:(primaryWorkspaceId:string,jobId:string,participantWorkspaceId:string,actingWorkspaceId:string,
+    action:'add'|'reactivate'|'revoke',version:number,key:string,isCurrent:()=>boolean=()=>true)=>{
+   const url=path(primaryWorkspaceId,jobId)+'?view=participation&action='+action+'&participant_workspace_id='+part(participantWorkspaceId)+'&acting_workspace_id='+part(actingWorkspaceId);
+   return request<{primary_workspace_id:string;job_id:string;participant_workspace_id:string;state:'ACTIVE'|'REVOKED';version:number;operation_id:string}>(
+    url,'POST',{}, {'If-Match':'"'+version+'"','Idempotency-Key':key},isCurrent);
   },
   detail:(w:string,j:string,isCurrent:()=>boolean=()=>true)=>request<Detail>(path(w,j),'GET',undefined,{},isCurrent),
   withdraw:(job:Job,r:Requirement,decision:boolean,reason:string,key:string)=>{

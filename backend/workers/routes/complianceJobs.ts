@@ -1,13 +1,14 @@
 import { computeDisplayVersions } from '../../modules/forms/formRevisionLabels.ts';
 import { validateFormAnswers } from '../../modules/forms/formAnswers.ts';
 import { applicableFormAnswers } from '../../../contracts/applicableFormAnswers.ts';
-﻿import type { Env } from '../../types.ts';
+import type { Env } from '../../types.ts';
 import { authorizeWorkspaceAccess, type AuthenticationService } from '../auth.ts';
 import { approvedMembership } from '../privilegedApproval.ts';
 import { complianceProblem, complianceStorageProblem } from '../../modules/compliance/problems.ts';
 import { detectPhotoMediaType, photoDigest } from '../../modules/compliance/photoEvidence.ts';
 import { cancelQueuedReminders, communicationStorageReady } from '../../modules/communications/operations.ts';
 import { billingCustomerState, billingStorageReady } from '../../modules/accounting/billingCustomer.ts';
+import { handleCrossCompanyJobParticipation } from './crossCompanyJobs.ts';
 
 export const currentMembership = `EXISTS (
  SELECT 1 FROM workspace_memberships wm
@@ -189,6 +190,224 @@ export async function handleComplianceJobs(
   const respond = (data: unknown,status = 200) => Response.json(data,{status,headers:{'X-Request-Id':requestId}});
   const auth = await authentication.authenticateRequest(env.DB,request,env);
   if (!auth) return complianceProblem('AUTHENTICATION_REQUIRED',requestId);
+  // A participant signer may discover only the canonical job reference when
+  // its own current assignment, membership and participation epoch agree.
+  const hasPerformersTable=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_company_compliance_performing_technicians'").first());
+  const participantSignerDiscovery=`EXISTS(SELECT 1 FROM cross_company_compliance_assignment_current da
+    JOIN compliance_active_requirements dq ON dq.workspace_id=da.primary_workspace_id AND dq.job_id=da.job_id
+      AND dq.occurrence_key=da.occurrence_key AND dq.revision_id=da.revision_id
+    WHERE da.primary_workspace_id=j.workspace_id AND da.job_id=j.id AND da.state='ASSIGNED'
+      AND da.responsible_workspace_id=wm.workspace_id AND p.participant_workspace_id=wm.workspace_id
+      AND p.state='ACTIVE' AND p.share_version=da.share_version
+      AND (EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants dg WHERE dg.assignment_id=da.assignment_id AND dg.user_id=wm.user_id)${hasPerformersTable?`
+        OR EXISTS(SELECT 1 FROM cross_company_compliance_performing_technicians dp WHERE dp.assignment_id=da.assignment_id AND dp.technician_user_id=wm.user_id)`:''}))`;
+  const participationParams = new URL(request.url).searchParams;
+  if (!id && participationParams.get('view') === 'participation') {
+    if (request.method !== 'GET') return new Response(null,{status:405});
+    const actingWorkspace = participationParams.get('acting_workspace_id') ?? workspace ?? '';
+    const pageText=participationParams.get('page')??'1',sizeText=participationParams.get('page_size')??'20';
+    if (!isKey(actingWorkspace)||!/^([1-9][0-9]*)$/.test(pageText)||!/^([1-9][0-9]*)$/.test(sizeText)) return complianceProblem('INVALID_FIELD',requestId);
+    const page=Number(pageText),pageSize=Number(sizeText);
+    if(!Number.isSafeInteger(page)||page>1000000||!Number.isSafeInteger(pageSize)||pageSize>100) return complianceProblem('INVALID_FIELD',requestId);
+    const discoveryMembership=await authorizeWorkspaceAccess(env.DB,actingWorkspace,auth);
+    if(!discoveryMembership)return complianceProblem('ACTION_DENIED',requestId);
+    const membership=`EXISTS(SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
+      JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+      WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND ${approvedMembership}
+        AND (wm.role<>'technician' OR j.assignee_id=wm.user_id OR ${participantSignerDiscovery}))`;
+    const where=`p.state='ACTIVE' AND (p.primary_workspace_id=? OR p.participant_workspace_id=?) AND ${membership}`;
+    const bindings=[actingWorkspace,actingWorkspace,actingWorkspace,auth.userId,auth.providerSubjectId];
+    const total=await env.DB.prepare(`SELECT count(DISTINCT p.primary_workspace_id||':'||p.job_id) AS total
+      FROM cross_company_participation p JOIN compliance_jobs j ON j.workspace_id=p.primary_workspace_id AND j.id=p.job_id
+      WHERE ${where}`).bind(...bindings).first<number>('total')??0;
+    const rows=await env.DB.prepare(`SELECT DISTINCT p.primary_workspace_id,p.job_id,j.status,j.version AS job_version
+      FROM cross_company_participation p JOIN compliance_jobs j ON j.workspace_id=p.primary_workspace_id AND j.id=p.job_id
+      WHERE ${where}
+      ORDER BY p.primary_workspace_id,p.job_id LIMIT ? OFFSET ?`)
+      .bind(...bindings,pageSize,(page-1)*pageSize).all();
+    return Response.json({participations:rows.results,page,page_size:pageSize,total_count:total,total_pages:Math.ceil(total/pageSize)},
+      {headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
+  }
+  if (id && participationParams.get('view') === 'participation') {
+    const primaryWorkspaceId = workspace!;
+    const action = participationParams.get('action');
+    if (action !== null) {
+      if (!['add','reactivate','revoke'].includes(action)) return complianceProblem('INVALID_FIELD',requestId);
+      const participant = participationParams.get('participant_workspace_id') ?? '';
+      const actingWorkspace = participationParams.get('acting_workspace_id') ?? primaryWorkspaceId;
+      return handleCrossCompanyJobParticipation(request,env,actingWorkspace,primaryWorkspaceId,id,participant,
+        action as 'add'|'reactivate'|'revoke',requestId,authentication);
+    }
+    if (request.method !== 'GET') return new Response(null,{status:405});
+    const actingWorkspace = participationParams.get('acting_workspace_id') ?? primaryWorkspaceId;
+    if (!isKey(actingWorkspace)) return complianceProblem('INVALID_FIELD',requestId);
+    const actorMembership = await authorizeWorkspaceAccess(env.DB,actingWorkspace,auth);
+    if (!actorMembership) return complianceProblem('ACTION_DENIED',requestId);
+    const rows = await env.DB.prepare(`SELECT p.primary_workspace_id,p.job_id,
+        CASE WHEN p.primary_workspace_id=? THEN p.participant_workspace_id ELSE p.primary_workspace_id END AS other_workspace_id,
+        j.status,j.version AS job_version,p.state,p.share_version AS version
+      FROM cross_company_participation p JOIN compliance_jobs j
+        ON j.workspace_id=p.primary_workspace_id AND j.id=p.job_id
+      WHERE p.primary_workspace_id=? AND p.job_id=? AND p.state='ACTIVE'
+        AND (p.primary_workspace_id=? OR p.participant_workspace_id=?)
+        AND EXISTS(SELECT 1 FROM workspace_memberships wm JOIN users u ON u.id=wm.user_id AND u.disabled=0
+          JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase'
+          WHERE wm.workspace_id=? AND wm.user_id=? AND im.provider_subject_id=? AND ${approvedMembership}
+            AND (wm.role<>'technician' OR j.assignee_id=wm.user_id OR ${participantSignerDiscovery}))`)
+      .bind(actingWorkspace,primaryWorkspaceId,id,actingWorkspace,actingWorkspace,actingWorkspace,auth.userId,auth.providerSubjectId)
+      .all();
+    return Response.json({participations:rows.results},{headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
+  }
+  if(id && participationParams.get('view')==='participant-compliance-list'){
+    if(request.method!=='GET')return new Response(null,{status:405});
+    const acting=participationParams.get('acting_workspace_id')??'';
+    if(!workspace||!isKey(acting)||acting===workspace)return complianceProblem('INVALID_FIELD',requestId);
+    const rows=await env.DB.prepare(`SELECT a.occurrence_key,a.revision_id FROM cross_company_compliance_assignment_current a
+      JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+      JOIN cross_company_compliance_performing_technicians pt ON pt.assignment_id=a.assignment_id
+      JOIN users performer ON performer.id=pt.technician_user_id AND performer.disabled=0
+      JOIN workspace_memberships pm ON pm.workspace_id=a.responsible_workspace_id AND pm.user_id=pt.technician_user_id AND pm.membership_status='ACTIVE'
+      JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=?
+      JOIN users actor ON actor.id=wm.user_id AND actor.disabled=0
+      JOIN user_identity_mappings im ON im.user_id=wm.user_id AND im.provider_id='firebase' AND im.provider_subject_id=?
+      JOIN compliance_jobs j ON j.workspace_id=a.primary_workspace_id AND j.id=a.job_id AND j.status='OPEN'
+      JOIN compliance_active_requirements q ON q.workspace_id=a.primary_workspace_id AND q.job_id=a.job_id AND q.occurrence_key=a.occurrence_key AND q.revision_id=a.revision_id
+      WHERE a.primary_workspace_id=? AND a.job_id=? AND a.responsible_workspace_id=? AND a.state='ASSIGNED' AND ${approvedMembership}
+      AND (pm.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles ep WHERE ep.workspace_id=pm.workspace_id AND ep.user_id=pm.user_id AND ep.active=1))
+      AND (wm.role IN ('owner_admin','super_admin') OR pt.technician_user_id=wm.user_id OR EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants sg WHERE sg.assignment_id=a.assignment_id AND sg.user_id=wm.user_id)) ORDER BY a.occurrence_key`)
+      .bind(auth.userId,auth.providerSubjectId,workspace,id,acting).all();
+    return Response.json({requirements:rows.results},{headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
+  }
+  // Participant access is deliberately a separate, occurrence-scoped projection.
+  // Never return the primary business's job/customer/history detail here.
+  if(id && participationParams.get('view')==='participant-compliance'){
+    if(request.method!=='GET'&&request.method!=='PATCH')return new Response(null,{status:405});
+    const acting=participationParams.get('acting_workspace_id')??'';
+    const occurrence=participationParams.get('occurrence_key')??'';
+    if(!workspace||!isKey(acting)||acting===workspace||!occurrence.trim()||occurrence.length>200)return complianceProblem('INVALID_FIELD',requestId);
+    if(request.method==='PATCH'){
+      const match=/^"([1-9][0-9]*)"$/.exec(request.headers.get('If-Match')??'');
+      const key=request.headers.get('Idempotency-Key');
+      const input=await request.json().catch(()=>null);
+      if(!match||!key||!isKey(key)||!input||typeof input!=='object'||Array.isArray(input)||
+        Object.keys(input).some(k=>!['expected_answer_version','answers'].includes(k))||
+        !Number.isSafeInteger(input.expected_answer_version)||input.expected_answer_version<0||!input.answers||typeof input.answers!=='object'||Array.isArray(input.answers)||
+        new TextEncoder().encode(JSON.stringify(input.answers)).length>65536)return complianceProblem('INVALID_FIELD',requestId);
+      const version=Number(match[1]);
+      const guard=`FROM cross_company_compliance_assignment_current a
+        JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+        JOIN cross_company_compliance_performing_technicians pt ON pt.assignment_id=a.assignment_id AND pt.technician_user_id=?
+        JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=pt.technician_user_id
+        JOIN users u ON u.id=wm.user_id AND u.disabled=0
+        JOIN user_identity_mappings im ON im.user_id=wm.user_id AND im.provider_id='firebase' AND im.provider_subject_id=?
+        LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=wm.workspace_id AND tp.user_id=wm.user_id AND tp.active=1
+        JOIN workspaces w ON w.id=a.responsible_workspace_id
+        JOIN compliance_jobs j ON j.workspace_id=a.primary_workspace_id AND j.id=a.job_id AND j.status='OPEN'
+        LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id
+        JOIN compliance_active_requirements q ON q.workspace_id=a.primary_workspace_id AND q.job_id=a.job_id AND q.occurrence_key=a.occurrence_key AND q.revision_id=a.revision_id
+        WHERE a.primary_workspace_id=? AND a.job_id=? AND a.occurrence_key=? AND a.responsible_workspace_id=? AND a.state='ASSIGNED'
+          AND ${approvedMembership} AND (wm.role='technician' OR tp.active=1)`;
+      const binds=[auth.userId,auth.providerSubjectId,workspace,id,occurrence,acting];
+      const current=await env.DB.prepare(`SELECT a.assignment_id,q.revision_id,j.version,COALESCE(d.title,j.title) AS title,j.customer_name,COALESCE(d.site_address,j.site_address) AS site_address,w.name AS business_name,
+        COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),'')) AS technician_name ${guard}`)
+        .bind(...binds).first<{assignment_id:string;revision_id:string;version:number;title:string;customer_name:string;site_address:string;business_name:string;technician_name:string|null}>();
+      if(!current)return complianceProblem('RESOURCE_NOT_FOUND',requestId);
+      if(current.version!==version)return complianceProblem('VERSION_CONFLICT',requestId);
+      const op=await fingerprint([workspace,auth.userId,'SAVE',key]);
+      const digest=await fingerprint([id,occurrence,version,input.expected_answer_version,JSON.stringify(input.answers)]);
+      const prior=await env.DB.prepare(`SELECT o.fingerprint,a.version FROM compliance_operations o JOIN compliance_receipts r ON r.operation_id=o.id JOIN compliance_answers a ON a.operation_id=o.id WHERE o.id=? AND o.workspace_id=? AND o.actor_id=? AND EXISTS(SELECT 1 ${guard})`)
+        .bind(op,workspace,auth.userId,...binds).first<{fingerprint:string;version:number}>();
+      if(prior)return prior.fingerprint===digest?respond({answer_version:prior.version,operation_id:op}):complianceProblem('IDEMPOTENCY_KEY_REUSED',requestId);
+      const answerVersion=await env.DB.prepare(`SELECT coalesce(max(version),0) AS version FROM compliance_answers WHERE workspace_id=? AND job_id=? AND occurrence_key=?`).bind(workspace,id,occurrence).first<number>('version');
+      if(answerVersion!==input.expected_answer_version)return complianceProblem('VERSION_CONFLICT',requestId);
+      const schema=await env.DB.prepare(`SELECT f.field_key AS key,f.field_type AS type,f.required,f.choices_json,f.validation_json,f.visible_when_json,f.autofill_source FROM form_fields f JOIN form_sections s ON s.id=f.section_id AND s.workspace_id=f.workspace_id WHERE s.workspace_id=? AND s.revision_id=? ORDER BY s.display_order,f.display_order,f.id`)
+        .bind(workspace,current.revision_id).all<{key:string;type:string;required:number;choices_json:string;validation_json:string;visible_when_json:string|null;autofill_source:string|null}>();
+      const fields=schema.results.map(f=>({key:f.key,type:f.type,required:!!f.required,choices:JSON.parse(f.choices_json),validation:JSON.parse(f.validation_json),visible_when:f.visible_when_json?JSON.parse(f.visible_when_json):undefined,autofill_source:f.autofill_source??undefined}));
+      if(fields.some(f=>['PHOTO','FILE','SIGNATURE','READONLY_AUTOFILL'].includes(f.type)&&Object.hasOwn(input.answers,f.key))||
+        validateFormAnswers(fields,input.answers).some(error=>! /:( required| signature required| evidence required)$/.test(error)))return complianceProblem('INVALID_FIELD',requestId);
+      const {answers,applicable}=applicableFormAnswers(fields,input.answers);
+      const values:Record<string,string|null>={'job.id':id,'job.title':current.title,'customer.name':current.customer_name,'site.address':current.site_address,'business.name':current.business_name,'technician.name':current.technician_name};
+      const trusted:Record<string,string>={};
+      for(const f of applicable)if(f.type==='READONLY_AUTOFILL'&&f.autofill_source){const value=values[f.autofill_source];if(typeof value==='string'&&value.trim())trusted[f.key]=value.trim();}
+      const resolved={...answers,...trusted};
+      const present=Object.fromEntries(Object.entries(resolved).filter(([,v])=>v!==undefined&&v!==null&&!(typeof v==='string'&&!v.trim())&&!(Array.isArray(v)&&v.length===0)));
+      if(validateFormAnswers(fields,present).some(error=>! /:( required| signature required| evidence required)$/.test(error)))return complianceProblem('INVALID_FIELD',requestId);
+      const priorEv=input.expected_answer_version>0?await env.DB.prepare(`SELECT e.byte_length,e.digest,e.storage_key,
+        COALESCE(u.media_type,(SELECT u2.media_type FROM compliance_uploads u2 WHERE u2.workspace_id=e.workspace_id AND u2.job_id=e.job_id AND u2.occurrence_key=e.occurrence_key AND u2.digest=e.digest LIMIT 1)) AS media_type
+        FROM compliance_evidence e LEFT JOIN compliance_uploads u ON u.id=e.id AND u.workspace_id=e.workspace_id AND u.job_id=e.job_id AND u.occurrence_key=e.occurrence_key
+        WHERE e.workspace_id=? AND e.job_id=? AND e.occurrence_key=? AND e.answer_version=?`).bind(workspace,id,occurrence,input.expected_answer_version).all<{byte_length:number;digest:string;storage_key:string;media_type:string|null}>():{results:[]};
+      try{
+        await env.DB.batch([
+          env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
+            SELECT ?,?,?,'SAVE',?,?,? WHERE EXISTS(SELECT 1 ${guard} AND a.assignment_id=? AND j.version=?
+              AND w.name IS ? AND COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),'')) IS ?
+              AND (SELECT coalesce(max(v.version),0) FROM compliance_answers v WHERE v.workspace_id=a.primary_workspace_id AND v.job_id=a.job_id AND v.occurrence_key=a.occurrence_key)=?)`)
+            .bind(op,workspace,auth.userId,id,version,digest,...binds,current.assignment_id,version,current.business_name,current.technician_name,input.expected_answer_version),
+          env.DB.prepare(`INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id)
+            SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+            .bind(workspace,id,occurrence,input.expected_answer_version+1,JSON.stringify(resolved),op,op,workspace,auth.userId),
+          ...priorEv.results.flatMap((pe,index)=>{
+            const newEvId=crypto.randomUUID();
+            const evOp=`${op}:evidence:${index}`;
+            return [
+              env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
+                SELECT ?,?,?,'EVIDENCE',?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                .bind(evOp,workspace,auth.userId,id,version,digest,op,workspace,auth.userId),
+              env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,digest,storage_key,operation_id)
+                SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                .bind(newEvId,workspace,id,occurrence,input.expected_answer_version+1,pe.byte_length,pe.digest,pe.storage_key,evOp,evOp,workspace,auth.userId),
+              env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
+                SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                .bind(newEvId,workspace,id,occurrence,auth.userId,version,input.expected_answer_version+1,pe.media_type??'image/png',pe.byte_length,pe.digest,evOp,workspace,auth.userId),
+            ];
+          }),
+        ]);
+        const saved=await env.DB.prepare(`SELECT a.version FROM compliance_answers a JOIN compliance_receipts r ON r.operation_id=a.operation_id WHERE a.operation_id=?`).bind(op).first<{version:number}>();
+        return saved?respond({answer_version:saved.version,operation_id:op}):complianceProblem('OPERATION_UNCONFIRMED',requestId);
+      }catch(error){return complianceProblem(complianceStorageProblem(error),requestId);}
+    }
+    const row=await env.DB.prepare(`SELECT q.occurrence_key,q.revision_id,q.required,d.title,j.version AS job_version,
+      j.id AS job_id,COALESCE(jed.title,j.title) AS job_title,j.customer_name,COALESCE(jed.site_address,j.site_address) AS site_address,
+      rw.name AS business_name,COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(performer.display_name),''),NULLIF(TRIM(performer.email),'')) AS technician_name,
+      a.responsible_workspace_id,pt.technician_user_id AS performing_technician_user_id,
+      coalesce(ans.version,0) AS answer_version,ans.answers_json,
+      (SELECT json_group_array(json_object('id',ev.id,'answer_version',ev.answer_version,'byte_length',ev.byte_length,
+        'media_type',(SELECT up.media_type FROM compliance_uploads up WHERE up.workspace_id=ev.workspace_id AND up.job_id=ev.job_id AND up.occurrence_key=ev.occurrence_key AND (up.id=ev.id OR up.digest=ev.digest) ORDER BY (up.id=ev.id) DESC LIMIT 1)))
+       FROM compliance_evidence ev
+       WHERE ev.workspace_id=q.workspace_id AND ev.job_id=q.job_id AND ev.occurrence_key=q.occurrence_key AND ev.answer_version=ans.version) AS evidence_json,
+      EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants sg WHERE sg.assignment_id=a.assignment_id AND sg.user_id=?) AS may_sign,
+      (SELECT json_group_array(json_object('key',f.field_key,'label',f.label,'type',f.field_type,'required',f.required,'autofill_source',f.autofill_source,
+        'choices',json(f.choices_json),'visible_when',json(f.visible_when_json),'validation',json(f.validation_json)) ORDER BY sec.display_order,f.display_order,f.id)
+        FROM form_sections sec JOIN form_fields f ON f.section_id=sec.id AND f.workspace_id=sec.workspace_id
+        WHERE sec.workspace_id=q.workspace_id AND sec.revision_id=q.revision_id) AS fields_json
+      FROM cross_company_compliance_assignment_current a
+      JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+      JOIN cross_company_compliance_performing_technicians pt ON pt.assignment_id=a.assignment_id
+      JOIN users performer ON performer.id=pt.technician_user_id AND performer.disabled=0
+      JOIN workspace_memberships pm ON pm.workspace_id=a.responsible_workspace_id AND pm.user_id=pt.technician_user_id AND pm.membership_status='ACTIVE'
+      LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=pm.workspace_id AND tp.user_id=pm.user_id AND tp.active=1
+      JOIN workspaces rw ON rw.id=a.responsible_workspace_id
+      JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=?
+      JOIN users actor ON actor.id=wm.user_id AND actor.disabled=0
+      JOIN user_identity_mappings im ON im.user_id=wm.user_id AND im.provider_id='firebase' AND im.provider_subject_id=?
+      JOIN compliance_jobs j ON j.workspace_id=a.primary_workspace_id AND j.id=a.job_id AND j.status='OPEN'
+      LEFT JOIN job_effective_detail jed ON jed.primary_workspace_id=j.workspace_id AND jed.job_id=j.id
+      JOIN compliance_active_requirements q ON q.workspace_id=a.primary_workspace_id AND q.job_id=a.job_id AND q.occurrence_key=a.occurrence_key AND q.revision_id=a.revision_id
+      JOIN form_revisions rev ON rev.workspace_id=q.workspace_id AND rev.id=q.revision_id
+      JOIN form_definitions d ON d.workspace_id=rev.workspace_id AND d.id=rev.form_definition_id
+      LEFT JOIN compliance_answers ans ON ans.workspace_id=q.workspace_id AND ans.job_id=q.job_id AND ans.occurrence_key=q.occurrence_key AND ans.version=(SELECT max(v.version) FROM compliance_answers v WHERE v.workspace_id=q.workspace_id AND v.job_id=q.job_id AND v.occurrence_key=q.occurrence_key)
+      WHERE a.primary_workspace_id=? AND a.job_id=? AND a.occurrence_key=? AND a.responsible_workspace_id=? AND a.state='ASSIGNED' AND ${approvedMembership}
+        AND (pm.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles ep WHERE ep.workspace_id=pm.workspace_id AND ep.user_id=pm.user_id AND ep.active=1))
+        AND (wm.role IN ('owner_admin','super_admin') OR pt.technician_user_id=wm.user_id OR EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants sg WHERE sg.assignment_id=a.assignment_id AND sg.user_id=wm.user_id))`)
+      .bind(auth.userId,auth.userId,auth.providerSubjectId,workspace,id,occurrence,acting).first<{fields_json:string;answers_json:string|null;evidence_json:string;job_id:string;job_title:string;customer_name:string;site_address:string;business_name:string;technician_name:string|null}>();
+    if(!row)return complianceProblem('RESOURCE_NOT_FOUND',requestId);
+    const {fields_json,answers_json,evidence_json,job_id,job_title,customer_name,site_address,business_name,technician_name,...scope}=row;
+    const fields=JSON.parse(fields_json) as Array<{key:string;type:string;autofill_source?:string}>;
+    const autofillValues:Record<string,string|null>={'job.id':job_id,'job.title':job_title,'customer.name':customer_name,'site.address':site_address,'business.name':business_name,'technician.name':technician_name};
+    const autofill:Record<string,string>={};
+    for(const f of fields)if(f.type==='READONLY_AUTOFILL'&&f.autofill_source){const v=autofillValues[f.autofill_source];if(typeof v==='string'&&v.trim())autofill[f.key]=v.trim();}
+    return Response.json({requirement:{...scope,fields,answers:JSON.parse(answers_json??'{}'),evidence:JSON.parse(evidence_json),autofill}},{headers:{'X-Request-Id':requestId,'Cache-Control':'no-store'}});
+  }
   if(workspace===undefined)return handleAllBusinessComplianceJobs(request,env,auth,requestId);
   const member = await authorizeWorkspaceAccess(env.DB,workspace,auth);
   if (!member) return complianceProblem('ACTION_DENIED',requestId);
@@ -196,6 +415,99 @@ export async function handleComplianceJobs(
   if (!schema) return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
   const who = [workspace,auth.userId,auth.providerSubjectId,member.role];
   const view=new URL(request.url).searchParams.get('view');
+
+  // Assignment is the cross-business compliance boundary: it pins one active
+  // occurrence to its published revision and snapshots the participant techs
+  // who may sign that exact revision. Older assignments remain immutable.
+  if (id && view === 'compliance-responsibility') {
+    if (!['owner_admin','super_admin'].includes(member.role)) return complianceProblem('ACTION_DENIED',requestId);
+    const ready=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='cross_company_compliance_assignment_current'").first()) &&
+      Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_company_compliance_signer_grants'").first()) &&
+      Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cross_company_compliance_performing_technicians'").first());
+    if(!ready)return complianceProblem('OPERATIONAL_STORAGE_NOT_READY',requestId);
+    if(request.method==='GET'){
+      const rows=await env.DB.prepare(`SELECT a.occurrence_key,a.revision_id,a.assignment_version,a.responsible_workspace_id,a.state,
+        (SELECT pt.technician_user_id FROM cross_company_compliance_performing_technicians pt WHERE pt.assignment_id=a.assignment_id) AS performing_technician_user_id,
+        coalesce((SELECT json_group_array(g.user_id) FROM cross_company_compliance_signer_grants g WHERE g.assignment_id=a.assignment_id),'[]') AS granted_user_ids
+        FROM cross_company_compliance_assignment_current a WHERE a.primary_workspace_id=? AND a.job_id=? ORDER BY a.occurrence_key`)
+        .bind(workspace,id).all<{granted_user_ids:string}>();
+      return respond({assignments:rows.results.map(row=>({...row,granted_user_ids:JSON.parse(row.granted_user_ids)}))});
+    }
+    if(request.method!=='POST')return new Response(null,{status:405});
+    const expectedMatch=/^(?:"(0|[1-9][0-9]*)")$/.exec(request.headers.get('If-Match')??'');
+    const input=await request.json().catch(()=>null);
+    if(!expectedMatch||!input||typeof input!=='object'||Array.isArray(input)||
+      Object.keys(input).some(key=>!['occurrence_key','responsible_workspace_id','performing_technician_user_id','user_ids','state'].includes(key))||
+      typeof input.occurrence_key!=='string'||!input.occurrence_key.trim()||input.occurrence_key.length>200||!isKey(input.responsible_workspace_id)||!Array.isArray(input.user_ids)||input.user_ids.length>50||
+      input.user_ids.some((value:unknown)=>!isKey(value))||new Set(input.user_ids).size!==input.user_ids.length||
+      (input.state!==undefined&&input.state!=='ASSIGNED'&&input.state!=='REVOKED'))return complianceProblem('INVALID_FIELD',requestId);
+    const expected=Number(expectedMatch[1]),state=input.state??'ASSIGNED';
+    if(state==='ASSIGNED'&&!isKey(input.performing_technician_user_id))return complianceProblem('INVALID_FIELD',requestId);
+    if(state==='REVOKED'&&input.performing_technician_user_id!=null)return complianceProblem('INVALID_FIELD',requestId);
+    if(!Number.isSafeInteger(expected))return complianceProblem('VERSION_REQUIRED',requestId);
+    if(state==='REVOKED'&&input.user_ids.length!==0)return complianceProblem('INVALID_FIELD',requestId);
+    const requirement=await env.DB.prepare(`SELECT q.revision_id FROM compliance_active_requirements q
+      JOIN compliance_jobs j ON j.workspace_id=q.workspace_id AND j.id=q.job_id
+      WHERE q.workspace_id=? AND q.job_id=? AND q.occurrence_key=? AND j.status='OPEN'`)
+      .bind(workspace,id,input.occurrence_key).first<{revision_id:string}>();
+    if(!requirement)return complianceProblem('RESOURCE_NOT_FOUND',requestId);
+    const current=await env.DB.prepare(`SELECT assignment_version FROM cross_company_compliance_assignment_current
+      WHERE primary_workspace_id=? AND job_id=? AND occurrence_key=?`)
+      .bind(workspace,id,input.occurrence_key).first<{assignment_version:number}>();
+    if((current?.assignment_version??0)!==expected)return complianceProblem('VERSION_CONFLICT',requestId);
+    let shareVersion=0;
+    if(state==='ASSIGNED'&&input.responsible_workspace_id!==workspace){
+      const share=await env.DB.prepare(`SELECT share_version FROM cross_company_participation WHERE primary_workspace_id=? AND job_id=?
+        AND participant_workspace_id=? AND state='ACTIVE'`).bind(workspace,id,input.responsible_workspace_id).first<{share_version:number}>();
+      if(!share)return complianceProblem('ACTION_DENIED',requestId);
+      shareVersion=share.share_version;
+      for(const userId of input.user_ids){
+        const eligible=await env.DB.prepare(`SELECT 1 FROM workspace_memberships m JOIN users u ON u.id=m.user_id AND u.disabled=0
+          LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=m.workspace_id AND tp.user_id=m.user_id
+          WHERE m.workspace_id=? AND m.user_id=? AND m.membership_status='ACTIVE' AND (m.role='technician' OR tp.active=1)`)
+          .bind(input.responsible_workspace_id,userId).first();
+        if(!eligible)return complianceProblem('INVALID_FIELD',requestId);
+      }
+      if(input.responsible_workspace_id===workspace&&input.user_ids.length>0)return complianceProblem('INVALID_FIELD',requestId);
+    }
+    const assignmentId=crypto.randomUUID(),at=Date.now(),next=expected+1;
+    const batch=[env.DB.prepare(`INSERT INTO cross_company_compliance_assignments
+      (assignment_id,primary_workspace_id,job_id,occurrence_key,revision_id,assignment_version,share_version,responsible_workspace_id,signer_grant_user_ids_json,state,assigned_by_user_id,assigned_at_ms)
+      SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE ${currentMembership} AND coalesce((SELECT max(assignment_version) FROM cross_company_compliance_assignments
+        WHERE primary_workspace_id=? AND job_id=? AND occurrence_key=?),0)=?
+        AND (?<>'ASSIGNED' OR ?=? OR EXISTS(SELECT 1 FROM cross_company_participation p
+          WHERE p.primary_workspace_id=? AND p.job_id=? AND p.participant_workspace_id=?
+            AND p.state='ACTIVE' AND p.share_version=?))`)
+      .bind(assignmentId,workspace,id,input.occurrence_key,requirement.revision_id,next,shareVersion,input.responsible_workspace_id,JSON.stringify(input.user_ids),state,auth.userId,at,...who,workspace,id,input.occurrence_key,expected,
+        state,input.responsible_workspace_id,workspace,workspace,id,input.responsible_workspace_id,shareVersion)];
+    if(state==='ASSIGNED')batch.push(env.DB.prepare(`INSERT INTO cross_company_compliance_performing_technicians
+      (assignment_id,technician_user_id,assigned_by_user_id,assigned_at_ms) VALUES (?,?,?,?)`)
+      .bind(assignmentId,input.performing_technician_user_id,auth.userId,at));
+    if(state==='ASSIGNED'&&input.responsible_workspace_id!==workspace)for(const userId of input.user_ids)batch.push(env.DB.prepare(`INSERT INTO cross_company_compliance_signer_grants
+      (assignment_id,user_id,granted_by_user_id,granted_at_ms) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM cross_company_compliance_assignments
+        WHERE assignment_id=? AND state='ASSIGNED')`).bind(assignmentId,userId,auth.userId,at,assignmentId));
+    let batchResults;
+    try{batchResults=await env.DB.batch(batch);}catch(error){
+      // A dependent insert may fail after the assignment CAS selected no row.
+      // Classify only a proven competing version as a conflict; all other
+      // failures retain their storage/uncertain classification.
+      const latest=await env.DB.prepare(`SELECT assignment_version FROM cross_company_compliance_assignment_current
+        WHERE primary_workspace_id=? AND job_id=? AND occurrence_key=?`).bind(workspace,id,input.occurrence_key).first<{assignment_version:number}>();
+      if((latest?.assignment_version??0)!==expected)return complianceProblem('VERSION_CONFLICT',requestId);
+      if(state==='ASSIGNED'&&input.responsible_workspace_id!==workspace){
+        const latestShare=await env.DB.prepare(`SELECT share_version FROM cross_company_participation WHERE primary_workspace_id=? AND job_id=? AND participant_workspace_id=? AND state='ACTIVE'`)
+          .bind(workspace,id,input.responsible_workspace_id).first<{share_version:number}>();
+        if(latestShare?.share_version!==shareVersion)return complianceProblem('VERSION_CONFLICT',requestId);
+      }
+      return complianceProblem(complianceStorageProblem(error),requestId);
+    }
+    // The assignment is the CAS root. A zero-row guarded insert means another
+    // writer won the race or the actor lost authority; dependent audit/grants
+    // are in the same D1 batch and must not be reported as a successful write.
+    if(batchResults[0]?.meta?.changes!==1)return complianceProblem('VERSION_CONFLICT',requestId);
+    return respond({occurrence_key:input.occurrence_key,revision_id:requirement.revision_id,assignment_version:next,share_version:shareVersion,
+      responsible_workspace_id:input.responsible_workspace_id,performing_technician_user_id:state==='ASSIGNED'?input.performing_technician_user_id:null,state,granted_user_ids:input.user_ids},201);
+  }
 
   if (id && view === 'manual-declarations') {
     if (!await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compliance_job_manual_declarations'").first())
@@ -643,12 +955,21 @@ export async function handleComplianceJobs(
               case 'technician.name': val = jobRecord.tech_name || jobRecord.tech_email || null; break;
             }
           }
-          if (val !== null && val !== undefined && val.trim().length > 0) {
-            trustedAutofill[f.key] = val;
+          if (typeof val === 'string' && val.trim().length > 0) {
+            trustedAutofill[f.key] = val.trim();
           }
         }
       }
       const resolvedAnswers = { ...visibleSupplied, ...trustedAutofill };
+      // A draft may be incomplete. Validate every nonblank value (including
+      // trusted values) while allowing required fields to remain unanswered.
+      const presentAnswers = Object.fromEntries(Object.entries(resolvedAnswers).filter(([, value]) =>
+        value !== undefined && value !== null && !(typeof value === 'string' && value.trim() === '') && !(Array.isArray(value) && value.length === 0)));
+      const presentValidation = validateFormAnswers(fields, presentAnswers).filter(error =>
+        !/:( required| signature required| evidence required)$/.test(error));
+      if (presentValidation.length) {
+        return complianceProblem('INVALID_FIELD',requestId);
+      }
 
       let carryWrites: any[] = [];
       if (expected_answer_version > 0) {
@@ -688,8 +1009,9 @@ export async function handleComplianceJobs(
       const saveBatch = [
         env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
           SELECT ?,?,?,'SAVE',?,?,? WHERE ${currentMembership}`).bind(operationId,workspace,auth.userId,id,version,digest,...who),
-        env.DB.prepare('INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id) VALUES(?,?,?,?,?,?)')
-          .bind(workspace,id,occurrence_key,next,JSON.stringify(resolvedAnswers),operationId),
+        env.DB.prepare(`INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id)
+          SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+          .bind(workspace,id,occurrence_key,next,JSON.stringify(resolvedAnswers),operationId,operationId,workspace,auth.userId),
       ];
       if (carryWrites.length > 0) {
         await env.DB.batch([...saveBatch, ...carryWrites]);
@@ -871,7 +1193,8 @@ export async function handleComplianceJobs(
     }
     const previewHasProfiles=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
     const previewSource=await env.DB.prepare(`SELECT j.id AS job_id,${hasEffectiveDetail?'COALESCE(d.title,j.title)':'j.title'} AS job_title,
-      ${hasCustomerColumn?'j.customer_name':'NULL'} AS customer_name,${hasEffectiveDetail?'COALESCE(d.site_address,j.site_address)':hasSiteColumn?'j.site_address':'NULL'} AS site_address,w.name AS business_name,
+      ${hasCustomerColumn?'j.customer_name':'NULL'} AS customer_name,${hasEffectiveDetail?'COALESCE(d.site_address,j.site_address)':hasSiteColumn?'j.site_address':'NULL'} AS site_address,
+      w.name AS business_name,
       ${previewHasProfiles?"COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),''))":"COALESCE(NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),''))"} AS tech_name
       FROM compliance_jobs j JOIN workspaces w ON w.id=j.workspace_id
       ${hasEffectiveDetail?'LEFT JOIN job_effective_detail d ON d.primary_workspace_id=j.workspace_id AND d.job_id=j.id':''}
@@ -904,13 +1227,14 @@ export async function handleComplianceJobs(
       requirements:requirements.results.map(({fields_json,answers_json,photos_json,findings_json,signed_snapshot_json,...row})=>{
         const fields=JSON.parse(fields_json);
         const saved=JSON.parse(answers_json??'{}');
-        const {answers}=applicableFormAnswers(fields,saved);
+        const {answers,applicable}=applicableFormAnswers(fields,saved);
         const autofill_preview:Record<string,string|null>={};
         if(!row.signed_digest){
-          for(const field of fields as Array<{key:string;type:string;autofill_source?:string|null}>){
+          for(const field of applicable as Array<{key:string;type:string;autofill_source?:string|null}>){
             if(field.type!=='READONLY_AUTOFILL'||!field.autofill_source)continue;
             const values:Record<string,string|null>={'job.id':previewSource?.job_id??null,'job.title':previewSource?.job_title??null,'customer.name':previewSource?.customer_name??null,'site.address':previewSource?.site_address??null,'business.name':previewSource?.business_name??null,'technician.name':previewSource?.tech_name??null};
-            autofill_preview[field.key]=values[field.autofill_source]??null;
+            const value=values[field.autofill_source]??null;
+            autofill_preview[field.key]=value;
           }
         }
       return {...row,fields,answers,autofill_preview:Object.keys(autofill_preview).length?autofill_preview:undefined,

@@ -9,6 +9,8 @@ import { resetApiBase, setApiBase } from '../src/services/g01Client.ts';
 import { JobError, jobsClient, type Job } from '../src/services/complianceJobsClient.ts';
 import { ManualWorkflowView } from '../src/views/ManualWorkflowView.tsx';
 import { CabmsProvider } from '../src/context/CabmsContext.tsx';
+import { formatDateOnly } from '../src/components/DatePicker.tsx';
+import { chooseCalendarDate } from './support/datePickerInteraction.ts';
 
 test('Manual Workflow keeps schedule-origin appointment only for its originating job', async t => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost' });
@@ -260,14 +262,14 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   assert.match(container.querySelector('[data-testid="manual-workflow-schedule-job-context"]')?.textContent ?? '', new RegExp(jobId));
   assert.equal(container.querySelector('[data-testid="calendar-view-month"]')?.closest('[hidden]'), null,
     'native month view remains available in the primary calendar');
-  const visibleAppointmentDate = container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]');
+  const visibleAppointmentDate = container.querySelector<HTMLInputElement>('#cabms-appointment-date-filter');
   assert.ok(visibleAppointmentDate && visibleAppointmentDate.closest('[hidden]') === null, 'CABMS appointment date filter remains visible');
-  assert.equal(visibleAppointmentDate.value, visitDate);
+  assert.equal(visibleAppointmentDate.value, formatDateOnly(visitDate));
   assert.match(container.textContent ?? '', /2 visits scheduled/, 'standalone schedule continues to show all workspace visits');
 
-  const dateInput = container.querySelector<HTMLInputElement>('input[type="date"]:not([aria-label="Calendar date"])');
+  const dateInput = container.querySelector<HTMLInputElement>('#schedule-calendar-date');
   const timeInput = container.querySelector<HTMLInputElement>('input[type="time"]');
-  assert.equal(dateInput?.value, visitDate, 'the workflow appointment date is prefilled');
+  assert.equal(dateInput?.value, formatDateOnly(visitDate), 'the workflow appointment date is prefilled');
   assert.equal(timeInput?.value, '10:45', 'the workflow appointment time is prefilled');
   assert.equal(visitSaveRequests, 0, 'prefilling does not persist a visit before explicit confirmation');
   const workOrder = container.querySelector<HTMLSelectElement>('select[aria-label="Work order"]');
@@ -285,19 +287,28 @@ test('Manual Workflow schedule keeps fetched visit data across date views and pr
   await act(async () => root.render(React.createElement(SessionContext.Provider, { value: session },
     React.createElement(ScheduleView, { initialAppointment: { date: nextDate, time: '13:20' }, onStartManualWorkflow: context => { workflowEntry = context; } }))));
   await flush();
-  assert.equal(container.querySelector<HTMLInputElement>('input[type="date"]')?.value, nextDate,
+  assert.equal(container.querySelector<HTMLInputElement>('#schedule-calendar-date')?.value, formatDateOnly(nextDate),
     'returning before a job exists restores the selected calendar day');
-  const workflowDateInput = container.querySelector<HTMLInputElement>('[data-testid="schedule-new-job-date"]')!;
-  assert.equal(workflowDateInput.value, nextDate, 'Create New Job carries the selected appointment date');
+  const workflowDateInput = container.querySelector<HTMLInputElement>('#schedule-new-job-date')!;
+  assert.equal(workflowDateInput.value, formatDateOnly(nextDate), 'Create New Job carries the selected appointment date');
   assert.match(container.querySelector('[data-testid="schedule-restored-appointment-context"]')?.textContent ?? '', /13:20/,
     'returning before a job exists retains the selected time');
   assert.equal(container.querySelector<HTMLInputElement>('[data-testid="schedule-new-job-time"]')?.value, '13:20',
     'the appointment time control is prefilled before starting a job');
   const startJob = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Create New Job');
   assert.ok(startJob && !startJob.disabled, 'the selected authorized business and appointment time enable the workflow handoff');
-  const datePropsKey = Object.keys(workflowDateInput).find(key => key.startsWith('__reactProps$'))!;
   assert.equal(isValidCalendarDate('20260-11-14'), false, 'an invalid five-digit year date cannot be submitted into the workflow');
-  await act(async () => (workflowDateInput as any)[datePropsKey].onChange({ target: { value: nextDate } }));
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>('#schedule-new-job-date')?.closest('.cw-date-picker')?.querySelector<HTMLButtonElement>('.cw-date-picker-trigger')?.click();
+  });
+  const clearNewJobDate = Array.from(container.querySelectorAll<HTMLButtonElement>('#schedule-new-job-date-calendar button')).find(button => button.textContent === 'Clear date');
+  assert.ok(clearNewJobDate, 'optional appointment date exposes its clear action');
+  await act(async () => clearNewJobDate.click());
+  assert.equal(container.querySelector<HTMLInputElement>('#schedule-new-job-date')?.value, '', 'clearing removes the appointment date');
+  assert.ok(startJob.disabled, 'clearing the appointment date disables the handoff');
+  await act(async () => startJob.click());
+  assert.equal(workflowEntry, null, 'disabled handoff does not start the workflow');
+  await chooseCalendarDate(container, 'schedule-new-job-date', nextDate);
   const validStartJob = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent?.trim() === 'Create New Job');
   assert.ok(validStartJob && !validStartJob.disabled, 'restoring a valid date re-enables the workflow');
   await act(async () => validStartJob?.click());

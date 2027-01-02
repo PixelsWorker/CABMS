@@ -29,6 +29,7 @@ import { EnquiriesView } from './views/EnquiriesView.tsx';
 import { TemplatesSettingsView } from './views/TemplatesSettingsView.tsx';
 import { SystemWorkspaceSettingsView } from './views/SystemWorkspaceSettingsView.tsx';
 import { MyobOAuthCallback } from './views/MyobSandbox.tsx';
+import { IntegrationsOAuthCallback } from './views/IntegrationsOAuthCallback.tsx';
 import { SyntheticDocumentPreviewsView } from './views/SyntheticDocumentPreviewsView.tsx';
 import { ManualWorkflowView } from './views/ManualWorkflowView.tsx';
 import type { ManualWorkflowEntryContext } from './views/ManualWorkflowView.tsx';
@@ -40,15 +41,18 @@ import { SignInScreen } from './components/SignInScreen.tsx';
 import { AccessDeniedView } from './components/AccessDeniedView.tsx';
 import { PublicQuotationPortal } from './components/PublicQuotationPortal.tsx';
 import { complianceResumeScreen, inspectComplianceResume } from './services/complianceResume.ts';
+import { integrationOAuthProviderForPath, publicQuoteTokenForLocation } from './services/oauthCallbackRouting.ts';
 
 function isMyobCallback(): boolean {
   return typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
 }
+function isIntegrationsOAuthCallback(): boolean {
+  return typeof window !== 'undefined' && integrationOAuthProviderForPath(window.location.pathname) !== null;
+}
 
 function getQuoteTokenFromLocation(): string | null {
   if (typeof window === 'undefined') return null;
-  const params = new URLSearchParams(window.location.search);
-  return params.has('quote_token') ? (params.get('quote_token') ?? '') : null;
+  return publicQuoteTokenForLocation(window.location.pathname, window.location.search);
 }
 
 export function isCurrentLinkedJobTarget(target: {workspace_id:string;record_id:string;actor_id:string}|null, actorId:string|undefined, workspaceId:string|undefined, memberships:readonly {workspace_id:string}[]): boolean {
@@ -202,6 +206,9 @@ export const AppContent: React.FC = () => {
   const permitted = canAccessDestination(persona, visibleTab);
   const publicQuoteToken = getQuoteTokenFromLocation();
   const isMyobOAuthCallback = typeof window !== 'undefined' && window.location.pathname === '/oauth/myob';
+
+  const integrationsCallback=(()=>{try{return isIntegrationsOAuthCallback();}catch{return false;}})();
+  if (integrationsCallback) return <IntegrationsOAuthCallback />;
 
   if (session && isMyobCallback()) {
     return <MyobOAuthCallback />;

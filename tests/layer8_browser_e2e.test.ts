@@ -143,7 +143,7 @@ test('LAYER 8: FC-06 blocks case and encoding variants over dev and preview HTTP
   // Keep the dev server close hook away from existing build outputs.
   const devOut = path.join(os.tmpdir(), `cabms-fc06-unused-${randomUUID()}`);
   assert.equal(fs.existsSync(devOut), false);
-  const dev = await createServer({ logLevel: 'silent', build: { outDir: devOut }, server: { host: '127.0.0.1', port: 0, strictPort: true } });
+  const dev = await createServer({ logLevel: 'silent', cacheDir: path.join(devOut, 'vite-cache'), build: { outDir: devOut }, server: { host: '127.0.0.1', port: 0, strictPort: true } });
   let previewServer: Awaited<ReturnType<typeof preview>> | undefined;
   let testFailure: unknown;
   let testFailed = false;
@@ -201,6 +201,11 @@ test('LAYER 8: FC-06 blocks case and encoding variants over dev and preview HTTP
   const shutdownErrors = shutdownResults.flatMap((result, index) => result.status === 'rejected'
     ? [new Error(`${shutdownNames[index]} server shutdown failed`, { cause: result.reason })]
     : []);
+  try {
+    fs.rmSync(devOut, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) {
+    shutdownErrors.push(new Error('Temporary Vite cache/output cleanup failed', { cause: error }));
+  }
 
   if (testFailed) {
     if (shutdownErrors.length > 0) {

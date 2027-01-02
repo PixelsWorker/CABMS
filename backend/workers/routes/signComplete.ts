@@ -5,6 +5,7 @@ import {applicableFormAnswers} from '../../../contracts/applicableFormAnswers.ts
 import {photoDigest} from '../../modules/compliance/photoEvidence.ts';
 import {complianceProblem} from '../../modules/compliance/problems.ts';
 import {currentMembership} from './complianceJobs.ts';
+import {approvedMembership} from '../privilegedApproval.ts';
 import { cancelQueuedReminders, communicationStorageReady, prepareCommunication } from '../../modules/communications/operations.ts';
 import { lookupSigningSession } from './complianceSigningSessions.ts';
 
@@ -13,6 +14,14 @@ const revision='cabms-form-attestation-v1';
 type Blocker={code:string;occurrence_key?:string;field?:string;evidence_id?:string};
 type Field=Parameters<typeof validateFormAnswers>[0][number] & {autofill_source?:string};
 type Evidence={id:string;sha256:string;byte_length:number;media_type:string};
+// Participant assignments may contain multiple signer grants but do not identify
+// one responsible technician. Never certify primary-business identities as if
+// they belonged to the participant while this contract remains unresolved.
+export function unavailableParticipantIdentityFields(crossBusiness:boolean, fields:Field[]):string[] {
+  if(!crossBusiness)return [];
+  return fields.filter(f=>f.type==='READONLY_AUTOFILL' &&
+    (f.autofill_source==='business.name'||f.autofill_source==='technician.name')).map(f=>f.key);
+}
 function canonical(value:unknown):string {
   if(Array.isArray(value))return '['+value.map(canonical).join(',')+']';
   if(value!==null && typeof value==='object'){
@@ -66,12 +75,35 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
   const blocked=(blockers:Blocker[])=>Response.json({code:slot?'SIGNOFF_BLOCKED':'COMPLETION_BLOCKED',blockers,request_id:requestId},{status:409,headers:{'X-Request-Id':requestId,'Content-Type':'application/problem+json'}});
   const auth=await authService.authenticateRequest(env.DB,request,env);
   if(!auth)return fail('AUTHENTICATION_REQUIRED');
-  const member=await authorizeWorkspaceAccess(env.DB,workspace,auth);
-  if(!member || (!slot && member.role==='technician'))return fail('ACTION_DENIED');
+  const actingWorkspace=new URL(request.url).searchParams.get('acting_workspace_id')??workspace;
+  const member=await authorizeWorkspaceAccess(env.DB,actingWorkspace,auth);
+  if(!member || (!slot && member.role==='technician') || (!slot && actingWorkspace!==workspace))return fail('ACTION_DENIED');
   const who=[workspace,auth.userId,auth.providerSubjectId,member.role];
   const scope=[workspace,job];
-  const access=`FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND (?<>'technician' OR j.assignee_id=?) AND ${currentMembership}`;
-  const args=[...scope,member.role,auth.userId,...who];
+  const crossReady=actingWorkspace!==workspace && slot && Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='cross_company_compliance_assignment_current'").first());
+  if(actingWorkspace!==workspace&&!crossReady)return fail('ACTION_DENIED');
+  const crossAccess=`EXISTS(SELECT 1 FROM compliance_active_requirements q
+    JOIN cross_company_compliance_assignment_current a ON a.primary_workspace_id=j.workspace_id AND a.job_id=j.id
+      AND a.occurrence_key=q.occurrence_key AND a.revision_id=q.revision_id AND a.state='ASSIGNED'
+    JOIN cross_company_compliance_signer_grants g ON g.assignment_id=a.assignment_id AND g.user_id=?
+    JOIN cross_company_compliance_performing_technicians perf ON perf.assignment_id=a.assignment_id
+    JOIN workspace_memberships perf_member ON perf_member.workspace_id=a.responsible_workspace_id AND perf_member.user_id=perf.technician_user_id AND perf_member.membership_status='ACTIVE'
+    JOIN users perf_user ON perf_user.id=perf.technician_user_id AND perf_user.disabled=0
+    JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
+      AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+    JOIN workspace_memberships wm ON wm.workspace_id=a.responsible_workspace_id AND wm.user_id=?
+    JOIN users u ON u.id=wm.user_id AND u.disabled=0
+    JOIN user_identity_mappings im ON im.user_id=u.id AND im.provider_id='firebase' AND im.provider_subject_id=?
+    WHERE q.workspace_id=j.workspace_id AND q.job_id=j.id AND q.occurrence_key=?
+      AND ${approvedMembership}
+      AND (perf_member.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles ep WHERE ep.workspace_id=perf_member.workspace_id AND ep.user_id=perf_member.user_id AND ep.active=1))
+      AND a.responsible_workspace_id=? AND (wm.role='technician' OR EXISTS(SELECT 1 FROM workspace_technician_profiles tp
+        WHERE tp.workspace_id=wm.workspace_id AND tp.user_id=wm.user_id AND tp.active=1)))`;
+  const access=crossReady
+    ?`FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND j.status='OPEN' AND ${crossAccess}`
+    :`FROM compliance_jobs j WHERE j.workspace_id=? AND j.id=? AND (?<>'technician' OR j.assignee_id=?) AND ${currentMembership}`;
+  const args=crossReady?[...scope,auth.userId,auth.userId,auth.providerSubjectId,slot,actingWorkspace]:[...scope,member.role,auth.userId,...who];
+  let form='';
   const epoch="(SELECT count(*) FROM compliance_audit a WHERE a.workspace_id=j.workspace_id AND a.target_id=j.id)";
   const hasManualSchema=Boolean(await env.DB.prepare("SELECT 1 FROM pragma_table_info('compliance_jobs') WHERE name='workflow_kind'").first());
   const manualCols=hasManualSchema
@@ -103,7 +135,15 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
   if(state.status!=='OPEN')return blocked([{code:'JOB_'+state.status}]);
   if(state.version!==body.expected_job_version)return fail('VERSION_CONFLICT');
   const blockers:Blocker[]=[];
-  const grant='EXISTS(SELECT 1 FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=?)';
+  const grant=crossReady?`EXISTS(SELECT 1 FROM compliance_active_requirements q
+    JOIN cross_company_compliance_assignment_current a ON a.primary_workspace_id=q.workspace_id AND a.job_id=q.job_id
+      AND a.occurrence_key=q.occurrence_key AND a.revision_id=q.revision_id AND a.state='ASSIGNED'
+    JOIN cross_company_compliance_signer_grants g ON g.assignment_id=a.assignment_id AND g.user_id=?
+    JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
+      AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.approval_status='APPROVED' AND p.share_version=a.share_version
+    WHERE q.workspace_id=? AND q.job_id=? AND q.occurrence_key=? AND a.responsible_workspace_id=?)`
+    :'EXISTS(SELECT 1 FROM compliance_signer_grants WHERE workspace_id=? AND revision_id=? AND user_id=?)';
+  const grantArgs=()=>crossReady?[auth.userId,workspace,job,slot,actingWorkspace]:[workspace,form,auth.userId];
   const gate=await env.DB.prepare('SELECT occurrence_key,code FROM compliance_completion_blockers WHERE workspace_id=? AND job_id=?').bind(...scope).all<Blocker>();
   const rows=await env.DB.prepare(`SELECT q.occurrence_key,q.revision_id,q.required,a.version,a.answers_json,s.digest,s.snapshot_json,
     o.actor_id AS signer FROM compliance_active_requirements q LEFT JOIN compliance_answers a
@@ -113,19 +153,42 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     WHERE q.workspace_id=? AND q.job_id=? AND (? IS NULL OR q.occurrence_key=?) ORDER BY q.occurrence_key`)
     .bind(...scope,slot,slot).all<{occurrence_key:string;revision_id:string;required:number;version:number|null;answers_json:string|null;digest:string|null;snapshot_json:string|null;signer:string|null}>();
   const writes=[];
-  let form='';
+  let participantIdentity:{assignment_id:string;business_name:string|null;technician_name:string|null}|null=null;
   if(slot){
     const row=rows.results[0];
     if(!row)return fail('RESOURCE_NOT_FOUND');
     form=row.revision_id;
-    if(!await env.DB.prepare('SELECT 1 WHERE '+grant).bind(workspace,form,auth.userId).first())return fail('ACTION_DENIED');
+    if(!await env.DB.prepare('SELECT 1 WHERE '+grant).bind(...grantArgs()).first())return fail('ACTION_DENIED');
     const token=request.headers.get('Authorization')!.slice(7);
     const identity=await authService.decodeAndValidateToken(token,env);
     const rawSession=request.headers.get('X-CABMS-Signing-Session');
-    const signingSession=rawSession?await lookupSigningSession(env,rawSession,workspace,job,auth.userId,clock()):null;
+    // Cross-business signatures must use the assignment-bound session; fresh
+    // authentication alone does not pin the participant assignment generation.
+    if(crossReady&&!rawSession)return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
+    const signingSession=rawSession?await lookupSigningSession(env,rawSession,workspace,job,auth.userId,clock(),actingWorkspace):null;
+    const currentAssignment=crossReady
+      ? (await env.DB.prepare(`SELECT a.assignment_id,a.share_version,w.name AS business_name,
+          COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(u.display_name),''),NULLIF(TRIM(u.email),'')) AS technician_name
+          FROM cross_company_compliance_assignment_current a
+          JOIN cross_company_compliance_signer_grants g ON g.assignment_id=a.assignment_id AND g.user_id=?
+          JOIN cross_company_compliance_performing_technicians pt ON pt.assignment_id=a.assignment_id
+          JOIN users u ON u.id=pt.technician_user_id AND u.disabled=0
+          JOIN workspaces w ON w.id=a.responsible_workspace_id
+          JOIN workspace_memberships pm ON pm.workspace_id=a.responsible_workspace_id AND pm.user_id=pt.technician_user_id AND pm.membership_status='ACTIVE'
+          LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=pm.workspace_id AND tp.user_id=pm.user_id AND tp.active=1
+          JOIN cross_company_participation p ON p.primary_workspace_id=a.primary_workspace_id AND p.job_id=a.job_id
+            AND p.participant_workspace_id=a.responsible_workspace_id AND p.state='ACTIVE' AND p.share_version=a.share_version
+          WHERE a.primary_workspace_id=? AND a.job_id=? AND a.occurrence_key=? AND a.responsible_workspace_id=? AND a.state='ASSIGNED'
+          AND (pm.role='technician' OR tp.active=1)`)
+          .bind(auth.userId,workspace,job,slot,actingWorkspace).first<{assignment_id:string;share_version:number;business_name:string|null;technician_name:string|null}>())
+      : null;
+    participantIdentity=currentAssignment;
+    const currentShareVersion=currentAssignment?.share_version??0;
     // When migration 0040 is absent, lookup returns null and the established five-minute
     // gate remains in force. An explicitly supplied invalid session never falls back.
-    if(rawSession&&(!signingSession||!identity||signingSession.firebase_auth_time!==identity.authTime))
+    if(rawSession&&(!signingSession||!identity||signingSession.firebase_auth_time!==identity.authTime||
+      signingSession.share_version!==currentShareVersion||signingSession.responsible_workspace_id!==actingWorkspace||
+      signingSession.assignment_id!==(currentAssignment?.assignment_id??null)))
       return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
     if(!identity||(!signingSession&&clock()/1000-identity.authTime>300))return blocked([{code:'RECENT_SIGN_IN_REQUIRED',occurrence_key:slot}]);
     if(row.version===null)return blocked([{code:'ANSWERS_REQUIRED',occurrence_key:slot}]);
@@ -135,7 +198,8 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     const fields=await fieldsFor(env,workspace,form);
     const saved=JSON.parse(row.answers_json!);
     const {answers,applicable}=applicableFormAnswers(fields,saved);
-    if(canonical(saved)!==canonical(answers))blockers.push({code:'ANSWER_REVIEW_REQUIRED',occurrence_key:slot});
+    const unavailableIdentity=unavailableParticipantIdentityFields(Boolean(crossReady&&!currentAssignment),applicable);
+    if(unavailableIdentity.length)return blocked(unavailableIdentity.map(field=>({code:'AUTOFILL_UNAVAILABLE',occurrence_key:slot,field})));
     const evidence=await verifyEvidence(env,workspace,job,slot,row.version!,blockers);
     const hasTechProfilesForSign=Boolean(await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_technician_profiles'").first());
     const resolvedNames=await env.DB.prepare(`
@@ -149,7 +213,7 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
          LEFT JOIN users u ON u.id=j.assignee_id
          ${hasTechProfilesForSign ? 'LEFT JOIN workspace_technician_profiles tp ON tp.workspace_id=j.workspace_id AND tp.user_id=j.assignee_id AND tp.active=1' : ''}
          WHERE j.workspace_id=? AND j.id=?) AS technician_name
-    `).bind(...(hasTechProfilesForSign ? [workspace,auth.userId,workspace,job] : [auth.userId,workspace,job])).first<{signer_name:string|null;technician_name:string|null}>();
+    `).bind(...(hasTechProfilesForSign ? [actingWorkspace,auth.userId,workspace,job] : [auth.userId,workspace,job])).first<{signer_name:string|null;technician_name:string|null}>();
     const autofillFields = applicable.filter(f => f.type === 'READONLY_AUTOFILL');
     const trustedAutofill: Record<string, string> = {};
     if (autofillFields.length > 0) {
@@ -178,26 +242,49 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
             case 'job.title': val = jobRecord.job_title || null; break;
             case 'customer.name': val = jobRecord.customer_name || null; break;
             case 'site.address': val = jobRecord.site_address || null; break;
-            case 'business.name': val = jobRecord.business_name || null; break;
-            case 'technician.name': val = resolvedNames?.technician_name ?? null; break;
+            case 'business.name': val = crossReady ? currentAssignment?.business_name??null : jobRecord.business_name || null; break;
+            case 'technician.name': val = crossReady ? currentAssignment?.technician_name??null : resolvedNames?.technician_name ?? null; break;
           }
         }
         if (val !== null && val !== undefined && val.trim().length > 0) {
-          trustedAutofill[f.key] = val;
+          // Save persists the normalized trusted value; signing must resolve
+          // the same representation or whitespace-only source edits diverge.
+          trustedAutofill[f.key] = val.trim();
         } else if (f.required) {
           blockers.push({ code: 'AUTOFILL_UNAVAILABLE', occurrence_key: slot, field: f.key });
         }
       }
     }
+    // Legacy answer versions may contain pre-normalized trusted strings. Permit
+    // whitespace-only representation drift for these fields, but do not rewrite
+    // the stored version; effectiveAnswers below is the new signed snapshot.
+    const reviewAnswers={...answers};
+    for(const field of applicable){
+      if(field.type!=='READONLY_AUTOFILL')continue;
+      const prior=saved[field.key],current=trustedAutofill[field.key];
+      if(typeof prior==='string' && typeof current==='string' && prior.trim()===current.trim())reviewAnswers[field.key]=prior;
+    }
+    if(canonical(saved)!==canonical(reviewAnswers))blockers.push({code:'ANSWER_REVIEW_REQUIRED',occurrence_key:slot});
     for(const field of fields){
       if(['PHOTO','FILE','SIGNATURE'].includes(field.type) && Object.hasOwn(answers,field.key)){
         blockers.push({code:'UNVERIFIED_ANSWER',occurrence_key:slot,field:field.key});
       }
-      if(field.type === 'READONLY_AUTOFILL' && (Object.hasOwn(answers,field.key) ? answers[field.key] : undefined) !== (Object.hasOwn(trustedAutofill,field.key) ? trustedAutofill[field.key] : undefined)){
+      const savedAutofill=answers[field.key],trustedValue=trustedAutofill[field.key];
+      if(field.type === 'READONLY_AUTOFILL' && savedAutofill !== trustedValue &&
+        !(typeof savedAutofill==='string' && typeof trustedValue==='string' && savedAutofill.trim()===trustedValue.trim())){
         blockers.push({code:'UNVERIFIED_ANSWER',occurrence_key:slot,field:field.key});
       }
     }
     const effectiveAnswers = { ...answers, ...trustedAutofill };
+    // Historical answer rows are immutable and the D1 signoff guard requires
+    // the snapshot answer tree to match that row exactly. Preserve a legacy
+    // autofill string only when it is the same trusted value modulo padding;
+    // a material source change remains blocked above and never reaches here.
+    for(const field of applicable){
+      if(field.type!=='READONLY_AUTOFILL')continue;
+      const prior=saved[field.key],current=trustedAutofill[field.key];
+      if(typeof prior==='string'&&typeof current==='string'&&prior.trim()===current.trim())effectiveAnswers[field.key]=prior;
+    }
     const links=body.evidence_by_field??{};
     if(typeof links!=='object'||Array.isArray(links))return fail('INVALID_FIELD');
     const used=new Set<string>(),verifiedFields:string[]=[];
@@ -219,7 +306,7 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     const signedAt=await env.DB.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS utc").first<string>('utc');
     const snapshot={schema_version:1,workspace_id:workspace,job_id:job,occurrence_key:slot,policy_id:state.policy_id,form_revision_id:form,
       job_version:state.version,answer_version:row.version,answers:effectiveAnswers,evidence,evidence_by_field:links,signer:auth.userId,
-      signer_name:resolvedNames?.signer_name??null,technician_name:resolvedNames?.technician_name??null,
+      signer_name:resolvedNames?.signer_name??null,technician_name:crossReady?currentAssignment?.technician_name??null:resolvedNames?.technician_name??null,
       provider_subject:auth.providerSubjectId,
       auth_time:identity.authTime,intent_version:revision,intent,signed_at:signedAt};
     writes.push(env.DB.prepare('INSERT INTO compliance_signoffs VALUES(?,?,?,?,?,?,?)').bind(...scope,slot,row.version,canonical(snapshot),await hash(snapshot),op));
@@ -304,18 +391,22 @@ export async function handleSignComplete(request:Request,env:Env,authService:Aut
     if (review) writes.push(...review.statements);
   }
   const condition=slot?' AND '+grant:'';
+  // Recheck the exact trusted performer and responsible-business names in the
+  // same guarded operation that writes the immutable signing snapshot.
+  const identityCondition=crossReady?` AND EXISTS(SELECT 1 FROM cross_company_compliance_assignment_current ai
+    JOIN cross_company_compliance_performing_technicians pi ON pi.assignment_id=ai.assignment_id
+    JOIN workspaces wi ON wi.id=ai.responsible_workspace_id
+    JOIN users ui ON ui.id=pi.technician_user_id AND ui.disabled=0
+    LEFT JOIN workspace_technician_profiles ti ON ti.workspace_id=ai.responsible_workspace_id AND ti.user_id=ui.id AND ti.active=1
+    WHERE ai.assignment_id=? AND ai.primary_workspace_id=j.workspace_id AND ai.job_id=j.id
+      AND wi.name IS ? AND COALESCE(NULLIF(TRIM(ti.display_name),''),NULLIF(TRIM(ui.display_name),''),NULLIF(TRIM(ui.email),'')) IS ?)` : '';
   const operation=env.DB.prepare(`INSERT INTO compliance_operations SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 ${access}
-    AND j.status='OPEN' AND j.version=? AND ${epoch}=? ${condition})`)
-    .bind(op,workspace,auth.userId,action,job,state.version,fingerprint,...args,state.version,state.epoch,...(slot?[workspace,form,auth.userId]:[]));
+    AND j.status='OPEN' AND j.version=? AND ${epoch}=? ${condition} ${identityCondition})`)
+    .bind(op,workspace,auth.userId,action,job,state.version,fingerprint,...args,state.version,state.epoch,...(slot?grantArgs():[]),...(crossReady?[participantIdentity?.assignment_id,participantIdentity?.business_name,participantIdentity?.technician_name]:[]));
   try {
   try{await env.DB.batch([operation,...writes]);}
   catch{
     const result=await replay();if(result)return result;
-    const now=await read();
-    if(!now)return fail('RESOURCE_NOT_FOUND');
-    if(now.status!=='OPEN')return blocked([{code:'JOB_'+now.status}]);
-    if(slot && !await env.DB.prepare('SELECT 1 WHERE '+grant).bind(workspace,form,auth.userId).first())return fail('ACTION_DENIED');
-    if(now.epoch!==state.epoch)return fail('VERSION_CONFLICT');
     return fail('OPERATION_UNCONFIRMED');
   }
   return await replay()??fail('OPERATION_UNCONFIRMED');

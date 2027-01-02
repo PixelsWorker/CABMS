@@ -32,6 +32,11 @@ export interface Env {
   GOOGLE_CALENDAR_OAUTH_SCOPE?: string;
   GOOGLE_OAUTH_CLIENT_ID?: string;
   GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  /** Comma-separated exact HTTPS OAuth redirect URIs; adapters fail closed unless a provider URI is listed. */
+  GOOGLE_OAUTH_REDIRECT_URI_ALLOWLIST?: string;
+  /** Integration-specific OAuth callback URLs; unset until reviewed deployment configuration is approved. */
+  GOOGLE_CALENDAR_OAUTH_REDIRECT_URI?: string;
+  GOOGLE_GMAIL_OAUTH_REDIRECT_URI?: string;
   GOOGLE_OAUTH_REFRESH_TOKEN?: string;
   GOOGLE_GMAIL_LIVE_ENABLED?: string;
   GOOGLE_GMAIL_WORKSPACES_JSON?: string;

@@ -17,6 +17,7 @@ import { JobsView } from '../src/views/JobsView.tsx';
 import { CabmsProvider, useCabms } from '../src/context/CabmsContext.tsx';
 import { SessionContext, type Session } from '../src/context/G01Session.tsx';
 import { setApiBase, resetApiBase } from '../src/services/g01Client.ts';
+import { chooseCalendarDate } from './support/datePickerInteraction.ts';
 
 function setupDom() {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
@@ -143,19 +144,19 @@ test('Persistent Schedule uses workspace Calendar config and compact CABMS appoi
     assert.equal(container.querySelector('iframe[title="Google Calendar"]'),null,'private Google Calendar iframe is replaced by native display');
     assert.match(container.textContent??'',/Calendar display mapping: configured/);
     assert.match(container.textContent??'',/Appointment synchronization: not verified/);
-    const appointmentDate=container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!;
+    const appointmentDate=container.querySelector<HTMLInputElement>('#cabms-appointment-date-filter')!;
     assert.ok(appointmentDate && appointmentDate.closest('[hidden]')===null,'CABMS appointment date filter is visible');
     assert.equal(container.querySelector('[data-testid="calendar-view-day"]')?.closest('[hidden]'),null,'custom date-view toolbar is visible');
     assert.equal(container.querySelector('[data-testid="calendar-date-strip"]')?.closest('[hidden]'),null,'custom date grid is visible');
     assert.equal(container.querySelector('[data-testid="calendar-view-week"]')?.getAttribute('aria-pressed'),'true','persistent calendar opens in week view by default');
-    await act(async()=>triggerReactChange(appointmentDate,'2026-12-20'));
+    await chooseCalendarDate(container,'cabms-appointment-date-filter','2026-12-20');
     assert.match(container.textContent??'',/20 Dec 2026 · 09:30 Queensland · Solar Service/,'appointment card shows date and Brisbane time');
     assert.match(container.textContent??'',/Dave/);
     assert.match(container.textContent??'',/Scheduled/);
     for(const control of ['Open Job','Reschedule','Cancel Visit'])assert.ok(Array.from(container.querySelectorAll('button')).some(button=>button.textContent===control),`${control} control remains available`);
-    await act(async()=>triggerReactChange(appointmentDate,'2026-12-21'));
+    await chooseCalendarDate(container,'cabms-appointment-date-filter','2026-12-21');
     assert.doesNotMatch(container.textContent??'',/Solar Service/,'visible CABMS date filter filters the appointment list');
-    await act(async()=>triggerReactChange(appointmentDate,'2026-12-20'));
+    await chooseCalendarDate(container,'cabms-appointment-date-filter','2026-12-20');
     await act(async()=>root.render(React.createElement('div')));
   }
   for(const [workspace] of businesses)assert.ok(tokenCalls.includes(workspace),'each authorized business obtains a session token for its read-only request');
@@ -272,8 +273,7 @@ test('PersistentCalendar renders native Google Calendar interface and retains Sc
   // Native Google Calendar display renders without private iframe when configured
   assert.equal(container.querySelector('iframe[title="Google Calendar"]'), null, 'private Google Calendar iframe is not rendered');
   assert.match(container.textContent || '', /Google Calendar:/, 'native Google Calendar status is rendered');
-  const appointmentDateInput = container.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!;
-  await act(async () => { triggerReactChange(appointmentDateInput, '2026-12-23'); });
+  await chooseCalendarDate(container, 'cabms-appointment-date-filter', '2026-12-23');
   await flush();
   assert.match(container.textContent || '', /CABMS DEMO — Calendar Connectivity Test/, 'non-empty Google event renders in CABMS');
   assert.match(container.textContent || '', /10:00 – 10:30 Queensland/, 'Google event renders in Australia/Brisbane time');
@@ -294,16 +294,30 @@ test('PersistentCalendar renders native Google Calendar interface and retains Sc
   const form = container.querySelector('form')!;
   assert.ok(form, 'Schedule visit form opens');
 
-  // Invalid date validation still works
-  const visitDateInput = form.querySelector<HTMLInputElement>('input[type="date"]')!;
-  await act(async () => {
-    triggerReactChange(visitDateInput, '20260-11-14');
-  });
-  await act(async () => {
-    form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
-  });
-  assert.equal(saveCalls, 0, 'Invalid 5-digit year visit date must not call saveVisit');
-  assert.match(container.textContent || '', /Enter a valid visit date/);
+  // Required date is cleared through the accessible picker action: submit must explain the omission and never save.
+  await act(async () => form.querySelector<HTMLButtonElement>('.cw-date-picker-trigger')?.click());
+  const clearDate = Array.from(form.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === 'Clear date');
+  assert.ok(clearDate, 'required date picker exposes an accessible clear action for validation testing');
+  await act(async () => clearDate.click());
+  await act(async () => form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+  assert.equal(saveCalls, 0, 'empty required visit date does not call saveVisit');
+  assert.match(container.textContent || '', /Choose a valid visit date and time before saving/);
+
+  // Simulate malformed/stale component state to protect the submit boundary itself, not only picker UX.
+  const pickerRoot = form.querySelector('.cw-date-picker')!;
+  const fiberKey = Object.keys(pickerRoot).find(key => key.startsWith('__reactFiber$'))!;
+  let fiber = (pickerRoot as any)[fiberKey];
+  while (fiber && !(fiber.memoizedProps?.id === 'visit-date' && typeof fiber.memoizedProps.onChange === 'function')) fiber = fiber.return;
+  assert.ok(fiber, 'mounted DatePicker exposes its controlled boundary callback');
+  await act(async () => fiber.memoizedProps.onChange('20260-11-14'));
+  await act(async () => form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })));
+  assert.equal(saveCalls, 0, 'malformed five-digit-year date cannot reach saveVisit at submit');
+  assert.match(container.textContent || '', /Choose a valid visit date and time before saving/);
+
+  // The popup prevents malformed dates from entering state during normal user interaction.
+  await chooseCalendarDate(form, 'visit-date', '2026-11-14');
+  assert.equal(form.querySelector<HTMLInputElement>('#visit-date')?.value, '14-11-2026', 'the selected popup date is reflected in the visit form');
+  assert.equal(saveCalls, 0, 'choosing a date alone does not submit the visit');
 
   await act(async () => {
     root.unmount();
@@ -332,7 +346,7 @@ test('Google Calendar event remains visible when the independent CABMS visits re
     await act(async () => { root.render(React.createElement(SessionContext.Provider, { value: session },
       React.createElement(CabmsProvider, null, React.createElement(ScheduleView, { onJob: () => {} }))));
       await new Promise(resolve => setTimeout(resolve, 60)); });
-    await act(async () => triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!, '2026-12-29'));
+    await chooseCalendarDate(dom.window.document, 'cabms-appointment-date-filter', '2026-12-29');
     assert.match(dom.window.document.body.textContent ?? '', /Independent Google event/);
     assert.ok(dom.window.document.querySelector('[data-testid="google-calendar-event-card"]'));
   } finally {
@@ -373,8 +387,7 @@ test('CABMS visit rows and actions are hidden across same-account role downgrade
   await act(async () => { root.render(React.createElement(SessionContext.Provider, { value: makeSession('office_staff') },
     React.createElement(CabmsProvider, null, React.createElement(CommitProbe,{role:'office_staff'})))); });
   await flush();
-  const dateFilter = dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!;
-  await act(async () => triggerReactChange(dateFilter, '2026-12-29'));
+  await chooseCalendarDate(dom.window.document, 'cabms-appointment-date-filter', '2026-12-29');
   await flush();
   assert.match(dom.window.document.body.textContent ?? '', /Old-scope CABMS visit/);
   assert.ok(Array.from(dom.window.document.querySelectorAll('button')).some(button => button.textContent?.trim() === 'Open Job'), 'authorized action exists before downgrade');
@@ -414,7 +427,7 @@ test('same-scope failed CABMS refresh hides prior visit rows and actions while a
   const render=(version:number)=>root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView,{onJob:()=>{},workOrderVersion:version}))));
   const flush=()=>act(async()=>{await new Promise(r=>setTimeout(r,50));});
   await act(async()=>render(1)); await flush();
-  await act(async()=>triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!,'2026-12-29')); await flush();
+  await chooseCalendarDate(dom.window.document,'cabms-appointment-date-filter','2026-12-29'); await flush();
   assert.match(dom.window.document.body.textContent??'',/Prior CABMS visit/);
   assert.match(dom.window.document.body.textContent??'',/Independent Google event/);
   for(const action of ['Open Job','Reschedule','Cancel Visit'])assert.ok(Array.from(dom.window.document.querySelectorAll('button')).some(b=>b.textContent?.trim()===action),`${action} exists before same-scope refresh`);
@@ -446,7 +459,7 @@ test('overlapping Google refreshes keep the newest response when the older reque
   const session: Session = {profile:{user:{id:'refresh-owner',email:'x@example.invalid',display_name:'X'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
   await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView))));await new Promise(r=>setTimeout(r,50));});
   const initialReads=googleReads;
-  await act(async()=>triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!,'2026-12-29'));
+  await chooseCalendarDate(dom.window.document,'cabms-appointment-date-filter','2026-12-29');
   await act(async()=>{await new Promise(r=>setTimeout(r,30));});
   holdReads=true;
   const baselineReads=googleReads;
@@ -477,7 +490,7 @@ test('Google disabled response clears previously displayed event cards and calen
   const root=createRoot(dom.window.document.getElementById('root')!); t.after(async()=>{await act(async()=>root.unmount());globalThis.fetch=originalFetch;resetApiBase();cleanup();});
   const session:Session={profile:{user:{id:'clear-owner',email:'x@example.invalid',display_name:'X'},memberships:[{workspace_id:'solarcell',name:'Solarcell',role:'office_staff'}]},workspaceId:'solarcell',selectWorkspace:()=>{},token:async()=>'fixture',login:async()=>{},logout:async()=>{},invalidate:()=>{},loading:false,error:''};
   await act(async()=>{root.render(React.createElement(SessionContext.Provider,{value:session},React.createElement(CabmsProvider,null,React.createElement(ScheduleView))));await new Promise(r=>setTimeout(r,40));});
-  await act(async()=>triggerReactChange(dom.window.document.querySelector<HTMLInputElement>('[data-testid="cabms-appointment-date-filter"]')!,'2026-12-29'));
+  await chooseCalendarDate(dom.window.document,'cabms-appointment-date-filter','2026-12-29');
   assert.ok(dom.window.document.querySelector('[data-testid="google-calendar-event-card"]'),'available response displays Google event');
   refreshDisabled=true;
   const refresh=Array.from(dom.window.document.querySelectorAll('button')).find(b=>b.textContent?.trim()==='Refresh Google Calendar' || b.textContent?.trim()==='Refreshing...');

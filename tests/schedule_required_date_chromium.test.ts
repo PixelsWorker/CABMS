@@ -29,7 +29,7 @@ test('persistent Schedule validates a cleared visit date in local Chromium', { t
     const address = server.httpServer?.address();
     assert.ok(address && typeof address !== 'string');
     const origin = `http://127.0.0.1:${address.port}`;
-    browser = await chromium.launch({ headless: true, channel: 'chrome' });
+    browser = await chromium.launch(process.env.CABMS_CHROME_PATH ? { headless: true, executablePath: process.env.CABMS_CHROME_PATH } : { headless: true, channel: 'chrome' });
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
     await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = await context.newPage();

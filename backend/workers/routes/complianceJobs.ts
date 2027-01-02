@@ -332,6 +332,10 @@ export async function handleComplianceJobs(
       const resolved={...answers,...trusted};
       const present=Object.fromEntries(Object.entries(resolved).filter(([,v])=>v!==undefined&&v!==null&&!(typeof v==='string'&&!v.trim())&&!(Array.isArray(v)&&v.length===0)));
       if(validateFormAnswers(fields,present).some(error=>! /:( required| signature required| evidence required)$/.test(error)))return complianceProblem('INVALID_FIELD',requestId);
+      const priorEv=input.expected_answer_version>0?await env.DB.prepare(`SELECT e.byte_length,e.digest,e.storage_key,
+        COALESCE(u.media_type,(SELECT u2.media_type FROM compliance_uploads u2 WHERE u2.workspace_id=e.workspace_id AND u2.job_id=e.job_id AND u2.occurrence_key=e.occurrence_key AND u2.digest=e.digest LIMIT 1)) AS media_type
+        FROM compliance_evidence e LEFT JOIN compliance_uploads u ON u.id=e.id AND u.workspace_id=e.workspace_id AND u.job_id=e.job_id AND u.occurrence_key=e.occurrence_key
+        WHERE e.workspace_id=? AND e.job_id=? AND e.occurrence_key=? AND e.answer_version=?`).bind(workspace,id,occurrence,input.expected_answer_version).all<{byte_length:number;digest:string;storage_key:string;media_type:string|null}>():{results:[]};
       try{
         await env.DB.batch([
           env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
@@ -342,11 +346,22 @@ export async function handleComplianceJobs(
           env.DB.prepare(`INSERT INTO compliance_answers(workspace_id,job_id,occurrence_key,version,answers_json,operation_id)
             SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
             .bind(workspace,id,occurrence,input.expected_answer_version+1,JSON.stringify(resolved),op,op,workspace,auth.userId),
-          ...(input.expected_answer_version>0?[env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,digest,storage_key,operation_id)
-            SELECT lower(hex(randomblob(16))),e.workspace_id,e.job_id,e.occurrence_key,?,e.byte_length,e.digest,e.storage_key,? FROM compliance_evidence e
-            WHERE e.workspace_id=? AND e.job_id=? AND e.occurrence_key=? AND e.answer_version=?
-              AND EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
-            .bind(input.expected_answer_version+1,op,workspace,id,occurrence,input.expected_answer_version,op,workspace,auth.userId)]:[]),
+          ...(priorEv.results.length>0?[
+            env.DB.prepare(`INSERT INTO compliance_operations(id,workspace_id,actor_id,action,target_id,expected_version,fingerprint)
+              SELECT ?,?,?,'EVIDENCE',?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+              .bind(`${op}:evidence`,workspace,auth.userId,id,version,digest,op,workspace,auth.userId),
+            ...priorEv.results.flatMap(pe=>{
+              const newEvId=crypto.randomUUID();
+              return [
+                env.DB.prepare(`INSERT INTO compliance_evidence(id,workspace_id,job_id,occurrence_key,answer_version,byte_length,digest,storage_key,operation_id)
+                  SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                  .bind(newEvId,workspace,id,occurrence,input.expected_answer_version+1,pe.byte_length,pe.digest,pe.storage_key,`${op}:evidence`,`${op}:evidence`,workspace,auth.userId),
+                env.DB.prepare(`INSERT INTO compliance_uploads(id,workspace_id,job_id,occurrence_key,actor_id,job_version,answer_version,media_type,byte_length,digest)
+                  SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM compliance_operations WHERE id=? AND workspace_id=? AND actor_id=?)`)
+                  .bind(newEvId,workspace,id,occurrence,auth.userId,version,input.expected_answer_version+1,pe.media_type??'image/png',pe.byte_length,pe.digest,`${op}:evidence`,workspace,auth.userId),
+              ];
+            }),
+          ]:[]),
         ]);
         const saved=await env.DB.prepare(`SELECT a.version FROM compliance_answers a JOIN compliance_receipts r ON r.operation_id=a.operation_id WHERE a.operation_id=?`).bind(op).first<{version:number}>();
         return saved?respond({answer_version:saved.version,operation_id:op}):complianceProblem('OPERATION_UNCONFIRMED',requestId);
@@ -357,8 +372,9 @@ export async function handleComplianceJobs(
       rw.name AS business_name,COALESCE(NULLIF(TRIM(tp.display_name),''),NULLIF(TRIM(performer.display_name),''),NULLIF(TRIM(performer.email),'')) AS technician_name,
       a.responsible_workspace_id,pt.technician_user_id AS performing_technician_user_id,
       coalesce(ans.version,0) AS answer_version,ans.answers_json,
-      (SELECT json_group_array(json_object('id',ev.id,'answer_version',ev.answer_version,'byte_length',ev.byte_length,'media_type',up.media_type))
-       FROM compliance_evidence ev LEFT JOIN compliance_uploads up ON up.id=ev.id AND up.workspace_id=ev.workspace_id
+      (SELECT json_group_array(json_object('id',ev.id,'answer_version',ev.answer_version,'byte_length',ev.byte_length,
+        'media_type',(SELECT up.media_type FROM compliance_uploads up WHERE up.workspace_id=ev.workspace_id AND up.job_id=ev.job_id AND up.occurrence_key=ev.occurrence_key AND (up.id=ev.id OR up.digest=ev.digest) ORDER BY (up.id=ev.id) DESC LIMIT 1)))
+       FROM compliance_evidence ev
        WHERE ev.workspace_id=q.workspace_id AND ev.job_id=q.job_id AND ev.occurrence_key=q.occurrence_key AND ev.answer_version=ans.version) AS evidence_json,
       EXISTS(SELECT 1 FROM cross_company_compliance_signer_grants sg WHERE sg.assignment_id=a.assignment_id AND sg.user_id=?) AS may_sign,
       (SELECT json_group_array(json_object('key',f.field_key,'label',f.label,'type',f.field_type,'required',f.required,'autofill_source',f.autofill_source,
